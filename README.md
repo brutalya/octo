@@ -47,6 +47,8 @@ Open http://127.0.0.1:7878. `web/dist` is built locally and is not in git. Flags
 
 Some tests use shell fake CLIs and run on unix only.
 
+Multi-device checks (pairing, presence, access, files, UI on reload) follow `docs/testplan.md` on a local sandbox: `scripts/sandbox.sh up <dir> [nodes] [base_port]` starts a private relay and N nodes on loopback with the fake agent CLI.
+
 ## Workflow
 
 - `main` is production. Every change (feature, fix, issue) gets its own branch from `main` (`feat/...`, `fix/...`, `docs/...`, `ci/...`), is checked there and merged through a pull request. No direct pushes to `main`.
