@@ -46,6 +46,9 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// A mobile link can take a few seconds; one slow answer is not a dead session.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_NAME: &str = "octo";
+/// Last event of a tunneled event stream whose peer was lost (same shape as an agent error).
+const UNREACHABLE_EVENT: &[u8] =
+    b"event: error\ndata: {\"type\":\"error\",\"message\":\"node unreachable\"}\n\n";
 
 #[derive(Debug, Clone)]
 pub struct NodeOpts {
@@ -454,9 +457,14 @@ impl Node {
                 return Err(NodeError::Unreachable);
             }
         };
+        let sse = resp.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-type") && v.starts_with("text/event-stream")
+        });
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         self.sh.spawn(async move {
             loop {
+                // A lost peer (session reset after the ping verdict turns offline, or a new
+                // session) drops the mux, which fails this read at once.
                 match f.next_body().await {
                     Ok(Some(b)) => {
                         if tx.send(Ok(b.into())).await.is_err() {
@@ -464,8 +472,15 @@ impl Node {
                         }
                     }
                     Ok(None) => return,
-                    Err(_) => {
-                        let _ = tx.send(Err(std::io::Error::other("tunnel reset"))).await;
+                    Err(e) => {
+                        eprintln!("octo: tunnel to {peer}: {} {}: {e}", head.method, head.uri);
+                        // An event stream ends with an error event the client can show.
+                        let end = if sse {
+                            Ok(Bytes::from_static(UNREACHABLE_EVENT))
+                        } else {
+                            Err(std::io::Error::other("node unreachable"))
+                        };
+                        let _ = tx.send(end).await;
                         return;
                     }
                 }
