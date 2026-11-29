@@ -132,6 +132,8 @@ export function Network() {
         setMode({ kind: 'invite', code: st.invite.code, expires: st.invite.expires_at });
       } else if (st.stage === 'finishing') {
         setMode({ kind: 'finishing' });
+        // A joiner's outcome (a failure) belongs on the join form; a host in a network ignores it.
+        setView('join');
       } else if (st.stage !== 'idle') {
         setMode({ kind: 'joining' });
         setView('join');
@@ -140,6 +142,12 @@ export function Network() {
       }
     }).catch(() => {});
   }, []);
+
+  // A new member is listed only once the host stored it: count it when the device list does.
+  const memberIds = nodes.map((n) => n.node_id).join(',');
+  useEffect(() => {
+    if (memberIds) void loadNet();
+  }, [memberIds]);
 
   useEffect(() => {
     let stopped = false;

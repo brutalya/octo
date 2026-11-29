@@ -155,12 +155,14 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     return () => clearInterval(tick);
   }, []);
 
-  useEffect(() => {
-    api.network().then((n) => setNet(n.joined ? n : null)).catch(() => {});
-  }, []);
-
   // Other devices' chats: on open, when devices come and go, and every 20 s.
   const reach = nodes.map((n) => `${n.node_id}:${n.online}`).join(',');
+  // The network line again when a device joins or leaves.
+  const members = nodes.map((n) => n.node_id).join(',');
+  useEffect(() => {
+    api.network().then((n) => setNet(n.joined ? n : null)).catch(() => {});
+  }, [members]);
+
   useEffect(() => {
     void useDevicesStore.getState().load();
     const tick = setInterval(() => void useDevicesStore.getState().load(), 20_000);

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Network } from './Network';
+import { useNodesStore } from '../stores/nodes';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const nodes = [
@@ -394,6 +395,26 @@ describe('Network: pairing outcome', () => {
     expect(await screen.findByText('r · 4 devices', {}, { timeout: 4000 })).toBeInTheDocument();
   });
 
+  it('the device count follows the device list once the new device is a member', async () => {
+    console.log('[Step 1/3] three devices; a pairing ends before the host lists the new one');
+    let listed = nodes;
+    const base = f.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/nodes') return json(listed);
+      if (url === '/api/network') return json({ ...joined, devices: listed.length });
+      return base(url, init);
+    });
+    render(<Network />);
+    expect(await screen.findByText('r · 3 devices')).toBeInTheDocument();
+    console.log('[Step 2/3] the next device list poll includes the new device');
+    listed = [...nodes, { node_id: 'phone', name: 'Phone', is_self: false, online: true, trust: 'public', agents: false }];
+    await act(async () => {
+      await useNodesStore.getState().load();
+    });
+    console.log('[Step 3/3] the header line counts it without reopening Settings');
+    expect(await screen.findByText('r · 4 devices')).toBeInTheDocument();
+  });
+
   it('reopening Settings after a failed pairing shows the reason', async () => {
     pairing = { stage: 'idle', invite: null, error: 'Pairing timed out' };
     render(<Network />);
@@ -480,6 +501,62 @@ describe('Network: not in a network', () => {
     pairing = { stage: 'idle', invite: null, error: 'The code was used, expired or cancelled' };
     expect(await screen.findByText('The code was used, expired or cancelled', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.queryByText('Connecting to the other device')).toBeNull();
+    expect(screen.getByLabelText('Code from the other device')).toBeInTheDocument();
+  });
+
+  it('a joiner whose numbers the host rejects sees why on the join form until the next action', async () => {
+    console.log('[Step 1/4] join with a device code, the numbers come');
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Join a network' }));
+    await userEvent.type(screen.getByLabelText('Code from the other device'), code);
+    pairing = { stage: 'joining', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Join' }));
+    pending = json({ sas: '111222', peer_name: 'Host' });
+    pairing = { stage: 'confirm', invite: null, error: null };
+    await screen.findByText('111222', {}, { timeout: 4000 });
+    console.log('[Step 2/4] confirm here, the host still decides');
+    pending = null;
+    pairing = { stage: 'finishing', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(screen.getByText('Waiting for the other device')).toBeInTheDocument();
+    console.log('[Step 3/4] the host rejects: the join form is back with the reason');
+    pairing = { stage: 'idle', invite: null, error: 'Rejected on the other device' };
+    expect(await screen.findByText('Rejected on the other device', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.getByLabelText('Code from the other device')).toBeInTheDocument();
+    // The node keeps reporting the last failure: later polls must not hide it.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1500));
+    });
+    expect(screen.getByText('Rejected on the other device')).toBeInTheDocument();
+    console.log('[Step 4/4] the next action clears it');
+    await userEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(screen.queryByText('Rejected on the other device')).toBeNull();
+  });
+
+  it('a joiner that reopened Settings while waiting sees the rejection on the join form', async () => {
+    console.log('[Step 1/3] this device confirmed, Settings was closed and is opened again');
+    pairing = { stage: 'finishing', invite: null, error: null };
+    render(<Network />);
+    expect(await screen.findByText('Waiting for the other device')).toBeInTheDocument();
+    console.log('[Step 2/3] the host rejects');
+    pairing = { stage: 'idle', invite: null, error: 'Rejected on the other device' };
+    expect(await screen.findByText('Rejected on the other device', {}, { timeout: 4000 })).toBeInTheDocument();
+    console.log('[Step 3/3] the reason is on the join form, ready for a new code');
+    expect(screen.getByLabelText('Code from the other device')).toBeInTheDocument();
+  });
+
+  it('a joiner rejected by the host before deciding sees why', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Join a network' }));
+    await userEvent.type(screen.getByLabelText('Code from the other device'), code);
+    pairing = { stage: 'joining', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Join' }));
+    pending = json({ sas: '111222', peer_name: 'Host' });
+    pairing = { stage: 'confirm', invite: null, error: null };
+    await screen.findByText('111222', {}, { timeout: 4000 });
+    pending = null;
+    pairing = { stage: 'idle', invite: null, error: 'Rejected on the other device' };
+    expect(await screen.findByText('Rejected on the other device', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.getByLabelText('Code from the other device')).toBeInTheDocument();
   });
 

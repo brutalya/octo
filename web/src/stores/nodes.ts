@@ -5,7 +5,7 @@ import { useFilesStore } from './files';
 import { useAttachStore } from './attach';
 import { useChatStore } from './chat';
 import { useDevicesStore } from './devices';
-import type { NodeInfo } from '../api/types';
+import type { AccessView, NodeInfo } from '../api/types';
 
 function stored(): string | null {
   try {
@@ -90,6 +90,14 @@ export const useNodesStore = create<NodesState>((set, get) => ({
   },
   revoke: (id) => {
     const name = get().nodes.find((n) => n.node_id === id)?.name ?? 'the device';
+    // Hidden at once like after a reload; asked again on the next devices load.
+    useDevicesStore.setState((s) => {
+      const prev: AccessView | undefined = s.access[id];
+      return {
+        access: { ...s.access, [id]: { private_files: prev?.private_files ?? false, agents: false } },
+        accessAt: Object.fromEntries(Object.entries(s.accessAt).filter(([k]) => k !== id)),
+      };
+    });
     if (get().selectedId !== id) return;
     get().select(null);
     set({ notice: `No access to ${name}` });

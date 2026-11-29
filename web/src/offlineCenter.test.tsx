@@ -109,6 +109,38 @@ describe('access revoked while a chat of the device is open', () => {
     expect(localStorage.getItem('octo.node')).toBeNull();
   });
 
+  it('a refused send hides the device and its chats until it answers again', async () => {
+    console.log('[Step 1/3] Vps lets this device in; its chat is open');
+    nodes = [node('me', 'Home', true), node('vps', 'Vps', false)];
+    let refused = false;
+    remote = {
+      vps: (url, init) => {
+        if (url.endsWith('/access')) return json({ agents: !refused, private_files: false });
+        if (url.endsWith('/messages') && init?.method === 'POST') {
+          return json({ error: 'not permitted through the tunnel' }, 403);
+        }
+        if (url.endsWith('/threads')) return json([t('c1', 'Remote chat')]);
+        return json([]);
+      },
+    };
+    localStorage.setItem('octo.node', 'vps');
+    render(<App />);
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('c1'));
+    await waitFor(() => expect(useDevicesStore.getState().access.vps?.agents).toBe(true));
+    expect(screen.getAllByText('Remote chat').length).toBeGreaterThan(0);
+    console.log('[Step 2/3] Vps turns agents off; the next send is refused');
+    refused = true;
+    await userEvent.type(box, 'hello{Enter}');
+    await waitFor(() => expect(useNodesStore.getState().selectedId).toBeNull());
+    console.log('[Step 3/3] the Vps section and its chat are gone without a reload');
+    expect(useDevicesStore.getState().access.vps?.agents).toBe(false);
+    await waitFor(() => expect(screen.queryByText('Remote chat')).toBeNull());
+    expect(screen.queryByRole('button', { name: /^Vps/ })).toBeNull();
+    // The device is asked again on the next load, not only after the access TTL.
+    expect('vps' in useDevicesStore.getState().accessAt).toBe(false);
+  });
+
   it('the device list saying agents are off leaves the device', async () => {
     nodes = [node('me', 'Home', true), node('vps', 'Vps', false)];
     remote = {
