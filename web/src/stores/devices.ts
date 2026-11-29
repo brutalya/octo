@@ -116,6 +116,8 @@ export const useDevicesStore = create<DevicesState>((set, get) => ({
       const accessKept = only(access, unpaired);
       const accessAtKept = only(accessAt, unpaired);
       set({ lists, access: accessKept, accessAt: accessAtKept });
+      const open = useNodesStore.getState().selectedId;
+      if (open && accessKept[open]?.agents === false) useNodesStore.getState().revoke(open);
       if (nodes.length > 0) {
         writeCache(lists, accessKept, new Set(nodes.filter((n) => !n.is_self).map((n) => n.node_id)));
       }

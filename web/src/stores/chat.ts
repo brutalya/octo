@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import { ApiError, api, nodeGeneration } from '../api/client';
-import { errMsg } from '../lib/format';
+import { ApiError, api, currentNodeId, nodeGeneration } from '../api/client';
+import { friendlyError, isRefusal } from '../lib/deviceError';
+import { useNodesStore } from './nodes';
 import type { AttachmentRef, Message, PendingApproval } from '../api/types';
 import { useThreadsStore } from './threads';
 
@@ -98,7 +99,7 @@ export const useChatStore = create<ChatState>((set, get) => {
             setApprovals(threadId, (l) => l.filter((a) => a.id !== e.id));
           } else if (e.type === 'error') {
             sawDone = true;
-            fail(e.message);
+            fail(friendlyError(new Error(e.message)));
             break;
           } else if (e.type === 'done') {
             sawDone = true;
@@ -114,7 +115,9 @@ export const useChatStore = create<ChatState>((set, get) => {
           rejected = true;
           set((s) => ({ messages: { ...s.messages, [threadId]: (s.messages[threadId] ?? []).filter((m) => m !== mine) } }));
         }
-        if (live() && !ctrl.signal.aborted) fail(errMsg(err));
+        const open = currentNodeId();
+        if (live() && open && isRefusal(err)) useNodesStore.getState().revoke(open);
+        else if (live() && !ctrl.signal.aborted) fail(friendlyError(err));
       } finally {
         if (controllers.get(threadId) === ctrl) controllers.delete(threadId);
         if (live()) {

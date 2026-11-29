@@ -10,6 +10,7 @@ import { useDeviceChats } from '../lib/deviceChats';
 import { pinKey, usePinsStore } from '../stores/pins';
 import { relativeTime } from '../lib/format';
 import { useClickOutside } from '../lib/useClickOutside';
+import { friendlyError } from '../lib/deviceError';
 import { Logo } from './Logo';
 import type { NetworkView, NodeInfo, Thread } from '../api/types';
 
@@ -183,7 +184,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
       await api.deleteThreadOn(n?.is_self ? null : nodeId, id);
       useDevicesStore.setState((s) => ({ lists: { ...s.lists, [nodeId]: (s.lists[nodeId] ?? []).filter((x) => x.id !== id) } }));
     } catch (e) {
-      useThreadsStore.setState({ error: e instanceof Error ? e.message : String(e) });
+      useThreadsStore.setState({ error: friendlyError(e) });
     }
   };
 

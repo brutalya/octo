@@ -4,6 +4,7 @@ import { useThreadsStore } from './threads';
 import { useFilesStore } from './files';
 import { useAttachStore } from './attach';
 import { useChatStore } from './chat';
+import { useDevicesStore } from './devices';
 import type { NodeInfo } from '../api/types';
 
 function stored(): string | null {
@@ -26,8 +27,12 @@ function store(id: string | null): void {
 interface NodesState {
   nodes: NodeInfo[];
   selectedId: string | null;
+  /** Why the last device was left (access revoked); cleared by the next choice. */
+  notice: string | null;
   load: () => Promise<void>;
   select: (id: string | null) => void;
+  /** The device no longer lets this one in: leave it for this device and say so. */
+  revoke: (id: string) => void;
   selectedOffline: () => boolean;
 }
 
@@ -36,6 +41,7 @@ let inflight: Promise<void> | null = null;
 export const useNodesStore = create<NodesState>((set, get) => ({
   nodes: [],
   selectedId: null,
+  notice: null,
   load: () => {
     inflight ??= (async () => {
       const gen = nodeGeneration();
@@ -49,9 +55,13 @@ export const useNodesStore = create<NodesState>((set, get) => ({
       let { selectedId } = get();
       if (selectedId === null) {
         const s = stored();
-        if (s && nodes.some((n) => n.node_id === s && !n.is_self)) {
-          selectedId = s;
-          setNodeBase(s);
+        const n = s ? nodes.find((x) => x.node_id === s && !x.is_self) : undefined;
+        // An offline device, or one that turned this device away, is not reopened: this one is.
+        if (n?.online && useDevicesStore.getState().access[n.node_id]?.agents !== false) {
+          selectedId = n.node_id;
+          setNodeBase(selectedId);
+        } else if (s) {
+          store(null);
         }
       } else if (!nodes.some((n) => n.node_id === selectedId && !n.is_self)) {
         set({ nodes });
@@ -70,13 +80,19 @@ export const useNodesStore = create<NodesState>((set, get) => ({
     if (target === get().selectedId) return;
     setNodeBase(target);
     store(target);
-    set({ selectedId: target });
+    set({ selectedId: target, notice: null });
     useChatStore.getState().reset();
     useThreadsStore.setState({ threads: [], activeId: null, error: null });
     // Picked files are paths on the device that was open.
     useAttachStore.getState().clear();
     void useThreadsStore.getState().load();
     void useThreadsStore.getState().loadProviders();
+  },
+  revoke: (id) => {
+    const name = get().nodes.find((n) => n.node_id === id)?.name ?? 'the device';
+    if (get().selectedId !== id) return;
+    get().select(null);
+    set({ notice: `No access to ${name}` });
   },
   selectedOffline: () => {
     const { nodes, selectedId } = get();
