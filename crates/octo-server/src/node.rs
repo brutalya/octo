@@ -133,6 +133,8 @@ struct PairSlot {
     abort: Option<AbortHandle>,
     /// The code handed out by the running invite (kept until that pairing ends).
     invite: Option<PairingInvite>,
+    /// Why the last pairing failed (see `PairingState::error`).
+    error: Option<String>,
 }
 
 struct Shared {
@@ -277,6 +279,14 @@ impl Shared {
             p.invite = None;
         }
     }
+
+    /// Records why pairing `gen_` failed (ignored once it was cancelled or replaced).
+    fn fail_pair(&self, gen_: u64, msg: String) {
+        let mut p = self.pair();
+        if p.gen_ == gen_ {
+            p.error = Some(msg);
+        }
+    }
 }
 
 /// The id of this node (derived from `keys/node.key`, created if missing).
@@ -308,6 +318,7 @@ impl Node {
                 st: Pair::Idle,
                 abort: None,
                 invite: None,
+                error: None,
             }),
             cmd: cmd_tx,
             ts_path,
@@ -597,6 +608,7 @@ impl Node {
         }
         p.gen_ += 1;
         p.st = st;
+        p.error = None;
         Ok(p.gen_)
     }
 
@@ -666,6 +678,7 @@ impl Node {
         PairingState {
             stage,
             invite: p.invite.clone(),
+            error: p.error.clone(),
         }
     }
 
@@ -678,6 +691,7 @@ impl Node {
         p.gen_ += 1;
         p.st = Pair::Idle;
         p.invite = None;
+        p.error = None;
     }
 
     pub fn join(&self, code: &str, name: &str) -> Result<(), NodeError> {
@@ -959,28 +973,28 @@ fn set_pending(sh: &Shared, gen_: u64, sas: &str, peer_name: &str) -> oneshot::R
 }
 
 async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
-    let Ok(mut pending) = host.wait_peer().await else {
-        return;
+    let mut pending = match host.wait_peer().await {
+        Ok(p) => p,
+        Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
     pending.set_network_name(sh.hub.settings().network_name);
-    let rx = set_pending(sh, gen_, pending.sas(), pending.peer_name());
-    let (accept, trust, agents) = match tokio::time::timeout(PAIR_TTL, rx).await {
-        Ok(Ok(d)) => d,
-        _ => (false, Trust::Public, false),
+    let mut rx = set_pending(sh, gen_, pending.sas(), pending.peer_name());
+    // While the user decides, the joiner may reject or vanish: that ends the card at once.
+    let decision = tokio::select! {
+        d = &mut rx => d.ok(),
+        e = pending.watch() => return sh.fail_pair(gen_, pairing::describe(&e)),
+    };
+    let Some((true, trust, agents)) = decision else {
+        pending.reject().await;
+        return;
     };
     // The exchange waits on the network, so it runs on a detached copy; the result is merged
     // into the live membership under its lock (trust changes made meanwhile are not lost).
-    let mut scratch = sh.membership().detached();
-    if !accept {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            pending.finish(false, trust, &mut scratch),
-        )
-        .await;
-        return;
-    }
-    let Ok(mut member) = pending.finish(true, trust, &mut scratch).await else {
-        return;
+    // `accept` returns only once the joiner acknowledged that it saved the network.
+    let scratch = sh.membership().detached();
+    let mut member = match pending.accept(trust, &scratch).await {
+        Ok(m) => m,
+        Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
     member.agents = agents;
     let before: Vec<NodeId> = {
@@ -993,7 +1007,8 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
             .collect();
         if let Err(e) = g.put(member.clone()) {
             eprintln!("octo: pairing: saving the new member failed: {e}");
-            return;
+            drop(g);
+            return sh.fail_pair(gen_, "Could not save the new device".into());
         }
         before
     };
@@ -1007,46 +1022,68 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
 }
 
 async fn join_flow(sh: &Arc<Shared>, gen_: u64, code: PairingCode, name: String) {
-    let Ok(jp) = pairing::join(&code, &sh.key, &name, PAIR_TTL).await else {
+    let mut jp = match pairing::join(&code, &sh.key, &name, PAIR_TTL).await {
+        Ok(p) => p,
+        Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
+    };
+    let mut rx = set_pending(sh, gen_, jp.sas(), jp.host_name());
+    let decision = tokio::select! {
+        d = &mut rx => d.ok(),
+        e = jp.watch() => return sh.fail_pair(gen_, pairing::describe(&e)),
+    };
+    let Some((true, _, agents)) = decision else {
+        jp.reject().await;
         return;
     };
-    let rx = set_pending(sh, gen_, jp.sas(), &code.token.host.to_string());
-    let (accept, agents) = match tokio::time::timeout(PAIR_TTL, rx).await {
-        Ok(Ok((true, _, agents))) => (true, agents),
-        _ => (false, false),
-    };
     let mut scratch = sh.membership().detached();
-    if let Ok(network_name) = jp.finish(accept, &mut scratch).await {
-        let adopted = {
-            let mut g = sh.members.write().unwrap_or_else(|e| e.into_inner());
-            match g.adopt_from(&scratch) {
-                Ok(true) => g
-                    .set_agents(&code.token.host, agents)
-                    .map(|_| true)
-                    .unwrap_or(true),
-                Ok(false) => false,
-                Err(e) => {
-                    eprintln!("octo: pairing: saving the network failed: {e}");
-                    false
+    let welcomed = match jp.accept(&mut scratch).await {
+        Ok(w) => w,
+        Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
+    };
+    let network_name = welcomed.network_name().map(str::to_owned);
+    let adopted = {
+        let mut g = sh.members.write().unwrap_or_else(|e| e.into_inner());
+        match g.adopt_from(&scratch) {
+            Ok(true) => {
+                if let Err(e) = g.set_agents(&code.token.host, agents) {
+                    eprintln!("octo: pairing: saving the agents permission failed: {e}");
                 }
+                Ok(())
             }
-        };
-        if adopted {
-            // The network lives on the relay of the code (its URL carries the relay key):
-            // keep it, or the new members stay unreachable until the relay is typed in. The
-            // host's name for the network comes with it (none: the UI shows the relay host).
-            let relay_changed = sh.net().relay_url.as_deref() != Some(code.relay_url.as_str());
-            let patch = octo_core::settings::SettingsPatch {
-                relay_url: relay_changed.then(|| code.relay_url.clone()),
-                network_name: Some(network_name.unwrap_or_default()),
-                ..Default::default()
-            };
-            if let Err(e) = sh.hub.update_settings(patch) {
-                eprintln!("octo: pairing: saving the relay failed: {e}");
+            Ok(false) => Err(pairing::IN_NETWORK.to_owned()),
+            Err(e) => {
+                eprintln!("octo: pairing: saving the network failed: {e}");
+                Err("Could not save the network".to_owned())
             }
-            let _ = sh.cmd.send(Cmd::Reconfigure).await;
         }
+    };
+    if let Err(msg) = adopted {
+        welcomed.abort().await;
+        return sh.fail_pair(gen_, msg);
     }
+    // The host stores this device only on the ack; one that cannot go out leaves the host
+    // without it, so undo the adoption instead of keeping a one-sided network.
+    if let Err(e) = welcomed.ack().await {
+        let mut g = sh.members.write().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = g.reset() {
+            eprintln!("octo: pairing: undoing the network failed: {e}");
+        }
+        drop(g);
+        return sh.fail_pair(gen_, pairing::describe(&e));
+    }
+    // The network lives on the relay of the code (its URL carries the relay key): keep it, or
+    // the new members stay unreachable until the relay is typed in. The host's name for the
+    // network comes with it (none: the UI shows the relay host).
+    let relay_changed = sh.net().relay_url.as_deref() != Some(code.relay_url.as_str());
+    let patch = octo_core::settings::SettingsPatch {
+        relay_url: relay_changed.then(|| code.relay_url.clone()),
+        network_name: Some(network_name.unwrap_or_default()),
+        ..Default::default()
+    };
+    if let Err(e) = sh.hub.update_settings(patch) {
+        eprintln!("octo: pairing: saving the relay failed: {e}");
+    }
+    let _ = sh.cmd.send(Cmd::Reconfigure).await;
 }
 
 // ---------------------------------------------------------------- tunnel target side

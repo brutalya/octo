@@ -1392,7 +1392,7 @@ async fn running_invite_can_be_shown_again() {
     let a = start(&url, "alpha", None, None).await;
     let (s, v) = a.json("GET", "/api/pairing", None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({"stage": "idle", "invite": null}));
+    assert_eq!(v, json!({"stage": "idle", "invite": null, "error": null}));
 
     println!("[Step 2/3] invite, then read it back and invite again");
     let (_, inv) = a.json("POST", "/api/pairing/invite", None).await;
@@ -1407,7 +1407,7 @@ async fn running_invite_can_be_shown_again() {
     let s = a.call("POST", "/api/pairing/cancel", None).await.status();
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v) = a.json("GET", "/api/pairing", None).await;
-    assert_eq!(v, json!({"stage": "idle", "invite": null}));
+    assert_eq!(v, json!({"stage": "idle", "invite": null, "error": null}));
     let (s, next) = a.json("POST", "/api/pairing/invite", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_ne!(next["code"], inv["code"]);
@@ -1813,4 +1813,231 @@ async fn wake_is_local_and_keeps_a_working_link() {
     let id_a = a.id().await;
     let (s, _) = raw(&b, "POST", &format!("/api/nodes/{id_a}/network/wake")).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------- pairing failures (#69, #70)
+
+/// Waits until the pairing on `n` ended; returns `GET /api/pairing`.
+async fn pairing_ended(n: &N) -> Value {
+    for _ in 0..400 {
+        let (_, v) = n.json("GET", "/api/pairing", None).await;
+        if v["stage"] == "idle" {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("pairing never ended");
+}
+
+fn member_count(n: &N) -> usize {
+    let Ok(raw) = std::fs::read(n.dir.path().join("membership.json")) else {
+        return 0;
+    };
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    v["members"].as_array().map_or(0, Vec::len)
+}
+
+async fn node_count(n: &N) -> usize {
+    n.json("GET", "/api/nodes", None)
+        .await
+        .1
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+/// Invite on `a`, join on `b`; returns the code once both show the numbers.
+async fn to_confirm(a: &N, b: &N) -> String {
+    let (_, inv) = a.json("POST", "/api/pairing/invite", None).await;
+    let code = inv["code"].as_str().unwrap().to_string();
+    let (s, _) = b
+        .json(
+            "POST",
+            "/api/pairing/join",
+            Some(json!({"code": code, "name": "beta"})),
+        )
+        .await;
+    assert!(s.is_success());
+    a.pending().await;
+    b.pending().await;
+    code
+}
+
+async fn post_ok(n: &N, uri: &str, body: Option<Value>) {
+    let s = n.call("POST", uri, body).await.status();
+    assert!(s.is_success(), "{uri}: {s}");
+}
+
+async fn join_with(n: &N, code: &Value) {
+    let (s, v) = n
+        .json(
+            "POST",
+            "/api/pairing/join",
+            Some(json!({"code": code, "name": "other"})),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+}
+
+fn err(v: &Value) -> &str {
+    v["error"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn joiner_sees_the_host_name_in_the_numbers_card() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    to_confirm(&a, &b).await;
+    assert_eq!(b.pending().await["peer_name"], "alpha");
+    assert_eq!(a.pending().await["peer_name"], "beta");
+}
+
+/// #69: the joiner dies after its confirm; the host confirms. Nothing is stored anywhere.
+#[tokio::test]
+async fn joiner_gone_after_its_confirm_leaves_nothing_on_the_host() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    println!("[Step 1/3] both see the numbers, the joiner confirms and is stopped");
+    to_confirm(&a, &b).await;
+    post_ok(&b, "/api/pairing/confirm", None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(b);
+    println!("[Step 2/3] the host confirms");
+    let body = json!({"trust_private": true, "allow_agents": true});
+    post_ok(&a, "/api/pairing/confirm", Some(body)).await;
+    println!("[Step 3/3] the host reports a failure and has no new member");
+    let v = pairing_ended(&a).await;
+    assert!(!err(&v).is_empty(), "{v}");
+    assert_eq!(member_count(&a), 0);
+    assert_eq!(node_count(&a).await, 1);
+}
+
+/// The host confirms first; the joiner disappears before deciding.
+#[tokio::test]
+async fn joiner_gone_after_the_host_confirm_leaves_nothing_on_the_host() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    to_confirm(&a, &b).await;
+    post_ok(&a, "/api/pairing/confirm", None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(b);
+    let v = pairing_ended(&a).await;
+    assert_eq!(err(&v), octo_net::pairing::PEER_GONE, "{v}");
+    assert_eq!(member_count(&a), 0);
+}
+
+#[tokio::test]
+async fn joiner_reject_ends_the_host_confirm_with_an_error() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    to_confirm(&a, &b).await;
+    post_ok(&b, "/api/pairing/reject", None).await;
+    let v = pairing_ended(&a).await;
+    assert_eq!(err(&v), octo_net::pairing::REJECTED, "{v}");
+    // The side that rejected has nothing to report.
+    let v = pairing_ended(&b).await;
+    assert_eq!(v["error"], Value::Null, "{v}");
+}
+
+#[tokio::test]
+async fn host_reject_before_the_joiner_confirms_ends_the_joiner_confirm() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    to_confirm(&a, &b).await;
+    post_ok(&a, "/api/pairing/reject", None).await;
+    let v = pairing_ended(&b).await;
+    assert_eq!(err(&v), octo_net::pairing::REJECTED, "{v}");
+    assert_eq!(member_count(&b), 0);
+}
+
+#[tokio::test]
+async fn host_reject_after_the_joiner_confirmed_is_reported_to_the_joiner() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    to_confirm(&a, &b).await;
+    post_ok(&b, "/api/pairing/confirm", None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    post_ok(&a, "/api/pairing/reject", None).await;
+    let v = pairing_ended(&b).await;
+    assert_eq!(err(&v), octo_net::pairing::REJECTED, "{v}");
+    assert_eq!(member_count(&a), 0);
+    assert_eq!(member_count(&b), 0);
+}
+
+#[tokio::test]
+async fn cancelled_or_used_code_is_reported_to_the_joiner() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    println!("[Step 1/3] a cancelled code");
+    let (_, inv) = a.json("POST", "/api/pairing/invite", None).await;
+    post_ok(&a, "/api/pairing/cancel", None).await;
+    join_with(&b, &inv["code"]).await;
+    let v = pairing_ended(&b).await;
+    assert_eq!(err(&v), octo_net::pairing::CODE_GONE, "{v}");
+    println!("[Step 2/3] the next pairing succeeds and clears the old error");
+    pair_nodes(&a, &b, None).await;
+    assert_eq!(pairing_ended(&b).await["error"], Value::Null);
+    assert_eq!(pairing_ended(&a).await["error"], Value::Null);
+    println!("[Step 3/3] the used code fails on another device");
+    let c = start(&url, "gamma", None, None).await;
+    let (_, used) = {
+        // pair_nodes does not expose its code: run one more invite and use it twice.
+        let d = start(&url, "delta", None, None).await;
+        let code = to_confirm(&a, &d).await;
+        post_ok(&a, "/api/pairing/confirm", None).await;
+        post_ok(&d, "/api/pairing/confirm", None).await;
+        assert_eq!(pairing_ended(&a).await["error"], Value::Null);
+        assert_eq!(pairing_ended(&d).await["error"], Value::Null);
+        (d, json!(code))
+    };
+    join_with(&c, &used).await;
+    let v = pairing_ended(&c).await;
+    assert_eq!(err(&v), octo_net::pairing::CODE_GONE, "{v}");
+}
+
+#[tokio::test]
+async fn unreachable_relay_in_the_code_fails_fast() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    let (_, inv) = a.json("POST", "/api/pairing/invite", None).await;
+    let tok = inv["code"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('#')
+        .unwrap()
+        .1
+        .to_string();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = l.local_addr().unwrap();
+    drop(l);
+    let t0 = std::time::Instant::now();
+    join_with(&b, &json!(format!("ws://{dead}/relay#{tok}"))).await;
+    let v = pairing_ended(&b).await;
+    assert!(err(&v).starts_with("Relay unreachable"), "{v}");
+    assert!(t0.elapsed() < Duration::from_secs(12));
+}
+
+#[tokio::test]
+async fn second_joiner_on_one_code_gets_an_error() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    let code = to_confirm(&a, &b).await;
+    join_with(&c, &json!(code)).await;
+    let v = pairing_ended(&c).await;
+    assert_eq!(err(&v), octo_net::pairing::TAKEN, "{v}");
+    // The winner's pairing goes on.
+    assert_eq!(
+        a.json("GET", "/api/pairing", None).await.1["stage"],
+        "confirm"
+    );
 }

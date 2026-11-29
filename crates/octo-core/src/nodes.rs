@@ -55,6 +55,9 @@ pub struct PairingState {
     pub stage: PairingStage,
     /// The code this node handed out, while it is inviting or confirming that pairing.
     pub invite: Option<PairingInvite>,
+    /// Why the last pairing failed (short, for the user); kept until the next invite, join
+    /// or cancel. None after a success or a local reject.
+    pub error: Option<String>,
 }
 
 /// This node's link to its relay. `active`: a link is kept open (only when there are members).

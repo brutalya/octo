@@ -10,7 +10,9 @@ import type { NetworkView, PairingPending, RelayStatus, SettingsView } from '../
 type Mode =
   | { kind: 'idle' }
   | { kind: 'invite'; code: string; expires: number }
-  | { kind: 'joining' };
+  | { kind: 'joining' }
+  /** This side decided; waiting for the other device to finish. */
+  | { kind: 'finishing' };
 
 /** Result of the last "Check", shown until the relay fields change. */
 type Checked = { ok: boolean; error: string | null } | 'checking' | null;
@@ -128,9 +130,13 @@ export function Network() {
       if (st.invite && (st.stage === 'inviting' || st.stage === 'confirm')) {
         setLeft(st.invite.expires_at * 1000 - Date.now());
         setMode({ kind: 'invite', code: st.invite.code, expires: st.invite.expires_at });
+      } else if (st.stage === 'finishing') {
+        setMode({ kind: 'finishing' });
       } else if (st.stage !== 'idle') {
         setMode({ kind: 'joining' });
         setView('join');
+      } else if (st.error) {
+        setError(st.error);
       }
     }).catch(() => {});
   }, []);
@@ -168,7 +174,8 @@ export function Network() {
       setChecked({ ok: false, error: errMsg(e) });
     }
   };
-  const active = mode.kind === 'invite' || mode.kind === 'joining';
+  const active = mode.kind !== 'idle';
+  const finishing = mode.kind === 'finishing';
   const expires = mode.kind === 'invite' ? mode.expires : 0;
 
   useEffect(() => {
@@ -185,19 +192,31 @@ export function Network() {
           return;
         }
       }
-      const p = await api.pairingPending().catch(() => undefined);
+      const p = finishing ? null : await api.pairingPending().catch(() => undefined);
       if (stopped) return;
       if (p) {
         seen.current = true;
         setPending(p);
-      } else if (p === null && seen.current) {
-        seen.current = false;
-        setPending(null);
-        setMode({ kind: 'idle' });
-        void useNodesStore.getState().load();
-        void loadNet();
-        void loadSettings();
-        return;
+      } else if (p === null) {
+        // No numbers (any more): the pairing ended here or this side is finishing it.
+        const st = await api.pairingState().catch(() => null);
+        if (stopped) return;
+        const ended = st?.stage === 'idle' && (seen.current || finishing || st.error);
+        if (ended) {
+          seen.current = false;
+          setPending(null);
+          setMode({ kind: 'idle' });
+          setError(st.error);
+          void useNodesStore.getState().load();
+          void loadNet();
+          void loadSettings();
+          return;
+        }
+        if (st?.stage === 'finishing' && seen.current) {
+          setPending(null);
+          setMode({ kind: 'finishing' });
+          return;
+        }
       }
       timer = setTimeout(() => void tick(), 1000);
     };
@@ -206,7 +225,7 @@ export function Network() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [active, expires]);
+  }, [active, expires, finishing]);
 
   const save = async (patch: { node_name?: string; relay_url?: string; network_name?: string }) => {
     try {
@@ -306,9 +325,8 @@ export function Network() {
     setPending(null);
     setTrustPrivate(false);
     setAllowAgents(false);
-    setMode({ kind: 'idle' });
-    reload();
-    void loadNet();
+    // The outcome (a new device or why it failed) comes when the other side is done.
+    setMode({ kind: 'finishing' });
   };
 
   const act = async (f: () => Promise<void>) => {
@@ -410,6 +428,8 @@ export function Network() {
         </button>
       </div>
     </div>
+  ) : mode.kind === 'finishing' ? (
+    <div className={`${card} p-4 text-sm text-slate-500`}>Waiting for the other device</div>
   ) : mode.kind === 'joining' ? (
     <div className={`${card} flex items-center gap-3 p-4 text-sm text-slate-500`}>
       Connecting to the other device

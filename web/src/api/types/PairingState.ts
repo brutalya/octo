@@ -6,4 +6,9 @@ export type PairingState = { stage: PairingStage,
 /**
  * The code this node handed out, while it is inviting or confirming that pairing.
  */
-invite: PairingInvite | null, };
+invite: PairingInvite | null, 
+/**
+ * Why the last pairing failed (short, for the user); kept until the next invite, join
+ * or cancel. None after a success or a local reject.
+ */
+error: string | null, };

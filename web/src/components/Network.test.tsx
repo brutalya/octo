@@ -347,6 +347,60 @@ describe('Network: in a network', () => {
   });
 });
 
+describe('Network: pairing outcome', () => {
+  it('a pairing that fails on the other device shows why and adds no device', async () => {
+    console.log('[Step 1/3] add device, the numbers come');
+    pending = json({ sas: '123456', peer_name: 'Phone' });
+    render(<Network />);
+    await screen.findByLabelText('Node name');
+    await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
+    expect(await screen.findByText('123456', {}, { timeout: 4000 })).toBeInTheDocument();
+    console.log('[Step 2/3] the other device rejects: the card goes, the reason stays');
+    pending = null;
+    pairing = { stage: 'idle', invite: null, error: 'Rejected on the other device' };
+    expect(await screen.findByText('Rejected on the other device', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByText('123456')).toBeNull();
+    console.log('[Step 3/3] no new device, Add device is back');
+    expect(screen.queryByText('Phone')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Add device' })).toBeInTheDocument();
+  });
+
+  it('after confirm it waits for the other device, then shows a failure', async () => {
+    pending = json({ sas: '123456', peer_name: 'Phone' });
+    render(<Network />);
+    await screen.findByLabelText('Node name');
+    await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
+    await screen.findByText('123456', {}, { timeout: 4000 });
+    pending = null;
+    pairing = { stage: 'finishing', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(screen.getByText('Waiting for the other device')).toBeInTheDocument();
+    pairing = { stage: 'idle', invite: null, error: 'The other device did not finish pairing' };
+    expect(await screen.findByText('The other device did not finish pairing', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByText('Waiting for the other device')).toBeNull();
+  });
+
+  it('a pairing that succeeds refreshes the device count', async () => {
+    pending = json({ sas: '123456', peer_name: 'Phone' });
+    render(<Network />);
+    expect(await screen.findByText('r · 3 devices')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
+    await screen.findByText('123456', {}, { timeout: 4000 });
+    pending = null;
+    pairing = { stage: 'finishing', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    network = { ...joined, devices: 4 };
+    pairing = { stage: 'idle', invite: null, error: null };
+    expect(await screen.findByText('r · 4 devices', {}, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it('reopening Settings after a failed pairing shows the reason', async () => {
+    pairing = { stage: 'idle', invite: null, error: 'Pairing timed out' };
+    render(<Network />);
+    expect(await screen.findByText('Pairing timed out')).toBeInTheDocument();
+  });
+});
+
 describe('Network: not in a network', () => {
   const code = 'ws://r/relay#AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
   beforeEach(() => {
@@ -414,6 +468,31 @@ describe('Network: not in a network', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Create network' }));
     expect(await screen.findByText('relay key missing or wrong')).toBeInTheDocument();
     expect(calls('POST', '/api/network/create')).toHaveLength(0);
+  });
+
+  it('a join that fails before the numbers shows why', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Join a network' }));
+    await userEvent.type(screen.getByLabelText('Code from the other device'), code);
+    pairing = { stage: 'joining', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Join' }));
+    expect(await screen.findByText('Connecting to the other device')).toBeInTheDocument();
+    pairing = { stage: 'idle', invite: null, error: 'The code was used, expired or cancelled' };
+    expect(await screen.findByText('The code was used, expired or cancelled', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByText('Connecting to the other device')).toBeNull();
+    expect(screen.getByLabelText('Code from the other device')).toBeInTheDocument();
+  });
+
+  it('the joiner card names the host by its device name', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Join a network' }));
+    await userEvent.type(screen.getByLabelText('Code from the other device'), code);
+    pairing = { stage: 'joining', invite: null, error: null };
+    await userEvent.click(screen.getByRole('button', { name: 'Join' }));
+    pending = json({ sas: '111222', peer_name: 'Charlie' });
+    pairing = { stage: 'confirm', invite: null, error: null };
+    expect(await screen.findByText('111222', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.getByText('What Charlie may do on Home')).toBeInTheDocument();
   });
 
   it('back returns to the choice', async () => {

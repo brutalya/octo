@@ -344,3 +344,294 @@ async fn pairs_through_a_private_relay() {
     let jp = joiner.await.unwrap().unwrap();
     assert_eq!(hp.sas(), jp.sas());
 }
+
+// ---------------------------------------------------------------- protocol v2: ack, abort, errors
+
+use octo_net::membership::{NetworkKey, Trust};
+use octo_net::pairing::{self as pairing_mod, HostPending, JoinPending, describe};
+use std::time::Instant as StdInstant;
+
+fn eph() -> Membership {
+    Membership::ephemeral(NetworkKey::generate())
+}
+
+/// Host + joiner up to the SAS on both sides.
+async fn handshake(
+    relay_url: &str,
+    host_name: &str,
+) -> (HostPending, JoinPending, NodeKey, NodeKey) {
+    let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
+    let mut host = PairHost::start(relay_url, &ka, host_name, TTL)
+        .await
+        .unwrap();
+    let code = host.code();
+    let kb2 = kb.clone();
+    let j = tokio::spawn(async move { join(&code, &kb2, "phone", TTL).await });
+    let hp = host.wait_peer().await.unwrap();
+    let jp = j.await.unwrap().unwrap();
+    (hp, jp, ka, kb)
+}
+
+#[tokio::test]
+async fn joiner_sees_the_host_display_name_before_confirming() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    println!("[Step 1/2] handshake with a host named laptop");
+    let (hp, jp, _, _) = handshake(&url(addr), "laptop").await;
+    println!("[Step 2/2] the joiner knows the name, not only the node id");
+    assert_eq!(jp.host_name(), "laptop");
+    assert_eq!(hp.sas(), jp.sas());
+}
+
+#[tokio::test]
+async fn host_stores_the_joiner_only_after_its_ack() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (hp, jp, _, kb) = handshake(&url(addr), "laptop").await;
+    let mut ma = eph();
+    println!("[Step 1/3] joiner takes the welcome but fails to save it (no ack)");
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        let w = jp.accept(&mut mb).await.unwrap();
+        assert_eq!(w.network_name(), None);
+        w.abort().await;
+    });
+    println!("[Step 2/3] host accepts");
+    let t0 = StdInstant::now();
+    let r = hp.finish(true, Trust::Full, &mut ma).await;
+    j.await.unwrap();
+    println!("[Step 3/3] host reports failure at once and stored nothing");
+    let e = r.unwrap_err();
+    assert_eq!(describe(&e), pairing_mod::NOT_FINISHED);
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(ma.get(&kb.node_id()).is_none());
+}
+
+#[tokio::test]
+async fn joiner_that_vanishes_after_the_welcome_leaves_nothing_on_the_host() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (hp, jp, _, kb) = handshake(&url(addr), "laptop").await;
+    let mut ma = eph();
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        // Dropped without ack or abort: the process died.
+        drop(jp.accept(&mut mb).await.unwrap());
+    });
+    let t0 = StdInstant::now();
+    let r = hp.finish(true, Trust::Public, &mut ma).await;
+    j.await.unwrap();
+    assert!(r.is_err());
+    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    assert!(ma.get(&kb.node_id()).is_none());
+}
+
+#[tokio::test]
+async fn ack_completes_the_pairing_on_both_sides() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (hp, jp, ka, kb) = handshake(&url(addr), "laptop").await;
+    let mut ma = eph();
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        let w = jp.accept(&mut mb).await?;
+        w.ack().await?;
+        Ok::<_, octo_net::error::NetError>(mb)
+    });
+    let m = hp.finish(true, Trust::Public, &mut ma).await.unwrap();
+    let mb = j.await.unwrap().unwrap();
+    assert_eq!(m.node_id, kb.node_id());
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.get(&ka.node_id()).is_some());
+}
+
+#[tokio::test]
+async fn joiner_reject_reaches_the_host_while_it_decides() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (mut hp, jp, _, _) = handshake(&url(addr), "laptop").await;
+    println!("[Step 1/2] joiner rejects before the host user decided");
+    jp.reject().await;
+    println!("[Step 2/2] the host learns it at once");
+    let e = tokio::time::timeout(Duration::from_secs(3), hp.watch())
+        .await
+        .expect("host must leave confirm at once");
+    assert_eq!(describe(&e), pairing_mod::REJECTED);
+}
+
+#[tokio::test]
+async fn host_reject_reaches_the_joiner_before_it_confirms() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (hp, mut jp, _, _) = handshake(&url(addr), "laptop").await;
+    hp.reject().await;
+    let e = tokio::time::timeout(Duration::from_secs(3), jp.watch())
+        .await
+        .expect("joiner must leave confirm at once");
+    assert_eq!(describe(&e), pairing_mod::REJECTED);
+}
+
+#[tokio::test]
+async fn host_reject_after_the_joiner_confirmed_is_reported() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (hp, jp, _, _) = handshake(&url(addr), "laptop").await;
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        jp.accept(&mut mb).await.map(|_| ())
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hp.reject().await;
+    let e = tokio::time::timeout(Duration::from_secs(3), j)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(describe(&e), pairing_mod::REJECTED);
+}
+
+#[tokio::test]
+async fn second_joiner_on_one_code_is_told_it_lost() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let ka = NodeKey::generate();
+    let mut host = PairHost::start(&url(addr), &ka, "laptop", TTL)
+        .await
+        .unwrap();
+    let code = host.code();
+    println!("[Step 1/3] the first joiner completes the handshake");
+    let c1 = code.clone();
+    let j1 = tokio::spawn(async move { join(&c1, &NodeKey::generate(), "one", TTL).await });
+    let mut hp = host.wait_peer().await.unwrap();
+    let _jp1 = j1.await.unwrap().unwrap();
+    println!("[Step 2/3] a second joiner uses the same code while the host is in confirm");
+    let watch = tokio::spawn(async move { hp.watch().await });
+    let t0 = StdInstant::now();
+    let r = join(&code, &NodeKey::generate(), "two", TTL).await;
+    println!("[Step 3/3] it is refused at once with a clear reason");
+    let e = match r {
+        Err(e) => e,
+        Ok(mut jp) => jp.watch().await,
+    };
+    assert_eq!(describe(&e), pairing_mod::TAKEN);
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(!watch.is_finished(), "the winner's pairing goes on");
+    watch.abort();
+}
+
+#[tokio::test]
+async fn racing_joiners_one_wins_the_other_is_told() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let ka = NodeKey::generate();
+    let mut host = PairHost::start(&url(addr), &ka, "laptop", TTL)
+        .await
+        .unwrap();
+    let code = host.code();
+    let spawn_j = |name: &'static str| {
+        let c = code.clone();
+        tokio::spawn(async move {
+            match join(&c, &NodeKey::generate(), name, TTL).await {
+                // A loser hears TAKEN; the winner hears nothing while the host decides.
+                Ok(mut jp) => tokio::time::timeout(Duration::from_secs(5), jp.watch())
+                    .await
+                    .ok()
+                    .map(|e| describe(&e)),
+                Err(e) => Some(describe(&e)),
+            }
+        })
+    };
+    let (a, b) = (spawn_j("one"), spawn_j("two"));
+    let mut hp = host.wait_peer().await.unwrap();
+    let h = tokio::spawn(async move { hp.watch().await });
+    let outcomes = [a.await.unwrap(), b.await.unwrap()];
+    assert_eq!(
+        outcomes.iter().filter(|o| o.is_none()).count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| o.as_deref() == Some(pairing_mod::TAKEN)),
+        "{outcomes:?}"
+    );
+    h.abort();
+}
+
+#[tokio::test]
+async fn relay_down_between_confirms_fails_both_sides_fast() {
+    let (addr, mut relay) = RelayProc::start("127.0.0.1:0").unwrap();
+    let (hp, jp, _, kb) = handshake(&url(addr), "laptop").await;
+    let mut ma = eph();
+    println!("[Step 1/3] joiner confirms and waits for the welcome");
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        jp.accept(&mut mb).await.map(|_| ())
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("[Step 2/3] the relay dies before the host confirms");
+    relay.kill();
+    let t0 = StdInstant::now();
+    let rh = hp.finish(true, Trust::Public, &mut ma).await;
+    let rj = tokio::time::timeout(Duration::from_secs(15), j)
+        .await
+        .expect("joiner must not hang until the TTL")
+        .unwrap();
+    println!("[Step 3/3] both report failure, nothing stored");
+    assert!(rh.is_err());
+    assert!(rj.is_err());
+    assert!(t0.elapsed() < Duration::from_secs(15));
+    assert!(ma.get(&kb.node_id()).is_none());
+}
+
+#[tokio::test]
+async fn wrong_relay_key_fails_fast_with_a_relay_error() {
+    let (addr, _s) = spawn_private_relay("s3cret-key").await;
+    let kh = NodeKey::generate();
+    let host = PairHost::start(&format!("{}?key=s3cret-key", url(addr)), &kh, "h", TTL)
+        .await
+        .unwrap();
+    let mut code = host.code();
+    code.relay_url = format!("{}?key=wrong", url(addr));
+    let t0 = StdInstant::now();
+    let e = join(&code, &NodeKey::generate(), "b", TTL)
+        .await
+        .err()
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(12), "{:?}", t0.elapsed());
+    assert!(
+        describe(&e).starts_with("Relay unreachable"),
+        "{}",
+        describe(&e)
+    );
+}
+
+#[tokio::test]
+async fn unreachable_relay_port_fails_fast() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    let kh = NodeKey::generate();
+    let code = PairingCode {
+        relay_url: url(addr),
+        token: octo_net::pairing::PairingToken::generate(kh.node_id()),
+    };
+    let t0 = StdInstant::now();
+    let e = join(&code, &NodeKey::generate(), "b", TTL)
+        .await
+        .err()
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(12), "{:?}", t0.elapsed());
+    assert!(
+        describe(&e).starts_with("Relay unreachable"),
+        "{}",
+        describe(&e)
+    );
+}
+
+#[tokio::test]
+async fn cancelled_code_is_reported_as_gone() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let kh = NodeKey::generate();
+    let host = PairHost::start(&url(addr), &kh, "h", TTL).await.unwrap();
+    let code = host.code();
+    drop(host);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = join(&code, &NodeKey::generate(), "b", TTL)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(describe(&e), pairing_mod::CODE_GONE);
+}
