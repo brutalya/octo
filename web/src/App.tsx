@@ -21,6 +21,7 @@ export function App() {
   const noThreads = useThreadsStore((s) => s.threads.length === 0);
   const offline = useNodesStore((s) => s.nodes.some((n) => n.node_id === s.selectedId && !n.online));
   const remote = useNodesStore((s) => s.nodes.find((n) => n.node_id === s.selectedId && !n.is_self)?.name);
+  const notice = useNodesStore((s) => s.notice);
   const streaming = useChatStore((s) => (activeId ? s.streaming[activeId] !== undefined : false));
 
   const phone = useIsPhone();
@@ -42,8 +43,15 @@ export function App() {
       void useThreadsStore.getState().loadProviders();
     }
     void useNodesStore.getState().load().finally(() => {
+      if (useNodesStore.getState().selectedId === null) {
+        // The remembered device was offline or turned this one away: this device opens instead.
+        if (remoteFirst) {
+          void useThreadsStore.getState().load();
+          void useThreadsStore.getState().loadProviders();
+        }
+        return;
+      }
       // A stored remote device was restored: its data replaces the local list loaded above.
-      if (useNodesStore.getState().selectedId === null) return;
       useThreadsStore.setState({ threads: [], activeId: null, error: null });
       void useThreadsStore.getState().load();
       void useThreadsStore.getState().loadProviders();
@@ -97,13 +105,20 @@ export function App() {
     </>
   );
 
+  const body = (
+    <>
+      {notice && <div className="px-4 pt-2 text-xs text-slate-500">{notice}</div>}
+      {chat}
+    </>
+  );
+
   if (!phone) {
     return (
       <div className="flex h-full bg-slate-50 text-slate-800">
         <Sidebar />
         <div className="flex min-w-0 flex-1 flex-col">
           {active && <ThreadHeader thread={active} />}
-          <main className="flex min-h-0 flex-1 flex-col">{chat}</main>
+          <main className="flex min-h-0 flex-1 flex-col">{body}</main>
         </div>
         <FilesPanel />
         <NewThreadDialog />
@@ -144,7 +159,7 @@ export function App() {
           <Folder size={20} />
         </button>
       </header>
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col pb-[env(safe-area-inset-bottom)]">{chat}</main>
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col pb-[env(safe-area-inset-bottom)]">{body}</main>
       {drawer && (
         <div role="dialog" aria-label="Menu" className="fixed inset-0 z-30 flex bg-white pb-[env(safe-area-inset-bottom)]">
           <Sidebar onNavigate={closeDrawer} onClose={closeDrawer} />

@@ -1,0 +1,129 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { App } from './App';
+import { useThreadsStore } from './stores/threads';
+import { useNodesStore } from './stores/nodes';
+import { useDevicesStore } from './stores/devices';
+import { useChatStore } from './stores/chat';
+import { ApiError, setNodeBase } from './api/client';
+import { friendlyError } from './lib/deviceError';
+import type { NodeInfo, Thread } from './api/types';
+
+const t = (id: string, title: string): Thread => ({
+  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
+});
+const node = (node_id: string, name: string, is_self: boolean, online = true): NodeInfo => ({
+  node_id, name, is_self, online, trust: is_self ? null : 'full', agents: is_self ? null : true,
+});
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+
+let nodes: NodeInfo[];
+let remote: Record<string, (url: string, init?: RequestInit) => Response>;
+
+beforeEach(() => {
+  localStorage.clear();
+  setNodeBase(null);
+  useNodesStore.setState({ nodes: [], selectedId: null, notice: null });
+  useThreadsStore.setState({ threads: [], activeId: null, error: null, providers: [] });
+  useDevicesStore.setState({ lists: {}, access: {}, accessAt: {} });
+  useChatStore.setState({ messages: {}, streaming: {}, approvals: {} });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/nodes') return json(nodes);
+      if (url === '/api/threads') return json([t('mine', 'Local chat')]);
+      if (url === '/api/providers') return json([]);
+      if (url === '/api/threads/mine/messages') return json([]);
+      const m = /^\/api\/nodes\/([^/]+)\//.exec(url);
+      if (m && remote[m[1]]) return remote[m[1]](url, init);
+      return json([]);
+    }),
+  );
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  setNodeBase(null);
+});
+
+describe('friendly errors', () => {
+  it('maps tunnel refusal and unreachable to the device name', () => {
+    useNodesStore.setState({ nodes: [node('me', 'Home', true), node('vps', 'Vps', false)] });
+    setNodeBase('vps');
+    expect(friendlyError(new ApiError(403, 'not permitted through the tunnel'))).toBe('No access to Vps');
+    expect(friendlyError(new ApiError(502, 'node unreachable'))).toBe('Vps is offline');
+    expect(friendlyError(new ApiError(502, 'network error'))).toBe('Vps is offline');
+    expect(friendlyError(new TypeError('Failed to fetch'))).toBe('Vps is offline');
+    expect(friendlyError(new ApiError(400, 'bad thing'))).toBe('bad thing');
+  });
+});
+
+describe('remembered device on load', () => {
+  it('offline: this device opens with its last chat, not a dead start page', async () => {
+    console.log('[Step 1/3] octo.node is an offline laptop; this device has a chat');
+    localStorage.setItem('octo.node', 'lap');
+    nodes = [node('me', 'Home', true), node('lap', 'Laptop', false, false)];
+    render(<App />);
+    console.log('[Step 2/3] load finishes');
+    await waitFor(() => expect(useNodesStore.getState().nodes).toHaveLength(2));
+    console.log('[Step 3/3] this device is open on its chat with a composer');
+    await waitFor(() => expect(screen.getByRole('textbox')).toBeInTheDocument());
+    expect(screen.queryByText('Start a thread')).toBeNull();
+    expect(useNodesStore.getState().selectedId).toBeNull();
+    expect(useThreadsStore.getState().activeId).toBe('mine');
+    expect(localStorage.getItem('octo.node')).toBeNull();
+  });
+
+  it('access revoked (known from the last run): this device opens', async () => {
+    localStorage.setItem('octo.node', 'vps');
+    nodes = [node('me', 'Home', true), node('vps', 'Vps', false)];
+    useDevicesStore.setState({ access: { vps: { agents: false, private_files: false } } });
+    render(<App />);
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('mine'));
+    expect(useNodesStore.getState().selectedId).toBeNull();
+  });
+});
+
+describe('access revoked while a chat of the device is open', () => {
+  it('a refused send leaves the device and says so once, without server text', async () => {
+    nodes = [node('me', 'Home', true), node('vps', 'Vps', false)];
+    remote = {
+      vps: (url, init) => {
+        if (url.endsWith('/messages') && init?.method === 'POST') {
+          return json({ error: 'not permitted through the tunnel' }, 403);
+        }
+        if (url.endsWith('/threads')) return json([t('c1', 'Remote chat')]);
+        return json([]);
+      },
+    };
+    localStorage.setItem('octo.node', 'vps');
+    render(<App />);
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('c1'));
+    await userEvent.type(box, 'hello{Enter}');
+    await waitFor(() => expect(useNodesStore.getState().selectedId).toBeNull());
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('mine'));
+    expect(screen.getAllByText('No access to Vps')).toHaveLength(1);
+    expect(screen.queryByText(/tunnel/i)).toBeNull();
+    expect(screen.queryByText(/hello/)).toBeNull();
+    expect(localStorage.getItem('octo.node')).toBeNull();
+  });
+
+  it('the device list saying agents are off leaves the device', async () => {
+    nodes = [node('me', 'Home', true), node('vps', 'Vps', false)];
+    remote = {
+      vps: (url) => {
+        if (url.endsWith('/access')) return json({ agents: false, private_files: false });
+        return json(url.endsWith('/threads') ? [t('c1', 'Remote chat')] : []);
+      },
+    };
+    localStorage.setItem('octo.node', 'vps');
+    render(<App />);
+    await screen.findByRole('textbox');
+    await act(async () => {
+      await useDevicesStore.getState().load();
+    });
+    await waitFor(() => expect(useNodesStore.getState().selectedId).toBeNull());
+    expect(screen.getAllByText('No access to Vps')).toHaveLength(1);
+  });
+});

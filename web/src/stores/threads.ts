@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, currentNodeId, nodeGeneration, NODE_KEY } from '../api/client';
-import { errMsg } from '../lib/format';
+import { friendlyError, isRefusal } from '../lib/deviceError';
+import { useNodesStore } from './nodes';
 import type { Approval, ProviderKind, ProviderStatus, Space, Thread } from '../api/types';
 
 const CACHE = 'octo.threads';
@@ -54,7 +55,10 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
     try {
       await f(live);
     } catch (e) {
-      if (live()) set({ error: errMsg(e) });
+      if (!live()) return;
+      const open = currentNodeId();
+      if (open && isRefusal(e)) useNodesStore.getState().revoke(open);
+      else set({ error: friendlyError(e) });
     }
   };
 
