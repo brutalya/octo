@@ -767,6 +767,27 @@ async fn downgrade_rotates_private_key_without_the_downgraded() {
 }
 
 #[tokio::test]
+async fn downgraded_member_gets_no_key_from_other_full_members() {
+    // Trust is each node's own opinion: b still has c as full after a downgrades it.
+    let (a, b, c, _id_b, id_c) = trio().await;
+    let (e0, k0) = private_state(&a);
+    let (s, _) = a
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id_c}/trust"),
+            Some(json!({"trust": "public"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_epoch(&b, e0 + 1).await;
+    // A fresh session with b: c reports its old epoch, b must not answer with a's new key.
+    let c = restart(take_offline(c)).await;
+    wait_online(&b, &id_c).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(private_state(&c), (e0, k0));
+}
+
+#[tokio::test]
 async fn removing_a_member_rotates_and_is_local_only() {
     let (a, b, c, id_b, id_c) = trio().await;
     let (e0, _) = private_state(&a);
@@ -868,6 +889,17 @@ fn take_offline(n: N) -> tempfile::TempDir {
 }
 
 async fn restart(dir: tempfile::TempDir) -> N {
+    restart_opts(
+        dir,
+        NodeOpts {
+            connect_timeout: Duration::from_millis(1500),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn restart_opts(dir: tempfile::TempDir, opts: NodeOpts) -> N {
     let cfg = Config {
         data_dir: dir.path().to_path_buf(),
         claude_bin: fake(),
@@ -876,15 +908,7 @@ async fn restart(dir: tempfile::TempDir) -> N {
         ..Config::new(None)
     };
     let hub = Arc::new(Hub::new(cfg, "test-node").unwrap());
-    let node = Node::start(
-        hub.clone(),
-        dir.path(),
-        NodeOpts {
-            connect_timeout: Duration::from_millis(1500),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let node = Node::start(hub.clone(), dir.path(), opts).unwrap();
     let app = octo_server::app(
         hub,
         octo_server::AppConfig {
@@ -897,6 +921,44 @@ async fn restart(dir: tempfile::TempDir) -> N {
         _node: node,
         dir,
         token: None,
+    }
+}
+
+#[tokio::test]
+async fn peer_that_comes_online_later_is_redialled_before_connect_timeout() {
+    // Public trust: no sync run makes the returning peer dial on its own.
+    let (a, b, id_b) = paired_trust(None, None, Some(false)).await;
+    let (dir_a, dir_b) = (take_offline(a), take_offline(b));
+    let long = Duration::from_secs(20);
+    let a = restart_opts(
+        dir_a,
+        NodeOpts {
+            connect_timeout: long,
+            ..Default::default()
+        },
+    )
+    .await;
+    // The list pings b: its first session frame reaches the relay while b is not on it.
+    let (s, _) = a.json("GET", "/api/nodes", None).await;
+    assert_eq!(s, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _b = restart(dir_b).await;
+    let t = std::time::Instant::now();
+    loop {
+        let (_, v) = a.json("GET", "/api/nodes", None).await;
+        if v.as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["node_id"] == id_b && n["online"] == true)
+        {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(6),
+            "peer still offline after {:?} (connect_timeout {long:?})",
+            t.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

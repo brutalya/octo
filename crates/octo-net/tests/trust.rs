@@ -78,6 +78,31 @@ fn rotation_and_adoption_by_epoch() {
 }
 
 #[test]
+fn only_a_key_minted_here_is_ours_to_hand_out() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let mut m = Membership::load_or_create(&p).unwrap();
+    assert!(m.minted_private(), "fresh network: this node made the key");
+    let k = m.private_key().unwrap().clone();
+    assert!(m.adopt_private(m.private_epoch() + 1, &k).unwrap());
+    assert!(
+        !m.minted_private(),
+        "a key received from a member is not ours"
+    );
+    assert!(!Membership::load_or_create(&p).unwrap().minted_private());
+    m.rotate_private_key().unwrap();
+    assert!(m.minted_private());
+    assert!(Membership::load_or_create(&p).unwrap().minted_private());
+}
+
+#[tokio::test]
+async fn joiner_did_not_mint_the_hosts_key() {
+    let (ma, mb, _, _) = pair(Trust::Full).await;
+    assert!(ma.minted_private());
+    assert!(!mb.minted_private());
+}
+
+#[test]
 fn set_trust_changes_and_persists() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("m.json");
