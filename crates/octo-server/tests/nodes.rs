@@ -439,6 +439,51 @@ async fn tunneled_sse_ends_with_an_error_when_the_peer_goes_offline() {
 }
 
 #[tokio::test]
+async fn tunneled_sse_ends_with_an_error_when_the_peer_goes_offline_without_polling() {
+    let (a, b, id_b) = paired(None, None).await;
+    allow_agents(&b, &a).await;
+    let (_, t) = b
+        .json(
+            "POST",
+            "/api/threads",
+            Some(json!({"provider": "claude", "space": "public"})),
+        )
+        .await;
+    let tid = t["id"].as_str().unwrap();
+    eprintln!("[Step 1/3] a starts a slow run on b through the tunnel");
+    let mut r = a
+        .call(
+            "POST",
+            &format!("/api/nodes/{id_b}/threads/{tid}/messages"),
+            Some(json!({"content": "SLOW"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let frame = tokio::time::timeout(Duration::from_secs(5), r.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(frame.data_ref().is_some());
+    eprintln!("[Step 2/3] b stops; nothing asks a for the device list");
+    drop(b);
+    let started = std::time::Instant::now();
+    let rest = tokio::time::timeout(Duration::from_secs(30), r.into_body().collect()).await;
+    let took = started.elapsed();
+    eprintln!("[Step 3/3] stream ended after {took:?}");
+    let body = rest
+        .expect("stream still open after 30 s")
+        .expect("stream ended with a transport error instead of an error event")
+        .to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(took < Duration::from_secs(20), "took {took:?}");
+    assert!(
+        body.contains(r#"data: {"type":"error","message":"node unreachable"}"#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn non_member_and_unknown_nodes_rejected() {
     let (a, b, _id_b) = paired(None, None).await;
     let id_a = a.id().await;

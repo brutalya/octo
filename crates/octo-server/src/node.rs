@@ -45,6 +45,9 @@ const MAX_BODY: usize = crate::UPLOAD_LIMIT;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// A mobile link can take a few seconds; one slow answer is not a dead session.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// While a tunneled request or stream to a peer is open, its liveness is checked this often
+/// (one ping at a time), so a lost peer ends it without anyone polling `GET /api/nodes`.
+const TUNNEL_PING_EVERY: Duration = Duration::from_secs(2);
 const DEFAULT_NAME: &str = "octo";
 /// Last event of a tunneled event stream whose peer was lost (same shape as an agent error).
 const UNREACHABLE_EVENT: &[u8] =
@@ -155,6 +158,8 @@ struct Shared {
     pings: Mutex<HashMap<NodeId, (bool, u32)>>,
     /// Peers a member ping is running for (at most one per peer).
     pinging: Mutex<std::collections::HashSet<NodeId>>,
+    /// Open tunneled requests per peer; an entry means its liveness watcher runs.
+    tunnels: Mutex<HashMap<NodeId, usize>>,
     /// Peers a Public auto-sync pull is running from (at most one per peer).
     public_pulls: Mutex<std::collections::HashSet<NodeId>>,
     /// Every task spawned on behalf of the node (sync runs, streams, peer tasks, body pumps);
@@ -330,6 +335,7 @@ impl Node {
             public_pulls: Mutex::new(std::collections::HashSet::new()),
             pings: Mutex::new(HashMap::new()),
             pinging: Mutex::new(std::collections::HashSet::new()),
+            tunnels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),
         });
@@ -441,6 +447,7 @@ impl Node {
         if !self.sh.is_member(&peer) {
             return Err(NodeError::UnknownNode);
         }
+        let open = TunnelOpen::new(&self.sh, peer);
         let (mut f, link) = self.send_request(peer, &head, &body).await?;
         let resp: RespHead = match tokio::time::timeout(HEAD_TIMEOUT, f.read_head()).await {
             Ok(Ok(h)) => h,
@@ -462,6 +469,7 @@ impl Node {
         });
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         self.sh.spawn(async move {
+            let _open = open;
             loop {
                 // A lost peer (session reset after the ping verdict turns offline, or a new
                 // session) drops the mux, which fails this read at once.
@@ -897,6 +905,57 @@ fn full_members(m: &Membership) -> Vec<NodeId> {
         .filter(|x| x.trust == Trust::Full)
         .map(|x| x.node_id)
         .collect()
+}
+
+/// One open tunneled request to `peer` (head and response body); dropped when it ends.
+/// The first one starts a watcher that pings the peer while any of them is open.
+struct TunnelOpen {
+    sh: Arc<Shared>,
+    peer: NodeId,
+}
+
+impl TunnelOpen {
+    fn new(sh: &Arc<Shared>, peer: NodeId) -> Self {
+        let first = {
+            let mut g = sh.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g.entry(peer).or_insert(0);
+            *n += 1;
+            *n == 1
+        };
+        if first {
+            let sh2 = sh.clone();
+            sh.spawn(async move { watch_tunnels(&sh2, peer).await });
+        }
+        Self {
+            sh: sh.clone(),
+            peer,
+        }
+    }
+}
+
+impl Drop for TunnelOpen {
+    fn drop(&mut self) {
+        let mut g = self.sh.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.get_mut(&self.peer) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+/// Pings `peer` while tunneled requests to it are open: the offline verdict resets its
+/// session, which ends those requests (an event stream with its error event).
+async fn watch_tunnels(sh: &Arc<Shared>, peer: NodeId) {
+    loop {
+        tokio::time::sleep(TUNNEL_PING_EVERY).await;
+        {
+            let mut g = sh.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+            if g.get(&peer).is_none_or(|n| *n == 0) {
+                g.remove(&peer);
+                return;
+            }
+        }
+        start_ping(sh, peer);
+    }
 }
 
 /// Starts a background ping unless one is already running for `peer`.

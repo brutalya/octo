@@ -177,6 +177,23 @@ describe('Sidebar in a network', () => {
     expect(headers).toEqual(['pc, online', 'linux, online', 'laptop, offline']);
   });
 
+  it('the network line counts a device that joined while it was open', async () => {
+    console.log('[Step 1/3] the drawer shows the network with three devices');
+    let devices = 3;
+    f.mockImplementation(async (url: string) =>
+      new Response(JSON.stringify(url === '/api/network' ? { ...network, devices } : []), { status: 200 }),
+    );
+    render(<Sidebar />);
+    expect(await screen.findByText('Home · 3 devices')).toBeInTheDocument();
+    console.log('[Step 2/3] a fourth device pairs; the device list poll brings it');
+    devices = 4;
+    act(() => {
+      useNodesStore.setState((s) => ({ nodes: [...s.nodes, node('tab', 'tablet')] }));
+    });
+    console.log('[Step 3/3] the line follows without reopening');
+    expect(await screen.findByText('Home · 4 devices')).toBeInTheDocument();
+  });
+
   it('devices that do not let this one run agents are not listed; this device shows with chats', () => {
     useDevicesStore.setState((s) => ({
       lists: { ...s.lists, me: [t('m1', 'Phone notes', 100)] },
