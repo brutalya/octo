@@ -61,7 +61,7 @@ beforeEach(() => {
   useDevicesStore.setState({ lists: {}, access: {}, load: async () => {} });
   useThreadsStore.setState({ providers, menuOpen: false, error: null });
   f = vi.fn(async (url: string) =>
-    new Response(JSON.stringify(url === '/api/network' ? network : []), { status: 200 }),
+    new Response(JSON.stringify(url === '/api/network' ? network : url === '/api/settings' ? { node_name: 'Home', suggested_name: 'devbox' } : []), { status: 200 }),
   );
   vi.stubGlobal('fetch', f);
   single([t('a', 'First'), t('b', 'Second')]);

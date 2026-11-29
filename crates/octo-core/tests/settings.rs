@@ -158,3 +158,33 @@ fn network_name_patch_trims_caps_and_clears() {
     .unwrap();
     assert_eq!(s.network_name, None);
 }
+
+#[test]
+fn node_name_with_control_characters_is_refused_and_changes_nothing() {
+    let mut s = Settings::default();
+    s.apply(SettingsPatch {
+        node_name: Some("Laptop".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    for bad in ["a\nb", "tab\there", "nul\0", "\u{7f}x"] {
+        assert!(
+            s.apply(SettingsPatch {
+                node_name: Some(bad.into()),
+                ..Default::default()
+            })
+            .is_err(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(s.node_name.as_deref(), Some("Laptop"));
+}
+
+#[test]
+fn view_offers_a_usable_suggested_name() {
+    let v = Settings::default().view();
+    let n = &v.suggested_name;
+    assert!(!n.is_empty() && n.chars().count() <= 64, "{n:?}");
+    assert!(!n.chars().any(char::is_control), "{n:?}");
+    assert_eq!(v.node_name, None, "a suggestion is not a chosen name");
+}

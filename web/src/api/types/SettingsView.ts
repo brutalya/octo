@@ -3,4 +3,8 @@
 /**
  * What the API returns: the key is masked.
  */
-export type SettingsView = { ollama_url: string, openrouter_api_key: string | null, history_char_budget: number, relay_url: string | null, node_name: string | null, network_name: string | null, public_sync: boolean, };
+export type SettingsView = { ollama_url: string, openrouter_api_key: string | null, history_char_budget: number, relay_url: string | null, node_name: string | null, network_name: string | null, public_sync: boolean, 
+/**
+ * What the UI prefills when `node_name` is not chosen yet: host name or platform.
+ */
+suggested_name: string, };
