@@ -3,19 +3,22 @@
 //! Host shows a code `relay_url#token`. `token` = base32(host_node_id(16) || secret(16)).
 //! Both sides join the relay under the throwaway network id `BLAKE2s("octo-pair-net-v1"||secret)`.
 //! Joiner sends Noise `XX` (`Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue
-//! `"octo-pair-v1" || secret`) to the host; msg3 payload is the joiner's display name.
-//! SAS = 6 digits from `BLAKE2s("octo-sas-v1" || handshake_hash) mod 10^6`. Both users compare it;
-//! the joiner sends `confirm`, then the host user accepts and sends `welcome` (members + network key).
-//! Frames: `[1][kind][bytes]`, kind 0x21 msg1, 0x22 msg2, 0x23 msg3, 0x24 transport (JSON).
+//! `"octo-pair-v1" || secret`) to the host; msg2 payload is the host's display name, msg3 payload
+//! the joiner's. SAS = 6 digits from `BLAKE2s("octo-sas-v1" || handshake_hash) mod 10^6`. Both
+//! users compare it; the joiner sends `confirm`, the host user accepts and sends `welcome`
+//! (members + network key), the joiner adopts and saves it and sends `ack`; only then does the
+//! host store the joiner. Either side sends `abort` whenever it stops.
+//! Frames: `[2][kind][bytes]`, kind 0x21 msg1, 0x22 msg2, 0x23 msg3, 0x24 transport (JSON),
+//! 0x25 busy (plaintext: the code is taken), 0x26 heartbeat (plaintext, ignored).
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
 use crate::membership::{Member, Membership, NetworkKey, PrivateKey, Trust, valid_display_name};
 use crate::relay_client::{ERR_PEER_UNAVAILABLE, Event, RelayClientConfig, RelayHandle};
-use crate::session::WIRE_VERSION;
 use blake2::{Blake2s256, Digest};
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, TransportState};
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -24,11 +27,38 @@ use zeroize::Zeroizing;
 pub use crate::XX_PARAMS;
 /// Validity of a pairing code.
 pub const PAIR_TTL: Duration = Duration::from_secs(300);
+/// Version byte of pairing frames. Version 1 had no `ack` (the host stored the joiner on send).
+pub const PAIR_VERSION: u8 = 2;
 const K_HS1: u8 = 0x21;
 const K_HS2: u8 = 0x22;
 const K_HS3: u8 = 0x23;
 const K_DATA: u8 = 0x24;
+const K_BUSY: u8 = 0x25;
+const K_BEAT: u8 = 0x26;
 const BUF: usize = crate::NOISE_MAX;
+/// How long a relay connection attempt may take before pairing gives up.
+const RELAY_WAIT: Duration = Duration::from_secs(10);
+/// A host answers msg1 at once; no answer within this means it does not speak this version.
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+/// How long the host waits for the joiner's `ack` after the welcome.
+const ACK_WAIT: Duration = Duration::from_secs(15);
+/// Heartbeat after the handshake: the relay reports a vanished peer as unavailable.
+const BEAT: Duration = Duration::from_secs(2);
+/// Handshakes the host keeps in flight at once (several devices may try one code).
+const MAX_ATTEMPTS: usize = 8;
+
+/// Errors shown to the user (`describe`).
+pub const REJECTED: &str = "Rejected on the other device";
+pub const CODE_GONE: &str = "The code was used, expired or cancelled";
+pub const CODE_EXPIRED: &str = "The code expired";
+pub const TAKEN: &str = "Another device used this code first";
+pub const UPDATE: &str = "Update Octo on both devices";
+pub const TIMED_OUT: &str = "Pairing timed out";
+pub const PEER_GONE: &str = "The other device disconnected";
+pub const RELAY_LOST: &str = "Lost the connection to the relay";
+pub const NOT_FINISHED: &str = "The other device did not finish pairing";
+pub const IN_NETWORK: &str = "This device is already in a network";
+pub const BAD_ANSWER: &str = "Invalid answer from the other device";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingToken {
@@ -149,6 +179,8 @@ pub fn sas_from_hash(h: &[u8]) -> String {
 enum PairMsg {
     Confirm,
     Abort,
+    /// Joiner -> host: the network from the welcome is adopted and saved.
+    Ack,
     Welcome {
         host: Member,
         members: Vec<Member>,
@@ -156,7 +188,7 @@ enum PairMsg {
         /// Present only when the host trusts the joiner fully.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private_key: Option<WirePrivate>,
-        /// The host's name for the network, if it set one (older hosts omit it).
+        /// The host's name for the network, if it set one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_name: Option<String>,
     },
@@ -168,8 +200,23 @@ struct WirePrivate {
     key: String,
 }
 
+fn fail(m: &str) -> NetError {
+    NetError::Pairing(m.to_owned())
+}
+
+/// Short message for the user about why a pairing failed.
+pub fn describe(e: &NetError) -> String {
+    match e {
+        NetError::Pairing(m) => m.clone(),
+        NetError::Timeout => TIMED_OUT.into(),
+        NetError::Relay(m) => format!("Relay unreachable: {m}"),
+        NetError::Offline | NetError::Closed | NetError::Io(_) => RELAY_LOST.into(),
+        _ => BAD_ANSWER.into(),
+    }
+}
+
 fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
-    let mut f = vec![WIRE_VERSION, kind];
+    let mut f = vec![PAIR_VERSION, kind];
     f.extend_from_slice(body);
     f
 }
@@ -200,7 +247,33 @@ fn relay_cfg(url: &str, key: &NodeKey, token: &PairingToken) -> RelayClientConfi
     }
 }
 
+/// Connects to the relay of a code; fails at the first refused attempt (wrong key, nothing
+/// listening) instead of retrying until the code expires.
+async fn connect(
+    url: &str,
+    key: &NodeKey,
+    token: &PairingToken,
+    deadline: Instant,
+) -> Result<RelayHandle> {
+    let relay = RelayHandle::connect(relay_cfg(url, key, token));
+    let st = relay.status();
+    let until = deadline.min(Instant::now() + RELAY_WAIT);
+    loop {
+        if st.online() {
+            return Ok(relay);
+        }
+        if let Some(e) = st.last_error() {
+            return Err(NetError::Relay(e));
+        }
+        if Instant::now() >= until {
+            return Err(NetError::Relay("relay did not answer in time".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Next pairing frame from `peer` (or from anyone when `peer` is None) before `deadline`.
+/// A pairing frame of another version is an error: the other device runs another Octo.
 async fn next_frame(
     relay: &mut RelayHandle,
     peer: Option<NodeId>,
@@ -214,31 +287,128 @@ async fn next_frame(
             .ok_or(NetError::Closed)?;
         match ev {
             Event::Frame { from, payload } if peer.is_none_or(|p| p == from) => {
-                if let [v, kind, body @ ..] = payload.as_slice()
-                    && *v == WIRE_VERSION
-                {
-                    return Ok((from, *kind, body.to_vec()));
+                match payload.as_slice() {
+                    [v, kind, body @ ..] if *v == PAIR_VERSION => {
+                        return Ok((from, *kind, body.to_vec()));
+                    }
+                    [_, _, ..] => return Err(fail(UPDATE)),
+                    _ => {}
                 }
             }
             Event::RelayError(ERR_PEER_UNAVAILABLE) if fail_on_unavailable => {
-                return Err(NetError::Pairing("peer unavailable".into()));
+                return Err(fail(CODE_GONE));
             }
             _ => {}
         }
     }
 }
 
-async fn recv_msg(
-    relay: &mut RelayHandle,
+/// The encrypted channel between host and joiner after the handshake.
+struct Chan {
+    relay: RelayHandle,
+    t: TransportState,
     peer: NodeId,
     deadline: Instant,
-    t: &mut TransportState,
-) -> Result<PairMsg> {
-    loop {
-        let (_, kind, body) = next_frame(relay, Some(peer), deadline, false).await?;
-        if kind == K_DATA {
-            return open(t, &body);
+    /// Host: answer handshakes of other devices with `busy` (the code is taken).
+    refuse_others: bool,
+    /// When `busy` last went out: a "peer unavailable" right after it may be about that device.
+    busy_at: Option<Instant>,
+    next_beat: Instant,
+}
+
+impl Chan {
+    fn new(
+        relay: RelayHandle,
+        t: TransportState,
+        peer: NodeId,
+        deadline: Instant,
+        refuse_others: bool,
+    ) -> Self {
+        Self {
+            relay,
+            t,
+            peer,
+            deadline,
+            refuse_others,
+            busy_at: None,
+            next_beat: Instant::now(),
         }
+    }
+
+    /// Not cancel-safe (a lost sealed message desynchronises the transport): never in a select.
+    async fn send(&mut self, m: &PairMsg) -> Result<()> {
+        let f = seal(&mut self.t, m)?;
+        self.relay.send(self.peer, f).await
+    }
+
+    /// Next message from the peer before `until` (`Timeout` then). Sends a heartbeat every
+    /// `BEAT` so a vanished peer shows up as "peer unavailable". Fails when the relay link
+    /// drops, the peer is gone, speaks another version or says the code is taken.
+    /// Cancel-safe: only plaintext frames are sent while waiting.
+    async fn recv(&mut self, until: Instant) -> Result<PairMsg> {
+        loop {
+            if !self.relay.is_online() {
+                return Err(fail(RELAY_LOST));
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Err(NetError::Timeout);
+            }
+            if now >= self.next_beat {
+                self.next_beat = now + BEAT;
+                let _ = self.relay.send(self.peer, frame(K_BEAT, &[])).await;
+            }
+            let ev =
+                match tokio::time::timeout_at(self.next_beat.min(until), self.relay.recv()).await {
+                    Err(_) => continue,
+                    Ok(None) => return Err(fail(RELAY_LOST)),
+                    Ok(Some(ev)) => ev,
+                };
+            match ev {
+                Event::Frame { from, payload } => {
+                    let [v, kind, body @ ..] = payload.as_slice() else {
+                        continue;
+                    };
+                    if from != self.peer {
+                        if self.refuse_others && matches!(*kind, K_HS1 | K_HS3) {
+                            self.busy_at = Some(Instant::now());
+                            let _ = self.relay.send(from, frame(K_BUSY, &[])).await;
+                        }
+                        continue;
+                    }
+                    if *v != PAIR_VERSION {
+                        return Err(fail(UPDATE));
+                    }
+                    match *kind {
+                        K_DATA => return open(&mut self.t, body),
+                        K_BUSY => return Err(fail(TAKEN)),
+                        _ => {}
+                    }
+                }
+                Event::RelayError(ERR_PEER_UNAVAILABLE)
+                    if self
+                        .busy_at
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(2)) =>
+                {
+                    return Err(fail(PEER_GONE));
+                }
+                Event::Disconnected => return Err(fail(RELAY_LOST)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Tells the peer this side stopped (waiting briefly for a dropped relay link), then closes.
+    async fn abort(mut self) {
+        if !self.relay.is_online() {
+            let _ = self.relay.wait_online(Duration::from_secs(3)).await;
+        }
+        let _ = self.send(&PairMsg::Abort).await;
+        self.relay.shutdown().await;
+    }
+
+    async fn close(self) {
+        self.relay.shutdown().await;
     }
 }
 
@@ -253,28 +423,34 @@ pub struct PairHost {
 }
 
 pub struct HostPending {
-    relay: RelayHandle,
-    t: TransportState,
+    ch: Chan,
     host_key: NodeKey,
     host_name: String,
-    peer: NodeId,
     peer_pub: [u8; 32],
     peer_name: String,
     sas: String,
-    deadline: Instant,
     network_name: Option<String>,
+    /// The joiner's user approved the numbers.
+    confirmed: bool,
+}
+
+/// A name that passes `valid_display_name` on the other side.
+fn clean_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(crate::membership::MAX_NAME_CHARS)
+        .collect()
 }
 
 impl PairHost {
     /// Registers a one-time code on the relay and waits until the relay link is up.
     pub async fn start(relay_url: &str, key: &NodeKey, name: &str, ttl: Duration) -> Result<Self> {
         let token = PairingToken::generate(key.node_id());
-        let relay = RelayHandle::connect(relay_cfg(relay_url, key, &token));
-        relay.wait_online(Duration::from_secs(10)).await?;
+        let relay = connect(relay_url, key, &token, Instant::now() + ttl).await?;
         Ok(Self {
             relay: Some(relay),
             key: key.clone(),
-            name: name.to_owned(),
+            name: clean_name(name),
             code: PairingCode {
                 relay_url: relay_url.to_owned(),
                 token,
@@ -287,43 +463,40 @@ impl PairHost {
         self.code.clone()
     }
 
-    /// Waits for a joiner that completes the handshake with the right code. A failed handshake
-    /// (wrong secret) does not consume the code; a successful one does (this consumes `relay`).
+    /// Waits for a joiner that completes the handshake with the right code (msg2 carries the
+    /// host's display name). A failed handshake does not consume the code; the first one to
+    /// complete does (this consumes `relay`), and later joiners are told it is taken.
     pub async fn wait_peer(&mut self) -> Result<HostPending> {
-        let mut relay = self
-            .relay
-            .take()
-            .ok_or_else(|| NetError::Pairing("code already used".into()))?;
-        let mut attempt: Option<(NodeId, HandshakeState)> = None;
+        let mut relay = self.relay.take().ok_or_else(|| fail(CODE_GONE))?;
+        let mut attempts: HashMap<NodeId, HandshakeState> = HashMap::new();
         let mut buf = vec![0u8; BUF];
         loop {
             let (from, kind, body) = next_frame(&mut relay, None, self.deadline, false)
                 .await
                 .map_err(|e| {
                     if matches!(e, NetError::Timeout) {
-                        NetError::Pairing("code expired".into())
+                        fail(CODE_EXPIRED)
                     } else {
                         e
                     }
                 })?;
             match kind {
                 K_HS1 => {
+                    if attempts.len() >= MAX_ATTEMPTS && !attempts.contains_key(&from) {
+                        continue;
+                    }
                     let mut hs = xx_state(false, &self.key, &self.code.token.secret)?;
                     if hs.read_message(&body, &mut buf).is_err() {
                         continue;
                     }
-                    let n = hs.write_message(&[], &mut buf)?;
+                    let n = hs.write_message(self.name.as_bytes(), &mut buf)?;
                     let _ = relay.send(from, frame(K_HS2, &buf[..n])).await;
-                    attempt = Some((from, hs));
+                    attempts.insert(from, hs);
                 }
                 K_HS3 => {
-                    let Some((p, mut hs)) = attempt.take() else {
+                    let Some(mut hs) = attempts.remove(&from) else {
                         continue;
                     };
-                    if p != from {
-                        attempt = Some((p, hs));
-                        continue;
-                    }
                     let n = match hs.read_message(&body, &mut buf) {
                         Ok(n) => n,
                         Err(_) => continue,
@@ -339,17 +512,24 @@ impl PairHost {
                         continue;
                     }
                     let sas = sas_from_hash(hs.get_handshake_hash());
+                    // Everyone else still mid-handshake hears at once that the code is taken.
+                    for other in attempts.keys() {
+                        let _ = relay.send(*other, frame(K_BUSY, &[])).await;
+                    }
+                    let mut ch =
+                        Chan::new(relay, hs.into_transport_mode()?, from, self.deadline, true);
+                    if !attempts.is_empty() {
+                        ch.busy_at = Some(Instant::now());
+                    }
                     return Ok(HostPending {
-                        relay,
-                        t: hs.into_transport_mode()?,
+                        ch,
                         host_key: self.key.clone(),
                         host_name: self.name.clone(),
-                        peer: from,
                         peer_pub,
                         peer_name,
                         sas,
-                        deadline: self.deadline,
                         network_name: None,
+                        confirmed: false,
                     });
                 }
                 _ => {}
@@ -366,7 +546,7 @@ impl HostPending {
         &self.peer_name
     }
     pub fn peer_node_id(&self) -> NodeId {
-        self.peer
+        self.ch.peer
     }
 
     /// The network name to hand to the joiner with the welcome.
@@ -374,23 +554,48 @@ impl HostPending {
         self.network_name = name;
     }
 
-    /// Host user's decision. Waits for the joiner's own confirmation first, so the network key
-    /// is only ever sent when both humans approved the same SAS.
-    pub async fn finish(
-        mut self,
-        accept: bool,
-        trust: Trust,
-        membership: &mut Membership,
-    ) -> Result<Member> {
-        match recv_msg(&mut self.relay, self.peer, self.deadline, &mut self.t).await? {
-            PairMsg::Confirm => {}
-            _ => return Err(NetError::Pairing("peer aborted".into())),
+    /// Runs while the host user decides: notes the joiner's confirm and returns why the
+    /// pairing ended without the host (joiner rejected or vanished, relay lost, code expired).
+    /// Cancel-safe: drop it when the user decides.
+    pub async fn watch(&mut self) -> NetError {
+        loop {
+            match self.ch.recv(self.ch.deadline).await {
+                Ok(PairMsg::Confirm) => self.confirmed = true,
+                Ok(PairMsg::Abort) => return fail(REJECTED),
+                Ok(_) => {}
+                Err(e) => return e,
+            }
         }
-        if !accept {
-            let f = seal(&mut self.t, &PairMsg::Abort)?;
-            let _ = self.relay.send(self.peer, f).await;
-            self.relay.shutdown().await;
-            return Err(NetError::Pairing("rejected".into()));
+    }
+
+    /// Host user rejected: tell the joiner at once.
+    pub async fn reject(self) {
+        self.ch.abort().await;
+    }
+
+    /// Host user accepted. Waits for the joiner's confirm (if not in yet), sends the welcome and
+    /// returns the new member once the joiner acknowledged that it saved the network. The
+    /// caller stores the member; on any error nothing is to be stored and the joiner is told.
+    pub async fn accept(mut self, trust: Trust, membership: &Membership) -> Result<Member> {
+        match self.exchange(trust, membership).await {
+            Ok(m) => {
+                self.ch.close().await;
+                Ok(m)
+            }
+            Err(e) => {
+                self.ch.abort().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn exchange(&mut self, trust: Trust, membership: &Membership) -> Result<Member> {
+        while !self.confirmed {
+            match self.ch.recv(self.ch.deadline).await? {
+                PairMsg::Confirm => self.confirmed = true,
+                PairMsg::Abort => return Err(fail(REJECTED)),
+                _ => {}
+            }
         }
         let mut member = Member::new(self.peer_pub, &self.peer_name);
         member.trust = trust;
@@ -417,11 +622,31 @@ impl HostPending {
             private_key,
             network_name: self.network_name.clone(),
         };
-        // Add the member only once the welcome is on its way; a failed send leaves no trace.
-        let f = seal(&mut self.t, &welcome)?;
-        self.relay.send(self.peer, f).await?;
+        self.ch.send(&welcome).await?;
+        let until = self.ch.deadline.min(Instant::now() + ACK_WAIT);
+        loop {
+            match self.ch.recv(until).await {
+                Ok(PairMsg::Ack) => return Ok(member),
+                Ok(PairMsg::Abort) | Err(NetError::Timeout) => return Err(fail(NOT_FINISHED)),
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// `reject` or `accept`, storing the member in `membership` on success.
+    pub async fn finish(
+        self,
+        accept: bool,
+        trust: Trust,
+        membership: &mut Membership,
+    ) -> Result<Member> {
+        if !accept {
+            self.reject().await;
+            return Err(fail("Rejected"));
+        }
+        let member = self.accept(trust, membership).await?;
         membership.put(member.clone())?;
-        self.relay.shutdown().await;
         Ok(member)
     }
 }
@@ -429,13 +654,11 @@ impl HostPending {
 // ---------------------------------------------------------------- joiner
 
 pub struct JoinPending {
-    relay: RelayHandle,
-    t: TransportState,
-    host: NodeId,
+    ch: Chan,
     host_pub: [u8; 32],
+    host_name: String,
     own: NodeId,
     sas: String,
-    deadline: Instant,
 }
 
 /// Joiner side: connects, runs the handshake and returns once the SAS is available.
@@ -450,21 +673,31 @@ pub async fn join(
     }
     let deadline = Instant::now() + ttl;
     let host = code.token.host;
-    let mut relay = RelayHandle::connect(relay_cfg(&code.relay_url, key, &code.token));
-    tokio::time::timeout_at(deadline, relay.wait_online(ttl))
-        .await
-        .map_err(|_| NetError::Timeout)??;
+    let mut relay = connect(&code.relay_url, key, &code.token, deadline).await?;
     let mut hs = xx_state(true, key, &code.token.secret)?;
     let mut buf = vec![0u8; BUF];
     let n = hs.write_message(&[], &mut buf)?;
     relay.send(host, frame(K_HS1, &buf[..n])).await?;
+    // A host on the relay answers at once; silence means it ignores this frame version.
+    let until = deadline.min(Instant::now() + REPLY_WAIT);
     let body = loop {
-        let (_, kind, body) = next_frame(&mut relay, Some(host), deadline, true).await?;
-        if kind == K_HS2 {
-            break body;
+        let (_, kind, body) = next_frame(&mut relay, Some(host), until, true)
+            .await
+            .map_err(|e| {
+                if matches!(e, NetError::Timeout) {
+                    fail(UPDATE)
+                } else {
+                    e
+                }
+            })?;
+        match kind {
+            K_HS2 => break body,
+            K_BUSY => return Err(fail(TAKEN)),
+            _ => {}
         }
     };
-    hs.read_message(&body, &mut buf)
+    let n = hs
+        .read_message(&body, &mut buf)
         .map_err(|_| NetError::Pairing("handshake failed (wrong code?)".into()))?;
     // Verify the host's static key against the code before revealing anything in msg3.
     let host_pub: [u8; 32] = hs
@@ -474,18 +707,49 @@ pub async fn join(
     if NodeId::from_pubkey(&host_pub) != host {
         return Err(NetError::Pairing("host key does not match code".into()));
     }
+    let host_name = match String::from_utf8(buf[..n].to_vec()) {
+        Ok(s) if valid_display_name(&s) => s,
+        _ => return Err(fail(BAD_ANSWER)),
+    };
+    let host_name = if host_name.trim().is_empty() {
+        host.to_string()
+    } else {
+        host_name
+    };
     let n = hs.write_message(name.as_bytes(), &mut buf)?;
     relay.send(host, frame(K_HS3, &buf[..n])).await?;
     let sas = sas_from_hash(hs.get_handshake_hash());
     Ok(JoinPending {
-        relay,
-        t: hs.into_transport_mode()?,
-        host,
+        ch: Chan::new(relay, hs.into_transport_mode()?, host, deadline, false),
         host_pub,
+        host_name,
         own: key.node_id(),
         sas,
-        deadline,
     })
+}
+
+/// The joiner holds the host's welcome, adopted into the membership it was given; `ack` once
+/// that is saved for good, `abort` otherwise. The host stores the joiner only on the ack.
+pub struct Welcomed {
+    ch: Chan,
+    network_name: Option<String>,
+}
+
+impl Welcomed {
+    /// The host's name for the network, if it sent a valid one.
+    pub fn network_name(&self) -> Option<&str> {
+        self.network_name.as_deref()
+    }
+
+    pub async fn ack(mut self) -> Result<()> {
+        let r = self.ch.send(&PairMsg::Ack).await;
+        self.ch.close().await;
+        r
+    }
+
+    pub async fn abort(self) {
+        self.ch.abort().await;
+    }
 }
 
 impl JoinPending {
@@ -493,69 +757,124 @@ impl JoinPending {
         &self.sas
     }
 
-    /// Joiner user's decision; on accept waits for the host's welcome and adopts the network.
-    /// Refuses (and aborts) if this node already belongs to a network with members. Returns the
-    /// host's name for the network, if it sent a valid one.
-    pub async fn finish(
-        mut self,
-        accept: bool,
-        membership: &mut Membership,
-    ) -> Result<Option<String>> {
-        if !accept || !membership.members().is_empty() {
-            let f = seal(&mut self.t, &PairMsg::Abort)?;
-            let _ = self.relay.send(self.host, f).await;
-            self.relay.shutdown().await;
-            return Err(NetError::Pairing(if accept {
-                "node already paired".into()
-            } else {
-                "rejected".into()
-            }));
-        }
-        let f = seal(&mut self.t, &PairMsg::Confirm)?;
-        self.relay.send(self.host, f).await?;
-        match recv_msg(&mut self.relay, self.host, self.deadline, &mut self.t).await? {
-            PairMsg::Welcome {
-                host,
-                mut members,
-                network_key,
-                private_key,
-                network_name,
-            } => {
-                host.validate()?;
-                let mut host = host;
-                host.agents = false;
-                for m in &mut members {
-                    m.agents = false;
-                }
-                if host.pubkey != self.host_pub {
-                    return Err(NetError::Pairing("welcome host key mismatch".into()));
-                }
-                let key = decode32(&network_key)?;
-                for m in &members {
-                    m.validate()?;
-                }
-                members.retain(|m| m.node_id != self.own && m.node_id != host.node_id);
-                // Trust labels are the host's opinion: take them only when the host handed us the
-                // private key (it trusts us, so we treat it as full); otherwise everyone is public.
-                let private = match private_key {
-                    Some(p) => Some((p.epoch, PrivateKey::from_bytes(decode32(&p.key)?))),
-                    None => None,
-                };
-                if private.is_some() {
-                    host.trust = Trust::Full;
-                } else {
-                    host.trust = Trust::Public;
-                    for m in &mut members {
-                        m.trust = Trust::Public;
-                    }
-                }
-                members.push(host);
-                membership.adopt(NetworkKey::from_bytes(key), members, private)?;
-                self.relay.shutdown().await;
-                Ok(network_name.filter(|n| !n.trim().is_empty() && valid_display_name(n)))
+    /// The host's display name (from msg2).
+    pub fn host_name(&self) -> &str {
+        &self.host_name
+    }
+
+    /// Runs while the joiner user decides; returns why the pairing ended without them (host
+    /// rejected or vanished, code taken by another device, relay lost, timeout). Cancel-safe.
+    pub async fn watch(&mut self) -> NetError {
+        loop {
+            match self.ch.recv(self.ch.deadline).await {
+                Ok(PairMsg::Abort) => return fail(REJECTED),
+                Ok(_) => {}
+                Err(e) => return e,
             }
-            _ => Err(NetError::Pairing("host rejected".into())),
         }
+    }
+
+    /// Joiner user rejected: tell the host at once.
+    pub async fn reject(self) {
+        self.ch.abort().await;
+    }
+
+    /// Joiner user accepted: sends confirm, waits for the welcome and adopts it into
+    /// `membership`. Refuses (and aborts) if this node already belongs to a network with members.
+    pub async fn accept(mut self, membership: &mut Membership) -> Result<Welcomed> {
+        if !membership.members().is_empty() {
+            self.ch.abort().await;
+            return Err(fail(IN_NETWORK));
+        }
+        match self.exchange(membership).await {
+            Ok(network_name) => Ok(Welcomed {
+                ch: self.ch,
+                network_name,
+            }),
+            Err(e) => {
+                self.ch.abort().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn exchange(&mut self, membership: &mut Membership) -> Result<Option<String>> {
+        self.ch.send(&PairMsg::Confirm).await?;
+        loop {
+            match self.ch.recv(self.ch.deadline).await? {
+                PairMsg::Welcome {
+                    host,
+                    members,
+                    network_key,
+                    private_key,
+                    network_name,
+                } => {
+                    return self
+                        .adopt(membership, host, members, network_key, private_key)
+                        .map(|()| {
+                            network_name.filter(|n| !n.trim().is_empty() && valid_display_name(n))
+                        })
+                        .map_err(|e| match e {
+                            NetError::Io(_) | NetError::Pairing(_) => e,
+                            _ => fail(BAD_ANSWER),
+                        });
+                }
+                PairMsg::Abort => return Err(fail(REJECTED)),
+                _ => {}
+            }
+        }
+    }
+
+    fn adopt(
+        &self,
+        membership: &mut Membership,
+        mut host: Member,
+        mut members: Vec<Member>,
+        network_key: String,
+        private_key: Option<WirePrivate>,
+    ) -> Result<()> {
+        host.validate()?;
+        host.agents = false;
+        for m in &mut members {
+            m.agents = false;
+        }
+        if host.pubkey != self.host_pub {
+            return Err(fail(BAD_ANSWER));
+        }
+        let key = decode32(&network_key)?;
+        for m in &members {
+            m.validate()?;
+        }
+        members.retain(|m| m.node_id != self.own && m.node_id != host.node_id);
+        // Trust labels are the host's opinion: take them only when the host handed us the
+        // private key (it trusts us, so we treat it as full); otherwise everyone is public.
+        let private = match private_key {
+            Some(p) => Some((p.epoch, PrivateKey::from_bytes(decode32(&p.key)?))),
+            None => None,
+        };
+        if private.is_some() {
+            host.trust = Trust::Full;
+        } else {
+            host.trust = Trust::Public;
+            for m in &mut members {
+                m.trust = Trust::Public;
+            }
+        }
+        members.push(host);
+        membership.adopt(NetworkKey::from_bytes(key), members, private)?;
+        Ok(())
+    }
+
+    /// `reject` or `accept` + `ack`. Returns the host's name for the network, if any.
+    pub async fn finish(self, accept: bool, membership: &mut Membership) -> Result<Option<String>> {
+        if !accept {
+            self.reject().await;
+            return Err(fail("Rejected"));
+        }
+        let w = self.accept(membership).await?;
+        let name = w.network_name.clone();
+        w.ack().await?;
+        Ok(name)
     }
 }
 
@@ -668,5 +987,58 @@ mod tests {
             Err(NetError::Timeout)
         ));
         assert!(joiner.await.unwrap().is_err());
+    }
+
+    async fn relay_url() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let app = router(Relay::new(Default::default()).unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        format!("ws://{addr}/relay")
+    }
+
+    /// A joiner speaking the old frame version ends the invite with a clear error.
+    #[tokio::test]
+    async fn old_protocol_joiner_fails_the_invite_clearly() {
+        let url = relay_url().await;
+        let (kh, kj) = (NodeKey::generate(), NodeKey::generate());
+        let mut host = PairHost::start(&url, &kh, "h", PAIR_TTL).await.unwrap();
+        let token = host.code().token;
+        let old = RelayHandle::connect(relay_cfg(&url, &kj, &token));
+        old.wait_online(Duration::from_secs(5)).await.unwrap();
+        let mut hs = xx_state(true, &kj, &token.secret).unwrap();
+        let mut buf = vec![0u8; BUF];
+        let n = hs.write_message(&[], &mut buf).unwrap();
+        old.send(kh.node_id(), [&[1u8, K_HS1][..], &buf[..n]].concat())
+            .await
+            .unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(3), host.wait_peer())
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(describe(&e), UPDATE);
+    }
+
+    /// A host that ignores this frame version (an older Octo) gives the joiner the same error.
+    #[tokio::test]
+    async fn silent_old_host_fails_the_join_clearly() {
+        let url = relay_url().await;
+        let (kh, kj) = (NodeKey::generate(), NodeKey::generate());
+        let token = PairingToken::generate(kh.node_id());
+        let silent = RelayHandle::connect(relay_cfg(&url, &kh, &token));
+        silent.wait_online(Duration::from_secs(5)).await.unwrap();
+        let code = PairingCode {
+            relay_url: url,
+            token,
+        };
+        let e = join(&code, &kj, "j", Duration::from_secs(1))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(describe(&e), UPDATE);
+        drop(silent);
     }
 }
