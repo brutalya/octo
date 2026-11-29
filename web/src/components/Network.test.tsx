@@ -18,7 +18,7 @@ let pairing: unknown;
 let network: unknown;
 let unnamed = false;
 const joined = { joined: true, name: 'Home net', relay_host: 'r', devices: 3 };
-const alone = { joined: false, name: null, relay_host: null, devices: 1 };
+const alone = { joined: false, name: null, relay_host: null, devices: 1, removed_by: null };
 const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: 'ws://r/relay', node_name: 'Home' as string | null, network_name: null, suggested_name: 'devbox' };
 const openRelay = async () => {
   await userEvent.click(await screen.findByRole('button', { name: 'Network menu' }));
@@ -38,6 +38,7 @@ beforeEach(() => {
     if (url === '/api/network') return json(network);
     if (url === '/api/network/create') return json((network = joined));
     if (url === '/api/network/leave') { network = alone; return new Response(null, { status: 204 }); }
+    if (url === '/api/network/dismiss') return new Response(null, { status: 204 });
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(unnamed ? { ...settings, node_name: null } : settings);
     if (url === '/api/pairing') return json(pairing);
@@ -301,7 +302,8 @@ describe('Network: in a network', () => {
     await screen.findByText('Vps');
     expect(screen.getAllByText('Private files')).toHaveLength(2);
     expect(screen.getAllByText('Run agents here')).toHaveLength(2);
-    expect(screen.getByText('Syncs the private space with Vps')).toBeInTheDocument();
+    // Trust is network-wide: the switch says it applies on every device.
+    expect(screen.getByText('Syncs the private space with Vps, on every device')).toBeInTheDocument();
     expect(screen.getByText('Vps can start Claude and Antigravity on Home')).toBeInTheDocument();
   });
 
@@ -464,6 +466,27 @@ describe('Network: not in a network', () => {
     expect(JSON.parse((calls('PATCH', '/api/settings')[0][1] as RequestInit).body as string)).toEqual({ node_name: 'devbox' });
     await waitFor(() => expect(screen.getByRole('button', { name: 'Join a network' })).toBeEnabled());
     expect(screen.getByRole('button', { name: 'Create a network' })).toBeEnabled();
+  });
+
+  it('says who removed this device until it is dismissed', async () => {
+    console.log('[Step 1/3] another device removed this one');
+    network = { ...alone, removed_by: 'Laptop' };
+    render(<Network />);
+    expect(await screen.findByText('Removed from the network by Laptop')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Join a network' })).toBeInTheDocument();
+    console.log('[Step 2/3] dismiss it');
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(calls('POST', '/api/network/dismiss')).toHaveLength(1);
+    console.log('[Step 3/3] the notice is gone');
+    await waitFor(() => expect(screen.queryByText('Removed from the network by Laptop')).toBeNull());
+  });
+
+  it('shows no removal notice when nobody removed this device', async () => {
+    network = { ...alone, removed_by: null };
+    render(<Network />);
+    await screen.findByRole('button', { name: 'Join a network' });
+    expect(screen.queryByText(/Removed from the network/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
   });
 
   it('join sends the code, connects, then shows the numbers without the private toggle', async () => {

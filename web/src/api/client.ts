@@ -146,6 +146,10 @@ export const api = {
   networkLeave: async (): Promise<void> => {
     await request('/network/leave', { method: 'POST' }, true);
   },
+  /** Hides "Removed from the network by ...". */
+  networkDismiss: async (): Promise<void> => {
+    await request('/network/dismiss', { method: 'POST' }, true);
+  },
   /** This device's relay link; never routed to a remote node (the tunnel refuses it). */
   relayStatus: async (): Promise<RelayStatus> => (await request('/relay', undefined, true)).json(),
   relayCheck: async (relayUrl?: string): Promise<RelayCheck> =>

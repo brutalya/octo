@@ -2,7 +2,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Trust a node grants a member; `full` members may use its private space.
+/// Network-wide trust of a member: `full` devices are in Private (they hold the private key and
+/// sync the private space), `public` ones are guests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -18,7 +19,7 @@ pub struct NodeInfo {
     pub name: String,
     pub is_self: bool,
     pub online: bool,
-    /// Trust this node grants the member; `null` for the node itself.
+    /// Network-wide trust of the member (as this node last heard it); `null` for the node itself.
     pub trust: Option<TrustLevel>,
     /// Whether this node lets the member run CLI agents here; `null` for the node itself.
     pub agents: Option<bool>,
@@ -81,6 +82,9 @@ pub struct NetworkView {
     pub relay_host: Option<String>,
     /// Devices in the network, this one included.
     pub devices: u32,
+    /// Name of the device that removed this one from its last network (until dismissed or a
+    /// new network is created or joined).
+    pub removed_by: Option<String>,
 }
 
 /// What the caller may do on this node: run CLI agents (the node's switch for the caller) and

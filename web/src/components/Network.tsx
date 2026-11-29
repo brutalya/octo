@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
@@ -587,6 +587,21 @@ export function Network() {
           </h2>
           <p className="text-sm text-slate-500">Connect it to your other devices to see their chats and files here.</p>
         </div>
+        {net.removed_by && (
+          <div className={`${card} flex items-center gap-3 p-3 text-sm text-slate-600`}>
+            <span className="min-w-0 flex-1">Removed from the network by {net.removed_by}</span>
+            <button
+              aria-label="Dismiss"
+              onClick={() => void act(async () => {
+                await api.networkDismiss();
+                setNet({ ...net, removed_by: null });
+              })}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 max-md:h-11 max-md:w-11"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
         {deviceCard}
         <button
           aria-label="Join a network"
@@ -835,7 +850,7 @@ export function Network() {
                   <Permission
                     icon={privateIcon}
                     title="Private files"
-                    detail={`Syncs the private space with ${n.name}`}
+                    detail={`Syncs the private space with ${n.name}, on every device`}
                     label={`Trust private ${n.name}`}
                     checked={n.trust === 'full'}
                     onChange={(on) => void act(() => api.setNodeTrust(n.node_id, on ? 'full' : 'public'))}

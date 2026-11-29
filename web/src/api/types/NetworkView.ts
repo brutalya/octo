@@ -12,4 +12,9 @@ name: string | null, relay_host: string | null,
 /**
  * Devices in the network, this one included.
  */
-devices: number, };
+devices: number, 
+/**
+ * Name of the device that removed this one from its last network (until dismissed or a
+ * new network is created or joined).
+ */
+removed_by: string | null, };

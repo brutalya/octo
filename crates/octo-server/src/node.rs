@@ -16,7 +16,7 @@ use octo_core::nodes::{
 use octo_core::settings::NetSettings;
 use octo_net::NetError;
 use octo_net::identity::{NodeId, NodeKey};
-use octo_net::membership::{Membership, Trust};
+use octo_net::membership::{Change, MemberState, Membership, Trust};
 use octo_net::mux::{Mux, Stream};
 use octo_net::pairing::{self, PAIR_TTL, PairHost, PairingCode};
 use octo_net::relay_client::{Event, LinkStatus, RelayClientConfig, RelayHandle};
@@ -110,6 +110,8 @@ enum Cmd {
     Reset(NodeId, Option<Link>),
     Reconfigure,
     Control(NodeId, Vec<u8>),
+    /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
+    Removed(NodeId),
     /// Tell established full members that private files changed here.
     Hint,
     /// The UI is in front again: check the relay link now, reconnect without waiting.
@@ -204,6 +206,13 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 impl Shared {
     fn membership(&self) -> Membership {
         self.members
@@ -294,6 +303,48 @@ impl Shared {
         if p.gen_ == gen_ {
             p.error = Some(msg);
         }
+    }
+
+    /// Ends the running invite or join (its code stops working). Idle: nothing to do.
+    fn cancel_pairing(&self) {
+        let mut p = self.pair();
+        if let Some(a) = p.abort.take() {
+            a.abort();
+        }
+        p.gen_ += 1;
+        p.st = Pair::Idle;
+        p.invite = None;
+        p.error = None;
+    }
+
+    /// Leaves the network: ends any pairing, forgets members and tombstones (new network and
+    /// private keys), the relay and the network name. `removed_by` is kept for the UI when
+    /// another device removed this one. Returns the peers that were known.
+    fn leave_network(&self, removed_by: Option<String>) -> Result<Vec<NodeId>, NodeError> {
+        self.cancel_pairing();
+        let peers = {
+            let mut g = self.members.write().unwrap_or_else(|e| e.into_inner());
+            let ids = g
+                .members()
+                .iter()
+                .chain(g.removed())
+                .map(|m| m.node_id)
+                .collect();
+            g.reset()?;
+            if removed_by.is_some() {
+                g.set_removed_by(removed_by)?;
+            }
+            ids
+        };
+        let patch = octo_core::settings::SettingsPatch {
+            relay_url: Some(String::new()),
+            network_name: Some(String::new()),
+            ..Default::default()
+        };
+        self.hub
+            .update_settings(patch)
+            .map_err(|e| NodeError::Net(NetError::Relay(e.to_string())))?;
+        Ok(peers)
     }
 }
 
@@ -517,8 +568,6 @@ impl Node {
         }
     }
 
-    /// Changes a member's trust (local policy). Full -> public rotates the private key and sends
-    /// the new one to the remaining full members; public -> full sends the current key.
     /// Opens a stream to `peer` and sends the request. A send that stalls (a frame lost on the
     /// way) or breaks is retried once on a fresh session: the target only acts on a request
     /// once it has all of it, so a request that did not get through was never carried out.
@@ -559,33 +608,56 @@ impl Node {
         Err(NodeError::Unreachable)
     }
 
+    /// Changes a member's network-wide trust: the decision goes to every full member, which
+    /// apply it too. Full -> public rotates the private key here (this node becomes its minter)
+    /// and sends it to the remaining full members; public -> full sends the current key.
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
-        let (epoch, key, to) = {
+        let me = self.node_id();
+        let (change, epoch, key, full) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
             let old = g.trust_of(&peer).ok_or(NodeError::UnknownNode)?;
             if old == trust {
                 return Ok(());
             }
-            g.set_trust(&peer, trust)?;
+            let change = g
+                .record_local(me, &peer, trust.into(), now_ms())?
+                .ok_or(NodeError::UnknownNode)?;
             if trust == Trust::Public {
                 g.rotate_private_key()?;
             }
+            let full: Vec<NodeId> = full_members(&g)
+                .into_iter()
+                .filter(|x| *x != peer)
+                .collect();
+            (
+                change,
+                g.private_epoch(),
+                g.private_key().map(|k| *k.as_bytes()),
+                full,
+            )
+        };
+        self.announce_change(&change, &full).await;
+        if let Some(key) = key {
             let to = if trust == Trust::Public {
-                full_members(&g)
+                full
             } else {
                 vec![peer]
             };
-            (
-                g.private_epoch(),
-                g.private_key().map(|k| *k.as_bytes()),
-                to,
-            )
-        };
-        if let Some(key) = key {
             self.send_private(&to, epoch, key).await;
         }
         Ok(())
+    }
+
+    /// Sends a decision this node made to `to` (full members; queued while they are offline,
+    /// and part of the log every session with a full member starts with).
+    async fn announce_change(&self, change: &Change, to: &[NodeId]) {
+        let Ok(msg) = pairing::state_message(change) else {
+            return;
+        };
+        for id in to {
+            let _ = self.sh.cmd.send(Cmd::Control(*id, msg.clone())).await;
+        }
     }
 
     /// Changes whether a member may run CLI agents here (local opinion, nothing is sent).
@@ -599,23 +671,28 @@ impl Node {
         Ok(())
     }
 
-    /// Removes a member and rotates the private key for the remaining full members.
+    /// Removes a member from the network: it is kept as a tombstone (so it is told when it
+    /// connects), told now if reachable, the decision goes to every full member, and the
+    /// private key is rotated for the remaining full members.
     pub async fn remove(&self, id: &str) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
-        let (epoch, key, to) = {
+        let me = self.node_id();
+        let (change, epoch, key, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
-            if !g.remove(&peer)? {
-                return Err(NodeError::UnknownNode);
-            }
+            let change = g
+                .record_local(me, &peer, MemberState::Removed, now_ms())?
+                .ok_or(NodeError::UnknownNode)?;
             g.rotate_private_key()?;
             (
+                change,
                 g.private_epoch(),
                 g.private_key().map(|k| *k.as_bytes()),
                 full_members(&g),
             )
         };
-        let _ = self.sh.cmd.send(Cmd::Reset(peer, None)).await;
+        let _ = self.sh.cmd.send(Cmd::Removed(peer)).await;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
+        self.announce_change(&change, &to).await;
         if let Some(key) = key {
             self.send_private(&to, epoch, key).await;
         }
@@ -707,14 +784,7 @@ impl Node {
 
     /// Ends the running invite or join (its code stops working). Idle: nothing to do.
     pub fn cancel_pairing(&self) {
-        let mut p = self.sh.pair();
-        if let Some(a) = p.abort.take() {
-            a.abort();
-        }
-        p.gen_ += 1;
-        p.st = Pair::Idle;
-        p.invite = None;
-        p.error = None;
+        self.sh.cancel_pairing();
     }
 
     pub fn join(&self, code: &str, name: &str) -> Result<(), NodeError> {
@@ -752,7 +822,8 @@ impl Node {
 
     pub fn network(&self) -> NetworkView {
         let s = self.sh.hub.settings();
-        let others = self.sh.membership().members().len();
+        let m = self.sh.membership();
+        let others = m.members().len();
         let relay_host = s.relay_url.as_deref().and_then(relay_host);
         let joined = s.relay_url.is_some() || others > 0;
         let name = joined.then(|| {
@@ -766,6 +837,7 @@ impl Node {
             name,
             relay_host,
             devices: u32::try_from(others + 1).unwrap_or(u32::MAX),
+            removed_by: m.removed_by().map(str::to_owned),
         }
     }
 
@@ -793,6 +865,7 @@ impl Node {
             }
             e => NodeError::Net(NetError::Relay(e.to_string())),
         })?;
+        self.dismiss_removed()?;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
         Ok(self.network())
     }
@@ -806,26 +879,20 @@ impl Node {
     }
 
     pub async fn leave(&self) -> Result<(), NodeError> {
-        self.cancel_pairing();
-        let peers: Vec<NodeId> = {
-            let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
-            let ids = g.members().iter().map(|m| m.node_id).collect();
-            g.reset()?;
-            ids
-        };
+        let peers = self.sh.leave_network(None)?;
         for p in peers {
             let _ = self.sh.cmd.send(Cmd::Reset(p, None)).await;
         }
-        let patch = octo_core::settings::SettingsPatch {
-            relay_url: Some(String::new()),
-            network_name: Some(String::new()),
-            ..Default::default()
-        };
-        self.sh
-            .hub
-            .update_settings(patch)
-            .map_err(|e| NodeError::Net(NetError::Relay(e.to_string())))?;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
+        Ok(())
+    }
+
+    /// Hides "Removed from the network by ..." in Settings.
+    pub fn dismiss_removed(&self) -> Result<(), NodeError> {
+        let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+        if g.removed_by().is_some() {
+            g.set_removed_by(None)?;
+        }
         Ok(())
     }
 
@@ -1071,9 +1138,9 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
         Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
     member.agents = agents;
-    let before: Vec<NodeId> = {
+    let (before, change) = {
         let mut g = sh.members.write().unwrap_or_else(|e| e.into_inner());
-        let before = g
+        let before: Vec<NodeId> = g
             .members()
             .iter()
             .map(|x| x.node_id)
@@ -1084,10 +1151,22 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
             drop(g);
             return sh.fail_pair(gen_, "Could not save the new device".into());
         }
-        before
+        // The decision that added it: a device removed earlier comes back on every member.
+        let change = g
+            .record_local(
+                sh.key.node_id(),
+                &member.node_id,
+                member.trust.into(),
+                now_ms(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("octo: pairing: recording the new member failed: {e}");
+                None
+            });
+        (before, change)
     };
     let _ = sh.cmd.send(Cmd::Reconfigure).await;
-    let Ok(msg) = pairing::announcement(&member) else {
+    let Ok(msg) = pairing::announcement_with(&member, change.as_ref()) else {
         return;
     };
     for id in before {
@@ -1319,6 +1398,13 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
             Err(_) => return,
         }
     }
+    let was_full = matches!(
+        caller,
+        Caller::Member {
+            trust: Trust::Full,
+            ..
+        }
+    );
     let resp = dispatch(&sh, caller, head, body.into()).await;
     let out = RespHead {
         status: resp.status().as_u16(),
@@ -1334,6 +1420,12 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
     }
     let mut data = resp.into_body().into_data_stream();
     while let Some(chunk) = data.next().await {
+        // A response that may carry Private data (e.g. a private thread's event stream) stops
+        // once the caller is taken out of Private or removed.
+        if was_full && sh.trust_of(&peer) != Some(Trust::Full) {
+            f.reset().await;
+            return;
+        }
         match chunk {
             Ok(c) => {
                 if f.write(&c).await.is_err() {
@@ -1374,11 +1466,16 @@ struct CtlQueue {
 }
 
 impl CtlQueue {
-    /// Messages of one kind supersede each other; announcements are keyed by the member too.
+    /// Messages of one kind supersede each other; announcements and member decisions are keyed
+    /// by the member too.
     fn key(bytes: &[u8]) -> String {
         let v: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
         let t = v.get("t").and_then(|t| t.as_str()).unwrap_or("");
-        match v.pointer("/member/node_id").and_then(|m| m.as_str()) {
+        let member = v
+            .pointer("/member/node_id")
+            .or_else(|| v.get("node_id"))
+            .and_then(|m| m.as_str());
+        match member {
             Some(m) => format!("{t}:{m}"),
             None => t.to_string(),
         }
@@ -1445,6 +1542,7 @@ async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::Receiver<Cmd
         out_tx,
     };
     a.reconfigure();
+    a.check_own_name().await;
     let mut net_open = true;
     let mut periodic = tokio::time::interval(SYNC_EVERY);
     periodic.tick().await;
@@ -1476,6 +1574,7 @@ async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::Receiver<Cmd
                     net_open = false
                 } else {
                     a.reconfigure();
+                    a.check_own_name().await;
                     // Auto-sync may have just been turned on: pull from who is online now.
                     for p in a.peers.keys().copied() {
                         trigger_public(&a.sh, p);
@@ -1490,9 +1589,10 @@ impl Actor {
     fn reconfigure(&mut self) {
         let net = self.sh.net();
         let m = self.sh.membership();
+        // Removed members keep the link up too: they are told when they connect.
         let want = net
             .relay_url
-            .filter(|_| !m.members().is_empty())
+            .filter(|_| !m.members().is_empty() || !m.removed().is_empty())
             .map(|u| (u, m.network_id()));
         if want == self.current {
             return;
@@ -1608,6 +1708,16 @@ impl Actor {
                     .collect();
                 for p in to {
                     self.send_ctl(p, &hint).await;
+                }
+            }
+            Cmd::Removed(peer) => {
+                self.ctl.clear(&peer);
+                if self.sessions.is_established(&peer) {
+                    self.tell_removed(peer).await;
+                } else {
+                    // Told once the session is up (`open_peer`), now or when it connects.
+                    self.drop_peer(&peer);
+                    self.maybe_connect(peer).await;
                 }
             }
             Cmd::Control(peer, bytes) => {
@@ -1726,12 +1836,12 @@ impl Actor {
             }
             Some("private_epoch") => {
                 let theirs = msg.get("epoch").and_then(|e| e.as_u64()).unwrap_or(0);
-                // Only the node that made the current key answers: trust is each node's own
-                // opinion, so another full member may not know that `from` was downgraded.
+                // Any full member with a newer key answers a full member. Trust is network-wide
+                // and a session starts with the decision log before any key, so whoever holds
+                // a key also heard of every downgrade or removal that rotated to it.
                 let (epoch, key) = {
                     let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
-                    let key = g.private_key().filter(|_| g.minted_private());
-                    (g.private_epoch(), key.map(|k| *k.as_bytes()))
+                    (g.private_epoch(), g.private_key().map(|k| *k.as_bytes()))
                 };
                 if let (true, true, Some(key)) = (full, epoch > theirs, key)
                     && let Ok(msg) = pairing::private_key_message(epoch, &key)
@@ -1740,10 +1850,117 @@ impl Actor {
                 }
             }
             _ => {
-                let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
-                let _ = pairing::apply_control(&mut g, &from, bytes);
+                let applied = {
+                    let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+                    pairing::handle_control(&mut g, &from, bytes)
+                };
+                let Ok(applied) = applied else {
+                    return; // not for us (unknown kind, or a sender that is not a member)
+                };
+                if let Some(by) = applied.removed_by {
+                    return self.on_removed(from, by);
+                }
+                self.on_changes(&applied.changed);
             }
         }
+    }
+
+    /// This device's name changed (settings): every member is told, now or when its session
+    /// opens (`open_peer` sends it again, so members offline now catch up).
+    async fn check_own_name(&mut self) {
+        let name = self.sh.name();
+        if !octo_net::membership::valid_display_name(&name) {
+            return;
+        }
+        let changed = {
+            let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+            g.set_own_name(&name, now_ms())
+        };
+        let ts = match changed {
+            Ok(Some(ts)) => ts,
+            Ok(None) => return,
+            Err(e) => return eprintln!("octo: saving the device name failed: {e}"),
+        };
+        let Ok(msg) = pairing::name_message(&name, ts) else {
+            return;
+        };
+        let to: Vec<NodeId> = self
+            .sh
+            .membership()
+            .members()
+            .iter()
+            .map(|m| m.node_id)
+            .collect();
+        for p in to {
+            if self.sessions.is_established(&p) {
+                self.send_ctl(p, &msg).await;
+            } else if self.relay.is_some() {
+                self.ctl.push(p, msg.clone());
+                self.maybe_connect(p).await;
+            }
+        }
+    }
+
+    /// Member decisions received from another device take effect here.
+    /// A downgrade needs nothing here: every request checks trust when it arrives, and open
+    /// responses stop once the caller is no longer full (`serve_stream`).
+    fn on_changes(&mut self, changed: &[(NodeId, MemberState)]) {
+        let mut removed = false;
+        for (id, state) in changed {
+            match state {
+                MemberState::Public => {}
+                MemberState::Removed => {
+                    self.ctl.clear(id);
+                    self.drop_peer(id);
+                    removed = true;
+                }
+                MemberState::Full => trigger_sync(&self.sh, *id),
+            }
+        }
+        if removed {
+            self.reconfigure();
+        }
+    }
+
+    /// A full member told this device that `by` removed it: leave the network and keep the
+    /// remover's name for Settings.
+    fn on_removed(&mut self, from: NodeId, by: NodeId) {
+        let name = {
+            let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
+            g.get(&by).or_else(|| g.get(&from)).map(|m| m.name.clone())
+        };
+        let name = name.unwrap_or_else(|| "another device".into());
+        eprintln!("octo: removed from the network by {name}");
+        match self.sh.leave_network(Some(name)) {
+            Ok(peers) => {
+                for p in peers {
+                    self.ctl.clear(&p);
+                    if let Err(e) = self.sessions.forget(&p) {
+                        eprintln!("octo: forgetting session state failed: {e}");
+                    }
+                    self.drop_peer(&p);
+                }
+            }
+            Err(e) => eprintln!("octo: leaving the network failed: {e}"),
+        }
+        self.reconfigure();
+    }
+
+    /// `peer` was removed: send it the `removed` notice over the session that is up, then end
+    /// the session. Nothing else is ever sent to it.
+    async fn tell_removed(&mut self, peer: NodeId) {
+        let by = {
+            let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
+            g.change_of(&peer)
+                .filter(|c| c.state == MemberState::Removed)
+                .map(|c| c.by)
+        };
+        if let Some(by) = by
+            && let Ok(msg) = pairing::removed_message(&by)
+        {
+            self.send_ctl(peer, &msg).await;
+        }
+        self.drop_peer(&peer);
     }
 
     /// A fresh session replaces the mux (and with it every stream) of the peer.
@@ -1751,6 +1968,10 @@ impl Actor {
         self.connecting.remove(&peer);
         if let Some(old) = self.peers.remove(&peer) {
             old.task.abort();
+        }
+        if !self.sh.is_member(&peer) {
+            // A removed member: the session exists only to tell it so.
+            return self.tell_removed(peer).await;
         }
         let (mux_out_tx, mux_out_rx) = mpsc::channel(64);
         let (in_tx, in_rx) = mpsc::channel(4096);
@@ -1776,11 +1997,29 @@ impl Actor {
                 task,
             },
         );
+        // Every member hears this device's current name when a session opens (catch-up).
+        let own = self
+            .sh
+            .membership()
+            .own_name()
+            .and_then(|(n, ts)| pairing::name_message(n, ts).ok());
+        if let Some(msg) = own {
+            self.send_ctl(peer, &msg).await;
+        }
+        let full = self.sh.trust_of(&peer) == Some(Trust::Full);
+        if full {
+            // Catch-up first: the decision log goes out before any queued key, so a member
+            // never holds a key without the downgrades and removals that led to it.
+            let log = pairing::log_messages(self.sh.membership().changes()).unwrap_or_default();
+            for m in log {
+                self.send_ctl(peer, &m).await;
+            }
+        }
         for c in self.ctl.take(&peer) {
             self.send_ctl(peer, &c).await;
         }
         trigger_public(&self.sh, peer);
-        if self.sh.trust_of(&peer) == Some(Trust::Full) {
+        if full {
             let epoch = self.sh.membership().private_epoch();
             if let Ok(msg) =
                 serde_json::to_vec(&serde_json::json!({"t": "private_epoch", "epoch": epoch}))

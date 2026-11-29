@@ -3,7 +3,7 @@ import type { TrustLevel } from "./TrustLevel";
 
 export type NodeInfo = { node_id: string, name: string, is_self: boolean, online: boolean, 
 /**
- * Trust this node grants the member; `null` for the node itself.
+ * Network-wide trust of the member (as this node last heard it); `null` for the node itself.
  */
 trust: TrustLevel | null, 
 /**
