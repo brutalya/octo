@@ -1278,6 +1278,10 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
 // ---------------------------------------------------------------- actor
 
 const CONNECT_RETRY: Duration = Duration::from_secs(3);
+/// How often peers with waiting requests and no session are dialled again. The relay drops a
+/// session frame for a peer that is not on it yet (`ERR_PEER_UNAVAILABLE`, which does not name
+/// the peer), so a request waits for a re-dial; `maybe_connect` keeps it to one per `CONNECT_RETRY`.
+const REDIAL_EVERY: Duration = Duration::from_secs(1);
 const PLAIN_MUX: u8 = 0;
 const PLAIN_CTL: u8 = 1;
 
@@ -1370,6 +1374,8 @@ async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::Receiver<Cmd
     let mut net_open = true;
     let mut periodic = tokio::time::interval(SYNC_EVERY);
     periodic.tick().await;
+    let mut redial = tokio::time::interval(REDIAL_EVERY);
+    redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             ev = next_event(&mut a.relay) => match ev {
@@ -1383,6 +1389,7 @@ async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::Receiver<Cmd
                 None => return,
             },
             Some((peer, plain)) = out_rx.recv() => a.send_plain(peer, &plain).await,
+            _ = redial.tick() => a.redial().await,
             _ = periodic.tick() => {
                 let online: Vec<NodeId> = a.peers.keys().copied().collect();
                 for p in online {
@@ -1559,6 +1566,24 @@ impl Actor {
             .is_none_or(|t| t.elapsed() > CONNECT_RETRY);
         if stale && self.relay.as_ref().is_some_and(|r| r.is_online()) {
             self.start_connect(peer).await;
+        }
+    }
+
+    /// Dials again every peer a request is still waiting for (waiters that gave up are
+    /// dropped), so a peer that joins the relay later is reached well before `connect_timeout`.
+    async fn redial(&mut self) {
+        self.waiters.retain(|_, w| {
+            w.retain(|s| !s.is_closed());
+            !w.is_empty()
+        });
+        let want: Vec<NodeId> = self
+            .waiters
+            .keys()
+            .filter(|p| !self.sessions.is_established(p))
+            .copied()
+            .collect();
+        for p in want {
+            self.maybe_connect(p).await;
         }
     }
 
