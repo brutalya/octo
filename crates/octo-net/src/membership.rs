@@ -156,6 +156,8 @@ struct Stored {
     private_key: Option<String>,
     #[serde(default)]
     private_epoch: u64,
+    #[serde(default)]
+    private_minted: bool,
 }
 
 #[derive(Clone)]
@@ -165,6 +167,9 @@ pub struct Membership {
     members: Vec<Member>,
     /// Private space key and its epoch; `None` on a node that is only public-trusted.
     private: Option<(u64, PrivateKey)>,
+    /// This node made the current private key (created the network or rotated it), so it knows
+    /// who it went to. A key received from a member is not ours to hand out.
+    minted: bool,
 }
 
 fn decode_key(s: &str) -> Result<[u8; 32]> {
@@ -183,6 +188,7 @@ impl Membership {
             key,
             members: Vec::new(),
             private: Some((1, PrivateKey::generate())),
+            minted: true,
         }
     }
 
@@ -205,6 +211,7 @@ impl Membership {
                     key: NetworkKey::from_bytes(k),
                     members: s.members,
                     private,
+                    minted: s.private_minted,
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -213,8 +220,9 @@ impl Membership {
                     key: NetworkKey::generate(),
                     members: Vec::new(),
                     private: Some((1, PrivateKey::generate())),
+                    minted: true,
                 };
-                m.write(&m.key, &m.members, m.private.as_ref())?;
+                m.write(&m.key, &m.members, m.private.as_ref(), m.minted)?;
                 Ok(m)
             }
             Err(e) => Err(e.into()),
@@ -228,6 +236,7 @@ impl Membership {
         key: &NetworkKey,
         members: &[Member],
         private: Option<&(u64, PrivateKey)>,
+        minted: bool,
     ) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -240,6 +249,7 @@ impl Membership {
             members: members.to_vec(),
             private_key: private.map(|(_, k)| HEXLOWER.encode(k.as_bytes())),
             private_epoch: private.map_or(0, |(e, _)| *e),
+            private_minted: minted,
         };
         let json = Zeroizing::new(serde_json::to_vec_pretty(&stored)?);
         // Write a private temp file, then rename over the target: atomic and never world-readable.
@@ -262,6 +272,11 @@ impl Membership {
         self.private.as_ref().map(|(_, k)| k)
     }
 
+    /// Whether this node made the current private key (only then may it send it on request).
+    pub fn minted_private(&self) -> bool {
+        self.minted && self.private.is_some()
+    }
+
     /// Epoch of the private key (0 = none).
     pub fn private_epoch(&self) -> u64 {
         self.private.as_ref().map_or(0, |(e, _)| *e)
@@ -273,9 +288,10 @@ impl Membership {
             return Ok(None);
         };
         let next = (e + 1, PrivateKey::generate());
-        self.write(&self.key, &self.members, Some(&next))?;
+        self.write(&self.key, &self.members, Some(&next), true)?;
         let e = next.0;
         self.private = Some(next);
+        self.minted = true;
         Ok(Some(e))
     }
 
@@ -285,8 +301,9 @@ impl Membership {
             return Ok(false);
         }
         let next = (epoch, key.clone());
-        self.write(&self.key, &self.members, Some(&next))?;
+        self.write(&self.key, &self.members, Some(&next), false)?;
         self.private = Some(next);
+        self.minted = false;
         Ok(true)
     }
 
@@ -300,7 +317,7 @@ impl Membership {
             return Ok(false);
         }
         m.trust = trust;
-        self.write(&self.key, &members, self.private.as_ref())?;
+        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
         self.members = members;
         Ok(true)
     }
@@ -315,7 +332,7 @@ impl Membership {
             return Ok(false);
         }
         m.agents = agents;
-        self.write(&self.key, &members, self.private.as_ref())?;
+        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
         self.members = members;
         Ok(true)
     }
@@ -356,7 +373,7 @@ impl Membership {
             .cloned()
             .collect();
         members.push(m);
-        self.write(&self.key, &members, self.private.as_ref())?;
+        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
         self.members = members;
         Ok(())
     }
@@ -371,7 +388,7 @@ impl Membership {
         if members.len() == self.members.len() {
             return Ok(false);
         }
-        self.write(&self.key, &members, self.private.as_ref())?;
+        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
         self.members = members;
         Ok(true)
     }
@@ -391,10 +408,11 @@ impl Membership {
         if !self.members.is_empty() {
             return Ok(false);
         }
-        self.adopt(
+        self.adopt_minted(
             other.key.clone(),
             other.members.clone(),
             other.private.clone(),
+            other.minted,
         )?;
         Ok(true)
     }
@@ -403,7 +421,7 @@ impl Membership {
     pub fn reset(&mut self) -> Result<()> {
         let key = NetworkKey::generate();
         let private = Some((1, PrivateKey::generate()));
-        self.adopt(key, Vec::new(), private)
+        self.adopt_minted(key, Vec::new(), private, true)
     }
 
     /// Replaces key and members (a joining node adopting the host's network).
@@ -413,10 +431,21 @@ impl Membership {
         members: Vec<Member>,
         private: Option<(u64, PrivateKey)>,
     ) -> Result<()> {
-        self.write(&key, &members, private.as_ref())?;
+        self.adopt_minted(key, members, private, false)
+    }
+
+    fn adopt_minted(
+        &mut self,
+        key: NetworkKey,
+        members: Vec<Member>,
+        private: Option<(u64, PrivateKey)>,
+        minted: bool,
+    ) -> Result<()> {
+        self.write(&key, &members, private.as_ref(), minted)?;
         self.key = key;
         self.members = members;
         self.private = private;
+        self.minted = minted;
         Ok(())
     }
 }

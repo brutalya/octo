@@ -1652,9 +1652,12 @@ impl Actor {
             }
             Some("private_epoch") => {
                 let theirs = msg.get("epoch").and_then(|e| e.as_u64()).unwrap_or(0);
+                // Only the node that made the current key answers: trust is each node's own
+                // opinion, so another full member may not know that `from` was downgraded.
                 let (epoch, key) = {
                     let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
-                    (g.private_epoch(), g.private_key().map(|k| *k.as_bytes()))
+                    let key = g.private_key().filter(|_| g.minted_private());
+                    (g.private_epoch(), key.map(|k| *k.as_bytes()))
                 };
                 if let (true, true, Some(key)) = (full, epoch > theirs, key)
                     && let Ok(msg) = pairing::private_key_message(epoch, &key)

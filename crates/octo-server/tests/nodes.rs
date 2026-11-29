@@ -767,6 +767,27 @@ async fn downgrade_rotates_private_key_without_the_downgraded() {
 }
 
 #[tokio::test]
+async fn downgraded_member_gets_no_key_from_other_full_members() {
+    // Trust is each node's own opinion: b still has c as full after a downgrades it.
+    let (a, b, c, _id_b, id_c) = trio().await;
+    let (e0, k0) = private_state(&a);
+    let (s, _) = a
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id_c}/trust"),
+            Some(json!({"trust": "public"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_epoch(&b, e0 + 1).await;
+    // A fresh session with b: c reports its old epoch, b must not answer with a's new key.
+    let c = restart(take_offline(c)).await;
+    wait_online(&b, &id_c).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(private_state(&c), (e0, k0));
+}
+
+#[tokio::test]
 async fn removing_a_member_rotates_and_is_local_only() {
     let (a, b, c, id_b, id_c) = trio().await;
     let (e0, _) = private_state(&a);
