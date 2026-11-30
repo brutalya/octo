@@ -26,7 +26,7 @@ fn all_files(root: &Path) -> Vec<std::path::PathBuf> {
 #[test]
 fn nothing_readable_on_disk_names_blobs_or_index() {
     let d = tempfile::tempdir().unwrap();
-    let s = PrivateFiles::open(d.path(), key(), "n0").unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("diary/secret-name.txt", b"TOP-SECRET-CONTENT")
         .unwrap();
     s.mkdir("hidden-folder").unwrap();
@@ -61,18 +61,18 @@ fn nothing_readable_on_disk_names_blobs_or_index() {
 #[test]
 fn wrong_key_cannot_open_index() {
     let d = tempfile::tempdir().unwrap();
-    PrivateFiles::open(d.path(), key(), "n0")
+    PrivateFiles::open(d.path(), key())
         .unwrap()
         .write("a", b"1")
         .unwrap();
-    let r = PrivateFiles::open(d.path(), Key::from_bytes([1u8; 32]), "n0");
+    let r = PrivateFiles::open(d.path(), Key::from_bytes([1u8; 32]));
     assert!(matches!(r, Err(FilesError::Crypto(_))));
 }
 
 #[test]
 fn tampered_index_is_detected() {
     let d = tempfile::tempdir().unwrap();
-    PrivateFiles::open(d.path(), key(), "n0")
+    PrivateFiles::open(d.path(), key())
         .unwrap()
         .write("a", b"1")
         .unwrap();
@@ -82,7 +82,7 @@ fn tampered_index_is_detected() {
     b[last] ^= 1;
     std::fs::write(&p, b).unwrap();
     assert!(matches!(
-        PrivateFiles::open(d.path(), key(), "n0"),
+        PrivateFiles::open(d.path(), key()),
         Err(FilesError::Crypto(_))
     ));
 }
@@ -90,7 +90,7 @@ fn tampered_index_is_detected() {
 #[test]
 fn tampered_blob_is_detected() {
     let d = tempfile::tempdir().unwrap();
-    let s = PrivateFiles::open(d.path(), key(), "n0").unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("a", b"content").unwrap();
     let blob = all_files(d.path())
         .into_iter()
@@ -105,7 +105,7 @@ fn tampered_blob_is_detected() {
 #[test]
 fn blobs_cannot_be_swapped_between_files() {
     let d = tempfile::tempdir().unwrap();
-    let s = PrivateFiles::open(d.path(), key(), "n0").unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("a", b"AAAA").unwrap();
     s.write("b", b"BBBB").unwrap();
     let blobs: Vec<_> = all_files(d.path())
@@ -125,7 +125,7 @@ fn blobs_cannot_be_swapped_between_files() {
 #[test]
 fn delete_and_overwrite_remove_old_blobs() {
     let d = tempfile::tempdir().unwrap();
-    let s = PrivateFiles::open(d.path(), key(), "n0").unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("a", b"1").unwrap();
     s.write("a", b"22").unwrap();
     assert_eq!(all_files(d.path()).len(), 2);
@@ -136,7 +136,7 @@ fn delete_and_overwrite_remove_old_blobs() {
 #[test]
 fn rename_does_not_touch_blobs() {
     let d = tempfile::tempdir().unwrap();
-    let s = PrivateFiles::open(d.path(), key(), "n0").unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("a", b"1").unwrap();
     let before = all_files(d.path());
     s.rename("a", "dir/b").unwrap();
@@ -150,8 +150,32 @@ fn rename_does_not_touch_blobs() {
 #[test]
 fn size_comes_from_the_index_without_decrypting() {
     let d = tempfile::tempdir().unwrap();
-    let s = PrivateFiles::open(d.path(), key(), "n0").unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("a.txt", b"12345").unwrap();
     assert_eq!(s.size("a.txt").unwrap(), 5);
     assert!(matches!(s.size("nope"), Err(FilesError::NotFound)));
+}
+
+/// The whole-space sync (4b) is gone: tombstones of an older index are dropped on open and a
+/// delete removes the entry for good.
+#[test]
+fn old_tombstones_are_dropped_and_delete_removes_the_entry() {
+    let d = tempfile::tempdir().unwrap();
+    let old = r#"{"entries": [
+        {"id": "", "path": "gone.txt", "kind": "file", "size": 0, "created_at": 1, "modified": 1,
+         "hash": "", "rev": {"clock": 3, "node": "n0"}, "deleted": true},
+        {"id": "", "path": "dir", "kind": "dir", "size": 0, "created_at": 1, "modified": 1,
+         "rev": {"clock": 1, "node": "n0"}}
+    ]}"#;
+    let ct = octo_core::crypto::encrypt(&key(), old.as_bytes(), b"octo-private-index-v1").unwrap();
+    std::fs::write(d.path().join("index.bin"), ct).unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
+    let paths: Vec<String> = s.list().unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, vec!["dir"]);
+    s.write("dir/a.txt", b"a").unwrap();
+    s.delete("dir/a.txt").unwrap();
+    drop(s);
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
+    let paths: Vec<String> = s.list().unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, vec!["dir"]);
 }
