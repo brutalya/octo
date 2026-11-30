@@ -4,6 +4,7 @@ import { useFilesStore } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
+import { useSharesStore } from '../stores/shares';
 import { FileTree } from './FileTree';
 import { mergeDevices, type SharedEntry } from '../lib/shared';
 import { api } from '../api/client';
@@ -15,13 +16,20 @@ const MAX_ATTACH = 10;
 const REFRESH_MS = 20_000;
 const RETRY_MS = 3_000;
 
-/** Loads this device's files and (Public only) the other devices'. `force` asks even those marked offline. */
+/**
+ * Loads this device's files and, for Public, the other devices'; for Private, this device's shared
+ * folders and files. `force` asks even those marked offline.
+ */
 async function pull(space: Space, force: boolean) {
   const st = useFilesStore.getState();
   const all = useNodesStore.getState().nodes;
   const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: force || n.online }));
   // An empty node list means it is not loaded yet: nothing may be dropped from the cache for that.
-  await Promise.all([st.load(space), space === 'public' && all.length > 0 ? st.loadOthers('public', others) : undefined]);
+  await Promise.all([
+    st.load(space),
+    space === 'public' && all.length > 0 ? st.loadOthers('public', others) : undefined,
+    space === 'private' ? useSharesStore.getState().load() : undefined,
+  ]);
 }
 
 const TABS: { space: Space; label: string }[] = [
@@ -32,7 +40,8 @@ const TABS: { space: Space; label: string }[] = [
 export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClose?: () => void } = {}) {
   const threadSpace = useThreadsStore((s) => s.threads.find((t) => t.id === s.activeId)?.space ?? null);
   const preview = useFilesStore((s) => s.preview);
-  const error = useFilesStore((s) => s.error);
+  const filesError = useFilesStore((s) => s.error);
+  const sharesError = useSharesStore((s) => s.error);
   const links = useFilesStore((s) => s.links);
   const [collapsed, setCollapsed] = useState(false);
   const [choice, setChoice] = useState<{ forThread: Space | null; space: Space } | null>(null);
@@ -50,7 +59,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
 
   // Files are this device's, whichever device is open for chats; "here" is this device.
   const device = nodes.find((n) => n.is_self)?.name ?? 'this device';
-  // The other devices whose public files join the tree (private files already sync on their own).
+  // The other devices whose public files join the tree (Private ones come in shared folders).
   // Every member counts, online or not: one that drops out for a moment keeps its files on
   // screen (it is just not asked), so the tree does not flicker with the online status.
   const othersKey = nodes
@@ -103,6 +112,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
     };
   }, [space, shown, othersKey]);
 
+  const error = filesError ?? (space === 'private' ? sharesError : null);
   const offline = Object.entries(links ?? {})
     .filter(([, l]) => l.state === 'offline')
     .map(([, l]) => l.name);

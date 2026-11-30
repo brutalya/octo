@@ -1,4 +1,5 @@
 import type { FileEntry } from '../api/types';
+import type { ShareFile, ShareUnit } from '../api/shares';
 
 /** A device and its files in one space; `id` is the API node id (null = this device). */
 export interface Holder {
@@ -16,6 +17,8 @@ export type Reach = 'online' | 'connecting' | 'offline';
 export interface SharedEntry extends FileEntry {
   here: boolean;
   on: { id: string | null; name: string; stale?: Reach }[];
+  /** Part of a shared Private unit: the unit's folder itself (no `file`) or one of its entries. */
+  share?: { unit: ShareUnit; file?: ShareFile };
 }
 
 /** One tree of every device's files, seen from the open device (`here`). */

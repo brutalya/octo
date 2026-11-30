@@ -6,6 +6,7 @@ import { useFilesStore } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
+import { useSharesStore } from '../stores/shares';
 import type { FileEntry, Thread } from '../api/types';
 
 const th = (id: string, space: Thread['space']): Thread => ({
@@ -271,6 +272,25 @@ describe('FilesPanel', () => {
       render(<FilesPanel />);
       act(() => useFilesStore.setState({ links: { lin: { name: 'linux', state: 'online' } } }));
       expect(screen.queryByText(/offline/)).toBeNull();
+    });
+  });
+
+  describe('shared Private folders', () => {
+    it('the Private tab loads the shares of this device; Public does not', async () => {
+      const loadShares = vi.fn(async () => {});
+      useSharesStore.setState({ load: loadShares, units: [], files: {}, error: null });
+      render(<FilesPanel />);
+      await act(async () => {});
+      expect(loadShares).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole('tab', { name: 'Private' }));
+      expect(loadShares).toHaveBeenCalled();
+    });
+
+    it('a refused share action shows on the Private tab', async () => {
+      useSharesStore.setState({ load: vi.fn(async () => {}), units: [], files: {}, error: 'get the whole folder first' });
+      useThreadsStore.setState({ activeId: 'b' });
+      render(<FilesPanel />);
+      expect(screen.getByText('get the whole folder first')).toBeInTheDocument();
     });
   });
 });
