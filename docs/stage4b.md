@@ -1,5 +1,7 @@
 # Stage 4b — private files sync
 
+**Superseded** by [private-folders.md](private-folders.md): the whole-space sync below (`/api/sync/private/*`, `sync_hint`, `private_epoch`, private tombstones) was removed. Private files stay on their device unless a folder or file is shared. Kept as history.
+
 Goal: the private space is the same on every full-trust node (PC, phone). Public-trust nodes (e.g. a VPS) never receive private data, not even ciphertext. Thread sync is 4c.
 
 ## Step 1 — core: versioned private store (octo-core)

@@ -14,6 +14,7 @@ pub mod providers;
 pub mod registry;
 pub mod run;
 pub mod settings;
+pub mod shares;
 pub mod storage;
 
 pub use config::Config;

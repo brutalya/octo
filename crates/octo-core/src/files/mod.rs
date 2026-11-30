@@ -3,9 +3,10 @@ pub mod private;
 pub mod public;
 
 use crate::crypto::{CryptoError, Key};
+use crate::shares::{ShareError, Shares};
 use crate::storage::Space;
 use path::PathError;
-use private::{PrivateFiles, SyncEntry};
+use private::PrivateFiles;
 use public::PublicFiles;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -67,6 +68,7 @@ pub struct Files {
     key_path: PathBuf,
     /// Opened (and the key created) on first use.
     private: Mutex<Option<Arc<PrivateFiles>>>,
+    shares: Mutex<Option<Arc<Shares>>>,
     node_id: String,
 }
 
@@ -77,6 +79,7 @@ impl Files {
             private_root: data_dir.join("private"),
             key_path: data_dir.join("keys").join("private.key"),
             private: Mutex::new(None),
+            shares: Mutex::new(None),
             node_id: node_id.into(),
         })
     }
@@ -85,13 +88,18 @@ impl Files {
         self.public.root()
     }
 
+    /// The node id given at open (stamps share records; must be the network node id).
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     fn private(&self) -> Result<Arc<PrivateFiles>, FilesError> {
         let mut slot = self.private.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = slot.as_ref() {
             return Ok(p.clone());
         }
         let key = Key::load_or_create(&self.key_path)?;
-        let p = Arc::new(PrivateFiles::open(&self.private_root, key, &self.node_id)?);
+        let p = Arc::new(PrivateFiles::open(&self.private_root, key)?);
         *slot = Some(p.clone());
         Ok(p)
     }
@@ -126,33 +134,27 @@ impl Files {
         }
     }
 
-    /// Private-space manifest including tombstones (for sync).
-    pub fn private_manifest(&self) -> Result<Vec<SyncEntry>, FilesError> {
-        Ok(self.private()?.manifest())
-    }
-
-    /// Plaintext of a live private file by content hash.
-    pub fn private_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, FilesError> {
-        Ok(self.private()?.read_by_hash(hash))
-    }
-
-    /// Applies a remote private entry (see `PrivateFiles::apply`).
-    pub fn private_apply(&self, entry: &SyncEntry, data: Option<&[u8]>) -> Result<(), FilesError> {
-        self.private()?.apply(entry, data)
-    }
-
-    /// Applies many remote private entries with one index save (see
-    /// `PrivateFiles::apply_batch`).
-    pub fn private_apply_batch(
-        &self,
-        items: &[(SyncEntry, Option<Vec<u8>>)],
-    ) -> Result<Vec<Result<(), FilesError>>, FilesError> {
-        self.private()?.apply_batch(items)
-    }
-
-    /// Paths of private files whose content could not be read when the store was opened.
-    pub fn private_unreadable(&self) -> Result<Vec<String>, FilesError> {
-        Ok(self.private()?.unreadable().to_vec())
+    /// The share units of this device (opened on first use, with the private store).
+    pub fn shares(&self) -> Result<Arc<Shares>, FilesError> {
+        let mut slot = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = slot.as_ref() {
+            return Ok(s.clone());
+        }
+        let private = self.private()?;
+        let key = Key::load_or_create(&self.key_path)?;
+        let s = Shares::open(
+            &self.private_root.join("shares"),
+            key,
+            &self.node_id,
+            private,
+        )
+        .map_err(|e| match e {
+            ShareError::Files(f) => f,
+            _ => FilesError::Corrupt,
+        })?;
+        let s = Arc::new(s);
+        *slot = Some(s.clone());
+        Ok(s)
     }
 
     pub fn mkdir(&self, space: Space, path: &str) -> Result<(), FilesError> {

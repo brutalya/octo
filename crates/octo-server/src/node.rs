@@ -1,6 +1,8 @@
 //! The node service: identity, membership, relay link, IK sessions, stream muxes and the
 //! pairing state machine. One actor task owns the relay handle and the sessions; HTTP handlers
 //! talk to it through commands. Tunneled requests are dispatched into the local router in-process.
+mod shares;
+
 use crate::policy::{self, TunnelReq};
 use crate::tunnel::{Framed, ReqHead, RespHead};
 use axum::Router;
@@ -8,12 +10,12 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use octo_core::Hub;
 use octo_core::files::FilesError;
-use octo_core::files::private::{Action, SyncEntry, plan};
 use octo_core::nodes::{
     AccessView, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingStage, PairingState,
     RelayCheck, RelayStatus, TrustLevel,
 };
 use octo_core::settings::NetSettings;
+use octo_core::shares::ShareError;
 use octo_net::NetError;
 use octo_net::identity::{NodeId, NodeKey};
 use octo_net::membership::{Change, MemberState, Membership, Trust};
@@ -21,6 +23,7 @@ use octo_net::mux::{Mux, Stream};
 use octo_net::pairing::{self, PAIR_TTL, PairHost, PairingCode};
 use octo_net::relay_client::{Event, LinkStatus, RelayClientConfig, RelayHandle};
 use octo_net::session::{Handled, Sessions};
+use shares::ShareMsg;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -98,6 +101,10 @@ pub enum NodeError {
     Unreachable,
     #[error("{0}")]
     Net(#[from] NetError),
+    #[error("{0}")]
+    Share(ShareError),
+    #[error("internal error")]
+    Internal,
 }
 
 type OpenReq = oneshot::Sender<Result<Stream, NetError>>;
@@ -112,7 +119,9 @@ enum Cmd {
     Control(NodeId, Vec<u8>),
     /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
     Removed(NodeId),
-    /// Tell established full members that private files changed here.
+    /// The peer was taken out of Private here: drop share messages queued for it.
+    Downgraded(NodeId),
+    /// Tell online members of the units changed here to pull (`share_hint`).
     Hint,
     /// The UI is in front again: check the relay link now, reconnect without waiting.
     Wake,
@@ -155,6 +164,10 @@ struct Shared {
     cmd: mpsc::Sender<Cmd>,
     ts_path: std::path::PathBuf,
     hint: tokio::sync::Notify,
+    /// Units changed here since the last `share_hint` round.
+    hint_units: Mutex<std::collections::HashSet<String>>,
+    /// Share control messages and trust changes, handled in order by the share worker.
+    share_tx: mpsc::UnboundedSender<ShareMsg>,
     sync: Mutex<HashMap<NodeId, SyncSlot>>,
     /// Last ping result per peer: (online, misses in a row).
     pings: Mutex<HashMap<NodeId, (bool, u32)>>,
@@ -171,7 +184,7 @@ struct Shared {
     link: Mutex<Option<LinkStatus>>,
 }
 
-/// At most one sync run per peer; `dirty` requests another run after the current one.
+/// At most one share pull per peer; `dirty` requests another run after the current one.
 #[derive(Default)]
 struct SyncSlot {
     running: bool,
@@ -336,6 +349,11 @@ impl Shared {
             }
             ids
         };
+        // Out of the network, out of every unit: the files held here stay as Private files.
+        match self.shares() {
+            Ok(s) => s.depart_all(),
+            Err(e) => eprintln!("octo: leaving the shares: {e}"),
+        }
         let patch = octo_core::settings::SettingsPatch {
             relay_url: Some(String::new()),
             network_name: Some(String::new()),
@@ -362,10 +380,16 @@ impl Node {
     /// Needs a tokio runtime.
     pub fn start(hub: Arc<Hub>, data_dir: &Path, opts: NodeOpts) -> Result<Arc<Self>, NetError> {
         let key = NodeKey::load_or_create(&data_dir.join("keys").join("node.key"))?;
+        if hub.files().node_id() != key.node_id().to_string() {
+            return Err(NetError::Io(std::io::Error::other(
+                "the hub was opened with another node id than keys/node.key",
+            )));
+        }
         let members = Membership::load_or_create(&data_dir.join("membership.json"))?;
         let ts_path = data_dir.join("keys").join("ik_ts.json");
         let sessions = Sessions::with_store(key.clone(), &ts_path)?;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (share_tx, share_rx) = mpsc::unbounded_channel();
         let sh = Arc::new(Shared {
             key,
             members: RwLock::new(members),
@@ -382,6 +406,8 @@ impl Node {
             cmd: cmd_tx,
             ts_path,
             hint: tokio::sync::Notify::new(),
+            hint_units: Mutex::new(std::collections::HashSet::new()),
+            share_tx,
             sync: Mutex::new(HashMap::new()),
             public_pulls: Mutex::new(std::collections::HashSet::new()),
             pings: Mutex::new(HashMap::new()),
@@ -401,16 +427,12 @@ impl Node {
             }
         });
         let hint_task = tokio::spawn(debounce_hints(sh.clone()));
+        sh.spawn(shares::share_worker(sh.clone(), share_rx));
         Ok(Arc::new(Self {
             sh,
             task,
             hint_task,
         }))
-    }
-
-    /// Private files changed locally: full members are told to pull (debounced).
-    pub fn private_changed(&self) {
-        self.sh.hint.notify_one();
     }
 
     /// The router that tunneled requests are dispatched into (set once by the server).
@@ -558,16 +580,6 @@ impl Node {
 
     // ------------------------------------------------------------ trust
 
-    /// Sends the current private key to `to` over IK.
-    async fn send_private(&self, to: &[NodeId], epoch: u64, key: [u8; 32]) {
-        let Ok(msg) = pairing::private_key_message(epoch, &key) else {
-            return;
-        };
-        for id in to {
-            let _ = self.sh.cmd.send(Cmd::Control(*id, msg.clone())).await;
-        }
-    }
-
     /// Opens a stream to `peer` and sends the request. A send that stalls (a frame lost on the
     /// way) or breaks is retried once on a fresh session: the target only acts on a request
     /// once it has all of it, so a request that did not get through was never carried out.
@@ -609,12 +621,12 @@ impl Node {
     }
 
     /// Changes a member's network-wide trust: the decision goes to every full member, which
-    /// apply it too. Full -> public rotates the private key here (this node becomes its minter)
-    /// and sends it to the remaining full members; public -> full sends the current key.
+    /// apply it too. Taking a device out of Private also takes it out of every share unit
+    /// (the membership private key is retired: never rotated or sent).
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
-        let (change, epoch, key, full) = {
+        let (change, full) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
             let old = g.trust_of(&peer).ok_or(NodeError::UnknownNode)?;
             if old == trust {
@@ -623,28 +635,16 @@ impl Node {
             let change = g
                 .record_local(me, &peer, trust.into(), now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
-            if trust == Trust::Public {
-                g.rotate_private_key()?;
-            }
             let full: Vec<NodeId> = full_members(&g)
                 .into_iter()
                 .filter(|x| *x != peer)
                 .collect();
-            (
-                change,
-                g.private_epoch(),
-                g.private_key().map(|k| *k.as_bytes()),
-                full,
-            )
+            (change, full)
         };
         self.announce_change(&change, &full).await;
-        if let Some(key) = key {
-            let to = if trust == Trust::Public {
-                full
-            } else {
-                vec![peer]
-            };
-            self.send_private(&to, epoch, key).await;
+        if trust == Trust::Public {
+            let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
+            let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
         }
         Ok(())
     }
@@ -672,30 +672,22 @@ impl Node {
     }
 
     /// Removes a member from the network: it is kept as a tombstone (so it is told when it
-    /// connects), told now if reachable, the decision goes to every full member, and the
-    /// private key is rotated for the remaining full members.
+    /// connects), told now if reachable, and the decision goes to every full member. It is
+    /// also taken out of every share unit.
     pub async fn remove(&self, id: &str) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
-        let (change, epoch, key, to) = {
+        let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
             let change = g
                 .record_local(me, &peer, MemberState::Removed, now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
-            g.rotate_private_key()?;
-            (
-                change,
-                g.private_epoch(),
-                g.private_key().map(|k| *k.as_bytes()),
-                full_members(&g),
-            )
+            (change, full_members(&g))
         };
         let _ = self.sh.cmd.send(Cmd::Removed(peer)).await;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
         self.announce_change(&change, &to).await;
-        if let Some(key) = key {
-            self.send_private(&to, epoch, key).await;
-        }
+        let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
         Ok(())
     }
 
@@ -1405,7 +1397,11 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
             ..
         }
     );
-    let resp = dispatch(&sh, caller, head, body.into()).await;
+    let resp = if shares::is_share_route(&head.uri) {
+        shares::serve_share(&sh, peer, &head).await
+    } else {
+        dispatch(&sh, caller, head, body.into()).await
+    };
     let out = RespHead {
         status: resp.status().as_u16(),
         headers: resp
@@ -1474,6 +1470,7 @@ impl CtlQueue {
         let member = v
             .pointer("/member/node_id")
             .or_else(|| v.get("node_id"))
+            .or_else(|| v.get("unit"))
             .and_then(|m| m.as_str());
         match member {
             Some(m) => format!("{t}:{m}"),
@@ -1501,6 +1498,14 @@ impl CtlQueue {
 
     fn clear(&mut self, peer: &NodeId) {
         self.q.remove(peer);
+    }
+
+    /// Drops queued share messages for `peer` (it left Private: nothing about units may reach
+    /// it any more, except the notices sent after this).
+    fn clear_shares(&mut self, peer: &NodeId) {
+        if let Some(list) = self.q.get_mut(peer) {
+            list.retain(|(k, _)| !k.starts_with("share_"));
+        }
     }
 
     fn peers(&self) -> impl Iterator<Item = &NodeId> {
@@ -1699,17 +1704,21 @@ impl Actor {
                 self.maybe_connect(peer).await;
             }
             Cmd::Hint => {
-                let Ok(hint) = serde_json::to_vec(&serde_json::json!({"t": "sync_hint"})) else {
-                    return;
-                };
-                let to: Vec<NodeId> = full_members(&self.sh.membership())
-                    .into_iter()
-                    .filter(|p| self.sessions.is_established(p))
+                let units: Vec<String> = self
+                    .sh
+                    .hint_units
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain()
                     .collect();
-                for p in to {
-                    self.send_ctl(p, &hint).await;
+                // Members offline now pull when their session opens.
+                for (p, msg) in shares::hint_targets(&self.sh, &units) {
+                    if self.sessions.is_established(&p) {
+                        self.send_ctl(p, &msg).await;
+                    }
                 }
             }
+            Cmd::Downgraded(peer) => self.ctl.clear_shares(&peer),
             Cmd::Removed(peer) => {
                 self.ctl.clear(&peer);
                 if self.sessions.is_established(&peer) {
@@ -1829,25 +1838,13 @@ impl Actor {
         };
         let full = self.sh.trust_of(&from) == Some(Trust::Full);
         match msg.get("t").and_then(|t| t.as_str()) {
-            Some("sync_hint") => {
+            Some("share_hint") => {
                 if full {
                     trigger_sync(&self.sh, from);
                 }
             }
-            Some("private_epoch") => {
-                let theirs = msg.get("epoch").and_then(|e| e.as_u64()).unwrap_or(0);
-                // Any full member with a newer key answers a full member. Trust is network-wide
-                // and a session starts with the decision log before any key, so whoever holds
-                // a key also heard of every downgrade or removal that rotated to it.
-                let (epoch, key) = {
-                    let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
-                    (g.private_epoch(), g.private_key().map(|k| *k.as_bytes()))
-                };
-                if let (true, true, Some(key)) = (full, epoch > theirs, key)
-                    && let Ok(msg) = pairing::private_key_message(epoch, &key)
-                {
-                    self.send_ctl(from, &msg).await;
-                }
+            Some("share_log" | "share_key") => {
+                let _ = self.sh.share_tx.send(ShareMsg::Ctl(from, bytes.to_vec()));
             }
             _ => {
                 let applied = {
@@ -1901,18 +1898,22 @@ impl Actor {
         }
     }
 
-    /// Member decisions received from another device take effect here.
-    /// A downgrade needs nothing here: every request checks trust when it arrives, and open
-    /// responses stop once the caller is no longer full (`serve_stream`).
+    /// Member decisions received from another device take effect here. Every request checks
+    /// trust when it arrives and open responses stop once the caller is no longer full
+    /// (`serve_stream`); a device out of Private is also taken out of the share units.
     fn on_changes(&mut self, changed: &[(NodeId, MemberState)]) {
         let mut removed = false;
         for (id, state) in changed {
             match state {
-                MemberState::Public => {}
+                MemberState::Public => {
+                    self.ctl.clear_shares(id);
+                    let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
+                }
                 MemberState::Removed => {
                     self.ctl.clear(id);
                     self.drop_peer(id);
                     removed = true;
+                    let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                 }
                 MemberState::Full => trigger_sync(&self.sh, *id),
             }
@@ -2018,14 +2019,12 @@ impl Actor {
         for c in self.ctl.take(&peer) {
             self.send_ctl(peer, &c).await;
         }
+        // Share units: logs the peer has a record in, then the keys it should hold.
+        for m in shares::catch_up(&self.sh, &peer) {
+            self.send_ctl(peer, &m).await;
+        }
         trigger_public(&self.sh, peer);
         if full {
-            let epoch = self.sh.membership().private_epoch();
-            if let Ok(msg) =
-                serde_json::to_vec(&serde_json::json!({"t": "private_epoch", "epoch": epoch}))
-            {
-                self.send_ctl(peer, &msg).await;
-            }
             trigger_sync(&self.sh, peer);
         }
     }
@@ -2060,7 +2059,7 @@ async fn peer_task(
     }
 }
 
-// ---------------------------------------------------------------- private files sync
+// ---------------------------------------------------------------- share pulls
 
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 const HINT_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -2077,7 +2076,8 @@ async fn debounce_hints(sh: Arc<Shared>) {
     }
 }
 
-/// Starts a pull from `peer` (full members only) unless one is running; then it runs once more.
+/// Starts a share pull from `peer` (full members only) unless one is running; then it runs
+/// once more.
 fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
     if sh.trust_of(&peer) != Some(Trust::Full) {
         return;
@@ -2096,7 +2096,7 @@ fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
         let sh = sh2;
         let mut failures = 0u32;
         loop {
-            let ok = sync_once(&sh, peer).await.is_some();
+            let ok = shares::shares_once(&sh, peer).await.is_some();
             // A failed run (session churn, peer restarting) is retried with backoff.
             let retry = !ok && failures < SYNC_RETRIES;
             if retry {
@@ -2247,148 +2247,6 @@ async fn read_response(stream: Stream, uri: &str, cap: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// An entry with its downloaded content (`None` = already present locally).
-type SyncItem = (SyncEntry, Option<Vec<u8>>);
-
-/// Applies a group of entries with one index save, off the async runtime. Re-checks right
-/// before applying that `peer` is still a full member (trust may have been withdrawn while
-/// blobs were downloading). `None` = nothing applied (trust gone or the store failed).
-async fn apply_batch(
-    sh: &Arc<Shared>,
-    peer: NodeId,
-    items: Vec<SyncItem>,
-) -> Option<Vec<Result<(), FilesError>>> {
-    if items.is_empty() {
-        return Some(vec![]);
-    }
-    if sh.trust_of(&peer) != Some(Trust::Full) {
-        return None;
-    }
-    let files = sh.hub.files().clone();
-    match tokio::task::spawn_blocking(move || files.private_apply_batch(&items)).await {
-        Ok(Ok(r)) => Some(r),
-        Ok(Err(e)) => {
-            eprintln!("octo: sync: applying a batch failed: {e}");
-            None
-        }
-        Err(e) => {
-            eprintln!("octo: sync: apply task failed: {e}");
-            None
-        }
-    }
-}
-
-/// Counts and reports entries the store refused (they are not retried).
-fn report_rejected(
-    peer: NodeId,
-    entries: &[SyncEntry],
-    results: &[Result<(), FilesError>],
-) -> usize {
-    let mut n = 0;
-    for (e, r) in entries.iter().zip(results) {
-        if let Err(err) = r {
-            n += 1;
-            eprintln!("octo: sync from {peer}: rejected {:?}: {err}", e.path);
-        }
-    }
-    n
-}
-
-/// Downloaded blobs are applied in groups of about this many bytes.
-const APPLY_GROUP_BYTES: usize = 64 * 1024 * 1024;
-
-/// One pull run: manifest, plan, fetch missing blobs (hash-verified by `apply`), apply in
-/// batches. Returns `Some` when nothing needs a retry: rejected entries are logged and counted
-/// but not retried; failed downloads and oversized entries make the run incomplete.
-async fn sync_once(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
-    let remote: Vec<SyncEntry> = serde_json::from_slice(
-        &peer_get(sh, peer, "/api/sync/private/manifest", MAX_MANIFEST).await?,
-    )
-    .ok()?;
-    let files = sh.hub.files().clone();
-    let local = tokio::task::spawn_blocking(move || files.private_manifest())
-        .await
-        .ok()?
-        .ok()?;
-    let mut complete = true;
-    let (mut adopt, mut fetch) = (vec![], vec![]);
-    for action in plan(&local, &remote) {
-        match action {
-            Action::Adopt(e) => adopt.push(e),
-            Action::Fetch(e) => fetch.push(e),
-        }
-    }
-    let mut rejected = 0;
-    // Entries whose content is already here (or that need none).
-    let results = apply_batch(sh, peer, adopt.iter().map(|e| (e.clone(), None)).collect()).await;
-    let Some(results) = results else {
-        return trust_gone_or_failed(sh, peer);
-    };
-    let mut missing = vec![];
-    for (e, r) in adopt.iter().zip(&results) {
-        if matches!(r, Err(FilesError::NotFound)) {
-            missing.push(e.clone()); // content not present locally: download it
-        }
-    }
-    let settled: Vec<_> = adopt
-        .iter()
-        .zip(&results)
-        .filter(|(_, r)| !matches!(r, Err(FilesError::NotFound)))
-        .map(|(e, _)| e.clone())
-        .collect();
-    let settled_results: Vec<_> = results
-        .into_iter()
-        .filter(|r| !matches!(r, Err(FilesError::NotFound)))
-        .collect();
-    rejected += report_rejected(peer, &settled, &settled_results);
-    missing.extend(fetch);
-    let mut group: Vec<SyncItem> = vec![];
-    let mut group_bytes = 0usize;
-    for entry in missing {
-        if entry.size > MAX_BLOB as u64 {
-            eprintln!(
-                "octo: sync from {peer}: {:?} is too large ({} bytes), skipped",
-                entry.path, entry.size
-            );
-            complete = false;
-            continue;
-        }
-        let uri = format!("/api/sync/private/blob/{}", entry.hash);
-        // A failed download is a transient failure (retried); a rejected entry is not.
-        match peer_get(sh, peer, &uri, MAX_BLOB).await {
-            Some(data) => {
-                group_bytes += data.len();
-                group.push((entry, Some(data)));
-            }
-            None => complete = false,
-        }
-        if group_bytes >= APPLY_GROUP_BYTES {
-            let items = std::mem::take(&mut group);
-            group_bytes = 0;
-            let entries: Vec<_> = items.iter().map(|(e, _)| e.clone()).collect();
-            let Some(r) = apply_batch(sh, peer, items).await else {
-                return trust_gone_or_failed(sh, peer);
-            };
-            rejected += report_rejected(peer, &entries, &r);
-        }
-    }
-    let entries: Vec<_> = group.iter().map(|(e, _)| e.clone()).collect();
-    let Some(r) = apply_batch(sh, peer, group).await else {
-        return trust_gone_or_failed(sh, peer);
-    };
-    rejected += report_rejected(peer, &entries, &r);
-    if rejected > 0 {
-        eprintln!("octo: sync from {peer}: {rejected} entries rejected");
-    }
-    complete.then_some(())
-}
-
-/// `apply_batch` yields nothing when trust was withdrawn (the run just ends) or on a store
-/// failure (the run is retried).
-fn trust_gone_or_failed(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
-    (sh.trust_of(&peer) != Some(Trust::Full)).then_some(())
-}
-
 /// Host of a relay URL, for naming the network.
 fn relay_host(url: &str) -> Option<String> {
     url::Url::parse(url).ok()?.host_str().map(str::to_string)
@@ -2458,5 +2316,21 @@ mod tests {
         // Removal clears the peer's queue.
         q.clear(&b);
         assert!(q.take(&b).is_empty());
+    }
+
+    #[test]
+    fn a_downgrade_drops_only_the_queued_share_messages() {
+        let a = id();
+        let mut q = CtlQueue::default();
+        q.push(a, msg("share_log", r#","unit":"u1""#));
+        q.push(a, msg("share_key", r#","unit":"u1""#));
+        q.push(a, msg("share_log", r#","unit":"u2""#));
+        q.push(a, msg("member_name", r#","name":"x""#));
+        q.clear_shares(&a);
+        assert_eq!(q.take(&a), vec![msg("member_name", r#","name":"x""#)]);
+        // queued per unit: two units are two messages
+        q.push(a, msg("share_log", r#","unit":"u1""#));
+        q.push(a, msg("share_log", r#","unit":"u2""#));
+        assert_eq!(q.take(&a).len(), 2);
     }
 }

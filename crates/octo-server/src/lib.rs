@@ -1,6 +1,7 @@
 mod mcp;
 pub mod node;
 pub mod policy;
+mod shares_api;
 mod tunnel;
 
 use axum::Json;
@@ -298,25 +299,10 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     let local = local_api(hub);
     let api = match node {
         Some(n) => {
-            // Weak: the router is stored inside the node, a strong reference would be a cycle.
-            let notify = Arc::downgrade(&n);
-            let local = local.layer(middleware::from_fn(move |req: Request, next: Next| {
-                let notify = notify.clone();
-                async move {
-                    let changes = req.method() != axum::http::Method::GET
-                        && touches_private_files(req.uri().path());
-                    let resp = next.run(req).await;
-                    if changes
-                        && resp.status().is_success()
-                        && let Some(n) = notify.upgrade()
-                    {
-                        n.private_changed();
-                    }
-                    resp
-                }
-            }));
             n.set_router(Router::new().nest("/api", local.clone()));
-            local.merge(node_routes(n))
+            local
+                .merge(node_routes(n.clone()))
+                .merge(shares_api::routes(n))
         }
         None => local,
     };
@@ -385,12 +371,6 @@ fn host_allowed(value: &str, allowed: &[String]) -> bool {
         )
     };
     host.is_some_and(|h| allowed.contains(&h))
-}
-
-/// True if `path` (with or without the `/api` prefix) is under `/files/private`.
-fn touches_private_files(path: &str) -> bool {
-    let mut seg = path.trim_start_matches("/api").split('/').skip(1);
-    seg.next() == Some("files") && seg.next() == Some("private")
 }
 
 /// Where the web UI comes from.
@@ -513,8 +493,6 @@ fn local_api(hub: Shared) -> Router {
         )
         .route("/files/{space}/content", get(file_content))
         .route("/files/{space}/dir", post(make_dir))
-        .route("/sync/private/manifest", get(sync_manifest))
-        .route("/sync/private/blob/{hash}", get(sync_blob))
         .with_state(hub)
 }
 
@@ -734,21 +712,6 @@ async fn file_content(
     ))
 }
 
-async fn sync_manifest(State(h): State<Shared>) -> ApiResult<impl IntoResponse> {
-    Ok(Json(files_blocking(&h, |f| f.private_manifest()).await?))
-}
-
-async fn sync_blob(State(h): State<Shared>, Path(hash): Path<String>) -> ApiResult<Response> {
-    let valid = hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if !valid {
-        return Err(CoreError::Invalid("invalid hash").into());
-    }
-    let data = files_blocking(&h, move |f| f.private_blob(&hash))
-        .await?
-        .ok_or(FilesError::NotFound)?;
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
-}
-
 async fn make_dir(
     State(h): State<Shared>,
     Path(space): Path<Space>,
@@ -787,11 +750,17 @@ impl IntoResponse for NodeError {
             NodeError::Busy | NodeError::InNetwork => StatusCode::CONFLICT,
             NodeError::NoPending | NodeError::UnknownNode => StatusCode::NOT_FOUND,
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
+            NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            NodeError::Share(e) => shares_api::status(e),
         };
         let msg = match &self {
             NodeError::Net(e) => {
                 eprintln!("octo: node error: {e}");
                 "network error".to_string()
+            }
+            _ if status.is_server_error() => {
+                eprintln!("octo: {status}: {self}");
+                "internal error".to_string()
             }
             _ => self.to_string(),
         };

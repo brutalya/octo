@@ -1,0 +1,1481 @@
+//! On-disk store of the units this device is in: `<root>/<id>/index.bin` (encrypted with the
+//! device's at-rest key) and `<root>/<id>/blobs/<hash>` (content of the versions held here,
+//! encrypted with the same key). Every blob write and index change happens under one lock, so
+//! collecting unused blobs never races a write.
+use super::*;
+use crate::crypto::{Key, decrypt, encrypt};
+use crate::files::path::normalize;
+use crate::files::private::{PrivateFiles, content_hash};
+use crate::fsutil::now_ms;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const INDEX_AAD: &str = "octo-share-index-v1|";
+const BLOB_AAD: &str = "octo-share-blob-v1|";
+const SEAL_AAD: &str = "octo-share-seal-v1|";
+/// How far above the highest epoch seen a received key may be.
+const MAX_EPOCH_JUMP: u64 = 1_000_000;
+
+pub struct Shares {
+    root: PathBuf,
+    key: Key,
+    me: String,
+    private: Arc<PrivateFiles>,
+    units: Mutex<BTreeMap<String, Index>>,
+}
+
+type Res<T> = Result<T, ShareError>;
+
+impl Shares {
+    /// Loads every unit under `root`. A unit whose index cannot be read is skipped (logged).
+    pub fn open(root: &Path, key: Key, me: &str, private: Arc<PrivateFiles>) -> Res<Self> {
+        std::fs::create_dir_all(root).map_err(FilesError::from)?;
+        let mut units = BTreeMap::new();
+        for e in std::fs::read_dir(root).map_err(FilesError::from)?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !valid_id(&name) || !e.path().is_dir() {
+                continue;
+            }
+            let _ = std::fs::remove_file(e.path().join("index.bin.tmp"));
+            let loaded = std::fs::read(e.path().join("index.bin"))
+                .map_err(FilesError::from)
+                .and_then(|ct| Ok(decrypt(&key, &ct, format!("{INDEX_AAD}{name}").as_bytes())?))
+                .and_then(|plain| {
+                    serde_json::from_slice::<Index>(&plain).map_err(|_| FilesError::Corrupt)
+                });
+            match loaded {
+                Ok(idx) if idx.unit.id == name => {
+                    units.insert(name, idx);
+                }
+                Ok(_) => eprintln!("octo: share {name}: index names another unit, skipped"),
+                Err(err) => eprintln!("octo: share {name}: cannot read its index: {err}"),
+            }
+        }
+        let s = Self {
+            root: root.into(),
+            key,
+            me: me.into(),
+            private,
+            units: Mutex::new(units),
+        };
+        for idx in s.lock().values() {
+            s.gc(idx);
+        }
+        Ok(s)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Index>> {
+        self.units.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn dir(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
+
+    fn save(&self, idx: &Index) -> Res<()> {
+        let dir = self.dir(&idx.unit.id);
+        std::fs::create_dir_all(&dir).map_err(FilesError::from)?;
+        let plain = serde_json::to_vec(idx).map_err(|_| FilesError::Serialize)?;
+        let ct = encrypt(
+            &self.key,
+            &plain,
+            format!("{INDEX_AAD}{}", idx.unit.id).as_bytes(),
+        )?;
+        let tmp = dir.join("index.bin.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        write_new(&tmp, &ct)?;
+        std::fs::rename(&tmp, dir.join("index.bin")).map_err(FilesError::from)?;
+        Ok(())
+    }
+
+    /// Runs `f` on a copy of an active unit; saved and kept only if it succeeds. Blob writes
+    /// belong inside `f`: they then happen under the same lock as the collection afterwards.
+    fn mutate<T>(&self, id: &str, f: impl FnOnce(&mut Index) -> Res<T>) -> Res<T> {
+        let mut g = self.lock();
+        let cur = g
+            .get(id)
+            .filter(|i| !i.departed)
+            .ok_or(ShareError::NotFound)?;
+        let mut next = cur.clone();
+        let out = f(&mut next)?;
+        self.save(&next)?;
+        self.gc(&next);
+        g.insert(id.to_string(), next);
+        Ok(out)
+    }
+
+    fn read<T>(&self, id: &str, f: impl FnOnce(&Index) -> Res<T>) -> Res<T> {
+        let g = self.lock();
+        let idx = g
+            .get(id)
+            .filter(|i| !i.departed)
+            .ok_or(ShareError::NotFound)?;
+        f(idx)
+    }
+
+    fn blob_path(&self, id: &str, hash: &str) -> PathBuf {
+        self.dir(id).join("blobs").join(hash)
+    }
+
+    /// Call with the lock held (inside `mutate`, or while holding the guard).
+    fn store_blob(&self, id: &str, data: &[u8]) -> Res<String> {
+        let hash = content_hash(data);
+        let path = self.blob_path(id, &hash);
+        if path.exists() {
+            return Ok(hash);
+        }
+        let dir = self.dir(id).join("blobs");
+        std::fs::create_dir_all(&dir).map_err(FilesError::from)?;
+        let ct = encrypt(&self.key, data, format!("{BLOB_AAD}{hash}").as_bytes())?;
+        let tmp = dir.join(format!("{hash}.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        write_new(&tmp, &ct)?;
+        std::fs::rename(&tmp, &path).map_err(FilesError::from)?;
+        Ok(hash)
+    }
+
+    fn read_blob(&self, id: &str, hash: &str) -> Res<Vec<u8>> {
+        if !is_hash(hash) {
+            return Err(ShareError::NotFound);
+        }
+        let ct = std::fs::read(self.blob_path(id, hash)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ShareError::NotFound,
+            _ => ShareError::Files(e.into()),
+        })?;
+        Ok(decrypt(
+            &self.key,
+            &ct,
+            format!("{BLOB_AAD}{hash}").as_bytes(),
+        )?)
+    }
+
+    /// Removes blob files no version held here refers to (and leftovers of interrupted writes).
+    /// Called with the lock held.
+    fn gc(&self, idx: &Index) {
+        let used: HashSet<&str> = idx
+            .mine(&self.me)
+            .into_iter()
+            .flatten()
+            .filter_map(|(fid, ver)| version(idx.entry(fid)?, ver))
+            .map(|v| v.hash.as_str())
+            .collect();
+        let Ok(dir) = std::fs::read_dir(self.dir(&idx.unit.id).join("blobs")) else {
+            return;
+        };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !used.contains(name.as_str()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ units
+
+    /// Active units of this device.
+    pub fn units(&self, p: &Peers) -> Vec<UnitView> {
+        self.lock()
+            .values()
+            .filter(|i| !i.departed)
+            .map(|i| i.view(p))
+            .collect()
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.lock()
+            .values()
+            .filter(|i| !i.departed)
+            .map(|i| i.unit.id.clone())
+            .collect()
+    }
+
+    /// Paths taken in the Private tree: unshared files and the mounts of folder units.
+    fn taken(&self, g: &BTreeMap<String, Index>) -> Res<HashSet<String>> {
+        let mut t: HashSet<String> = self.private.list()?.into_iter().map(|e| e.path).collect();
+        for i in g.values().filter(|i| !i.departed) {
+            if i.unit.kind == UnitKind::Folder {
+                t.insert(i.local.mount.clone());
+            }
+        }
+        Ok(t)
+    }
+
+    /// Mount of a unit joined here: its name (` (2)` on a clash) for a folder, the unit id when
+    /// the name is not one safe path component; the top level for a file.
+    fn join_mount(&self, g: &BTreeMap<String, Index>, unit: &Unit) -> Res<String> {
+        Ok(match unit.kind {
+            UnitKind::Folder if valid_name(&unit.name) => {
+                let taken = self.taken(g)?;
+                free_name(&unit.name, &|c| taken.contains(c))
+            }
+            UnitKind::Folder => unit.id.clone(),
+            UnitKind::File => String::new(),
+        })
+    }
+
+    fn new_index(&self, kind: UnitKind, name: &str, mount: String) -> Index {
+        let now = now_u64();
+        let id = new_id();
+        Index {
+            unit: Unit {
+                id: id.clone(),
+                kind,
+                name: name.into(),
+                creator: self.me.clone(),
+                created_ts: now,
+                name_ver: Ver {
+                    ts: now,
+                    by: self.me.clone(),
+                },
+            },
+            members: vec![MemberRec {
+                unit: id,
+                node_id: self.me.clone(),
+                state: RecState::Member,
+                ts: now,
+                by: self.me.clone(),
+            }],
+            entries: vec![],
+            holdings: vec![Holding {
+                node_id: self.me.clone(),
+                seq: now,
+                files: BTreeMap::new(),
+            }],
+            key: Some(UnitKey::generate(1, &self.me, vec![self.me.clone()])),
+            local: Local {
+                mount,
+                ..Default::default()
+            },
+            departed: false,
+            epoch_seen: 1,
+        }
+    }
+
+    /// Shares an existing Private folder or file in place: its files move into a new unit
+    /// held entirely here. When the originals cannot all be removed, the ones removed are
+    /// written back and the unit is dropped.
+    pub fn share_path(&self, from_path: &str, p: &Peers) -> Res<UnitView> {
+        let path = normalize(from_path)?;
+        if path.is_empty() {
+            return Err(ShareError::Invalid("cannot share the whole Private space"));
+        }
+        let mut g = self.lock();
+        let list = self.private.list()?;
+        let target = list
+            .iter()
+            .find(|e| e.path == path)
+            .ok_or(ShareError::NotFound)?;
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((d, n)) => (d.to_string(), n.to_string()),
+            None => (String::new(), path.clone()),
+        };
+        let (kind, mount, items) = match target.kind {
+            FileKind::File => (UnitKind::File, dir, vec![(name.clone(), target)]),
+            FileKind::Dir => {
+                let prefix = format!("{path}/");
+                let items = list
+                    .iter()
+                    .filter_map(|e| Some((e.path.strip_prefix(&prefix)?.to_string(), e)))
+                    .collect();
+                (UnitKind::Folder, path.clone(), items)
+            }
+        };
+        let mut idx = self.new_index(kind, &name, mount);
+        let id = idx.unit.id.clone();
+        let mut files = BTreeMap::new();
+        let mut hashes = HashMap::new();
+        let built = (|| -> Res<()> {
+            for (rel, e) in &items {
+                let ver = Ver {
+                    ts: idx.unit.created_ts,
+                    by: self.me.clone(),
+                };
+                let hash = match e.kind {
+                    FileKind::File => self.store_blob(&id, &self.private.read(&e.path)?)?,
+                    FileKind::Dir => String::new(),
+                };
+                hashes.insert(e.path.clone(), hash.clone());
+                let fid = new_id();
+                files.insert(fid.clone(), ver.clone());
+                idx.entries.push(Entry {
+                    file_id: fid,
+                    kind: e.kind,
+                    versions: vec![Version {
+                        ver,
+                        parent: None,
+                        path: rel.clone(),
+                        size: e.size,
+                        modified: e.modified,
+                        hash,
+                    }],
+                });
+            }
+            idx.hold_mut(&self.me, |h| *h = files);
+            self.save(&idx)
+        })();
+        if let Err(e) = built {
+            let _ = std::fs::remove_dir_all(self.dir(&id));
+            return Err(e);
+        }
+        // The unit holds everything now: remove the originals, deepest first.
+        let mut moved: Vec<&str> = items.iter().map(|(_, e)| e.path.as_str()).collect();
+        if target.kind == FileKind::Dir {
+            moved.insert(0, &path);
+        }
+        let mut removed: Vec<&str> = vec![];
+        for path in moved.into_iter().rev() {
+            if let Err(err) = self.private.delete(path) {
+                // Undo: write back what was removed (parents first), drop the unit.
+                for back in removed.iter().rev() {
+                    let restored = match hashes.get(*back) {
+                        Some(h) if !h.is_empty() => self
+                            .read_blob(&id, h)
+                            .and_then(|d| Ok(self.private.write(back, &d).map(|_| ())?)),
+                        _ => Ok(self.private.mkdir(back)?),
+                    };
+                    if let Err(e) = restored {
+                        eprintln!("octo: undoing a share: cannot restore a file: {e}");
+                    }
+                }
+                let _ = std::fs::remove_dir_all(self.dir(&id));
+                return Err(err.into());
+            }
+            removed.push(path);
+        }
+        let view = idx.view(p);
+        g.insert(id, idx);
+        Ok(view)
+    }
+
+    /// A new empty folder unit at the top level.
+    pub fn create(&self, name: &str, p: &Peers) -> Res<UnitView> {
+        if !valid_name(name) {
+            return Err(ShareError::Invalid("invalid name"));
+        }
+        let mut g = self.lock();
+        let taken = self.taken(&g)?;
+        let mount = free_name(name, &|c| taken.contains(c));
+        let idx = self.new_index(UnitKind::Folder, name, mount);
+        self.save(&idx)?;
+        let view = idx.view(p);
+        g.insert(idx.unit.id.clone(), idx);
+        Ok(view)
+    }
+
+    /// Per-device settings.
+    pub fn set_local(
+        &self,
+        id: &str,
+        autosync: Option<bool>,
+        mount: Option<String>,
+        p: &Peers,
+    ) -> Res<UnitView> {
+        let mount = mount.map(|m| normalize(&m)).transpose()?;
+        self.mutate(id, |i| {
+            if let Some(a) = autosync {
+                i.local.autosync = a;
+            }
+            if let Some(m) = mount {
+                if m.is_empty() && i.unit.kind == UnitKind::Folder {
+                    return Err(ShareError::Invalid("a shared folder needs a name"));
+                }
+                i.local.mount = m;
+            }
+            Ok(i.view(p))
+        })
+    }
+
+    pub fn rename_unit(&self, id: &str, name: &str, p: &Peers) -> Res<Broadcast> {
+        if !valid_name(name) {
+            return Err(ShareError::Invalid("invalid name"));
+        }
+        self.mutate(id, |i| {
+            let ts = now_u64().max(i.unit.name_ver.ts.saturating_add(1));
+            i.unit.name = name.into();
+            i.unit.name_ver = Ver {
+                ts,
+                by: self.me.clone(),
+            };
+            Ok(Broadcast {
+                log: i.log(),
+                to: i.others(p),
+                notice: vec![],
+                key: None,
+                key_to: vec![],
+            })
+        })
+    }
+
+    /// Adds a device that is `full` here; it joins the whole unit and gets the current key.
+    pub fn add_member(&self, id: &str, node: &str, p: &Peers) -> Res<Broadcast> {
+        if node == self.me || !p.full.contains(node) || !valid_node(node) {
+            return Err(ShareError::Invalid("only devices in Private can be added"));
+        }
+        self.mutate(id, |i| {
+            if !i.is_member(node) {
+                i.local_rec(node, RecState::Member, &self.me);
+            }
+            if let Some(k) = i.key.as_mut()
+                && !k.members.iter().any(|m| m == node)
+            {
+                k.members.push(node.to_string());
+            }
+            Ok(Broadcast {
+                log: i.log(),
+                to: i.others(p),
+                notice: vec![],
+                key: i.key.clone(),
+                key_to: vec![node.to_string()],
+            })
+        })
+    }
+
+    /// Removes a device from the unit on every device; the key is rotated here (so this device
+    /// needs the current key).
+    pub fn remove_member(&self, id: &str, node: &str, p: &Peers) -> Res<Broadcast> {
+        if node == self.me {
+            return self.leave(id, p);
+        }
+        self.mutate(id, |i| {
+            if !i.is_member(node) {
+                return Err(ShareError::NotFound);
+            }
+            if i.key.is_none() {
+                return Err(ShareError::Conflict("the share key has not arrived yet"));
+            }
+            i.local_rec(node, RecState::Removed, &self.me);
+            i.holdings.retain(|h| h.node_id != node);
+            let key = i.rotate(p).ok_or(ShareError::Key)?;
+            let others = i.others(p);
+            Ok(Broadcast {
+                log: i.log(),
+                to: others.clone(),
+                notice: vec![(node.to_string(), i.notice(node))],
+                key: Some(key),
+                key_to: others,
+            })
+        })
+    }
+
+    /// This device leaves: it keeps its held files as unshared Private files.
+    pub fn leave(&self, id: &str, p: &Peers) -> Res<Broadcast> {
+        let mut g = self.lock();
+        let cur = g
+            .get(id)
+            .filter(|i| !i.departed)
+            .ok_or(ShareError::NotFound)?;
+        let mut next = cur.clone();
+        let to = next.others(p);
+        next.local_rec(&self.me, RecState::Left, &self.me);
+        let log = next.log();
+        self.depart(&mut next)?;
+        g.insert(id.to_string(), next);
+        Ok(Broadcast {
+            log,
+            to,
+            notice: vec![],
+            key: None,
+            key_to: vec![],
+        })
+    }
+
+    /// Moves the files held here to the Private tree at the mount (the top level when the mount
+    /// is not a valid path) and keeps only the unit and member records. A blob missing on disk
+    /// is skipped (logged): the rest is kept.
+    fn depart(&self, idx: &mut Index) -> Res<()> {
+        let mount = normalize(&idx.local.mount).unwrap_or_default();
+        let mut taken: HashSet<String> = self.private.list()?.into_iter().map(|e| e.path).collect();
+        let mut held: Vec<(FileKind, Version)> = idx
+            .mine(&self.me)
+            .into_iter()
+            .flatten()
+            .filter_map(|(fid, ver)| {
+                let e = idx.entry(fid)?;
+                Some((e.kind, version(e, ver)?.clone()))
+            })
+            .collect();
+        // folders first, then files, each by path
+        held.sort_by(|a, b| {
+            (a.0 == FileKind::File, &a.1.path).cmp(&(b.0 == FileKind::File, &b.1.path))
+        });
+        for (kind, v) in held {
+            let want = join(&mount, &v.path);
+            let kept = match kind {
+                FileKind::Dir => self.private.mkdir(&want).map_err(ShareError::from),
+                FileKind::File => self.read_blob(&idx.unit.id, &v.hash).and_then(|data| {
+                    let path = free_name(&want, &|c| taken.contains(c));
+                    self.private.write(&path, &data)?;
+                    taken.insert(path);
+                    Ok(())
+                }),
+            };
+            if let Err(e) = kept {
+                eprintln!("octo: leaving a share: cannot keep a file: {e}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(self.dir(&idx.unit.id).join("blobs"));
+        idx.entries.clear();
+        idx.holdings.clear();
+        idx.key = None;
+        idx.local = Local::default();
+        idx.departed = true;
+        self.save(idx)
+    }
+
+    /// Leaves every unit (this device left or was removed from the network).
+    pub fn depart_all(&self) {
+        let mut g = self.lock();
+        let ids: Vec<String> = g.keys().cloned().collect();
+        for id in ids {
+            let Some(cur) = g.get(&id).filter(|i| !i.departed) else {
+                continue;
+            };
+            let mut next = cur.clone();
+            match self.depart(&mut next) {
+                Ok(()) => {
+                    g.insert(id, next);
+                }
+                Err(e) => eprintln!("octo: leaving share {id} failed: {e}"),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ membership messages
+
+    pub fn log(&self, id: &str) -> Res<UnitLog> {
+        self.read(id, |i| Ok(i.log()))
+    }
+
+    pub fn key(&self, id: &str) -> Option<UnitKey> {
+        self.read(id, |i| i.key.clone().ok_or(ShareError::Key)).ok()
+    }
+
+    pub fn key_epoch(&self, id: &str) -> Option<u64> {
+        self.key(id).map(|k| k.epoch)
+    }
+
+    /// Effective members of a unit (this device included).
+    pub fn effective(&self, id: &str, p: &Peers) -> Vec<String> {
+        self.read(id, |i| Ok(i.effective(p))).unwrap_or_default()
+    }
+
+    /// Active units `peer` is an effective member of.
+    pub fn units_with(&self, peer: &str, p: &Peers) -> Vec<String> {
+        self.lock()
+            .values()
+            .filter(|i| !i.departed && i.is_effective(peer, p) && i.is_member(&self.me))
+            .map(|i| i.unit.id.clone())
+            .collect()
+    }
+
+    /// Catch-up for `peer` when a session opens, for every unit it has a record in: the whole
+    /// log when it is an effective member here, else only its own record (no name).
+    pub fn logs_for(&self, peer: &str, p: &Peers) -> Vec<UnitLog> {
+        self.lock()
+            .values()
+            .filter(|i| i.rec(peer).is_some())
+            .map(|i| {
+                if i.is_effective(peer, p) {
+                    i.log()
+                } else {
+                    i.notice(peer)
+                }
+            })
+            .collect()
+    }
+
+    /// Current keys of the units `peer` is an effective member of.
+    pub fn keys_for(&self, peer: &str, p: &Peers) -> Vec<(String, UnitKey)> {
+        self.lock()
+            .values()
+            .filter(|i| !i.departed && i.is_effective(peer, p) && i.is_member(&self.me))
+            .filter_map(|i| Some((i.unit.id.clone(), i.key.clone()?)))
+            .collect()
+    }
+
+    /// A unit log from `from`. Only records `from` wrote are taken, and only while it is an
+    /// effective member here; joining a unit needs a log from a member that added this device.
+    pub fn apply_log(&self, log: UnitLog, from: &str, p: &Peers) -> Res<LogOutcome> {
+        let id = log.unit.id.clone();
+        if !valid_id(&id) || from == self.me || !p.is_full(from) || !valid_node(from) {
+            return Ok(LogOutcome::default());
+        }
+        let mut g = self.lock();
+        let (next, out) = match g.get(&id) {
+            None => {
+                let added_me = log
+                    .members
+                    .iter()
+                    .any(|r| r.node_id == self.me && r.state == RecState::Member && r.by == from);
+                // the sender's own membership is taken as it claims (it is `full` here and
+                // just added this device); every other record must be its own
+                let sender = log
+                    .members
+                    .iter()
+                    .find(|r| r.node_id == from && r.state == RecState::Member);
+                let (true, Some(sender)) = (added_me, sender) else {
+                    return Ok(LogOutcome::default());
+                };
+                let mut unit = log.unit.clone();
+                if !valid_name(&unit.name) {
+                    unit.name = unit.id.clone();
+                }
+                let mount = self.join_mount(&g, &unit)?;
+                let mut idx = Index {
+                    unit,
+                    members: vec![],
+                    entries: vec![],
+                    holdings: vec![],
+                    key: None,
+                    local: Local {
+                        mount,
+                        ..Default::default()
+                    },
+                    departed: false,
+                    epoch_seen: 0,
+                };
+                if !idx.put_rec(sender) {
+                    return Ok(LogOutcome::default());
+                }
+                for r in &log.members {
+                    idx.take_rec(r, from, p);
+                }
+                if !idx.is_member(&self.me) {
+                    return Ok(LogOutcome::default());
+                }
+                idx.hold_mut(&self.me, |_| {});
+                (
+                    idx,
+                    LogOutcome {
+                        joined: true,
+                        ..Default::default()
+                    },
+                )
+            }
+            Some(cur) => {
+                if !cur.is_effective(from, p) {
+                    return Ok(LogOutcome::default());
+                }
+                let mut next = cur.clone();
+                let out = self.merge_log(&g, &mut next, &log, from, p)?;
+                (next, out)
+            }
+        };
+        self.save(&next)?;
+        g.insert(id, next);
+        Ok(out)
+    }
+
+    /// Merges `from`'s member records and unit name into `idx` and acts on what changed for
+    /// this device (leave, rejoin) and for others (drop holdings, replace the key).
+    fn merge_log(
+        &self,
+        g: &BTreeMap<String, Index>,
+        idx: &mut Index,
+        log: &UnitLog,
+        from: &str,
+        p: &Peers,
+    ) -> Res<LogOutcome> {
+        let mut out = LogOutcome::default();
+        if log.unit.id != idx.unit.id {
+            return Ok(out);
+        }
+        let name_ok = valid_name(&log.unit.name)
+            && log.unit.name_ver.by == from
+            && log.unit.name_ver.ts <= max_ts();
+        if name_ok && log.unit.name_ver > idx.unit.name_ver {
+            idx.unit.name = log.unit.name.clone();
+            idx.unit.name_ver = log.unit.name_ver.clone();
+        }
+        let was_departed = idx.departed;
+        let mut gone = vec![];
+        for r in &log.members {
+            if idx.take_rec(r, from, p) && r.node_id != self.me && r.state != RecState::Member {
+                gone.push(r.clone());
+            }
+        }
+        for r in &gone {
+            idx.holdings.retain(|h| h.node_id != r.node_id);
+        }
+        let member = idx.is_member(&self.me);
+        if !was_departed && !member {
+            self.depart(idx)?;
+            out.departed = true;
+            return Ok(out);
+        }
+        if was_departed && member {
+            idx.departed = false;
+            idx.local = Local {
+                mount: self.join_mount(g, &idx.unit)?,
+                ..Default::default()
+            };
+            idx.hold_mut(&self.me, |_| {});
+            out.joined = true;
+            return Ok(out);
+        }
+        if !was_departed {
+            let left = gone.iter().any(|r| r.state == RecState::Left);
+            out.broadcast = self.rerotate(idx, left, p);
+        }
+        Ok(out)
+    }
+
+    /// After a leave, or when the current key reached a device that is no longer an effective
+    /// member (concurrent removals), the effective member with the smallest id mints a new key
+    /// above every epoch seen, for the current members only.
+    fn rerotate(&self, idx: &mut Index, left: bool, p: &Peers) -> Option<Broadcast> {
+        if !(left || idx.stale_key(p)) || idx.effective(p).first() != Some(&self.me) {
+            return None;
+        }
+        let key = idx.rotate(p)?;
+        Some(Broadcast {
+            log: idx.log(),
+            to: vec![],
+            notice: vec![],
+            key: Some(key),
+            key_to: idx.others(p),
+        })
+    }
+
+    /// A unit key from `from`. Taken from an effective member, with a minter that is the
+    /// sender or an effective member, and only if newer (and not absurdly far ahead).
+    pub fn apply_key(&self, id: &str, key: UnitKey, from: &str, p: &Peers) -> Res<KeyOutcome> {
+        let well_formed = key.bytes().is_some()
+            && valid_node(&key.minter)
+            && key.members.len() <= 4096
+            && key.members.iter().all(|m| valid_node(m));
+        if !well_formed {
+            return Ok(KeyOutcome::default());
+        }
+        let mut g = self.lock();
+        let Some(cur) = g.get(id).filter(|i| !i.departed) else {
+            return Ok(KeyOutcome::default());
+        };
+        let floor = cur.key.as_ref().map_or(0, |k| k.epoch).max(cur.epoch_seen);
+        let acceptable = from != self.me
+            && cur.is_effective(from, p)
+            && cur.is_member(&self.me)
+            && (key.minter == from || cur.is_effective(&key.minter, p))
+            && key.epoch <= floor.saturating_add(MAX_EPOCH_JUMP);
+        if !acceptable {
+            return Ok(KeyOutcome::default());
+        }
+        let mut next = cur.clone();
+        next.epoch_seen = next.epoch_seen.max(key.epoch);
+        let adopted = next.key.as_ref().is_none_or(|k| key.order() > k.order());
+        if adopted {
+            next.key = Some(key);
+        }
+        let broadcast = if adopted {
+            self.rerotate(&mut next, false, p)
+        } else {
+            None
+        };
+        self.save(&next)?;
+        g.insert(id.to_string(), next);
+        Ok(KeyOutcome { adopted, broadcast })
+    }
+
+    /// `node` is no longer `full` here (downgraded or removed from the network): in every unit
+    /// where it was a member and this device is the effective member with the smallest id (and
+    /// has the key), write its `removed` record and rotate.
+    pub fn trust_lost(&self, node: &str, p: &Peers) -> Res<Vec<Broadcast>> {
+        if p.is_full(node) {
+            return Ok(vec![]);
+        }
+        let ids: Vec<String> = self
+            .lock()
+            .values()
+            .filter(|i| !i.departed && i.is_member(node) && i.key.is_some())
+            .filter(|i| i.effective(p).first() == Some(&self.me))
+            .map(|i| i.unit.id.clone())
+            .collect();
+        let mut out = vec![];
+        for id in ids {
+            out.push(self.mutate(&id, |i| {
+                i.local_rec(node, RecState::Removed, &self.me);
+                i.holdings.retain(|h| h.node_id != node);
+                let key = i.rotate(p).ok_or(ShareError::Key)?;
+                let others = i.others(p);
+                Ok(Broadcast {
+                    log: i.log(),
+                    to: others.clone(),
+                    notice: vec![(node.to_string(), i.notice(node))],
+                    key: Some(key),
+                    key_to: others,
+                })
+            })?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ manifests and blobs
+
+    /// The manifest served to `peer` (an effective member).
+    pub fn manifest_for(&self, id: &str, peer: &str, p: &Peers) -> Res<Manifest> {
+        self.read(id, |i| {
+            if !i.is_effective(peer, p) || peer == self.me {
+                return Err(ShareError::NotMember);
+            }
+            Ok(Manifest {
+                unit: i.unit.clone(),
+                entries: i.entries.clone(),
+                members: i.members.clone(),
+                holdings: i.holdings.clone(),
+            })
+        })
+    }
+
+    /// Adopts another member's metadata: its own member records and the unit name, entries,
+    /// holdings.
+    pub fn merge(&self, id: &str, m: Manifest, from: &str, p: &Peers) -> Res<LogOutcome> {
+        if m.unit.id != id {
+            return Err(ShareError::Invalid("manifest of another unit"));
+        }
+        let mut g = self.lock();
+        let cur = g
+            .get(id)
+            .filter(|i| !i.departed)
+            .ok_or(ShareError::NotFound)?;
+        if !cur.is_effective(from, p) || from == self.me {
+            return Err(ShareError::NotMember);
+        }
+        let mut next = cur.clone();
+        let log = UnitLog {
+            unit: m.unit,
+            members: m.members,
+        };
+        let out = self.merge_log(&g, &mut next, &log, from, p)?;
+        if !next.departed {
+            next.merge_entries(&m.entries);
+            next.merge_holdings(&m.holdings, &self.me);
+        }
+        self.save(&next)?;
+        g.insert(id.to_string(), next);
+        Ok(out)
+    }
+
+    /// Content with `hash` of a version held here, for `peer` (an effective member).
+    pub fn blob_for(&self, id: &str, peer: &str, hash: &str, p: &Peers) -> Res<Vec<u8>> {
+        let held = self.read(id, |i| {
+            if !i.is_effective(peer, p) || peer == self.me {
+                return Err(ShareError::NotMember);
+            }
+            Ok(i.mine(&self.me).into_iter().flatten().any(|(fid, ver)| {
+                i.entry(fid)
+                    .and_then(|e| version(e, ver))
+                    .is_some_and(|v| v.hash == hash)
+            }))
+        })?;
+        if !held {
+            return Err(ShareError::NotFound);
+        }
+        self.read_blob(id, hash)
+    }
+
+    /// Seals data served for a unit with its key: `epoch u64 BE || minter len u8 || minter ||
+    /// nonce || ciphertext`, AD = unit, epoch, minter and `label` (content hash or "manifest").
+    pub fn seal(&self, id: &str, label: &str, plain: &[u8]) -> Res<Vec<u8>> {
+        let k = self.key(id).ok_or(ShareError::Key)?;
+        let bytes = k.bytes().ok_or(ShareError::Key)?;
+        let ad = seal_ad(id, &k, label);
+        let ct = encrypt(&Key::from_bytes(bytes), plain, ad.as_bytes())?;
+        let minter = k.minter.as_bytes();
+        let len = u8::try_from(minter.len()).map_err(|_| ShareError::Key)?;
+        let mut out = Vec::with_capacity(9 + minter.len() + ct.len());
+        out.extend_from_slice(&k.epoch.to_be_bytes());
+        out.push(len);
+        out.extend_from_slice(minter);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Opens data sealed by another member; fails unless it was sealed with this device's
+    /// current key of the unit.
+    pub fn unseal(&self, id: &str, label: &str, data: &[u8]) -> Res<Vec<u8>> {
+        let k = self.key(id).ok_or(ShareError::Key)?;
+        let epoch = data
+            .get(..8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_be_bytes)
+            .ok_or(ShareError::Key)?;
+        let len = usize::from(*data.get(8).ok_or(ShareError::Key)?);
+        let minter = data.get(9..9 + len).ok_or(ShareError::Key)?;
+        if epoch != k.epoch || minter != k.minter.as_bytes() {
+            return Err(ShareError::Key);
+        }
+        let bytes = k.bytes().ok_or(ShareError::Key)?;
+        decrypt(
+            &Key::from_bytes(bytes),
+            &data[9 + len..],
+            seal_ad(id, &k, label).as_bytes(),
+        )
+        .map_err(|_| ShareError::Key)
+    }
+
+    // ------------------------------------------------------------ files
+
+    pub fn files(&self, id: &str, p: &Peers) -> Res<Vec<Listed>> {
+        self.read(id, |i| Ok(i.listed(p)))
+    }
+
+    pub fn details(&self, id: &str, fid: &str, p: &Peers) -> Res<Details> {
+        self.read(id, |i| {
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            let held = i.held(e, p);
+            if held.is_empty() {
+                return Err(ShareError::NotFound);
+            }
+            let mut versions: Vec<VersionView> = e
+                .versions
+                .iter()
+                .map(|v| {
+                    let mut holders: Vec<String> = held
+                        .iter()
+                        .filter(|(_, x)| x.ver == v.ver)
+                        .map(|(n, _)| n.to_string())
+                        .collect();
+                    holders.sort();
+                    VersionView {
+                        ver: v.ver.clone(),
+                        parent: v.parent.clone(),
+                        path: v.path.clone(),
+                        size: v.size,
+                        modified: v.modified,
+                        hash: v.hash.clone(),
+                        holders,
+                    }
+                })
+                .collect();
+            versions.sort_by(|a, b| a.ver.cmp(&b.ver));
+            Ok(Details {
+                file_id: e.file_id.clone(),
+                kind: e.kind,
+                here: i.held_here(fid, &self.me).map(|v| v.ver.clone()),
+                versions,
+            })
+        })
+    }
+
+    /// Content of the version held here.
+    pub fn content(&self, id: &str, fid: &str) -> Res<Vec<u8>> {
+        let g = self.lock();
+        let i = g
+            .get(id)
+            .filter(|i| !i.departed)
+            .ok_or(ShareError::NotFound)?;
+        let v = i.held_here(fid, &self.me).ok_or(ShareError::NotFound)?;
+        if v.hash.is_empty() {
+            return Err(FilesError::IsDir.into());
+        }
+        self.read_blob(id, &v.hash)
+    }
+
+    /// Next version stamp for an entry: later than every version it has.
+    fn next_ver(&self, e: Option<&Entry>) -> Ver {
+        let after = e
+            .into_iter()
+            .flat_map(|e| &e.versions)
+            .map(|v| v.ver.ts.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        Ver {
+            ts: now_u64().max(after),
+            by: self.me.clone(),
+        }
+    }
+
+    /// Adds directory entries (held here) for the ancestors of `path` not listed yet.
+    fn ensure_parents(&self, i: &mut Index, path: &str, p: &Peers) -> Res<()> {
+        let listed = i.listed(p);
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut cur = String::new();
+        for part in &parts[..parts.len() - 1] {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            match listed.iter().find(|l| l.path == cur) {
+                Some(l) if l.kind == FileKind::File => return Err(FilesError::NotDir.into()),
+                Some(l) if l.here => {}
+                Some(l) => {
+                    // listed elsewhere: hold its shown version here too
+                    let fid = l.file_id.clone();
+                    let e = i.entry(&fid).ok_or(ShareError::NotFound)?;
+                    let v = i.newest_held(e, p).ok_or(ShareError::NotFound)?.ver.clone();
+                    i.hold_mut(&self.me, |h| {
+                        h.insert(fid, v);
+                    });
+                }
+                None => self.add_dir(i, &cur),
+            }
+        }
+        Ok(())
+    }
+
+    fn add_dir(&self, i: &mut Index, path: &str) {
+        let fid = new_id();
+        let ver = self.next_ver(None);
+        i.entries.push(Entry {
+            file_id: fid.clone(),
+            kind: FileKind::Dir,
+            versions: vec![Version {
+                ver: ver.clone(),
+                parent: None,
+                path: path.into(),
+                size: 0,
+                modified: now_ms(),
+                hash: String::new(),
+            }],
+        });
+        i.hold_mut(&self.me, |h| {
+            h.insert(fid, ver);
+        });
+    }
+
+    /// A new file, or a new version when `path` is a listed file and `new_only` is false.
+    /// Runs under the lock (inside `mutate`).
+    fn add_file(
+        &self,
+        i: &mut Index,
+        path: &str,
+        data: &[u8],
+        new_only: bool,
+        p: &Peers,
+    ) -> Res<String> {
+        let listed = i.listed(p);
+        let existing = match listed.iter().find(|l| l.path == path) {
+            Some(l) if l.kind == FileKind::Dir => return Err(FilesError::IsDir.into()),
+            Some(_) if new_only => return Err(FilesError::Exists.into()),
+            Some(l) => Some(l.file_id.clone()),
+            None if i.unit.kind == UnitKind::File => {
+                return Err(ShareError::Invalid(
+                    "a shared file only takes new versions of itself",
+                ));
+            }
+            None => None,
+        };
+        let hash = self.store_blob(&i.unit.id, data)?;
+        let version_of = |parent: Option<Ver>, ver: Ver| Version {
+            ver,
+            parent,
+            path: path.to_string(),
+            size: data.len() as u64,
+            modified: now_ms(),
+            hash: hash.clone(),
+        };
+        let fid = match existing {
+            Some(fid) => {
+                let e = i.entry(&fid).ok_or(ShareError::NotFound)?;
+                let parent = match i.held_here(&fid, &self.me) {
+                    Some(v) => v.ver.clone(),
+                    None => i.newest_held(e, p).ok_or(ShareError::NotFound)?.ver.clone(),
+                };
+                let ver = self.next_ver(Some(e));
+                let v = version_of(Some(parent), ver.clone());
+                if let Some(e) = i.entries.iter_mut().find(|e| e.file_id == fid) {
+                    e.versions.push(v);
+                }
+                i.hold_mut(&self.me, |h| {
+                    h.insert(fid.clone(), ver);
+                });
+                fid
+            }
+            None => {
+                self.ensure_parents(i, path, p)?;
+                let fid = new_id();
+                let ver = self.next_ver(None);
+                i.entries.push(Entry {
+                    file_id: fid.clone(),
+                    kind: FileKind::File,
+                    versions: vec![version_of(None, ver.clone())],
+                });
+                i.hold_mut(&self.me, |h| {
+                    h.insert(fid.clone(), ver);
+                });
+                fid
+            }
+        };
+        i.local.skip.remove(&fid);
+        Ok(fid)
+    }
+
+    /// A new file, or a new version when `path` is a listed file (its parent is the version
+    /// held here, else the newest held one).
+    pub fn upload(&self, id: &str, path: &str, data: &[u8], p: &Peers) -> Res<Listed> {
+        let path = normalize(path)?;
+        if path.is_empty() {
+            return Err(ShareError::Invalid("invalid path"));
+        }
+        let fid = self.mutate(id, |i| self.add_file(i, &path, data, false, p))?;
+        self.listed_one(id, &fid, p)
+    }
+
+    fn listed_one(&self, id: &str, fid: &str, p: &Peers) -> Res<Listed> {
+        self.files(id, p)?
+            .into_iter()
+            .find(|l| l.file_id == fid)
+            .ok_or(ShareError::NotFound)
+    }
+
+    /// A folder in a folder unit (held here).
+    pub fn mkdir(&self, id: &str, path: &str, p: &Peers) -> Res<()> {
+        let path = normalize(path)?;
+        if path.is_empty() {
+            return Err(ShareError::Invalid("invalid path"));
+        }
+        self.mutate(id, |i| {
+            if i.unit.kind == UnitKind::File {
+                return Err(ShareError::Invalid("a shared file has no folders"));
+            }
+            match i.listed(p).iter().find(|l| l.path == path) {
+                Some(l) if l.kind == FileKind::File => return Err(FilesError::Exists.into()),
+                Some(l) if l.here => return Ok(()),
+                _ => {}
+            }
+            self.ensure_parents(i, &format!("{path}/x"), p)
+        })
+    }
+
+    /// Rename or move: a new version with the same content (for a folder, of it and of every
+    /// entry below it, all of which must be held here).
+    pub fn rename(&self, id: &str, fid: &str, to: &str, p: &Peers) -> Res<()> {
+        let to = normalize(to)?;
+        if to.is_empty() {
+            return Err(ShareError::Invalid("invalid path"));
+        }
+        self.mutate(id, |i| {
+            if i.unit.kind == UnitKind::File && to.contains('/') {
+                return Err(ShareError::Invalid("a shared file cannot move"));
+            }
+            let from = i
+                .held_here(fid, &self.me)
+                .ok_or(ShareError::Conflict("not on this device"))?
+                .path
+                .clone();
+            if from == to {
+                return Ok(());
+            }
+            if to.starts_with(&format!("{from}/")) {
+                return Err(ShareError::Invalid("cannot move a folder into itself"));
+            }
+            let listed = i.listed(p);
+            if listed.iter().any(|l| l.path == to) {
+                return Err(FilesError::Exists.into());
+            }
+            let mut moving = vec![fid.to_string()];
+            if i.entry(fid).is_some_and(|e| e.kind == FileKind::Dir) {
+                for l in listed
+                    .iter()
+                    .filter(|l| l.path.starts_with(&format!("{from}/")))
+                {
+                    if !l.here {
+                        return Err(ShareError::Conflict("get the whole folder first"));
+                    }
+                    moving.push(l.file_id.clone());
+                }
+            }
+            self.ensure_parents(i, &to, p)?;
+            for m in moving {
+                let cur = i
+                    .held_here(&m, &self.me)
+                    .ok_or(ShareError::NotFound)?
+                    .clone();
+                let path = match cur.path.strip_prefix(&format!("{from}/")) {
+                    Some(rest) => format!("{to}/{rest}"),
+                    None => to.clone(),
+                };
+                let ver = self.next_ver(i.entry(&m));
+                let v = Version {
+                    ver: ver.clone(),
+                    parent: Some(cur.ver.clone()),
+                    path,
+                    ..cur
+                };
+                if let Some(e) = i.entries.iter_mut().find(|e| e.file_id == m) {
+                    e.versions.push(v);
+                }
+                i.hold_mut(&self.me, |h| {
+                    h.insert(m.clone(), ver);
+                });
+            }
+            Ok(())
+        })
+    }
+
+    /// Deletes this device's copy only (a folder: with everything held below it).
+    pub fn delete_local(&self, id: &str, fid: &str, _p: &Peers) -> Res<()> {
+        self.mutate(id, |i| {
+            let v = i
+                .held_here(fid, &self.me)
+                .ok_or(ShareError::NotFound)?
+                .clone();
+            let mut drop = vec![fid.to_string()];
+            if v.hash.is_empty() {
+                let prefix = format!("{}/", v.path);
+                for (f, ver) in i.mine(&self.me).into_iter().flatten() {
+                    if i.entry(f)
+                        .and_then(|e| version(e, ver))
+                        .is_some_and(|x| x.path.starts_with(&prefix))
+                    {
+                        drop.push(f.clone());
+                    }
+                }
+            }
+            i.hold_mut(&self.me, |h| {
+                for f in &drop {
+                    h.remove(f);
+                }
+            });
+            i.local.skip.extend(drop);
+            Ok(())
+        })
+    }
+
+    /// Keep mine / Keep: dismisses `ver` of `fid` here.
+    pub fn keep(&self, id: &str, fid: &str, ver: &Ver) -> Res<()> {
+        self.mutate(id, |i| {
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            version(e, ver).ok_or(ShareError::NotFound)?;
+            i.local.kept.insert((fid.to_string(), ver.clone()));
+            Ok(())
+        })
+    }
+
+    fn plan(&self, i: &Index, e: &Entry, v: &Version, p: &Peers) -> Fetch {
+        let mut holders: Vec<String> = i
+            .held(e, p)
+            .into_iter()
+            .filter(|(n, x)| x.ver == v.ver && *n != self.me)
+            .map(|(n, _)| n.to_string())
+            .collect();
+        holders.sort_by_key(|n| !p.is_online(n));
+        let local = v.hash.is_empty() || self.blob_path(&i.unit.id, &v.hash).exists();
+        Fetch {
+            file_id: e.file_id.clone(),
+            ver: v.ver.clone(),
+            hash: v.hash.clone(),
+            size: v.size,
+            holders,
+            local,
+        }
+    }
+
+    /// What to download to get `fid` here: `ver`, or the newest held version. `None` when
+    /// nothing is needed (that version, or with no `ver` any version, is held here).
+    pub fn fetch_plan(
+        &self,
+        id: &str,
+        fid: &str,
+        ver: Option<&Ver>,
+        p: &Peers,
+    ) -> Res<Option<Fetch>> {
+        self.read(id, |i| {
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            let target = match ver {
+                Some(ver) => i
+                    .held(e, p)
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .find(|v| &v.ver == ver)
+                    .ok_or(ShareError::NotFound)?,
+                None => i.newest_held(e, p).ok_or(ShareError::NotFound)?,
+            };
+            let mine = i.held_here(fid, &self.me);
+            if mine.is_some_and(|m| m.ver == target.ver) || (ver.is_none() && mine.is_some()) {
+                return Ok(None);
+            }
+            Ok(Some(self.plan(i, e, target, p)))
+        })
+    }
+
+    /// Listed entries at or below `path` not held here (Get all).
+    pub fn fetch_plans_under(&self, id: &str, path: &str, p: &Peers) -> Res<Vec<Fetch>> {
+        let path = normalize(path)?;
+        self.read(id, |i| {
+            Ok(self.missing(i, p, |l| under(&l.path, &path), false))
+        })
+    }
+
+    /// Autosync: listed entries not held here and not deleted here (none when it is off).
+    pub fn autosync_plans(&self, id: &str, p: &Peers) -> Res<Vec<Fetch>> {
+        self.read(id, |i| {
+            if !i.local.autosync {
+                return Ok(vec![]);
+            }
+            Ok(self.missing(i, p, |_| true, true))
+        })
+    }
+
+    fn missing(
+        &self,
+        i: &Index,
+        p: &Peers,
+        pick: impl Fn(&Listed) -> bool,
+        skip: bool,
+    ) -> Vec<Fetch> {
+        let mut out = vec![];
+        for l in i.listed(p) {
+            if l.here || !pick(&l) || (skip && i.local.skip.contains(&l.file_id)) {
+                continue;
+            }
+            if let Some(e) = i.entry(&l.file_id)
+                && let Some(v) = i.newest_held(e, p)
+            {
+                out.push(self.plan(i, e, v, p));
+            }
+        }
+        out
+    }
+
+    /// Takes a fetched version as this device's copy, unless it already holds one (a held file
+    /// is never replaced here). `explicit` (Get) clears the skip set; autosync respects it.
+    /// `data` may be left out when the content is already here. Returns whether it was taken.
+    pub fn hold(
+        &self,
+        id: &str,
+        f: &Fetch,
+        data: Option<&[u8]>,
+        explicit: bool,
+        p: &Peers,
+    ) -> Res<bool> {
+        if let Some(d) = data
+            && content_hash(d) != f.hash
+        {
+            return Err(FilesError::HashMismatch.into());
+        }
+        self.mutate(id, |i| {
+            let e = i.entry(&f.file_id).ok_or(ShareError::NotFound)?;
+            let v = version(e, &f.ver).ok_or(ShareError::NotFound)?.clone();
+            if v.hash != f.hash {
+                return Err(FilesError::HashMismatch.into());
+            }
+            if i.held_here(&f.file_id, &self.me).is_some()
+                || (!explicit && i.local.skip.contains(&f.file_id))
+            {
+                return Ok(false);
+            }
+            self.content_for(id, &v.hash, data)?;
+            i.hold_mut(&self.me, |h| {
+                h.insert(f.file_id.clone(), f.ver.clone());
+            });
+            if explicit {
+                i.local.skip.remove(&f.file_id);
+            }
+            if v.path.contains('/') {
+                self.ensure_parents(i, &v.path, p)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// What Update / Apply / Save as copy needs for `ver` of `fid` (`local`: nothing to
+    /// download).
+    pub fn update_needs(&self, id: &str, fid: &str, ver: &Ver, p: &Peers) -> Res<Fetch> {
+        self.read(id, |i| {
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            let v = version(e, ver).ok_or(ShareError::NotFound)?;
+            Ok(self.plan(i, e, v, p))
+        })
+    }
+
+    /// Update / Apply: replaces or renames this device's copy to `ver`.
+    pub fn update(
+        &self,
+        id: &str,
+        fid: &str,
+        ver: &Ver,
+        data: Option<&[u8]>,
+        p: &Peers,
+    ) -> Res<()> {
+        self.mutate(id, |i| {
+            i.held_here(fid, &self.me)
+                .ok_or(ShareError::Conflict("not on this device"))?;
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            let v = version(e, ver).ok_or(ShareError::NotFound)?.clone();
+            self.content_for(id, &v.hash, data)?;
+            if v.path.contains('/') {
+                self.ensure_parents(i, &v.path, p)?;
+            }
+            i.hold_mut(&self.me, |h| {
+                h.insert(fid.to_string(), ver.clone());
+            });
+            Ok(())
+        })
+    }
+
+    /// Makes sure the content with `hash` is stored here (from `data`, verified) and returns it.
+    /// Called with the lock held.
+    fn content_for(&self, id: &str, hash: &str, data: Option<&[u8]>) -> Res<Vec<u8>> {
+        if hash.is_empty() {
+            return Ok(vec![]);
+        }
+        match data {
+            Some(d) if content_hash(d) == hash => {
+                self.store_blob(id, d)?;
+                Ok(d.to_vec())
+            }
+            Some(_) => Err(FilesError::HashMismatch.into()),
+            None => self.read_blob(id, hash),
+        }
+    }
+
+    /// Save as copy: `ver` next to the local file as `<name> (<device>).<ext>`; a new entry
+    /// held here in a folder unit, an unshared Private file for a file unit. The free name is
+    /// chosen and taken under one lock.
+    pub fn save_copy(
+        &self,
+        id: &str,
+        fid: &str,
+        ver: &Ver,
+        data: Option<&[u8]>,
+        p: &Peers,
+    ) -> Res<String> {
+        let mut out = String::new();
+        self.mutate(id, |i| {
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            if e.kind == FileKind::Dir {
+                return Err(FilesError::IsDir.into());
+            }
+            let v = version(e, ver).ok_or(ShareError::NotFound)?;
+            let hash = v.hash.clone();
+            let base = i.held_here(fid, &self.me).unwrap_or(v).path.clone();
+            let bytes = self.content_for(id, &hash, data)?;
+            let (dir, name) = match base.rsplit_once('/') {
+                Some((d, n)) => (format!("{d}/"), n.to_string()),
+                None => (String::new(), base.clone()),
+            };
+            let copy = format!("{dir}{}", copy_name(&name, &p.name(&ver.by)));
+            match i.unit.kind {
+                UnitKind::File => {
+                    let mount = normalize(&i.local.mount).unwrap_or_default();
+                    let taken: HashSet<String> =
+                        self.private.list()?.into_iter().map(|e| e.path).collect();
+                    let path = free_name(&join(&mount, &copy), &|c| taken.contains(c));
+                    self.private.write(&path, &bytes)?;
+                    out = path;
+                }
+                UnitKind::Folder => {
+                    let taken: HashSet<String> = i.listed(p).into_iter().map(|l| l.path).collect();
+                    let path = free_name(&copy, &|c| taken.contains(c));
+                    self.add_file(i, &path, &bytes, true, p)?;
+                    out = path;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+fn seal_ad(id: &str, k: &UnitKey, label: &str) -> String {
+    format!("{SEAL_AAD}{id}|{}|{}|{label}", k.epoch, k.minter)
+}
+
+fn write_new(path: &Path, data: &[u8]) -> Res<()> {
+    let mut f = crate::fsutil::create_new_private(path).map_err(FilesError::from)?;
+    f.write_all(data).map_err(FilesError::from)?;
+    f.sync_all().map_err(FilesError::from)?;
+    Ok(())
+}

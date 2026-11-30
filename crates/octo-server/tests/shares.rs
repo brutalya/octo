@@ -1,0 +1,805 @@
+#![cfg(unix)] // uses tests/fixtures/fake_cli.sh
+//! Private shared folders and files (docs/private-folders.md) between two or three nodes in
+//! one process over a test relay.
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use octo_core::files::private::content_hash;
+use octo_core::{Config, Hub};
+use octo_net::relay::{Relay, router};
+use octo_server::node::{Node, NodeOpts};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+struct N {
+    app: Router,
+    _node: Arc<Node>,
+    dir: tempfile::TempDir,
+}
+
+async fn relay() -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let app = router(Relay::new(Default::default()).unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    format!("ws://{addr}/relay")
+}
+
+fn fake() -> PathBuf {
+    PathBuf::from(format!(
+        "{}/../../tests/fixtures/fake_cli.sh",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+}
+
+async fn start(relay_url: &str, name: &str) -> N {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        claude_bin: fake(),
+        agy_bin: fake(),
+        openrouter_base: String::new(),
+        ..Config::new(None)
+    };
+    let id = octo_server::node::node_id(dir.path()).unwrap();
+    let hub = Arc::new(Hub::new(cfg, &id).unwrap());
+    let node = Node::start(
+        hub.clone(),
+        dir.path(),
+        NodeOpts {
+            connect_timeout: Duration::from_millis(1500),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let app = octo_server::app(
+        hub,
+        octo_server::AppConfig {
+            node: Some(node.clone()),
+            ..Default::default()
+        },
+    );
+    let n = N {
+        app,
+        _node: node,
+        dir,
+    };
+    let (s, _) = n
+        .json(
+            "PATCH",
+            "/api/settings",
+            Some(json!({"relay_url": relay_url, "node_name": name})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    n
+}
+
+impl N {
+    async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> Response<Body> {
+        let mut b = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        self.app
+            .clone()
+            .oneshot(b.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn json(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let r = self.call(method, uri, body).await;
+        let s = r.status();
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn ok(&self, method: &str, uri: &str, body: Option<Value>) -> Value {
+        let (s, v) = self.json(method, uri, body).await;
+        assert!(s.is_success(), "{method} {uri}: {s} {v}");
+        v
+    }
+
+    async fn raw(&self, method: &str, uri: &str) -> (StatusCode, Vec<u8>) {
+        let r = self.call(method, uri, None).await;
+        let s = r.status();
+        (
+            s,
+            r.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+    }
+
+    async fn id(&self) -> String {
+        let (_, v) = self.json("GET", "/api/nodes", None).await;
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["is_self"] == true)
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn pending(&self) {
+        for _ in 0..100 {
+            if self
+                .call("GET", "/api/pairing/pending", None)
+                .await
+                .status()
+                == StatusCode::OK
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no pending pairing");
+    }
+
+    /// Multipart POST of one file named after the last segment of `path`.
+    async fn upload(&self, uri: &str, path: &str, data: &[u8]) -> Value {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut body = format!(
+            "--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n--XB--\r\n");
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("{uri}?path={dir}"))
+            .header("content-type", "multipart/form-data; boundary=XB")
+            .body(Body::from(body))
+            .unwrap();
+        let r = self.app.clone().oneshot(req).await.unwrap();
+        let s = r.status();
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        assert!(s.is_success(), "upload {uri} {path}: {s}");
+        serde_json::from_slice(&b).unwrap_or(Value::Null)
+    }
+
+    async fn put_private(&self, path: &str, data: &[u8]) {
+        self.upload("/api/files/private", path, data).await;
+    }
+
+    async fn read_private(&self, path: &str) -> Option<Vec<u8>> {
+        let (s, b) = self
+            .raw("GET", &format!("/api/files/private/content?path={path}"))
+            .await;
+        (s == StatusCode::OK).then_some(b)
+    }
+
+    async fn units(&self) -> Vec<Value> {
+        self.ok("GET", "/api/shares", None)
+            .await
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    async fn files(&self, unit: &str) -> Vec<Value> {
+        self.ok("GET", &format!("/api/shares/{unit}/files"), None)
+            .await
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    async fn content(&self, unit: &str, fid: &str) -> Option<Vec<u8>> {
+        let (s, b) = self
+            .raw("GET", &format!("/api/shares/{unit}/files/{fid}/content"))
+            .await;
+        (s == StatusCode::OK).then_some(b)
+    }
+
+    /// Unit key epoch stored here.
+    fn epoch(&self, unit: &str) -> u64 {
+        self.unit_key(unit)["epoch"].as_u64().unwrap_or(0)
+    }
+
+    /// Unit key stored here (read from the encrypted index, as the device would).
+    fn unit_key(&self, unit: &str) -> Value {
+        let key: [u8; 32] = std::fs::read(self.dir.path().join("keys/private.key"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ct = std::fs::read(
+            self.dir
+                .path()
+                .join(format!("private/shares/{unit}/index.bin")),
+        )
+        .unwrap();
+        let plain = octo_core::crypto::decrypt(
+            &octo_core::crypto::Key::from_bytes(key),
+            &ct,
+            format!("octo-share-index-v1|{unit}").as_bytes(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&plain).unwrap();
+        v["key"].clone()
+    }
+}
+
+async fn pair_full(a: &N, b: &N) {
+    let inv = a.ok("POST", "/api/pairing/invite", None).await;
+    b.ok(
+        "POST",
+        "/api/pairing/join",
+        Some(json!({"code": inv["code"], "name": "x"})),
+    )
+    .await;
+    a.pending().await;
+    b.pending().await;
+    a.ok(
+        "POST",
+        "/api/pairing/confirm",
+        Some(json!({"trust_private": true})),
+    )
+    .await;
+    b.ok("POST", "/api/pairing/confirm", None).await;
+    let id_b = b.id().await;
+    wait_online(a, &id_b).await;
+}
+
+async fn wait_online(a: &N, id: &str) {
+    for _ in 0..100 {
+        let (_, v) = a.json("GET", "/api/nodes", None).await;
+        if v.as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["node_id"] == id && n["online"] == true)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("peer never online");
+}
+
+/// Polls `f` until it returns `Some`, for up to `secs` seconds.
+async fn until<T, F, Fut>(secs: u64, what: &str, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn find(l: &[Value], path: &str) -> Option<Value> {
+    l.iter().find(|e| e["path"] == path).cloned()
+}
+
+async fn wait_unit(n: &N, unit: &str) -> Value {
+    until(20, "unit arrives", || async {
+        n.units().await.into_iter().find(|u| u["id"] == unit)
+    })
+    .await
+}
+
+async fn wait_no_unit(n: &N, unit: &str) {
+    until(20, "unit gone", || async {
+        n.units()
+            .await
+            .iter()
+            .all(|u| u["id"] != unit)
+            .then_some(())
+    })
+    .await
+}
+
+async fn wait_members(n: &N, unit: &str, want: &[&str]) {
+    let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    until(20, "members", || async {
+        let u = n.units().await.into_iter().find(|u| u["id"] == unit)?;
+        let mut got: Vec<String> = u["members"]
+            .as_array()?
+            .iter()
+            .map(|m| m.as_str().unwrap_or("").to_string())
+            .collect();
+        got.sort();
+        (got == want).then_some(())
+    })
+    .await
+}
+
+/// Waits until `path` is listed on `n` and `pred` holds for its entry.
+async fn wait_file(n: &N, unit: &str, path: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    until(25, &format!("{path} listed as expected"), || async {
+        find(&n.files(unit).await, path).filter(|e| pred(e))
+    })
+    .await
+}
+
+async fn wait_unlisted(n: &N, unit: &str, path: &str) {
+    until(25, &format!("{path} unlisted"), || async {
+        find(&n.files(unit).await, path).is_none().then_some(())
+    })
+    .await
+}
+
+/// a shares its Private folder `docs` (a.txt, sub/b.txt) with b. Returns (unit, a.txt's id).
+async fn share_docs(a: &N, b: &N) -> (String, String) {
+    a.put_private("docs/a.txt", b"hello").await;
+    a.put_private("docs/sub/b.txt", b"two").await;
+    let u = a
+        .ok("POST", "/api/shares", Some(json!({"from_path": "docs"})))
+        .await;
+    let unit = u["id"].as_str().unwrap().to_string();
+    let id_b = b.id().await;
+    a.ok(
+        "POST",
+        &format!("/api/shares/{unit}/members"),
+        Some(json!({"node_id": id_b})),
+    )
+    .await;
+    wait_unit(b, &unit).await;
+    let e = wait_file(b, &unit, "a.txt", |_| true).await;
+    (unit, e["file_id"].as_str().unwrap().to_string())
+}
+
+async fn fetch(n: &N, unit: &str, fid: &str) {
+    n.ok(
+        "POST",
+        &format!("/api/shares/{unit}/files/{fid}/fetch"),
+        None,
+    )
+    .await;
+}
+
+async fn pair_two() -> (N, N) {
+    let url = relay().await;
+    let a = start(&url, "alpha").await;
+    let b = start(&url, "beta").await;
+    pair_full(&a, &b).await;
+    (a, b)
+}
+
+async fn trio() -> (N, N, N) {
+    let url = relay().await;
+    let a = start(&url, "alpha").await;
+    let b = start(&url, "beta").await;
+    let c = start(&url, "gamma").await;
+    pair_full(&a, &b).await;
+    pair_full(&a, &c).await;
+    let id_c = c.id().await;
+    // b hears of c from a
+    until(20, "b knows c", || async {
+        let (_, v) = b.json("GET", "/api/nodes", None).await;
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["node_id"] == id_c.as_str() && n["trust"] == "full")
+            .then_some(())
+    })
+    .await;
+    (a, b, c)
+}
+
+#[tokio::test]
+async fn a_member_lists_without_holding_and_fetches_from_the_holder() {
+    let (a, b) = pair_two().await;
+    let (id_a, id_b) = (a.id().await, b.id().await);
+    println!("[Step 1/4] a shares docs in place and adds b");
+    let (unit, fid) = share_docs(&a, &b).await;
+    let left = a.ok("GET", "/api/files/private", None).await;
+    assert!(
+        left.as_array().unwrap().is_empty(),
+        "moved into the unit: {left}"
+    );
+    let u = wait_unit(&b, &unit).await;
+    assert_eq!(u["kind"], "folder");
+    assert_eq!(u["mount"], "docs");
+    wait_members(&b, &unit, &[&id_a, &id_b]).await;
+    println!("[Step 2/4] b lists without holding");
+    let e = find(&b.files(&unit).await, "a.txt").unwrap();
+    assert_eq!(e["here"], false);
+    assert_eq!(e["holders"], json!([id_a]));
+    assert_eq!(e["online"], true);
+    assert_eq!(b.content(&unit, &fid).await, None);
+    println!("[Step 3/4] b gets it directly from a; the hash matches");
+    fetch(&b, &unit, &fid).await;
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"hello");
+    let d = b
+        .ok("GET", &format!("/api/shares/{unit}/files/{fid}"), None)
+        .await;
+    assert_eq!(d["versions"][0]["hash"], content_hash(b"hello"));
+    assert_eq!(d["here"], d["versions"][0]["ver"]);
+    println!("[Step 4/4] a sees b as a holder");
+    wait_file(&a, &unit, "a.txt", |e| {
+        e["holders"].as_array().is_some_and(|h| h.len() == 2)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_single_file_is_shared_in_place() {
+    let (a, b) = pair_two().await;
+    let id_b = b.id().await;
+    a.put_private("notes/n.txt", b"n").await;
+    let u = a
+        .ok(
+            "POST",
+            "/api/shares",
+            Some(json!({"from_path": "notes/n.txt"})),
+        )
+        .await;
+    assert_eq!(u["kind"], "file");
+    assert_eq!(u["mount"], "notes");
+    let unit = u["id"].as_str().unwrap();
+    a.ok(
+        "POST",
+        &format!("/api/shares/{unit}/members"),
+        Some(json!({"node_id": id_b})),
+    )
+    .await;
+    let ub = wait_unit(&b, unit).await;
+    assert_eq!(ub["mount"], "");
+    let e = wait_file(&b, unit, "n.txt", |_| true).await;
+    fetch(&b, unit, e["file_id"].as_str().unwrap()).await;
+    assert_eq!(
+        b.content(unit, e["file_id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        b"n"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_edit_leaves_the_local_copy_untouched() {
+    let (a, b) = pair_two().await;
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+    let files = format!("/api/shares/{unit}/files");
+    println!("[Step 1/4] a edits; b's copy is untouched and outdated");
+    a.upload(&files, "a.txt", b"v2").await;
+    let e = wait_file(&b, &unit, "a.txt", |e| !e["outdated"].is_null()).await;
+    assert_eq!(e["outdated"]["renamed"], false);
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"hello");
+    println!("[Step 2/4] Keep mine dismisses it");
+    b.ok(
+        "POST",
+        &format!("{files}/{fid}/keep"),
+        Some(json!({"ver": e["outdated"]["ver"]})),
+    )
+    .await;
+    let e2 = find(&b.files(&unit).await, "a.txt").unwrap();
+    assert!(e2["outdated"].is_null(), "{e2}");
+    println!("[Step 3/4] a later version is outdated again; Save as copy");
+    a.upload(&files, "a.txt", b"v3").await;
+    let e3 = wait_file(&b, &unit, "a.txt", |e| !e["outdated"].is_null()).await;
+    let ver = e3["outdated"]["ver"].clone();
+    b.ok(
+        "POST",
+        &format!("{files}/{fid}/copy"),
+        Some(json!({"ver": ver})),
+    )
+    .await;
+    let copy = find(&b.files(&unit).await, "a (alpha).txt").expect("copy listed");
+    assert_eq!(copy["here"], true);
+    assert_eq!(
+        b.content(&unit, copy["file_id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        b"v3"
+    );
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"hello");
+    println!("[Step 4/4] Update replaces the local copy");
+    b.ok(
+        "POST",
+        &format!("{files}/{fid}/update"),
+        Some(json!({"ver": ver})),
+    )
+    .await;
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"v3");
+    assert!(find(&b.files(&unit).await, "a.txt").unwrap()["outdated"].is_null());
+    // a's copy was never touched by b's actions either
+    assert_eq!(a.content(&unit, &fid).await.unwrap(), b"v3");
+}
+
+#[tokio::test]
+async fn a_remote_rename_is_pending_until_applied() {
+    let (a, b) = pair_two().await;
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+    a.ok(
+        "PATCH",
+        &format!("/api/shares/{unit}/files/{fid}"),
+        Some(json!({"path": "renamed.txt"})),
+    )
+    .await;
+    let e = wait_file(&b, &unit, "a.txt", |e| !e["outdated"].is_null()).await;
+    assert_eq!(e["outdated"]["renamed"], true);
+    assert_eq!(e["outdated"]["path"], "renamed.txt");
+    b.ok(
+        "POST",
+        &format!("/api/shares/{unit}/files/{fid}/update"),
+        Some(json!({"ver": e["outdated"]["ver"]})),
+    )
+    .await;
+    let r = find(&b.files(&unit).await, "renamed.txt").expect("applied");
+    assert!(r["outdated"].is_null());
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn delete_is_local_and_follows_the_listing_rule() {
+    let (a, b) = pair_two().await;
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+    println!("[Step 1/2] b deletes its copy: still listed, held by a");
+    let (s, _) = b
+        .json("DELETE", &format!("/api/shares/{unit}/files/{fid}"), None)
+        .await;
+    assert!(s.is_success());
+    let e = find(&b.files(&unit).await, "a.txt").expect("still listed");
+    assert_eq!(e["here"], false);
+    assert_eq!(a.content(&unit, &fid).await.unwrap(), b"hello");
+    println!("[Step 2/2] a deletes too: nobody holds it, it is gone");
+    let (s, _) = a
+        .json("DELETE", &format!("/api/shares/{unit}/files/{fid}"), None)
+        .await;
+    assert!(s.is_success());
+    wait_unlisted(&a, &unit, "a.txt").await;
+    wait_unlisted(&b, &unit, "a.txt").await;
+}
+
+#[tokio::test]
+async fn removal_reaches_every_device_rotates_and_the_removed_keeps_its_files() {
+    let (a, b, c) = trio().await;
+    let (id_a, id_b, id_c) = (a.id().await, b.id().await, c.id().await);
+    let (unit, fid) = share_docs(&a, &b).await;
+    a.ok(
+        "POST",
+        &format!("/api/shares/{unit}/members"),
+        Some(json!({"node_id": id_c})),
+    )
+    .await;
+    wait_members(&c, &unit, &[&id_a, &id_b, &id_c]).await;
+    wait_members(&b, &unit, &[&id_a, &id_b, &id_c]).await;
+    fetch(&b, &unit, &fid).await;
+    let e0 = c.epoch(&unit);
+    println!("[Step 1/3] a removes b from the unit");
+    let (s, _) = a
+        .json(
+            "DELETE",
+            &format!("/api/shares/{unit}/members/{id_b}"),
+            None,
+        )
+        .await;
+    assert!(s.is_success());
+    println!("[Step 2/3] b leaves it and keeps what it held");
+    wait_no_unit(&b, &unit).await;
+    assert_eq!(b.read_private("docs/a.txt").await.unwrap(), b"hello");
+    assert_eq!(b.read_private("docs/sub/b.txt").await, None);
+    let (s, _) = b
+        .raw(
+            "GET",
+            &format!("/api/nodes/{id_a}/sync/shares/{unit}/manifest"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    println!("[Step 3/3] c drops b and has the rotated key");
+    wait_members(&c, &unit, &[&id_a, &id_c]).await;
+    until(20, "new key on c", || async {
+        (c.epoch(&unit) == e0 + 1).then_some(())
+    })
+    .await;
+    assert_eq!(a.epoch(&unit), e0 + 1);
+}
+
+#[tokio::test]
+async fn leaving_keeps_held_files_as_private_files() {
+    let (a, b) = pair_two().await;
+    let (id_a, _) = (a.id().await, b.id().await);
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+    let (s, _) = b
+        .json("POST", &format!("/api/shares/{unit}/leave"), None)
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(b.units().await.is_empty());
+    assert_eq!(b.read_private("docs/a.txt").await.unwrap(), b"hello");
+    wait_members(&a, &unit, &[&id_a]).await;
+    wait_file(&a, &unit, "a.txt", |e| e["holders"] == json!([id_a])).await;
+}
+
+#[tokio::test]
+async fn downgrade_to_public_removes_the_device_from_every_unit() {
+    let (a, b, c) = trio().await;
+    let (id_a, id_b, id_c) = (a.id().await, b.id().await, c.id().await);
+    let (unit, fid) = share_docs(&a, &b).await;
+    a.ok(
+        "POST",
+        &format!("/api/shares/{unit}/members"),
+        Some(json!({"node_id": id_c})),
+    )
+    .await;
+    wait_members(&c, &unit, &[&id_a, &id_b, &id_c]).await;
+    wait_members(&b, &unit, &[&id_a, &id_b, &id_c]).await;
+    fetch(&b, &unit, &fid).await;
+    println!("[Step 1/3] a takes b out of Private");
+    let (s, _) = a
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id_b}/trust"),
+            Some(json!({"trust": "public"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_members(&a, &unit, &[&id_a, &id_c]).await;
+    wait_members(&c, &unit, &[&id_a, &id_c]).await;
+    println!("[Step 2/3] b is told and keeps what it held");
+    wait_no_unit(&b, &unit).await;
+    assert_eq!(b.read_private("docs/a.txt").await.unwrap(), b"hello");
+    println!("[Step 3/3] taking b back into Private adds it to nothing");
+    let (s, _) = a
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id_b}/trust"),
+            Some(json!({"trust": "full"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_members(&a, &unit, &[&id_a, &id_c]).await;
+    assert!(b.units().await.is_empty());
+}
+
+#[tokio::test]
+async fn autosync_only_brings_files_not_held() {
+    let (a, b) = pair_two().await;
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+    let files = format!("/api/shares/{unit}/files");
+    a.upload(&files, "a.txt", b"v2").await;
+    a.upload(&files, "new.txt", b"new").await;
+    wait_file(&b, &unit, "new.txt", |_| true).await;
+    let u = b
+        .ok(
+            "PATCH",
+            &format!("/api/shares/{unit}"),
+            Some(json!({"autosync": true})),
+        )
+        .await;
+    assert_eq!(u["autosync"], true);
+    let n = wait_file(&b, &unit, "new.txt", |e| e["here"] == true).await;
+    assert_eq!(
+        b.content(&unit, n["file_id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        b"new"
+    );
+    wait_file(&b, &unit, "sub/b.txt", |e| e["here"] == true).await;
+    // the held, outdated file is never replaced
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"hello");
+    let e = find(&b.files(&unit).await, "a.txt").unwrap();
+    assert!(!e["outdated"].is_null());
+}
+
+#[tokio::test]
+async fn an_offline_holder_is_listed_dimmed() {
+    let (a, b) = pair_two().await;
+    let (unit, _) = share_docs(&a, &b).await;
+    assert_eq!(
+        find(&b.files(&unit).await, "a.txt").unwrap()["online"],
+        true
+    );
+    drop(a);
+    let e = until(40, "holder offline", || async {
+        find(&b.files(&unit).await, "a.txt").filter(|e| e["online"] == false)
+    })
+    .await;
+    assert_eq!(e["here"], false);
+}
+
+#[tokio::test]
+async fn the_old_private_sync_is_gone_and_shares_are_local_only() {
+    let (a, b) = pair_two().await;
+    let id_a = a.id().await;
+    a.put_private("secret.txt", b"s").await;
+    let (s, _) = a.raw("GET", "/api/sync/private/manifest").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = b
+        .raw("GET", &format!("/api/nodes/{id_a}/sync/private/manifest"))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    for p in ["shares", "shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files"] {
+        let (s, _) = b.raw("GET", &format!("/api/nodes/{id_a}/{p}")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{p}");
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(b.read_private("secret.txt").await, None);
+    let list = b.ok("GET", "/api/files/private", None).await;
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+/// Security review finding 2: a removes c while b removes d. The key a and b end with was
+/// minted for the two of them only, after both removals.
+#[tokio::test]
+async fn concurrent_removals_end_with_a_key_for_the_remaining_members_only() {
+    let url = relay().await;
+    let (a, b, c, d) = (
+        start(&url, "alpha").await,
+        start(&url, "beta").await,
+        start(&url, "gamma").await,
+        start(&url, "delta").await,
+    );
+    pair_full(&a, &b).await;
+    pair_full(&a, &c).await;
+    pair_full(&a, &d).await;
+    let (id_a, id_b, id_c, id_d) = (a.id().await, b.id().await, c.id().await, d.id().await);
+    until(20, "b knows c and d", || async {
+        let (_, v) = b.json("GET", "/api/nodes", None).await;
+        let full = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["trust"] == "full")
+            .count();
+        (full == 3).then_some(())
+    })
+    .await;
+    println!("[Step 1/3] a shares with b, c and d");
+    let (unit, _) = share_docs(&a, &b).await;
+    for id in [&id_c, &id_d] {
+        a.ok(
+            "POST",
+            &format!("/api/shares/{unit}/members"),
+            Some(json!({"node_id": id})),
+        )
+        .await;
+    }
+    let all = [id_a.as_str(), id_b.as_str(), id_c.as_str(), id_d.as_str()];
+    for n in [&a, &b, &c, &d] {
+        wait_members(n, &unit, &all).await;
+    }
+    until(20, "b has the key", || async {
+        (b.epoch(&unit) == a.epoch(&unit)).then_some(())
+    })
+    .await;
+    println!("[Step 2/3] a removes c while b removes d");
+    let (uc, ud) = (
+        format!("/api/shares/{unit}/members/{id_c}"),
+        format!("/api/shares/{unit}/members/{id_d}"),
+    );
+    let (ra, rb) = tokio::join!(a.json("DELETE", &uc, None), b.json("DELETE", &ud, None));
+    assert!(ra.0.is_success(), "{:?}", ra);
+    assert!(rb.0.is_success(), "{:?}", rb);
+    println!("[Step 3/3] a and b converge on one key for the two of them");
+    let mut want = vec![id_a.clone(), id_b.clone()];
+    want.sort();
+    until(30, "one key for a and b only", || async {
+        let (ka, kb) = (a.unit_key(&unit), b.unit_key(&unit));
+        let mut m: Vec<String> = ka["members"]
+            .as_array()?
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        m.sort();
+        (ka == kb && m == want).then_some(())
+    })
+    .await;
+    wait_no_unit(&c, &unit).await;
+    wait_no_unit(&d, &unit).await;
+    wait_members(&a, &unit, &[&id_a, &id_b]).await;
+    wait_members(&b, &unit, &[&id_a, &id_b]).await;
+}
