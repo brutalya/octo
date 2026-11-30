@@ -158,6 +158,18 @@ describe('shares store', () => {
     expect(useSharesStore.getState().error).toBe('get the whole folder first');
   });
 
+  it('removing a member before the unit key arrived says to try again, not the raw error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'share key mismatch' }), { status: 409 })));
+    await useSharesStore.getState().removeMember('U1', 'pc');
+    expect(useSharesStore.getState().error).toBe('This device is not ready to change the members yet. Try again shortly.');
+  });
+
+  it('a refused name shows the server reason', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'invalid name' }), { status: 400 })));
+    await useSharesStore.getState().share({ name: 'a/b' }, []);
+    expect(useSharesStore.getState().error).toBe('invalid name');
+  });
+
   it('opening a file held here previews its content', async () => {
     vi.stubGlobal('fetch', server((url) => (url.endsWith('/content') ? new Response('hello', { status: 200 }) : undefined)));
     await useSharesStore.getState().open('U1', file, 'work/Plans/secret-plan.md');

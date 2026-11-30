@@ -18,8 +18,12 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const error = useSharesStore((s) => s.error);
+  // An error from before the dialog opened is not about it.
+  useEffect(() => useSharesStore.setState({ error: null }), []);
+
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
+    const onKey =(e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
@@ -135,6 +139,11 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
               );
             })}
           </ul>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-red-500">
+            {error}
+          </p>
         )}
         <div className="flex justify-end gap-2">
           {target.kind !== 'unit' && (

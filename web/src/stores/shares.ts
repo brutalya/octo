@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import { useFilesStore } from './files';
 import type { ShareFile, ShareUnit } from '../api/shares';
@@ -38,7 +38,9 @@ interface SharesState {
   open: (id: string, f: ShareFile, shownAt: string) => Promise<void>;
 }
 
-const parentOf = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+const NOT_READY = 'This device is not ready to change the members yet. Try again shortly.';
+
+const parentOf =(p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 
 export const useSharesStore = create<SharesState>((set, get) => {
   const load = async () => {
@@ -80,7 +82,15 @@ export const useSharesStore = create<SharesState>((set, get) => {
       await run(() => api.shareAddMember(id, nodeId));
     },
     removeMember: async (id, nodeId) => {
-      await run(() => api.shareRemoveMember(id, nodeId));
+      await run(async () => {
+        try {
+          await api.shareRemoveMember(id, nodeId);
+        } catch (e) {
+          // 409: the unit key has not reached this device yet (it comes with the next catch-up).
+          if (e instanceof ApiError && e.status === 409) throw new Error(NOT_READY, { cause: e });
+          throw e;
+        }
+      });
     },
     leave: async (id) => {
       await run(() => api.shareLeave(id), true);

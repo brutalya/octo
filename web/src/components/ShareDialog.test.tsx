@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ShareDialog } from './ShareDialog';
 import { useSharesStore } from '../stores/shares';
@@ -72,6 +72,14 @@ describe('ShareDialog', () => {
     render(<ShareDialog target={{ kind: 'unit', id: 'U1' }} onClose={onClose} />);
     await userEvent.click(screen.getByRole('checkbox', { name: 'Pc' }));
     expect(screen.getByRole('button', { name: 'Remove Pc from this file' })).toBeInTheDocument();
+  });
+
+  it('shows why the last change was refused, and starts without an old error', async () => {
+    useSharesStore.setState({ error: 'stale' });
+    render(<ShareDialog target={{ kind: 'unit', id: 'U1' }} onClose={onClose} />);
+    expect(screen.queryByText('stale')).toBeNull();
+    act(() => useSharesStore.setState({ error: 'invalid name' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('invalid name');
   });
 
   it('with no other device in Private it says where to change that', () => {
