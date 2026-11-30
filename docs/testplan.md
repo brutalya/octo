@@ -1,6 +1,6 @@
 # Multi-device test plan
 
-Release acceptance for everything that involves more than one device: pairing, presence, access (Private, agents), Public files, and how the web UI behaves on reload and when a device is offline. Run on one machine with `scripts/sandbox.sh` (a private relay plus N nodes on loopback, each with its own data dir, HOME and the fake agent CLI). Never point it at a real node or relay.
+Release acceptance for everything that involves more than one device: pairing, presence, access (Private, agents), Public files, Private shares, and how the web UI behaves on reload and when a device is offline. Run on one machine with `scripts/sandbox.sh` (a private relay plus N nodes on loopback, each with its own data dir, HOME and the fake agent CLI). Never point it at a real node or relay.
 
 ```sh
 scripts/sandbox.sh up /tmp/octo-sbx 3 7900   # relay :7900, nodes A :7901, B :7902, C :7903
@@ -26,6 +26,8 @@ API calls need `Authorization: Bearer $TOKEN_i`; a call to another device goes t
 | UI after reload: own chats and files visible | < 1 s |
 | UI after reload: cached remote sections visible | < 1 s, no empty state in between |
 | Public file added on A visible in B's Files | < 10 s after B's next refresh |
+| Share change on A (members, version, rename) in B's `/api/shares` | < 5 s while both online; < 10 s after B comes back |
+| Autosync brings a new shared file to B | < 5 s after the upload |
 
 ## 1. First pairing (A hosts, B joins)
 
@@ -112,9 +114,43 @@ Continues from S1. On B create a Private and a Public thread, and a Private and 
 | F6 | Stop A | A's files stay listed with the offline marker; opening one says "A is offline" |
 | F7 | Make a folder on A, refresh B | Folder listed |
 | F8 | Private files of B with A `public` | Never listed on A, not even in the cache |
+| F10 | Unshared Private files of B with A `full`, wait 70 s | Not copied to A (no whole-space Private sync); A's Private tab shows only A's own files and shares |
 | F9 | Attach a file to a chat that runs on B | The agent on B can read it |
 
-## 7. Web UI (Playwright, desktop and mobile viewports)
+## 7. Private shares
+
+Spec: `docs/private-folders.md`. Continues from S1 (A, B, C all `full`) unless stated. On A create Private `docs/a.txt`, `docs/sub/b.txt` (1 MB random) and `notes/n.txt`. `S` = `/api/shares/<U>`; `fid(x)` = `file_id` of `x` in `GET S/files`; `sha(n, x)` = SHA-256 of `GET S/files/<fid(x)>/content` on node n. Edit = upload to an existing path. Every expectation holds on all listed devices (pass rule).
+
+| ID | Steps | Expected |
+|---|---|---|
+| H1 | A: `POST /api/shares {from_path:"docs"}` -> U; `POST S/members {node_id:B}` | A: unit `folder`, mount `docs`, members [A, B]; `docs` no longer in `/api/files/private` but shown in place in the Private tree; B: same id, name, members, mount `docs` < 5 s. Adding an unknown or `public` node id: 4xx, nothing stored on either |
+| H2 | B: `GET S/files`; `GET .../content` of a.txt | All entries listed, `here: false`, holders [A], `online: true`; content 409; B's `<data>/private/shares/<U>/` holds `index.bin` only, no `blobs/` |
+| H3 | B: `POST S/files/<fid(a.txt)>/fetch`; then `POST S/fetch?path=sub` | `sha(B, a.txt)` = SHA-256 of the original; holders [A, B] on both; `{fetched: 1}` for `sub` |
+| H4 | B: `PATCH S {autosync:true}`; A uploads `docs/new.txt`, then edits a.txt | B fetches `new.txt` < 5 s; b.txt state unchanged; `sha(B, a.txt)` unchanged and file mtime unchanged (never replaced) |
+| H5 | Continues H3. A edits a.txt | `sha(B, a.txt)` unchanged; on B a.txt has `outdated {by: A, renamed: false}`; on A not outdated; `GET S/files/<fid>` lists both versions with their holders on both |
+| H6 | Continues H5. B: `POST .../update {ver}` | `sha(B)` = `sha(A)`; `outdated` cleared; holders of the new version [A, B] on both |
+| H7 | Continues H5 (fresh). B: `POST .../keep {ver}`; then A edits again | After keep: no marker, `sha(B)` unchanged; after the second edit the marker is back, for the newest version only |
+| H8 | Continues H5 (fresh). B: `POST .../copy {ver}` twice | Returns `docs/a (<A>).txt`, then `... (2)`; each is a new entry held by B with A's new SHA; B's a.txt unchanged; A lists both, not here |
+| H9 | Continues H3. A: `PATCH S/files/<fid(a.txt)> {path:"a2.txt"}`; B Apply (`update`), fresh run B Keep | B's file stays `a.txt` with `outdated {renamed: true, path: "a2.txt"}`; Apply renames it, SHA unchanged; Keep removes the marker until a later version. A renaming `sub` while not holding all of it: 409 |
+| H10 | Continues H4. B: `DELETE S/files/<fid(a.txt)>`; wait 70 s; then B Get | A's copy untouched; a.txt still listed on both, holders [A]; autosync does not fetch it back (skip); explicit Get brings it back and clears skip. A deletes a file only A holds: unlisted on A and B. A deletes a file B also holds: still listed, holders [B] |
+| H11 | File held only by A; stop A; B lists and Gets; start A | Listed on B with `online: false` (dimmed, A marked offline); Get 502 with a readable error; `online: true` < 10 s after A is back |
+| H12 | Continues H1. B: `POST S/members {node_id:C}`; stop B; C Gets `sub/b.txt` | Members [A, B, C] on all three < 5 s (A learns C from B); C lists all of A's files; the Get succeeds with B stopped (direct from A), same SHA; holders [A, C] on A, C, and on B after it starts |
+| H13 | Continues H12. Stop B; A edits a.txt, renames b.txt, uploads `x.txt`; start B | B shows the new versions, the rename and x.txt < 10 s after it is online, its own copies untouched |
+| H14 | Continues H12. A: `DELETE S/members/<C>`; A uploads `y.txt`; B Gets it | Members [A, B] on A and B; C: unit gone from `/api/shares`, files it held are in `/api/files/private` under `docs/` with the same SHA, others not; C: `GET /api/nodes/<A>/sync/shares/<U>/manifest` and `/blob/<hash>` 403; B gets y.txt (rotated key reached B). Rotation itself: `octo-server` test `removal_reaches_every_device_rotates_and_the_removed_keeps_its_files`. With C offline at removal: same result on C's next session |
+| H15 | Continues H12. C fetches x.txt only it holds; C: `POST S/leave` | 204; members [A, B] on A and B; C keeps its held files as Private; x.txt no longer listed on A and B |
+| H16 | Continues H12. A: B's trust to `public`; then A uploads `z.txt` and renames U | B removed from U on A and C < 5 s without a unit record from the user; B: `/api/shares` empty, held files kept as Private; B never receives z.txt, the new unit name or member list (B's API and `grep -r` of its data dir and log). Trust back to `full`: B is in no unit |
+| H17 | A: `POST /api/shares {from_path:"notes/n.txt"}`, add B; A edits n.txt; B Save as copy | Unit `file`, mount `notes` on A, top level on B; upload of another path or mkdir into it 4xx; the edit is a new version; the copy is an ordinary unshared Private file on B, not in `S/files` |
+| H18 | Continues H12. From B: `GET`/`POST /api/nodes/<A>/shares`, `.../shares/<U>/files`, `.../shares/<U>/members`; a full non-member: `GET /api/nodes/<A>/sync/shares/<U>/manifest` | All 403; nothing changes on A. Unknown unit id on the sync route: 404 |
+| H19 | Fresh sandbox: A, B `full`, C joins as `public`. A shares `docs` with B; A tries to add C; use all three UIs | Adding C 4xx; C: `/api/shares` empty, no `private/shares/<U>` dir, no unit or file name in its data dir, log, UI or browser `localStorage`. A's and B's `localStorage` hold no unit or file names either |
+| H20 | After H7, H10, H14: restart A, B, C and the relay | Same `/api/shares` (members, autosync, mount) and `S/files` (here, holders, outdated) as before; kept versions show no marker, skipped files are not fetched; C still out; a new change still propagates |
+| H21 | Names: `POST /api/shares {name}` and `PATCH S {name}` with `""`, `.`, `..`, `a/b`, `a\b`, a control char; `from_path` `../x` or absolute; upload `?path=../`; rename to `../x`; share a folder that contains or lies in a unit | All 4xx; nothing on disk, nothing sent. A received unsafe name (id used instead): `octo-core` test `unsafe_unit_names_never_become_paths` |
+| H22 | `OCTO_BIN=<v0.2.17 build> sandbox up`, pair A and B `full`, Private files on both (old sync); restart both with the current build | `/api/files/private` on each identical to before (paths, SHA-256); no units; `GET /api/sync/private/manifest` 404 locally and through `/api/nodes/<id>/`; a new Private file on A is not on B after 70 s; "Mine" matches `full`. Only A upgraded: B's old pulls get 404, no crash, nothing deleted on either |
+| H23 | UI on A: Share on `docs`, check B; on B open the Private tab | Dialog offers only Mine devices; share icon with members on hover on both; unchecking B asks "Remove B from this folder" |
+| H24 | UI on B: unit menu and rows | Files not here dimmed with holders (offline marked); Get / Get all / Upload here / Auto-sync work as in H3, H4; shared files not offered as chat attachments |
+| H25 | UI on B after H5 and H9 | "newer on A" with Update / Keep mine / Save as copy; "renamed on A" with Apply / Keep; Versions lists holders per version; Delete confirms "Removes the copy on this device" (or "No other device has this file"); Leave confirms first |
+| H26 | Mobile width (390 px) for H23-H25 | Usable, no overflow |
+
+## 8. Web UI (Playwright, desktop and mobile viewports)
 
 | ID | Steps | Expected |
 |---|---|---|
@@ -123,7 +159,7 @@ Continues from S1. On B create a Private and a Public thread, and a Private and 
 | U3 | Reload while the remembered device is offline | The center shows something useful (not an empty "Start a thread" while chats exist) |
 | U4 | Pair A and B entirely through the UI (Add device, Join a network, SAS card on both) | Same result as P1; both UIs show the other device without a reload |
 | U5 | UI pairing where one side fails | The failing side shows an error; the other side does not show a new device |
-| U6 | Settings, Network: change trust and agents, reload | Values persist and match the API |
+| U6 | Settings, Network: change trust ("Mine") and agents, reload | Values persist and match the API |
 | U7 | Files panel with A, B, C and one of them offline | One Public list, markers per device, "… is offline · Retry" line |
 | U8 | Mobile width (390 px) for U1, U2, U7 | Usable, no overflow |
 
