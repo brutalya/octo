@@ -3,6 +3,7 @@ import type {
   AccessView, AgentEvent, Approval, AttachmentRef, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, TrustLevel,
 } from './types';
+import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 
 const LOCAL = '/api';
 let base = LOCAL;
@@ -200,6 +201,62 @@ export const api = {
   deleteFileOn: async (nodeId: string | null, space: Space, path: string): Promise<void> => {
     await requestAt(baseOf(nodeId), `/files/${space}?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
   },
+  // Shared Private folders and files: this device's own units, never routed to another device.
+  shares: async (): Promise<ShareUnit[]> => (await request('/shares', undefined, true)).json(),
+  /** Shares an existing Private folder or file in place (`from_path`) or makes a new empty folder (`name`). */
+  shareCreate: async (body: { from_path: string } | { name: string }): Promise<ShareUnit> =>
+    (await request('/shares', jsonInit('POST', body), true)).json(),
+  sharePatch: async (id: string, patch: { name?: string; autosync?: boolean; mount?: string }): Promise<ShareUnit> =>
+    (await request(`/shares/${id}`, jsonInit('PATCH', patch), true)).json(),
+  shareAddMember: async (id: string, nodeId: string): Promise<void> => {
+    await request(`/shares/${id}/members`, jsonInit('POST', { node_id: nodeId }), true);
+  },
+  shareRemoveMember: async (id: string, nodeId: string): Promise<void> => {
+    await request(`/shares/${id}/members/${encodeURIComponent(nodeId)}`, { method: 'DELETE' }, true);
+  },
+  shareLeave: async (id: string): Promise<void> => {
+    await request(`/shares/${id}/leave`, { method: 'POST' }, true);
+  },
+  shareFiles: async (id: string): Promise<ShareFile[]> => (await request(`/shares/${id}/files`, undefined, true)).json(),
+  shareDetails: async (id: string, fid: string): Promise<ShareDetails> =>
+    (await request(`/shares/${id}/files/${fid}`, undefined, true)).json(),
+  /** A new file in `dir`, or a new version when that path is a listed file. */
+  shareUpload: async (id: string, dir: string, file: File): Promise<void> => {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    await request(`/shares/${id}/files?path=${encodeURIComponent(dir)}`, { method: 'POST', body: form }, true);
+  },
+  shareMkdir: async (id: string, path: string): Promise<void> => {
+    await request(`/shares/${id}/dir?path=${encodeURIComponent(path)}`, { method: 'POST' }, true);
+  },
+  shareRename: async (id: string, fid: string, path: string): Promise<void> => {
+    await request(`/shares/${id}/files/${fid}`, jsonInit('PATCH', { path }), true);
+  },
+  /** Deletes this device's copy only. */
+  shareDelete: async (id: string, fid: string): Promise<void> => {
+    await request(`/shares/${id}/files/${fid}`, { method: 'DELETE' }, true);
+  },
+  shareFetch: async (id: string, fid: string): Promise<void> => {
+    await request(`/shares/${id}/files/${fid}/fetch`, { method: 'POST' }, true);
+  },
+  /** Brings every file under `path` that is not here; returns how many. */
+  shareFetchDir: async (id: string, path: string): Promise<number> => {
+    const r = await request(`/shares/${id}/fetch?path=${encodeURIComponent(path)}`, { method: 'POST' }, true);
+    return ((await r.json()) as { fetched: number }).fetched;
+  },
+  shareUpdate: async (id: string, fid: string, ver: Ver): Promise<void> => {
+    await request(`/shares/${id}/files/${fid}/update`, jsonInit('POST', { ver }), true);
+  },
+  shareKeep: async (id: string, fid: string, ver: Ver): Promise<void> => {
+    await request(`/shares/${id}/files/${fid}/keep`, jsonInit('POST', { ver }), true);
+  },
+  /** Save as copy; returns where the copy went. */
+  shareCopy: async (id: string, fid: string, ver: Ver): Promise<string> => {
+    const r = await request(`/shares/${id}/files/${fid}/copy`, jsonInit('POST', { ver }), true);
+    return ((await r.json()) as { path: string }).path;
+  },
+  shareContent: async (id: string, fid: string): Promise<Blob> =>
+    (await request(`/shares/${id}/files/${fid}/content`, undefined, true)).blob(),
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { approval }))).json(),
   deleteThread: async (id: string): Promise<void> => {

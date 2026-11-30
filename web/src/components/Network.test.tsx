@@ -300,10 +300,10 @@ describe('Network: in a network', () => {
   it('each device names its permissions in words', async () => {
     render(<Network />);
     await screen.findByText('Vps');
-    expect(screen.getAllByText('Private files')).toHaveLength(2);
+    expect(screen.getAllByText('Mine')).toHaveLength(2);
     expect(screen.getAllByText('Run agents here')).toHaveLength(2);
     // Trust is network-wide: the switch says it applies on every device.
-    expect(screen.getByText('Syncs the private space with Vps, on every device')).toBeInTheDocument();
+    expect(screen.getByText('Private folders can be shared with Vps, on every device')).toBeInTheDocument();
     expect(screen.getByText('Vps can start Claude and Antigravity on Home')).toBeInTheDocument();
   });
 

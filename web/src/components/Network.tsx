@@ -386,8 +386,8 @@ export function Network() {
         {mode.kind === 'invite' && (
           <Permission
             icon={privateIcon}
-            title="Private files"
-            detail={`Syncs the private space with ${peer}`}
+            title="Mine"
+            detail={`Private folders can be shared with ${peer}`}
             label="Trust private"
             checked={trustPrivate}
             onChange={setTrustPrivate}
@@ -849,8 +849,8 @@ export function Network() {
                 <div className="grid grid-cols-2 gap-2 max-md:grid-cols-1">
                   <Permission
                     icon={privateIcon}
-                    title="Private files"
-                    detail={`Syncs the private space with ${n.name}, on every device`}
+                    title="Mine"
+                    detail={`Private folders can be shared with ${n.name}, on every device`}
                     label={`Trust private ${n.name}`}
                     checked={n.trust === 'full'}
                     onChange={(on) => void act(() => api.setNodeTrust(n.node_id, on ? 'full' : 'public'))}

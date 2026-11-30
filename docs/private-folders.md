@@ -104,7 +104,13 @@ Core: `octo_core::shares` (store and rules, no network). Node: `octo-server/src/
 - **Old key**: the pairing welcome still carries the membership `private_key`, because the joiner reads it as the host's full-trust signal; no control message sends it and it is never rotated.
 - The hub must be opened with the node id of `keys/node.key` (`Node::start` refuses otherwise): records and holdings are stamped with it.
 
-Web phase (next): Private tab with shared folders and files at their mounts, Get / Get all, Upload here, Auto-sync switch, outdated markers with Update / Keep mine / Save as copy and Apply / Keep, file details, Share dialog, Rename, Leave, "Mine" label for the trust switch.
+## Implementation (phase 2: web)
+`web/src/stores/shares.ts` (units and their listed files, in memory only), `web/src/lib/shareTree.ts` (units merged into the Private tree), `web/src/components/ShareDialog.tsx`, the Private tree in `FileTree.tsx`:
+- A folder unit is a folder at its mount with a share icon (members on hover, an auto-sync icon when on); a file unit is a file in its mount folder with the same icon. Entries are shown like Public "one cloud" files: dimmed with their holders when not here, offline holders marked.
+- Outdated rows say "newer on <device>" or "renamed on <device>" (new name on hover and in the menu); a click opens the choice instead of the file. Menu: Update / Keep mine / Save as copy, Apply / Keep, Get, Versions (each version with its holders), Rename, Delete (confirm: "Removes the copy on this device" or "No other device has this file").
+- Unit menu: New folder, Upload here, Get all, Auto-sync, Share, Rename (unit name for every member, mount here), Leave (confirm). Share dialog: a checkbox per `full` device; on a unit, checking adds at once and unchecking asks "Remove <device> from this folder|file".
+- Any unshared Private folder or file has Share (not a folder that contains a unit: no nested shares); the Private root has New shared folder.
+- Shared files are not attachable to chats (the attachment path reads only unshared Private files).
 
 ## Still open
 1. **Delete everywhere** (future): an explicit button that asks every holder to drop its copy.

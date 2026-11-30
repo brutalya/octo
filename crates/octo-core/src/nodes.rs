@@ -2,8 +2,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Network-wide trust of a member: `full` devices are in Private (they hold the private key and
-/// sync the private space), `public` ones are guests.
+/// Network-wide trust of a member: `full` devices are in Private ("Mine": private folders can be
+/// shared with them), `public` ones are guests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]

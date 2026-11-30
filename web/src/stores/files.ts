@@ -47,6 +47,8 @@ interface FilesState {
   rename: (space: Space, path: string, newPath: string) => Promise<void>;
   remove: (space: Space, path: string) => Promise<void>;
   open: (space: Space, path: string) => Promise<void>;
+  /** Previews content that comes from elsewhere (a shared file) under the path it is shown at. */
+  openWith: (space: Space, path: string, blob: () => Promise<Blob>) => Promise<void>;
   closePreview: () => void;
   /** The same space on the other devices (this device is `entries`). */
   others: Record<Space, Holder[]>;
@@ -106,6 +108,18 @@ export const useFilesStore = create<FilesState>((set, get) => {
     set({ preview: next });
   };
 
+  /** Previews `path` with the content `blob` gives (an image as such, anything else as text). */
+  const showBlob = async (space: Space, path: string, blob: () => Promise<Blob>) => {
+    const b = await blob();
+    if (IMAGE_RE.test(path)) {
+      setPreview({ space, path, text: '', imageUrl: URL.createObjectURL(b) });
+      return;
+    }
+    let text = await b.text();
+    if (text.length > PREVIEW_MAX) text = text.slice(0, PREVIEW_MAX) + '…';
+    setPreview({ space, path, text });
+  };
+
   const under = (p: string, path: string) => p === path || p.startsWith(path + '/');
   /** Applies a change made on the other devices to their last fetched lists. */
   const editOthers = (space: Space, f: (e: FileEntry) => FileEntry | null) =>
@@ -156,17 +170,8 @@ export const useFilesStore = create<FilesState>((set, get) => {
       });
       await load(space);
     },
-    open: (space, path) =>
-      run(async () => {
-        if (IMAGE_RE.test(path)) {
-          const blob = await api.fileBlobOn(null, space, path);
-          setPreview({ space, path, text: '', imageUrl: URL.createObjectURL(blob) });
-          return;
-        }
-        let text = await api.fileTextOn(null, space, path);
-        if (text.length > PREVIEW_MAX) text = text.slice(0, PREVIEW_MAX) + '…';
-        setPreview({ space, path, text });
-      }),
+    open: (space, path) => run(() => showBlob(space, path, () => api.fileBlobOn(null, space, path))),
+    openWith: (space, path, blob) => run(() => showBlob(space, path, blob)),
     closePreview: () => setPreview(null),
     others: { private: [], public: [] },
     loadOthers: async (space, devices) => {
