@@ -293,12 +293,10 @@ impl Shared {
 
     async fn open(&self, peer: NodeId) -> Result<(Stream, Link), NodeError> {
         let link = self.ensure(peer).await?;
-        let (tx, rx) = oneshot::channel();
-        link.send(tx).await.map_err(|_| NodeError::Unreachable)?;
-        match tokio::time::timeout(self.opts.connect_timeout, rx).await {
-            Ok(Ok(Ok(s))) => Ok((s, link)),
-            _ => Err(NodeError::Unreachable),
-        }
+        let s = tokio::time::timeout(self.opts.connect_timeout, open_stream(&link))
+            .await
+            .map_err(|_| NodeError::Unreachable)??;
+        Ok((s, link))
     }
 
     fn finish_pair(&self, gen_: u64) {
@@ -1024,7 +1022,9 @@ fn start_ping(sh: &Arc<Shared>, peer: NodeId) {
     }
     let sh2 = sh.clone();
     sh.spawn(async move {
-        ping(&sh2, peer).await;
+        // A first miss of a member that was online is confirmed by the next ping at once, not
+        // when the next list or tunnel tick comes: the verdict never depends on their cadence.
+        while ping(&sh2, peer).await == Ping::Unsure {}
         sh2.pinging
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1032,21 +1032,41 @@ fn start_ping(sh: &Arc<Shared>, peer: NodeId) {
     });
 }
 
+/// Opens a mux stream on the session behind `link`.
+async fn open_stream(link: &Link) -> Result<Stream, NodeError> {
+    let (tx, rx) = oneshot::channel();
+    link.send(tx).await.map_err(|_| NodeError::Unreachable)?;
+    match rx.await {
+        Ok(Ok(s)) => Ok(s),
+        _ => Err(NodeError::Unreachable),
+    }
+}
+
 /// True when `peer` was not yet in the set (the caller now owns the slot).
 fn claim(set: &Mutex<std::collections::HashSet<NodeId>>, peer: NodeId) -> bool {
     set.lock().unwrap_or_else(|e| e.into_inner()).insert(peer)
 }
 
-async fn ping(sh: &Arc<Shared>, peer: NodeId) -> bool {
-    let Ok((stream, link)) = sh.open(peer).await else {
+#[derive(Debug, PartialEq, Eq)]
+enum Ping {
+    Online,
+    Offline,
+    /// Missed once, still reported online: ping again to decide.
+    Unsure,
+}
+
+/// One ping, `PING_TIMEOUT` at most once a session exists (opening the stream included, so
+/// a session whose mux no longer moves counts as a miss instead of holding the ping).
+async fn ping(sh: &Arc<Shared>, peer: NodeId) -> Ping {
+    let Ok(link) = sh.ensure(peer).await else {
         sh.pings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(peer, (false, 0));
-        return false;
+        return Ping::Offline;
     };
     let probe = async {
-        let mut f = Framed::new(stream);
+        let mut f = Framed::new(open_stream(&link).await.ok()?);
         f.send_head(&ReqHead {
             method: "PING".into(),
             uri: String::new(),
@@ -1071,7 +1091,11 @@ async fn ping(sh: &Arc<Shared>, peer: NodeId) -> bool {
     if reset {
         let _ = sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
     }
-    online
+    match (ok, online) {
+        (true, _) => Ping::Online,
+        (false, true) => Ping::Unsure,
+        (false, false) => Ping::Offline,
+    }
 }
 
 /// One missed ping keeps the previous answer (a slow mobile link, a busy peer) and the
