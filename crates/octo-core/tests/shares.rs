@@ -3,7 +3,10 @@
 use octo_core::crypto::Key;
 use octo_core::files::private::{PrivateFiles, content_hash};
 use octo_core::files::{FileKind, FilesError};
-use octo_core::shares::{Fetch, Listed, Peers, ShareError, Shares, UnitKind, Ver};
+use octo_core::shares::{
+    Broadcast, Fetch, Listed, MemberRec, Peers, RecState, ShareError, Shares, UnitKey, UnitKind,
+    UnitLog, Ver, Version,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -49,7 +52,7 @@ fn peers(me: &str, full: &[&str]) -> Peers {
 }
 
 fn p(d: &Dev) -> Peers {
-    let all = ["a", "b", "c"];
+    let all = ["a", "b", "c", "r", "x"];
     let others: Vec<&str> = all.into_iter().filter(|x| *x != d.id).collect();
     peers(&d.id, &others)
 }
@@ -70,11 +73,16 @@ fn pull(to: &Dev, from: &Dev, unit: &str) {
     to.shares.merge(unit, m, &from.id, &p(to)).unwrap();
 }
 
-/// Delivers a broadcast's log to its recipients.
+/// Delivers a broadcast's log, notices and key to its recipients.
 fn deliver(b: &octo_core::shares::Broadcast, from: &Dev, to: &[&Dev]) {
     for d in to {
         if b.to.contains(&d.id) {
             d.shares.apply_log(b.log.clone(), &from.id, &p(d)).unwrap();
+        }
+        for (n, log) in &b.notice {
+            if *n == d.id {
+                d.shares.apply_log(log.clone(), &from.id, &p(d)).unwrap();
+            }
         }
         if let Some(k) = &b.key
             && b.key_to.contains(&d.id)
@@ -414,9 +422,16 @@ fn removal_reaches_the_removed_device_which_keeps_its_files() {
     let epoch = a.shares.key_epoch(&unit).unwrap();
     let bc = a.shares.remove_member(&unit, "b", &p(&a)).unwrap();
     assert_eq!(a.shares.key_epoch(&unit), Some(epoch + 1));
-    assert!(bc.to.contains(&"b".to_string()));
+    assert!(
+        !bc.to.contains(&"b".to_string()),
+        "the removed device gets a notice only"
+    );
+    assert!(bc.notice.iter().any(|(n, _)| n == "b"));
     assert!(!bc.key_to.contains(&"b".to_string()));
-    let out = b.shares.apply_log(bc.log.clone(), "a", &p(&b)).unwrap();
+    let out = b
+        .shares
+        .apply_log(notice_for(&bc, "b"), "a", &p(&b))
+        .unwrap();
     assert!(out.departed);
     assert!(b.shares.units(&p(&b)).is_empty());
     assert_eq!(b.private.read("docs/sub/b.txt").unwrap(), b"two");
@@ -441,8 +456,11 @@ fn only_full_members_count_and_a_lost_trust_is_written_by_the_smallest_member() 
     assert!(a.shares.manifest_for(&unit, "b", &pa).is_err());
     let out = a.shares.trust_lost("b", &pa).unwrap();
     assert_eq!(out.len(), 1);
-    assert!(out[0].to.contains(&"b".to_string()));
-    let d = b.shares.apply_log(out[0].log.clone(), "a", &p(&b)).unwrap();
+    assert!(out[0].notice.iter().any(|(n, _)| n == "b"));
+    let d = b
+        .shares
+        .apply_log(notice_for(&out[0], "b"), "a", &p(&b))
+        .unwrap();
     assert!(d.departed);
     assert_eq!(b.private.read("docs/a.txt").unwrap(), b"one");
     // Upgrading again adds it to nothing.
@@ -497,7 +515,12 @@ fn an_older_or_equal_key_is_not_adopted() {
     let (a, b) = (dev("a"), dev("b"));
     let unit = shared_with_b(&a, &b);
     let k = a.shares.key(&unit).unwrap();
-    assert!(!b.shares.apply_key(&unit, k.clone(), "a", &p(&b)).unwrap());
+    assert!(
+        !b.shares
+            .apply_key(&unit, k.clone(), "a", &p(&b))
+            .unwrap()
+            .adopted
+    );
 }
 
 #[test]
@@ -560,4 +583,418 @@ fn versions_record_their_parent() {
             .count(),
         2
     );
+}
+
+// ---------------------------------------------------------------- security review fixes
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn rec(unit: &str, node: &str, state: RecState, ts: u64, by: &str) -> MemberRec {
+    MemberRec {
+        unit: unit.into(),
+        node_id: node.into(),
+        state,
+        ts,
+        by: by.into(),
+    }
+}
+
+/// The redacted log a removed or departed device gets: no name, only its own record.
+fn notice_for(b: &Broadcast, node: &str) -> UnitLog {
+    let log = b
+        .notice
+        .iter()
+        .find(|(n, _)| n == node)
+        .expect("notice")
+        .1
+        .clone();
+    assert_eq!(log.unit.name, "");
+    assert!(
+        log.members.iter().all(|r| r.node_id == node),
+        "{:?}",
+        log.members
+    );
+    log
+}
+
+/// a shares `docs` with every device in `others` (each has the log, the key and the index).
+fn shared_with(a: &Dev, others: &[&Dev]) -> String {
+    a.private.write("docs/a.txt", b"one").unwrap();
+    a.private.write("docs/sub/b.txt", b"two").unwrap();
+    let u = a.shares.share_path("docs", &p(a)).unwrap();
+    for d in others {
+        let bc = a.shares.add_member(&u.id, &d.id, &p(a)).unwrap();
+        deliver(&bc, a, others);
+    }
+    for d in others {
+        pull(d, a, &u.id);
+    }
+    u.id
+}
+
+fn members(d: &Dev, unit: &str) -> Vec<String> {
+    d.shares
+        .units(&p(d))
+        .into_iter()
+        .find(|u| u.id == unit)
+        .map(|u| u.members)
+        .unwrap_or_default()
+}
+
+/// Finding 1: a record is taken only from its author, while the author is a member, and not
+/// from the far future (which would make it unbeatable).
+#[test]
+fn forged_relayed_or_far_future_records_are_refused() {
+    let (a, b, c, x) = (dev("a"), dev("b"), dev("c"), dev("x"));
+    let unit = shared_with(&a, &[&b, &c, &x]);
+    // b relays a removal of c that a never made
+    let mut log = b.shares.log(&unit).unwrap();
+    log.members
+        .push(rec(&unit, "c", RecState::Removed, now() + 1, "a"));
+    c.shares.apply_log(log.clone(), "b", &p(&c)).unwrap();
+    x.shares.apply_log(log, "b", &p(&x)).unwrap();
+    assert_eq!(c.shares.units(&p(&c)).len(), 1);
+    assert_eq!(members(&x, &unit), vec!["a", "b", "c", "x"]);
+    // b pins c as a member at the end of time, on x: a's removal must still win there
+    let mut log = b.shares.log(&unit).unwrap();
+    log.members
+        .push(rec(&unit, "c", RecState::Member, u64::MAX, "b"));
+    x.shares.apply_log(log, "b", &p(&x)).unwrap();
+    let bc = a.shares.remove_member(&unit, "c", &p(&a)).unwrap();
+    deliver(&bc, &a, &[&x]);
+    assert_eq!(members(&x, &unit), vec!["a", "b", "x"]);
+    // a device that is not a member of the unit writes nothing
+    let mut log = a.shares.log(&unit).unwrap();
+    log.members
+        .push(rec(&unit, "b", RecState::Removed, now() + 1, "r"));
+    x.shares.apply_log(log, "r", &p(&x)).unwrap();
+    assert_eq!(members(&x, &unit), vec!["a", "b", "x"]);
+}
+
+/// Finding 2: a removes r while b removes x. Whatever order the messages take, the key both
+/// end with was minted after both removals and never reached r or x.
+#[test]
+fn concurrent_removals_end_with_a_key_only_the_remaining_members_got() {
+    let (a, b, r, x) = (dev("a"), dev("b"), dev("r"), dev("x"));
+    let unit = shared_with(&a, &[&b, &r, &x]);
+    let all = [&a, &b, &r, &x];
+    let ka = a.shares.remove_member(&unit, "r", &p(&a)).unwrap();
+    let kb = b.shares.remove_member(&unit, "x", &p(&b)).unwrap();
+    let mut queue =
+        std::collections::VecDeque::from([(ka, "a".to_string()), (kb, "b".to_string())]);
+    let mut got: Vec<(String, UnitKey)> = vec![];
+    while let Some((bc, from)) = queue.pop_front() {
+        for d in all {
+            if d.id == from {
+                continue;
+            }
+            let mut logs = vec![];
+            if bc.to.contains(&d.id) {
+                logs.push(bc.log.clone());
+            }
+            logs.extend(
+                bc.notice
+                    .iter()
+                    .filter(|(n, _)| *n == d.id)
+                    .map(|(_, l)| l.clone()),
+            );
+            for l in logs {
+                let out = d.shares.apply_log(l, &from, &p(d)).unwrap();
+                if let Some(nb) = out.broadcast {
+                    queue.push_back((nb, d.id.clone()));
+                }
+            }
+            if let Some(k) = &bc.key
+                && bc.key_to.contains(&d.id)
+            {
+                got.push((d.id.clone(), k.clone()));
+                let out = d.shares.apply_key(&unit, k.clone(), &from, &p(d)).unwrap();
+                if let Some(nb) = out.broadcast {
+                    queue.push_back((nb, d.id.clone()));
+                }
+            }
+        }
+    }
+    let (fa, fb) = (a.shares.key(&unit).unwrap(), b.shares.key(&unit).unwrap());
+    assert_eq!(fa, fb, "a and b end with the same key");
+    let mut m = fa.members.clone();
+    m.sort();
+    assert_eq!(m, vec!["a", "b"]);
+    assert!(
+        got.iter()
+            .all(|(n, k)| !(k == &fa && (n == "r" || n == "x"))),
+        "the final key reached a removed device"
+    );
+    assert!(r.shares.units(&p(&r)).is_empty());
+    assert!(x.shares.units(&p(&x)).is_empty());
+}
+
+/// Finding 2: a device without the unit key never rotates (it would mint a weaker epoch).
+#[test]
+fn a_device_without_the_key_does_not_rotate() {
+    let (a, b) = (dev("a"), dev("b"));
+    a.private.write("docs/a.txt", b"one").unwrap();
+    let u = a.shares.share_path("docs", &p(&a)).unwrap();
+    let mut bc = a.shares.add_member(&u.id, "b", &p(&a)).unwrap();
+    bc.key = None; // the key has not arrived on b yet
+    deliver(&bc, &a, &[&b]);
+    a.shares.add_member(&u.id, "c", &p(&a)).unwrap();
+    let log = a.shares.log(&u.id).unwrap();
+    b.shares.apply_log(log, "a", &p(&b)).unwrap();
+    assert!(b.shares.remove_member(&u.id, "c", &p(&b)).is_err());
+    assert_eq!(b.shares.key(&u.id), None);
+}
+
+/// Finding 3: blobs written next to other changes are never collected before they are held.
+#[test]
+fn concurrent_uploads_and_deletes_never_lose_a_held_blob() {
+    let a = dev("a");
+    a.private.write("d/seed.txt", b"s").unwrap();
+    let unit = a.shares.share_path("d", &p(&a)).unwrap().id;
+    let pa = p(&a);
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (shares, unit, pa) = (&a.shares, &unit, &pa);
+            s.spawn(move || {
+                for i in 0..25 {
+                    let data = format!("{t}-{i}");
+                    shares
+                        .upload(unit, &format!("f{t}-{i}.txt"), data.as_bytes(), pa)
+                        .unwrap();
+                }
+            });
+        }
+        let (shares, unit, pa) = (&a.shares, &unit, &pa);
+        s.spawn(move || {
+            for i in 0..60 {
+                let l = shares
+                    .upload(unit, "churn.txt", format!("c{i}").as_bytes(), pa)
+                    .unwrap();
+                shares.delete_local(unit, &l.file_id, pa).unwrap();
+            }
+        });
+    });
+    for l in a.shares.files(&unit, &pa).unwrap() {
+        if l.kind == FileKind::File {
+            assert!(
+                a.shares.content(&unit, &l.file_id).is_ok(),
+                "{} lost",
+                l.path
+            );
+        }
+    }
+}
+
+/// Finding 3: leaving works even when a held blob went missing on disk.
+#[test]
+fn leaving_tolerates_a_missing_blob() {
+    let (a, b) = (dev("a"), dev("b"));
+    let unit = shared_with_b(&a, &b);
+    get(&a, &b, &unit, "a.txt");
+    get(&a, &b, &unit, "sub/b.txt");
+    let blob = b._dir.path().join(format!(
+        "private/shares/{unit}/blobs/{}",
+        content_hash(b"one")
+    ));
+    std::fs::remove_file(blob).unwrap();
+    b.shares.leave(&unit, &p(&b)).unwrap();
+    assert_eq!(b.private.read("docs/sub/b.txt").unwrap(), b"two");
+    assert!(b.shares.units(&p(&b)).is_empty());
+}
+
+/// Finding 4: a unit name is never used as a path unless it is one safe component.
+#[test]
+fn unsafe_unit_names_never_become_paths() {
+    let (a, b) = (dev("a"), dev("b"));
+    a.private.write("docs/a.txt", b"one").unwrap();
+    let unit = a.shares.share_path("docs", &p(&a)).unwrap().id;
+    for bad in ["../x", "a:b", "/", "x/y", "", "..", "CON"] {
+        assert!(a.shares.rename_unit(&unit, bad, &p(&a)).is_err(), "{bad:?}");
+    }
+    let mut bc = a.shares.add_member(&unit, "b", &p(&a)).unwrap();
+    bc.log.unit.name = "../../evil".into();
+    deliver(&bc, &a, &[&b]);
+    let ub = b.shares.units(&p(&b));
+    assert_eq!(ub[0].mount, unit, "falls back to the unit id");
+    // a later unsafe rename is not taken
+    let mut log = a.shares.log(&unit).unwrap();
+    log.unit.name = "a:b".into();
+    log.unit.name_ver = Ver {
+        ts: now(),
+        by: "a".into(),
+    };
+    b.shares.apply_log(log, "a", &p(&b)).unwrap();
+    assert_ne!(b.shares.units(&p(&b))[0].name, "a:b");
+    pull(&b, &a, &unit);
+    get(&a, &b, &unit, "a.txt");
+    b.shares.leave(&unit, &p(&b)).unwrap();
+    assert_eq!(b.private.read(&format!("{unit}/a.txt")).unwrap(), b"one");
+}
+
+/// Finding 5: devices that are not effective members hear only their own record.
+#[test]
+fn departed_and_downgraded_devices_hear_only_their_own_record() {
+    let (a, b, c) = (dev("a"), dev("b"), dev("c"));
+    let unit = shared_with(&a, &[&b, &c]);
+    let bc = a.shares.remove_member(&unit, "b", &p(&a)).unwrap();
+    let out = b
+        .shares
+        .apply_log(notice_for(&bc, "b"), "a", &p(&b))
+        .unwrap();
+    assert!(out.departed);
+    let logs = a.shares.logs_for("b", &p(&a));
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].unit.name, "");
+    assert!(logs[0].members.iter().all(|r| r.node_id == "b"));
+    // c is downgraded on a (not full there): it hears nothing about the others either
+    let logs = a.shares.logs_for("c", &peers("a", &["b"]));
+    assert!(
+        logs.iter()
+            .all(|l| l.unit.name.is_empty() && l.members.iter().all(|r| r.node_id == "c"))
+    );
+    // full effective members get everything
+    let logs = a.shares.logs_for("c", &p(&a));
+    assert_eq!(logs[0].unit.name, "docs");
+}
+
+/// Finding 6: huge stamps from a peer are refused, and nothing here overflows on them.
+#[test]
+fn huge_peer_values_are_refused_without_overflow() {
+    let (a, b) = (dev("a"), dev("b"));
+    let unit = shared_with_b(&a, &b);
+    let fid = find(&listed(&a, &unit), "a.txt").file_id.clone();
+    let mut m = b.shares.manifest_for(&unit, "a", &p(&b)).unwrap();
+    for e in &mut m.entries {
+        if e.file_id == fid {
+            e.versions.push(Version {
+                ver: Ver {
+                    ts: u64::MAX,
+                    by: "b".into(),
+                },
+                parent: None,
+                path: "a.txt".into(),
+                size: 3,
+                modified: 0,
+                hash: content_hash(b"one"),
+            });
+        }
+    }
+    m.unit.name = "pinned".into();
+    m.unit.name_ver.ts = u64::MAX;
+    for h in &mut m.holdings {
+        h.seq = u64::MAX;
+    }
+    a.shares.merge(&unit, m, "b", &p(&a)).unwrap();
+    assert_eq!(
+        a.shares
+            .details(&unit, &fid, &p(&a))
+            .unwrap()
+            .versions
+            .len(),
+        1
+    );
+    assert_ne!(a.shares.units(&p(&a))[0].name, "pinned");
+    a.shares.upload(&unit, "a.txt", b"v2", &p(&a)).unwrap();
+    a.shares.rename_unit(&unit, "renamed", &p(&a)).unwrap();
+    let mut k = a.shares.key(&unit).unwrap();
+    k.epoch = u64::MAX;
+    assert!(!b.shares.apply_key(&unit, k, "a", &p(&b)).unwrap().adopted);
+}
+
+/// Finding 7: a key is taken only with a well-formed minter that is the sender or a member.
+#[test]
+fn a_key_needs_a_minter_that_is_the_sender_or_a_member() {
+    let (a, b) = (dev("a"), dev("b"));
+    let unit = shared_with_b(&a, &b);
+    let k = a.shares.key(&unit).unwrap();
+    let long = "z".repeat(80);
+    for minter in ["", "c", "../../x", long.as_str()] {
+        let forged = UnitKey {
+            epoch: k.epoch + 1,
+            minter: minter.into(),
+            ..k.clone()
+        };
+        let out = b.shares.apply_key(&unit, forged, "a", &p(&b)).unwrap();
+        assert!(!out.adopted, "{minter:?}");
+    }
+    let good = UnitKey {
+        epoch: k.epoch + 1,
+        minter: "a".into(),
+        ..k
+    };
+    assert!(
+        b.shares
+            .apply_key(&unit, good, "a", &p(&b))
+            .unwrap()
+            .adopted
+    );
+}
+
+/// Finding 8: nothing is written for a unit that does not exist.
+#[test]
+fn an_unknown_unit_gets_no_directory() {
+    let a = dev("a");
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert!(a.shares.upload(id, "x.txt", b"x", &p(&a)).is_err());
+    let f = Fetch {
+        file_id: id.into(),
+        ver: Ver::default(),
+        hash: content_hash(b"x"),
+        size: 1,
+        holders: vec![],
+        local: false,
+    };
+    assert!(a.shares.hold(id, &f, Some(b"x"), true, &p(&a)).is_err());
+    assert!(!a._dir.path().join("private/shares").join(id).exists());
+}
+
+/// Finding 8: when the originals cannot be removed, sharing in place is undone.
+#[cfg(unix)]
+#[test]
+fn sharing_in_place_is_undone_when_the_originals_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = dev("a");
+    a.private.write("docs/a.txt", b"one").unwrap();
+    let root = a._dir.path().join("private");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = a.shares.share_path("docs", &p(&a));
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_err());
+    assert!(a.shares.units(&p(&a)).is_empty());
+    assert_eq!(a.private.read("docs/a.txt").unwrap(), b"one");
+    // and it works once it can
+    a.shares.share_path("docs", &p(&a)).unwrap();
+}
+
+/// Finding 8: two Save as copy of the same version at once make two copies.
+#[test]
+fn concurrent_save_as_copy_makes_distinct_copies() {
+    let (a, b) = (dev("a"), dev("b"));
+    let unit = shared_with_b(&a, &b);
+    get(&a, &b, &unit, "a.txt");
+    let fid = find(&listed(&b, &unit), "a.txt").file_id.clone();
+    a.shares.upload(&unit, "a.txt", b"theirs", &p(&a)).unwrap();
+    pull(&b, &a, &unit);
+    let o = find(&listed(&b, &unit), "a.txt").outdated.clone().unwrap();
+    let f = b.shares.update_needs(&unit, &fid, &o.ver, &p(&b)).unwrap();
+    let data = download(&a, &b, &unit, &f);
+    let pb = p(&b);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let (shares, unit, fid, ver, data, pb) = (&b.shares, &unit, &fid, &o.ver, &data, &pb);
+            s.spawn(move || {
+                shares.save_copy(unit, fid, ver, Some(data), pb).unwrap();
+            });
+        }
+    });
+    let copies: Vec<Listed> = listed(&b, &unit)
+        .into_iter()
+        .filter(|l| l.path.starts_with("a (alpha)"))
+        .collect();
+    assert_eq!(copies.len(), 4, "{copies:?}");
 }

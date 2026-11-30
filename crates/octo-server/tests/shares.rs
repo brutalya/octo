@@ -203,8 +203,13 @@ impl N {
         (s == StatusCode::OK).then_some(b)
     }
 
-    /// Unit key epoch stored here (read from the encrypted index, as the device would).
+    /// Unit key epoch stored here.
     fn epoch(&self, unit: &str) -> u64 {
+        self.unit_key(unit)["epoch"].as_u64().unwrap_or(0)
+    }
+
+    /// Unit key stored here (read from the encrypted index, as the device would).
+    fn unit_key(&self, unit: &str) -> Value {
         let key: [u8; 32] = std::fs::read(self.dir.path().join("keys/private.key"))
             .unwrap()
             .try_into()
@@ -222,7 +227,7 @@ impl N {
         )
         .unwrap();
         let v: Value = serde_json::from_slice(&plain).unwrap();
-        v["key"]["epoch"].as_u64().unwrap_or(0)
+        v["key"].clone()
     }
 }
 
@@ -725,4 +730,76 @@ async fn the_old_private_sync_is_gone_and_shares_are_local_only() {
     assert_eq!(b.read_private("secret.txt").await, None);
     let list = b.ok("GET", "/api/files/private", None).await;
     assert!(list.as_array().unwrap().is_empty());
+}
+
+/// Security review finding 2: a removes c while b removes d. The key a and b end with was
+/// minted for the two of them only, after both removals.
+#[tokio::test]
+async fn concurrent_removals_end_with_a_key_for_the_remaining_members_only() {
+    let url = relay().await;
+    let (a, b, c, d) = (
+        start(&url, "alpha").await,
+        start(&url, "beta").await,
+        start(&url, "gamma").await,
+        start(&url, "delta").await,
+    );
+    pair_full(&a, &b).await;
+    pair_full(&a, &c).await;
+    pair_full(&a, &d).await;
+    let (id_a, id_b, id_c, id_d) = (a.id().await, b.id().await, c.id().await, d.id().await);
+    until(20, "b knows c and d", || async {
+        let (_, v) = b.json("GET", "/api/nodes", None).await;
+        let full = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["trust"] == "full")
+            .count();
+        (full == 3).then_some(())
+    })
+    .await;
+    println!("[Step 1/3] a shares with b, c and d");
+    let (unit, _) = share_docs(&a, &b).await;
+    for id in [&id_c, &id_d] {
+        a.ok(
+            "POST",
+            &format!("/api/shares/{unit}/members"),
+            Some(json!({"node_id": id})),
+        )
+        .await;
+    }
+    let all = [id_a.as_str(), id_b.as_str(), id_c.as_str(), id_d.as_str()];
+    for n in [&a, &b, &c, &d] {
+        wait_members(n, &unit, &all).await;
+    }
+    until(20, "b has the key", || async {
+        (b.epoch(&unit) == a.epoch(&unit)).then_some(())
+    })
+    .await;
+    println!("[Step 2/3] a removes c while b removes d");
+    let (uc, ud) = (
+        format!("/api/shares/{unit}/members/{id_c}"),
+        format!("/api/shares/{unit}/members/{id_d}"),
+    );
+    let (ra, rb) = tokio::join!(a.json("DELETE", &uc, None), b.json("DELETE", &ud, None));
+    assert!(ra.0.is_success(), "{:?}", ra);
+    assert!(rb.0.is_success(), "{:?}", rb);
+    println!("[Step 3/3] a and b converge on one key for the two of them");
+    let mut want = vec![id_a.clone(), id_b.clone()];
+    want.sort();
+    until(30, "one key for a and b only", || async {
+        let (ka, kb) = (a.unit_key(&unit), b.unit_key(&unit));
+        let mut m: Vec<String> = ka["members"]
+            .as_array()?
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        m.sort();
+        (ka == kb && m == want).then_some(())
+    })
+    .await;
+    wait_no_unit(&c, &unit).await;
+    wait_no_unit(&d, &unit).await;
+    wait_members(&a, &unit, &[&id_a, &id_b]).await;
+    wait_members(&b, &unit, &[&id_a, &id_b]).await;
 }

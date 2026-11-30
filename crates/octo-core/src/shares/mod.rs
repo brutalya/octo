@@ -104,12 +104,16 @@ pub struct UnitLog {
     pub members: Vec<MemberRec>,
 }
 
-/// Unit key: 32 random bytes (hex), ordered by `(epoch, minter)`.
+/// Unit key: 32 random bytes (hex), ordered by `(epoch, minter)`. `members` are the effective
+/// members it was minted for: a key whose members include a device that is no longer one
+/// (concurrent removals) is replaced (see `Index::stale_key`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitKey {
     pub epoch: u64,
     pub minter: String,
     pub key: String,
+    #[serde(default)]
+    pub members: Vec<String>,
 }
 
 impl std::fmt::Debug for UnitKey {
@@ -119,13 +123,14 @@ impl std::fmt::Debug for UnitKey {
 }
 
 impl UnitKey {
-    fn generate(epoch: u64, minter: &str) -> Self {
+    fn generate(epoch: u64, minter: &str, members: Vec<String>) -> Self {
         let mut k = [0u8; 32];
         rand::fill(&mut k[..]);
         Self {
             epoch,
             minter: minter.into(),
             key: hex(&k),
+            members,
         }
     }
 
@@ -138,14 +143,24 @@ impl UnitKey {
     }
 }
 
-/// What a change made here has to tell other devices: the unit log to `to`, and the current
-/// unit key to `key_to`.
+/// What a change made here has to tell other devices: the unit log to `to` (effective
+/// members), a redacted log (no name, only its own record) to each device in `notice` (one
+/// that was removed or left), and the current unit key to `key_to`.
 #[derive(Debug, Clone)]
 pub struct Broadcast {
     pub log: UnitLog,
     pub to: Vec<String>,
+    pub notice: Vec<(String, UnitLog)>,
     pub key: Option<UnitKey>,
     pub key_to: Vec<String>,
+}
+
+/// Result of a unit key received from another device.
+#[derive(Debug, Default)]
+pub struct KeyOutcome {
+    pub adopted: bool,
+    /// This device replaced a key that reached a device no longer a member.
+    pub broadcast: Option<Broadcast>,
 }
 
 /// Result of applying a unit log or manifest from another device.
@@ -155,7 +170,8 @@ pub struct LogOutcome {
     pub joined: bool,
     /// This device left the unit (it keeps its held files as unshared Private files).
     pub departed: bool,
-    /// Something to send (this device rotated the key after a leave).
+    /// Something to send (this device rotated the key: a leave, or a key that reached a
+    /// device no longer a member).
     pub broadcast: Option<Broadcast>,
 }
 
@@ -312,6 +328,9 @@ struct Index {
     /// This device left: only the unit and member records are kept (catch-up for others).
     #[serde(default)]
     departed: bool,
+    /// Highest key epoch seen for this unit (a rotation goes above it).
+    #[serde(default)]
+    epoch_seen: u64,
 }
 
 impl Index {
@@ -340,10 +359,12 @@ impl Index {
     }
 
     /// Takes `r` if it is acceptable and newer than the record on file. Returns whether it did.
+    /// Records from other devices go through `take_rec` (author and time checks) first.
     fn put_rec(&mut self, r: &MemberRec) -> bool {
         let valid = r.unit == self.unit.id
-            && !r.node_id.is_empty()
-            && !r.by.is_empty()
+            && valid_node(&r.node_id)
+            && valid_node(&r.by)
+            && r.ts <= max_ts()
             // nobody can add itself (the creator's first record aside), only a device itself
             // writes its `left`
             && !(r.state == RecState::Member
@@ -364,6 +385,12 @@ impl Index {
                 true
             }
         }
+    }
+
+    /// A record from `from`: taken only when `from` wrote it (records are authenticated by the
+    /// session of their author, never relayed) and is an effective member here.
+    fn take_rec(&mut self, r: &MemberRec, from: &str, p: &Peers) -> bool {
+        r.by == from && self.is_effective(from, p) && self.put_rec(r)
     }
 
     /// A record about `node` written here, later than the one it replaces.
@@ -420,7 +447,7 @@ impl Index {
         };
         let h = &mut self.holdings[pos];
         f(&mut h.files);
-        h.seq = now_u64().max(h.seq + 1);
+        h.seq = now_u64().max(h.seq.saturating_add(1));
     }
 
     /// (holder, version) for every effective member holding `e`.
@@ -513,12 +540,40 @@ impl Index {
             .collect()
     }
 
-    /// New key with the next epoch, minted here.
-    fn rotate(&mut self, me: &str) -> UnitKey {
-        let epoch = self.key.as_ref().map_or(0, |k| k.epoch) + 1;
-        let k = UnitKey::generate(epoch, me);
+    /// New key above every epoch seen, minted here for the current effective members. `None`
+    /// without a current key: a device that never had it must not mint a competing one.
+    fn rotate(&mut self, p: &Peers) -> Option<UnitKey> {
+        let cur = self.key.as_ref()?.epoch;
+        let epoch = cur.max(self.epoch_seen).saturating_add(1);
+        let k = UnitKey::generate(epoch, &p.me, self.effective(p));
+        self.epoch_seen = epoch;
         self.key = Some(k.clone());
-        k
+        Some(k)
+    }
+
+    /// The current key was minted for a device that is no longer an effective member.
+    fn stale_key(&self, p: &Peers) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|k| k.members.iter().any(|m| !self.is_effective(m, p)))
+    }
+
+    /// The redacted log a device that is not an effective member gets: no name, only its own
+    /// record.
+    fn notice(&self, node: &str) -> UnitLog {
+        UnitLog {
+            unit: Unit {
+                name: String::new(),
+                name_ver: Ver::default(),
+                ..self.unit.clone()
+            },
+            members: self
+                .members
+                .iter()
+                .filter(|r| r.node_id == node)
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Merges entries from another member: versions are added by `ver`, nothing is removed.
@@ -563,6 +618,9 @@ impl Index {
             if h.node_id == me {
                 continue;
             }
+            if h.seq > max_ts() {
+                continue;
+            }
             match self.holdings.iter_mut().find(|x| x.node_id == h.node_id) {
                 Some(x) if x.seq >= h.seq => {}
                 Some(x) => *x = h.clone(),
@@ -584,7 +642,31 @@ fn valid_version(v: &Version, kind: FileKind, unit: UnitKind) -> bool {
         FileKind::File => is_hash(&v.hash),
         FileKind::Dir => v.hash.is_empty(),
     };
-    path_ok && single && content_ok && !v.ver.by.is_empty()
+    path_ok
+        && single
+        && content_ok
+        && valid_node(&v.ver.by)
+        && v.ver.ts <= max_ts()
+        && v.parent.as_ref().is_none_or(|x| x.ts <= max_ts())
+}
+
+/// Clock skew accepted on stamps from other devices (Unix ms).
+const SKEW_MS: u64 = 10 * 60 * 1000;
+
+/// Latest stamp accepted from another device: now plus the skew. A stamp far in the future
+/// would win every later decision.
+fn max_ts() -> u64 {
+    now_u64().saturating_add(SKEW_MS)
+}
+
+/// A node id as other devices send it: a short token of letters and digits.
+pub(crate) fn valid_node(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A unit name usable as one path component (a folder unit's mount).
+pub(crate) fn valid_name(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/') && crate::files::path::normalize(s).is_ok_and(|n| n == s)
 }
 
 pub(crate) fn is_hash(h: &str) -> bool {

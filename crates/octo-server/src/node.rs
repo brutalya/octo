@@ -119,6 +119,8 @@ enum Cmd {
     Control(NodeId, Vec<u8>),
     /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
     Removed(NodeId),
+    /// The peer was taken out of Private here: drop share messages queued for it.
+    Downgraded(NodeId),
     /// Tell online members of the units changed here to pull (`share_hint`).
     Hint,
     /// The UI is in front again: check the relay link now, reconnect without waiting.
@@ -641,6 +643,7 @@ impl Node {
         };
         self.announce_change(&change, &full).await;
         if trust == Trust::Public {
+            let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
         }
         Ok(())
@@ -1497,6 +1500,14 @@ impl CtlQueue {
         self.q.remove(peer);
     }
 
+    /// Drops queued share messages for `peer` (it left Private: nothing about units may reach
+    /// it any more, except the notices sent after this).
+    fn clear_shares(&mut self, peer: &NodeId) {
+        if let Some(list) = self.q.get_mut(peer) {
+            list.retain(|(k, _)| !k.starts_with("share_"));
+        }
+    }
+
     fn peers(&self) -> impl Iterator<Item = &NodeId> {
         self.q.keys()
     }
@@ -1707,6 +1718,7 @@ impl Actor {
                     }
                 }
             }
+            Cmd::Downgraded(peer) => self.ctl.clear_shares(&peer),
             Cmd::Removed(peer) => {
                 self.ctl.clear(&peer);
                 if self.sessions.is_established(&peer) {
@@ -1894,6 +1906,7 @@ impl Actor {
         for (id, state) in changed {
             match state {
                 MemberState::Public => {
+                    self.ctl.clear_shares(id);
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                 }
                 MemberState::Removed => {
@@ -2303,5 +2316,21 @@ mod tests {
         // Removal clears the peer's queue.
         q.clear(&b);
         assert!(q.take(&b).is_empty());
+    }
+
+    #[test]
+    fn a_downgrade_drops_only_the_queued_share_messages() {
+        let a = id();
+        let mut q = CtlQueue::default();
+        q.push(a, msg("share_log", r#","unit":"u1""#));
+        q.push(a, msg("share_key", r#","unit":"u1""#));
+        q.push(a, msg("share_log", r#","unit":"u2""#));
+        q.push(a, msg("member_name", r#","name":"x""#));
+        q.clear_shares(&a);
+        assert_eq!(q.take(&a), vec![msg("member_name", r#","name":"x""#)]);
+        // queued per unit: two units are two messages
+        q.push(a, msg("share_log", r#","unit":"u1""#));
+        q.push(a, msg("share_log", r#","unit":"u2""#));
+        assert_eq!(q.take(&a).len(), 2);
     }
 }

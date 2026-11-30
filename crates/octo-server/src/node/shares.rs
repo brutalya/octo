@@ -87,7 +87,8 @@ pub(super) fn log_message(log: &UnitLog) -> Option<Vec<u8>> {
 
 pub(super) fn key_message(unit: &str, k: &UnitKey) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({
-        "t": "share_key", "unit": unit, "epoch": k.epoch, "minter": k.minter, "key": k.key
+        "t": "share_key", "unit": unit, "epoch": k.epoch, "minter": k.minter, "key": k.key,
+        "members": k.members
     }))
     .ok()
 }
@@ -108,6 +109,10 @@ async fn send_broadcast(sh: &Shared, b: &Broadcast) {
     };
     for to in &b.to {
         send(to, log_message(&b.log)).await;
+    }
+    // a device that left or was removed hears only its own record
+    for (to, log) in &b.notice {
+        send(to, log_message(log)).await;
     }
     if let Some(k) = &b.key {
         for to in &b.key_to {
@@ -140,6 +145,8 @@ enum ShareCtl {
         epoch: u64,
         minter: String,
         key: String,
+        #[serde(default)]
+        members: Vec<String>,
     },
 }
 
@@ -168,9 +175,19 @@ async fn on_share_ctl(sh: &Arc<Shared>, from: NodeId, bytes: &[u8]) -> Result<()
             epoch,
             minter,
             key,
+            members,
         } => {
-            let k = UnitKey { epoch, minter, key };
-            if blocking(move || shares.apply_key(&unit, k, &f, &p)).await? {
+            let k = UnitKey {
+                epoch,
+                minter,
+                key,
+                members,
+            };
+            let out = blocking(move || shares.apply_key(&unit, k, &f, &p)).await?;
+            if let Some(b) = &out.broadcast {
+                send_broadcast(sh, b).await;
+            }
+            if out.adopted {
                 trigger_sync(sh, from);
             }
         }
