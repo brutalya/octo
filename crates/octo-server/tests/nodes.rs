@@ -58,7 +58,8 @@ async fn start_opts(
         openrouter_base: String::new(),
         ..Config::new(None)
     };
-    let hub = Arc::new(Hub::new(cfg, "test-node").unwrap());
+    let node_id = octo_server::node::node_id(dir.path()).unwrap();
+    let hub = Arc::new(Hub::new(cfg, &node_id).unwrap());
     let node = Node::start(
         hub.clone(),
         dir.path(),
@@ -798,16 +799,6 @@ fn private_state(n: &N) -> (u64, Option<String>) {
     )
 }
 
-async fn wait_epoch(n: &N, epoch: u64) {
-    for _ in 0..100 {
-        if private_state(n).0 == epoch {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("epoch {epoch} never arrived: {:?}", private_state(n).0);
-}
-
 /// a hosts b and c, both full. Returns (a, b, c, id_b, id_c).
 async fn trio() -> (N, N, N, String, String) {
     let url = relay().await;
@@ -834,64 +825,9 @@ async fn trio() -> (N, N, N, String, String) {
 }
 
 #[tokio::test]
-async fn downgrade_rotates_private_key_without_the_downgraded() {
-    let (a, b, c, _id_b, id_c) = trio().await;
-    let (e0, k0) = private_state(&a);
-    assert_eq!(private_state(&b), (e0, k0.clone()));
-    assert_eq!(private_state(&c), (e0, k0.clone()));
-    let (s, _) = a
-        .json(
-            "PATCH",
-            &format!("/api/nodes/{id_c}/trust"),
-            Some(json!({"trust": "public"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
-    let (ea, ka) = private_state(&a);
-    assert_eq!(ea, e0 + 1);
-    assert_ne!(ka, k0);
-    wait_epoch(&b, e0 + 1).await;
-    assert_eq!(private_state(&b).1, ka);
-    // The downgraded node keeps the old epoch and key.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(private_state(&c), (e0, k0));
-    // Upgrading again sends the current key.
-    a.json(
-        "PATCH",
-        &format!("/api/nodes/{id_c}/trust"),
-        Some(json!({"trust": "full"})),
-    )
-    .await;
-    wait_epoch(&c, e0 + 1).await;
-    assert_eq!(private_state(&c).1, ka);
-    assert_eq!(private_state(&a).0, e0 + 1);
-}
-
-#[tokio::test]
-async fn downgraded_member_gets_no_key_from_other_full_members() {
-    // Trust is each node's own opinion: b still has c as full after a downgrades it.
-    let (a, b, c, _id_b, id_c) = trio().await;
-    let (e0, k0) = private_state(&a);
-    let (s, _) = a
-        .json(
-            "PATCH",
-            &format!("/api/nodes/{id_c}/trust"),
-            Some(json!({"trust": "public"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
-    wait_epoch(&b, e0 + 1).await;
-    // A fresh session with b: c reports its old epoch, b must not answer with a's new key.
-    let c = restart(take_offline(c)).await;
-    wait_online(&b, &id_c).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(private_state(&c), (e0, k0));
-}
-
-#[tokio::test]
-async fn removing_a_member_rotates_and_is_local_only() {
+async fn removing_a_member_is_local_only_and_rotates_no_network_key() {
     let (a, b, c, id_b, id_c) = trio().await;
-    let (e0, _) = private_state(&a);
+    let before = private_state(&a);
     // Not tunnelable.
     for (m, p) in [
         ("PATCH", format!("/api/nodes/{id_b}/nodes/{id_c}/trust")),
@@ -908,12 +844,11 @@ async fn removing_a_member_rotates_and_is_local_only() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v) = a.json("GET", "/api/nodes", None).await;
     assert_eq!(v.as_array().unwrap().len(), 2);
-    let (ea, ka) = private_state(&a);
-    assert_eq!(ea, e0 + 1);
-    wait_epoch(&b, e0 + 1).await;
-    assert_eq!(private_state(&b).1, ka);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(private_state(&c).0, e0);
+    // The membership private key is retired: never rotated or sent any more.
+    wait_trust(&b, &id_c, Value::Null).await;
+    assert_eq!(private_state(&a), before);
+    assert_eq!(private_state(&b), before);
+    drop(c);
     // Cannot talk to the removed node any more.
     let (s, _) = a
         .json("GET", &format!("/api/nodes/{id_c}/threads"), None)
@@ -921,7 +856,7 @@ async fn removing_a_member_rotates_and_is_local_only() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-// ---------------------------------------------------------------- private sync (stage 4b, step 2)
+// ---------------------------------------------------------------- Private files
 
 const MULTIPART_B: &str = "XBOUNDARYX";
 
@@ -965,25 +900,6 @@ async fn raw(n: &N, method: &str, uri: &str) -> (StatusCode, Vec<u8>) {
     )
 }
 
-async fn read_private(n: &N, path: &str) -> Option<Vec<u8>> {
-    let (s, b) = raw(n, "GET", &format!("/api/files/private/content?path={path}")).await;
-    (s == StatusCode::OK).then_some(b)
-}
-
-/// Polls until `path` has exactly `want` (None = absent), within a timeout.
-async fn wait_private(n: &N, path: &str, want: Option<&[u8]>) {
-    for _ in 0..150 {
-        if read_private(n, path).await.as_deref() == want {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!(
-        "{path}: expected {want:?}, got {:?}",
-        read_private(n, path).await
-    );
-}
-
 /// Stops the node and returns its data dir, to start it again with `restart`.
 fn take_offline(n: N) -> tempfile::TempDir {
     n.dir
@@ -1008,7 +924,8 @@ async fn restart_opts(dir: tempfile::TempDir, opts: NodeOpts) -> N {
         openrouter_base: String::new(),
         ..Config::new(None)
     };
-    let hub = Arc::new(Hub::new(cfg, "test-node").unwrap());
+    let node_id = octo_server::node::node_id(dir.path()).unwrap();
+    let hub = Arc::new(Hub::new(cfg, &node_id).unwrap());
     let node = Node::start(hub.clone(), dir.path(), opts).unwrap();
     let app = octo_server::app(
         hub,
@@ -1064,61 +981,6 @@ async fn peer_that_comes_online_later_is_redialled_before_connect_timeout() {
 }
 
 #[tokio::test]
-async fn sync_routes_local_manifest_and_blob() {
-    let url = relay().await;
-    let a = start(&url, "alpha", None, None).await;
-    put_private(&a, "docs/a.txt", b"hello").await;
-    let (s, m) = a.json("GET", "/api/sync/private/manifest", None).await;
-    assert_eq!(s, StatusCode::OK, "{m}");
-    let e = m
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["path"] == "docs/a.txt")
-        .unwrap()
-        .clone();
-    let hash = e["hash"].as_str().unwrap().to_string();
-    assert_eq!(e["deleted"], false);
-    let (s, body) = raw(&a, "GET", &format!("/api/sync/private/blob/{hash}")).await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(body, b"hello");
-    let unknown = "0".repeat(64);
-    let (s, _) = raw(&a, "GET", &format!("/api/sync/private/blob/{unknown}")).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    for bad in ["zz", "not-a-hash", "ABCDEF"] {
-        let (s, _) = raw(&a, "GET", &format!("/api/sync/private/blob/{bad}")).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
-    }
-}
-
-#[tokio::test]
-async fn sync_routes_reachable_through_tunnel_by_full_member() {
-    let (a, b, id_b) = paired_trust(None, None, Some(true)).await;
-    put_private(&b, "x.txt", b"x").await;
-    let (s, m) = a
-        .json(
-            "GET",
-            &format!("/api/nodes/{id_b}/sync/private/manifest"),
-            None,
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK, "{m}");
-    assert!(m.as_array().unwrap().iter().any(|e| e["path"] == "x.txt"));
-}
-
-#[tokio::test]
-async fn private_file_syncs_to_full_member_and_delete_propagates() {
-    let (a, b, _) = paired_trust(None, None, Some(true)).await;
-    put_private(&a, "notes/n.txt", b"v1").await;
-    wait_private(&b, "notes/n.txt", Some(b"v1")).await;
-    // B deletes -> A loses it.
-    let (s, _) = raw(&b, "DELETE", "/api/files/private?path=notes/n.txt").await;
-    assert!(s.is_success(), "{s}");
-    wait_private(&a, "notes/n.txt", None).await;
-    wait_private(&b, "notes/n.txt", None).await;
-}
-
-#[tokio::test]
 async fn public_member_gets_403_and_no_private_files() {
     // a hosts b (full) and c (public).
     let url = relay().await;
@@ -1146,50 +1008,10 @@ async fn public_member_gets_403_and_no_private_files() {
         assert_eq!(s, StatusCode::FORBIDDEN, "a -> c {p}");
     }
     put_private(&a, "secret.txt", b"s").await;
-    // Positive control: the full member gets it, so a sync round has certainly happened.
-    wait_private(&b, "secret.txt", Some(b"s")).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let (s, list) = c.json("GET", "/api/files/private", None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(list.as_array().unwrap().is_empty(), "{list}");
-}
-
-#[tokio::test]
-async fn offline_member_catches_up_after_reconnect() {
-    let (a, b, _) = paired_trust(None, None, Some(true)).await;
-    let id_b = b.id().await;
-    put_private(&a, "one.txt", b"1").await;
-    wait_private(&b, "one.txt", Some(b"1")).await;
-    let dir = take_offline(b);
-    put_private(&a, "two.txt", b"2").await;
-    let (s, _) = raw(&a, "DELETE", "/api/files/private?path=one.txt").await;
-    assert!(s.is_success());
-    let b = restart(dir).await;
-    wait_online(&a, &id_b).await;
-    wait_private(&b, "two.txt", Some(b"2")).await;
-    wait_private(&b, "one.txt", None).await;
-}
-
-#[tokio::test]
-async fn private_key_epoch_catches_up_for_member_offline_during_rotation() {
-    let (a, b, c, id_b, id_c) = trio().await;
-    let (e0, _) = private_state(&a);
-    let dir_c = take_offline(c);
-    // Downgrading b rotates the key; c is full but offline and misses it.
-    let (s, _) = a
-        .json(
-            "PATCH",
-            &format!("/api/nodes/{id_b}/trust"),
-            Some(json!({"trust": "public"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
-    let (ea, ka) = private_state(&a);
-    assert_eq!(ea, e0 + 1);
-    let c = restart(dir_c).await;
-    wait_online(&a, &id_c).await;
-    wait_epoch(&c, e0 + 1).await;
-    assert_eq!(private_state(&c).1, ka);
     drop(b);
 }
 
@@ -2266,48 +2088,28 @@ fn edit_membership(dir: &tempfile::TempDir, f: impl FnOnce(&mut Value)) {
 async fn downgrade_on_one_device_applies_on_every_full_member() {
     let (a, b, c, id_b, id_c) = trio().await;
     let id_a = a.id().await;
-    let (e0, k0) = private_state(&a);
-    println!("[Step 1/5] private sync works between all three");
-    put_private(&b, "before.txt", b"0").await;
-    wait_private(&c, "before.txt", Some(b"0")).await;
-    println!("[Step 2/5] a takes c out of Private; b follows");
+    println!("[Step 1/2] a takes c out of Private; b follows");
     set_trust(&a, &id_c, "public").await;
     wait_trust(&b, &id_c, json!("public")).await;
     assert_eq!(trust_at(&b, &id_a).await, "full");
-    wait_epoch(&b, e0 + 1).await;
-    assert_eq!(private_state(&b).1, private_state(&a).1);
-    println!("[Step 3/5] b stops serving Private data to c");
+    println!("[Step 2/2] b stops serving Private data to c");
     for p in [
-        format!("/api/nodes/{id_b}/sync/private/manifest"),
+        format!("/api/nodes/{id_b}/sync/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/manifest"),
         format!("/api/nodes/{id_b}/files/private"),
     ] {
         let (s, _) = raw(&c, "GET", &p).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "c -> b {p}");
     }
-    println!("[Step 4/5] a new Private file on b reaches a, never c");
-    put_private(&b, "after.txt", b"1").await;
-    wait_private(&a, "after.txt", Some(b"1")).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(read_private(&c, "after.txt").await, None);
-    println!("[Step 5/5] c gets no new key from anyone, also after a fresh session");
-    let c = restart(take_offline(c)).await;
-    wait_online(&b, &id_c).await;
-    wait_online(&a, &id_c).await;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(private_state(&c), (e0, k0));
 }
 
 #[tokio::test]
 async fn removal_reaches_every_member_and_the_removed_device_is_told() {
     let (a, b, c, _id_b, id_c) = trio().await;
-    let (e0, _) = private_state(&a);
     println!("[Step 1/3] a removes c while c is online");
     let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_c}"), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    println!("[Step 2/3] b drops c and takes the new key from a");
+    println!("[Step 2/3] b drops c");
     wait_trust(&b, &id_c, Value::Null).await;
-    wait_epoch(&b, e0 + 1).await;
-    assert_eq!(private_state(&b).1, private_state(&a).1);
     println!("[Step 3/3] c is told by whom and leaves the network");
     wait_removed(&c, "alpha").await;
     let (s, _) = c.json("POST", "/api/network/dismiss", None).await;
@@ -2337,43 +2139,17 @@ async fn removed_device_offline_learns_it_from_a_tombstone_on_reconnect() {
 }
 
 #[tokio::test]
-async fn offline_member_catches_up_on_trust_and_the_new_key() {
+async fn offline_member_catches_up_on_trust() {
     let (a, b, c, id_b, id_c) = trio().await;
-    let (e0, _) = private_state(&a);
     println!("[Step 1/3] b is offline while a downgrades c");
     let dir_b = take_offline(b);
     set_trust(&a, &id_c, "public").await;
-    let (ea, ka) = private_state(&a);
-    assert_eq!(ea, e0 + 1);
     println!("[Step 2/3] b comes back");
     let b = restart(dir_b).await;
     wait_online(&a, &id_b).await;
-    println!("[Step 3/3] b has c as public and a's new key");
+    println!("[Step 3/3] b has c as public");
     wait_trust(&b, &id_c, json!("public")).await;
-    wait_epoch(&b, e0 + 1).await;
-    assert_eq!(private_state(&b).1, ka);
     drop(c);
-}
-
-#[tokio::test]
-async fn member_that_missed_a_rotation_catches_up_from_an_upgraded_minter() {
-    // The minter's file comes from an older version: no `private_minted`.
-    let (a, b, c, id_b, id_c) = trio().await;
-    let (e0, _) = private_state(&a);
-    let dir_c = take_offline(c);
-    set_trust(&a, &id_b, "public").await;
-    let (ea, ka) = private_state(&a);
-    assert_eq!(ea, e0 + 1);
-    drop(b);
-    let dir_a = take_offline(a);
-    edit_membership(&dir_a, |v| {
-        v.as_object_mut().unwrap().remove("private_minted");
-    });
-    let a = restart(dir_a).await;
-    let c = restart(dir_c).await;
-    wait_online(&a, &id_c).await;
-    wait_epoch(&c, e0 + 1).await;
-    assert_eq!(private_state(&c).1, ka);
 }
 
 /// a hosts b (full) and c (public). Returns (a, b, c, id_b, id_c).
