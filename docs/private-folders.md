@@ -86,6 +86,25 @@ Read-only members, sharing with guests, nested shares, relay mailbox (4b step 3)
 10. **Free local space**: a local delete (2); no separate feature.
 11. **Mount and skip**: per-device placement (`mount`); a local delete adds the file to `skip`, an explicit Get clears it.
 
+## Implementation (phase 1: backend)
+Core: `octo_core::shares` (store and rules, no network). Node: `octo-server/src/node/shares.rs` (messages, pulls, serving); local API: `octo-server/src/shares_api.rs`. Choices where the spec left room, each the simplest one that keeps file immunity:
+- **Storage**: `<data>/private/shares/<id>/index.bin` (AD `octo-share-index-v1|<id>`) also holds the per-device settings (`autosync`, `mount`, `skip`, `kept`); `blobs/<hash>` holds only the content of versions held here (AD `octo-share-blob-v1|<hash>`), both with the device key. Unshared Private files stay in the existing private store; sharing in place moves them, leaving moves them back.
+- **Mount**: a folder unit's mount is the folder path (elsewhere its name, ` (2)` on a clash); a file unit's mount is the parent folder of the file (top level elsewhere). Files of a unit left behind go to `<mount>/<path>`, ` (2)` before the extension on a clash.
+- **Folders** are entries too (kind `dir`, held like files); getting or uploading a file also holds its parent folders. A folder rename adds a version for it and every entry below it, so it needs all of them here (409 "get the whole folder first").
+- **Shown version**: the listing shows the version held here, else the newest held one (file immunity: the local name stays until Apply). `outdated` is `{ver, by, renamed, path}`, `by` = the device that made the newer version.
+- **Sealing**: `epoch u64 BE || minter length u8 || minter || nonce || ciphertext`, AD `octo-share-seal-v1|<unit>|<epoch>|<minter>|<label>`, label = content hash or `manifest`. A receiver opens it only with its current key; anything else fails the pull, which is retried (the key arrives by catch-up).
+- **Control messages** (IK, `0x01 || JSON`): `{"t":"share_log", unit, log: {unit, members}}` for every change (add, remove, leave, unit rename) and for catch-up, `{"t":"share_key", unit, epoch, minter, key}`, `{"t":"share_hint", unit}`. A device takes a log for a unit it does not know only from a `full` sender that the log names as a member and only if the log names this device as a member added by another device; for a known unit only from an effective member. Logs and keys are applied in order by one worker per node. On session open: the logs of units the peer has a record in (a peer that is not `full` only hears of its own `left`/`removed`), then the current keys of units it is an effective member of. Records: a `member` record about the writer itself is accepted only as the creator's first record; `left` only from the device itself.
+- **Trust (#78)**: when a device stops being `full` (downgrade, removal), the effective member with the smallest node id writes a `removed` record for it in every unit where it is a member, rotates, and sends the log to the members and to that device. The record is what keeps a later upgrade from adding it back. Leaving or being removed from the network leaves every unit (held files are kept).
+- **Departed units** keep a stub (unit and member records only), so a leave reaches members that were offline at the time on their next session.
+- **Holdings `seq`** is `max(now ms, previous + 1)`: it keeps growing after a device left and joined again.
+- **Pruning** of versions nobody holds is not done; they are just not listed.
+- **Online**: `GET /api/shares/:id/files` pings the holders in the background (the `GET /api/nodes` rule), so `online` follows them.
+- **API details**: `POST /api/shares` returns the unit; upload returns the listed entries; `POST .../copy` returns `{path}`; `POST /api/shares/:id/fetch?path=` returns `{fetched}`. Errors: 404 unknown unit or entry, 400 invalid, 409 conflict (not held here, key mismatch), 403 not a member, 502 no holder reachable.
+- **Old key**: the pairing welcome still carries the membership `private_key`, because the joiner reads it as the host's full-trust signal; no control message sends it and it is never rotated.
+- The hub must be opened with the node id of `keys/node.key` (`Node::start` refuses otherwise): records and holdings are stamped with it.
+
+Web phase (next): Private tab with shared folders and files at their mounts, Get / Get all, Upload here, Auto-sync switch, outdated markers with Update / Keep mine / Save as copy and Apply / Keep, file details, Share dialog, Rename, Leave, "Mine" label for the trust switch.
+
 ## Still open
 1. **Delete everywhere** (future): an explicit button that asks every holder to drop its copy.
 2. **Version history** (later): keep and browse previous versions per file, "like git".
