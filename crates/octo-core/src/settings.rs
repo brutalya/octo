@@ -64,6 +64,8 @@ pub struct SettingsView {
     pub node_name: Option<String>,
     pub network_name: Option<String>,
     pub public_sync: bool,
+    /// What the UI prefills when `node_name` is not chosen yet: host name or platform.
+    pub suggested_name: String,
 }
 
 /// The part of the settings the network node cares about.
@@ -105,6 +107,8 @@ pub enum SettingsError {
     BadBudget,
     #[error("relay_url must start with ws:// or wss://")]
     BadRelayUrl,
+    #[error("node_name must not contain control characters")]
+    BadName,
     #[error("settings file: {0}")]
     Io(#[from] std::io::Error),
     #[error("settings file is not valid JSON")]
@@ -120,6 +124,31 @@ fn valid_url(u: &str, schemes: &[&str]) -> bool {
             && p.host().is_some()
             && p.username().is_empty()
             && p.password().is_none()
+    })
+}
+
+/// A readable default for the device name: the host name, or the platform when the host
+/// name says nothing (Android reports `localhost`).
+pub fn suggested_name() -> String {
+    let host = ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .chain(std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .chain(std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| {
+            h.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        })
+        .find(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"));
+    host.unwrap_or_else(|| {
+        if cfg!(target_os = "android") {
+            "Android device".into()
+        } else {
+            "This device".into()
+        }
     })
 }
 
@@ -143,6 +172,7 @@ impl Settings {
             node_name: self.node_name.clone(),
             network_name: self.network_name.clone(),
             public_sync: self.public_sync,
+            suggested_name: suggested_name(),
         }
     }
 
@@ -184,6 +214,12 @@ impl Settings {
         };
         if let Some(r) = relay {
             self.relay_url = r;
+        }
+        if p.node_name
+            .as_deref()
+            .is_some_and(|n| n.chars().any(char::is_control))
+        {
+            return Err(SettingsError::BadName);
         }
         if let Some(n) = p.node_name {
             let n: String = n.trim().chars().take(64).collect();

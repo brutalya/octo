@@ -184,6 +184,7 @@ impl IntoResponse for ApiError {
             CoreError::Policy(_) => StatusCode::FORBIDDEN,
             CoreError::Settings(octo_core::settings::SettingsError::BadUrl)
             | CoreError::Settings(octo_core::settings::SettingsError::BadBudget)
+            | CoreError::Settings(octo_core::settings::SettingsError::BadName)
             | CoreError::Settings(octo_core::settings::SettingsError::BadRelayUrl) => {
                 StatusCode::BAD_REQUEST
             }

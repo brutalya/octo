@@ -16,9 +16,10 @@ let relayStatus: unknown;
 let relayCheck: unknown;
 let pairing: unknown;
 let network: unknown;
+let unnamed = false;
 const joined = { joined: true, name: 'Home net', relay_host: 'r', devices: 3 };
 const alone = { joined: false, name: null, relay_host: null, devices: 1 };
-const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: 'ws://r/relay', node_name: 'Home', network_name: null };
+const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: 'ws://r/relay', node_name: 'Home' as string | null, network_name: null, suggested_name: 'devbox' };
 const openRelay = async () => {
   await userEvent.click(await screen.findByRole('button', { name: 'Network menu' }));
   await userEvent.click(screen.getByRole('menuitem', { name: 'Relay' }));
@@ -28,6 +29,7 @@ const calls = (m: string, u: string) =>
 
 beforeEach(() => {
   pending = null;
+  unnamed = false;
   relayStatus = { configured: true, active: true, online: true, error: null };
   relayCheck = { ok: true, error: null };
   pairing = { stage: 'idle', invite: null };
@@ -37,7 +39,7 @@ beforeEach(() => {
     if (url === '/api/network/create') return json((network = joined));
     if (url === '/api/network/leave') { network = alone; return new Response(null, { status: 204 }); }
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
-    if (url === '/api/settings') return json(settings);
+    if (url === '/api/settings') return json(unnamed ? { ...settings, node_name: null } : settings);
     if (url === '/api/pairing') return json(pairing);
     if (url === '/api/nodes') return json(nodes);
     if (url === '/api/pairing/invite') return json({ code: 'ws://r/relay#TOK', expires_at: Math.floor(Date.now() / 1000) + 300 });
@@ -61,7 +63,6 @@ describe('Network: in a network', () => {
     expect(await screen.findByRole('heading', { name: 'Home net' })).toBeInTheDocument();
     expect(screen.getByText('r · 3 devices')).toBeInTheDocument();
     expect(await screen.findByLabelText('Node name')).toHaveValue('Home');
-    expect(screen.getByPlaceholderText('Device name')).toBe(screen.getByLabelText('Node name'));
     expect(await screen.findByText('Vps')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Add device' })).toHaveTextContent('Add device');
     expect(screen.queryByLabelText('Code from the other device')).toBeNull();
@@ -105,14 +106,29 @@ describe('Network: in a network', () => {
     expect(await screen.findByRole('button', { name: 'Join a network' })).toBeInTheDocument();
   });
 
-  it('saves the node name on blur', async () => {
+  it('renames with Enter or Save name; the button appears only when the name changed', async () => {
+    render(<Network />);
+    const name = await screen.findByLabelText('Node name');
+    expect(screen.queryByRole('button', { name: 'Save name' })).toBeNull();
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Box{Enter}');
+    expect(JSON.parse((calls('PATCH', '/api/settings')[0][1] as RequestInit).body as string)).toEqual({ node_name: 'Box' });
+  });
+
+  it('refuses an empty name inline instead of resetting it', async () => {
     render(<Network />);
     const name = await screen.findByLabelText('Node name');
     await userEvent.clear(name);
-    await userEvent.type(name, 'Box');
-    await userEvent.tab();
-    const c = f.mock.calls.find((x) => (x[1] as RequestInit | undefined)?.method === 'PATCH');
-    expect(JSON.parse(((c as unknown[])[1] as RequestInit).body as string)).toEqual({ node_name: 'Box' });
+    await userEvent.type(name, '{Enter}');
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a name');
+    expect(calls('PATCH', '/api/settings')).toHaveLength(0);
+  });
+
+  it('Add device is disabled while the device has no chosen name', async () => {
+    unnamed = true;
+    render(<Network />);
+    await screen.findByLabelText('Node name');
+    expect(screen.getByRole('button', { name: 'Add device' })).toBeDisabled();
   });
 
   it('add device shows code with countdown, then SAS and confirm', async () => {
@@ -434,7 +450,20 @@ describe('Network: not in a network', () => {
     const create = screen.getByRole('button', { name: 'Create a network' });
     expect(join.compareDocumentPosition(create) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Add device' })).toBeNull();
-    expect(screen.queryByLabelText('Node name')).toBeNull();
+    expect(screen.getByLabelText('Node name')).toHaveValue('Home');
+  });
+
+  it('without a chosen name the name comes first: prefilled, and Join and Create wait for it', async () => {
+    unnamed = true;
+    render(<Network />);
+    const field = await screen.findByLabelText('Node name');
+    expect(field).toHaveValue('devbox');
+    expect(screen.getByRole('button', { name: 'Join a network' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create a network' })).toBeDisabled();
+    await userEvent.click(screen.getByRole('button', { name: 'Save name' }));
+    expect(JSON.parse((calls('PATCH', '/api/settings')[0][1] as RequestInit).body as string)).toEqual({ node_name: 'devbox' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Join a network' })).toBeEnabled());
+    expect(screen.getByRole('button', { name: 'Create a network' })).toBeEnabled();
   });
 
   it('join sends the code, connects, then shows the numbers without the private toggle', async () => {

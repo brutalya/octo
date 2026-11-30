@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
+import { NameForm } from './DeviceName';
 import { errMsg } from '../lib/format';
 import { classifyCode, codeHost, joinRelay, relayFromCode, splitRelay } from '../lib/relay';
 import { useClickOutside } from '../lib/useClickOutside';
@@ -81,7 +82,6 @@ export function Network() {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [net, setNet] = useState<NetworkView | null>(null);
   const [view, setView] = useState<View>('choose');
-  const [name, setName] = useState('');
   const [address, setAddress] = useState('');
   const [relayKey, setRelayKey] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -115,7 +115,6 @@ export function Network() {
   const loadSettings = () =>
     api.settings().then((s) => {
       setSettings(s);
-      setName(s.node_name ?? '');
       const r = splitRelay(s.relay_url);
       setAddress(r.address);
       setRelayKey(r.key);
@@ -348,9 +347,31 @@ export function Network() {
   };
 
   const self = nodes.find((n) => n.is_self);
-  const selfName = settings?.node_name || name || self?.name || 'this device';
+  const selfName = settings?.node_name || self?.name || 'this device';
   const members = nodes.filter((n) => !n.is_self);
   const peer = pending?.peer_name || 'The new device';
+  const named = settings?.node_name != null;
+  const deviceCard = settings && (
+    <div className={`${card} flex items-center gap-3 p-3`}>
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
+        <Monitor size={18} />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="text-xs text-slate-500">This device, as others see it</span>
+        <NameForm
+          key={settings.node_name ?? ''}
+          initial={settings.node_name ?? settings.suggested_name}
+          label="Node name"
+          submit="Save name"
+          onlyWhenChanged={named}
+          onSave={async (n) => {
+            setSettings(await api.patchSettings({ node_name: n }));
+            setError(null);
+          }}
+        />
+      </div>
+    </div>
+  );
   const errorLine = error && <span className="text-sm text-red-500">{error}</span>;
 
   const pairingCard = pending ? (
@@ -566,10 +587,12 @@ export function Network() {
           </h2>
           <p className="text-sm text-slate-500">Connect it to your other devices to see their chats and files here.</p>
         </div>
+        {deviceCard}
         <button
           aria-label="Join a network"
+          disabled={!named}
           onClick={() => setView('join')}
-          className={`${choice} border-indigo-500 bg-indigo-50 hover:bg-indigo-100`}
+          className={`${choice} border-indigo-500 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-40`}
         >
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500 text-slate-50">
             <LogIn size={19} />
@@ -582,8 +605,9 @@ export function Network() {
         </button>
         <button
           aria-label="Create a network"
+          disabled={!named}
           onClick={() => setView('create')}
-          className={`${choice} border-slate-200 bg-white hover:bg-slate-100`}
+          className={`${choice} border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40`}
         >
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
             <Plus size={19} />
@@ -775,24 +799,7 @@ export function Network() {
           </div>
         )}
 
-        {settings && (
-          <div className={`${card} flex items-center gap-3 p-3`}>
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
-              <Monitor size={18} />
-            </span>
-            <label className="flex min-w-0 flex-1 flex-col gap-1">
-              <span className="text-xs text-slate-500">This device, as others see it</span>
-              <input
-                aria-label="Node name"
-                placeholder="Device name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                onBlur={() => name !== (settings.node_name ?? '') && void save({ node_name: name })}
-                className={input}
-              />
-            </label>
-          </div>
-        )}
+        {deviceCard}
 
         {members.length > 0 && (
           <ul className={`${card} divide-y divide-slate-200`}>
@@ -849,8 +856,9 @@ export function Network() {
 
         {pairingCard ?? (
           <button
+            disabled={!named}
             onClick={() => void invite()}
-            className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100"
+            className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"
           >
             <Plus size={17} />
             Add device

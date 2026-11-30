@@ -320,6 +320,8 @@ async fn settings_get_patch_mask_and_validate() {
     assert_eq!(v["ollama_url"], "http://127.0.0.1:11434");
     assert_eq!(v["openrouter_api_key"], Value::Null);
     assert_eq!(v["history_char_budget"], 24000);
+    assert_eq!(v["node_name"], Value::Null);
+    assert!(!v["suggested_name"].as_str().unwrap().is_empty());
 
     let r = call(
         &app,
@@ -346,6 +348,7 @@ async fn settings_get_patch_mask_and_validate() {
     for bad in [
         json!({"ollama_url": "ftp://x"}),
         json!({"history_char_budget": 0}),
+        json!({"node_name": "a\nb"}),
     ] {
         assert_eq!(
             call(&app, "PATCH", "/api/settings", Some(bad))

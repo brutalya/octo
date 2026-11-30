@@ -3,7 +3,7 @@ import { render, screen, within, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { SettingsModal } from './SettingsModal';
 
-const settings = { ollama_url: 'http://127.0.0.1:11434', openrouter_api_key: 'sk-...abcd', history_char_budget: 24000 };
+const settings = { ollama_url: 'http://127.0.0.1:11434', openrouter_api_key: 'sk-...abcd', history_char_budget: 24000, node_name: 'Home', suggested_name: 'devbox' };
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 let f: ReturnType<typeof vi.fn>;
 const patchBody = (): unknown => {
