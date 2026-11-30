@@ -819,6 +819,7 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/network/create", post(network_create))
         .route("/network/leave", post(network_leave))
         .route("/network/wake", post(network_wake))
+        .route("/network/dismiss", post(network_dismiss))
         .with_state(node)
 }
 
@@ -987,6 +988,11 @@ async fn network_leave(State(n): State<Arc<Node>>) -> Result<StatusCode, NodeErr
 async fn network_wake(State(n): State<Arc<Node>>) -> StatusCode {
     n.wake().await;
     StatusCode::NO_CONTENT
+}
+
+async fn network_dismiss(State(n): State<Arc<Node>>) -> Result<StatusCode, NodeError> {
+    n.dismiss_removed()?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn pairing_cancel(State(n): State<Arc<Node>>) -> StatusCode {

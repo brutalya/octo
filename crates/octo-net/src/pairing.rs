@@ -12,7 +12,9 @@
 //! 0x25 busy (plaintext: the code is taken), 0x26 heartbeat (plaintext, ignored).
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
-use crate::membership::{Member, Membership, NetworkKey, PrivateKey, Trust, valid_display_name};
+use crate::membership::{
+    Change, Member, MemberState, Membership, NetworkKey, PrivateKey, Trust, valid_display_name,
+};
 use crate::relay_client::{ERR_PEER_UNAVAILABLE, Event, RelayClientConfig, RelayHandle};
 use blake2::{Blake2s256, Digest};
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
@@ -890,11 +892,19 @@ fn decode32(s: &str) -> Result<[u8; 32]> {
 
 /// Plaintext for the host to send (over an established IK session) to every other member.
 pub fn announcement(m: &Member) -> Result<Vec<u8>> {
+    announcement_with(m, None)
+}
+
+/// Like [`announcement`], with the decision that added the member (it lets a member that was
+/// removed earlier come back). Older nodes ignore the extra field.
+pub fn announcement_with(m: &Member, change: Option<&Change>) -> Result<Vec<u8>> {
     let mut m = m.clone();
     m.agents = false; // local opinion, never announced
-    Ok(serde_json::to_vec(
-        &serde_json::json!({"t": "member_added", "member": m}),
-    )?)
+    let mut v = serde_json::json!({"t": "member_added", "member": m});
+    if let Some(c) = change {
+        v["change"] = serde_json::to_value(c)?;
+    }
+    Ok(serde_json::to_vec(&v)?)
 }
 
 /// Plaintext handing the private key of `epoch` to a full-trust member.
@@ -904,28 +914,129 @@ pub fn private_key_message(epoch: u64, key: &[u8; 32]) -> Result<Vec<u8>> {
     )?)
 }
 
+/// One decision about a member, sent by the device that made it to the full members.
+pub fn state_message(c: &Change) -> Result<Vec<u8>> {
+    let mut v = serde_json::to_value(c)?;
+    v["t"] = "member_state".into();
+    Ok(serde_json::to_vec(&v)?)
+}
+
+/// Decisions per message in a `member_log` (each about 150 bytes; a session frame holds 65000).
+const LOG_CHUNK: usize = 200;
+
+/// Every decision this node has, sent to a full member when a session opens (catch-up), split
+/// into messages that fit a session frame.
+pub fn log_messages(changes: &[Change]) -> Result<Vec<Vec<u8>>> {
+    changes
+        .chunks(LOG_CHUNK)
+        .map(|c| {
+            Ok(serde_json::to_vec(
+                &serde_json::json!({"t": "member_log", "changes": c}),
+            )?)
+        })
+        .collect()
+}
+
+/// This device's own display name, set at `ts` (its clock, Unix ms). Sent to every member;
+/// it can only ever rename the sender's own entry.
+pub fn name_message(name: &str, ts: u64) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &serde_json::json!({"t": "member_name", "name": name, "ts": ts}),
+    )?)
+}
+
+/// Tells a removed node that `by` removed it.
+pub fn removed_message(by: &NodeId) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &serde_json::json!({"t": "removed", "by": by}),
+    )?)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Control {
-    MemberAdded { member: Member },
-    PrivateKey { epoch: u64, key: String },
+    MemberAdded {
+        member: Member,
+        #[serde(default)]
+        change: Option<Change>,
+    },
+    PrivateKey {
+        epoch: u64,
+        key: String,
+    },
+    MemberState(Change),
+    MemberLog {
+        changes: Vec<Change>,
+    },
+    Removed {
+        by: NodeId,
+    },
+    MemberName {
+        name: String,
+        ts: u64,
+    },
+}
+
+/// What a control message changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// Members whose state changed, in order.
+    pub changed: Vec<(NodeId, MemberState)>,
+    /// A full member told this node that `by` removed it from the network.
+    pub removed_by: Option<NodeId>,
+    /// The sender renamed itself.
+    pub renamed: bool,
 }
 
 /// Applies a control message received over an IK session from `from`: `member_added` or
 /// `private_key`. Only full-trust members may send either.
 pub fn apply_control(membership: &mut Membership, from: &NodeId, plaintext: &[u8]) -> Result<()> {
+    handle_control(membership, from, plaintext).map(|_| ())
+}
+
+/// Applies a control message from member `from` and reports what changed. Messages from
+/// members that are not full here change nothing; an unknown message is an error (and ignored
+/// by the caller, which is how older nodes treat newer messages).
+pub fn handle_control(
+    membership: &mut Membership,
+    from: &NodeId,
+    plaintext: &[u8],
+) -> Result<Applied> {
     let trust = membership.trust_of(from).ok_or(NetError::NotMember)?;
+    let mut out = Applied::default();
     match serde_json::from_slice::<Control>(plaintext)? {
-        Control::MemberAdded { member } => apply_announcement(membership, from, member),
+        Control::MemberAdded { member, change } => {
+            apply_announcement_with(membership, from, member, change.as_ref())?;
+        }
         Control::PrivateKey { epoch, key } => {
             if trust != Trust::Full {
                 return Err(NetError::NotMember);
             }
             let key = PrivateKey::from_bytes(decode32(&key)?);
             membership.adopt_private(epoch, &key)?;
-            Ok(())
+        }
+        Control::MemberState(c) => {
+            if membership.apply_change(from, &c)? {
+                out.changed.push((c.node_id, c.state));
+            }
+        }
+        Control::MemberLog { changes } => {
+            for c in changes {
+                if membership.apply_change(from, &c)? {
+                    out.changed.push((c.node_id, c.state));
+                }
+            }
+        }
+        Control::Removed { by } => {
+            if trust == Trust::Full {
+                out.removed_by = Some(by);
+            }
+        }
+        Control::MemberName { name, ts } => {
+            out.renamed = membership.apply_name(from, &name, ts)?;
         }
     }
+    Ok(out)
 }
 
 /// Applies a parsed announcement from `from`. Only a full-trust member may announce, and an
@@ -933,13 +1044,19 @@ pub fn apply_control(membership: &mut Membership, from: &NodeId, plaintext: &[u8
 pub fn apply_announcement(
     membership: &mut Membership,
     from: &NodeId,
+    member: Member,
+) -> Result<()> {
+    apply_announcement_with(membership, from, member, None)
+}
+
+fn apply_announcement_with(
+    membership: &mut Membership,
+    from: &NodeId,
     mut member: Member,
+    change: Option<&Change>,
 ) -> Result<()> {
     member.agents = false;
-    if membership.trust_of(from).ok_or(NetError::NotMember)? != Trust::Full {
-        return Err(NetError::NotMember);
-    }
-    membership.add(member)?;
+    membership.add_announced(from, member, change)?;
     Ok(())
 }
 

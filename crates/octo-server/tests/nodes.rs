@@ -1646,7 +1646,7 @@ async fn network_view_and_create() {
     let a = start("", "alpha", None, None).await;
     assert_eq!(
         network(&a).await,
-        json!({"joined": false, "name": null, "relay_host": null, "devices": 1})
+        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null})
     );
 
     println!("[Step 2/4] a bad relay code is refused and changes nothing");
@@ -1671,7 +1671,7 @@ async fn network_view_and_create() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v,
-        json!({"joined": true, "name": "Home", "relay_host": "127.0.0.1", "devices": 1})
+        json!({"joined": true, "name": "Home", "relay_host": "127.0.0.1", "devices": 1, "removed_by": null})
     );
     assert_eq!(relay_of(&a).await, url);
 
@@ -1742,7 +1742,7 @@ async fn leave_then_join_another_network() {
     );
     assert_eq!(
         network(&a).await,
-        json!({"joined": false, "name": null, "relay_host": null, "devices": 1})
+        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null})
     );
     let (_, nodes) = a.json("GET", "/api/nodes", None).await;
     assert!(
@@ -2203,4 +2203,311 @@ async fn second_joiner_on_one_code_gets_an_error() {
         a.json("GET", "/api/pairing", None).await.1["stage"],
         "confirm"
     );
+}
+
+// ---------------------------------------------------------------- network-wide trust (#78)
+
+/// Trust `n` grants member `id`, or `Null` when `id` is not a member there.
+async fn trust_at(n: &N, id: &str) -> Value {
+    let (_, v) = n.json("GET", "/api/nodes", None).await;
+    v.as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["node_id"] == id)
+        .map(|x| x["trust"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// Polls until `n` grants `id` the trust `want` (`Null` = not a member).
+async fn wait_trust(n: &N, id: &str, want: Value) {
+    for _ in 0..150 {
+        if trust_at(n, id).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{id}: expected {want}, got {}", trust_at(n, id).await);
+}
+
+async fn set_trust(n: &N, id: &str, trust: &str) {
+    let (s, v) = n
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id}/trust"),
+            Some(json!({"trust": trust})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+/// Polls until `n` left its network because another device removed it.
+async fn wait_removed(n: &N, by: &str) {
+    for _ in 0..150 {
+        let v = network(n).await;
+        if v["removed_by"] == by {
+            assert_eq!(v["joined"], false, "{v}");
+            assert_eq!(node_count(n).await, 1);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never told it was removed: {}", network(n).await);
+}
+
+/// The membership file of a stopped node, edited in place.
+fn edit_membership(dir: &tempfile::TempDir, f: impl FnOnce(&mut Value)) {
+    let p = dir.path().join("membership.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    f(&mut v);
+    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn downgrade_on_one_device_applies_on_every_full_member() {
+    let (a, b, c, id_b, id_c) = trio().await;
+    let id_a = a.id().await;
+    let (e0, k0) = private_state(&a);
+    println!("[Step 1/5] private sync works between all three");
+    put_private(&b, "before.txt", b"0").await;
+    wait_private(&c, "before.txt", Some(b"0")).await;
+    println!("[Step 2/5] a takes c out of Private; b follows");
+    set_trust(&a, &id_c, "public").await;
+    wait_trust(&b, &id_c, json!("public")).await;
+    assert_eq!(trust_at(&b, &id_a).await, "full");
+    wait_epoch(&b, e0 + 1).await;
+    assert_eq!(private_state(&b).1, private_state(&a).1);
+    println!("[Step 3/5] b stops serving Private data to c");
+    for p in [
+        format!("/api/nodes/{id_b}/sync/private/manifest"),
+        format!("/api/nodes/{id_b}/files/private"),
+    ] {
+        let (s, _) = raw(&c, "GET", &p).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "c -> b {p}");
+    }
+    println!("[Step 4/5] a new Private file on b reaches a, never c");
+    put_private(&b, "after.txt", b"1").await;
+    wait_private(&a, "after.txt", Some(b"1")).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(read_private(&c, "after.txt").await, None);
+    println!("[Step 5/5] c gets no new key from anyone, also after a fresh session");
+    let c = restart(take_offline(c)).await;
+    wait_online(&b, &id_c).await;
+    wait_online(&a, &id_c).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(private_state(&c), (e0, k0));
+}
+
+#[tokio::test]
+async fn removal_reaches_every_member_and_the_removed_device_is_told() {
+    let (a, b, c, _id_b, id_c) = trio().await;
+    let (e0, _) = private_state(&a);
+    println!("[Step 1/3] a removes c while c is online");
+    let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    println!("[Step 2/3] b drops c and takes the new key from a");
+    wait_trust(&b, &id_c, Value::Null).await;
+    wait_epoch(&b, e0 + 1).await;
+    assert_eq!(private_state(&b).1, private_state(&a).1);
+    println!("[Step 3/3] c is told by whom and leaves the network");
+    wait_removed(&c, "alpha").await;
+    let (s, _) = c.json("POST", "/api/network/dismiss", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(network(&c).await["removed_by"], Value::Null);
+}
+
+#[tokio::test]
+async fn removed_device_offline_learns_it_from_a_tombstone_on_reconnect() {
+    let (a, b, c, id_b, id_c) = trio().await;
+    let id_a = a.id().await;
+    println!("[Step 1/4] c is offline when a removes it");
+    let dir_c = take_offline(c);
+    let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_trust(&b, &id_c, Value::Null).await;
+    println!("[Step 2/4] a goes away; b restarts (the tombstone is on disk)");
+    drop(a);
+    let b = restart(take_offline(b)).await;
+    println!("[Step 3/4] c comes back and only b is there to answer");
+    let c = restart(dir_c).await;
+    wait_removed(&c, "alpha").await;
+    println!("[Step 4/4] b still has no c, c has no members");
+    assert_eq!(trust_at(&b, &id_c).await, Value::Null);
+    assert_eq!(trust_at(&c, &id_a).await, Value::Null);
+    assert_eq!(trust_at(&c, &id_b).await, Value::Null);
+}
+
+#[tokio::test]
+async fn offline_member_catches_up_on_trust_and_the_new_key() {
+    let (a, b, c, id_b, id_c) = trio().await;
+    let (e0, _) = private_state(&a);
+    println!("[Step 1/3] b is offline while a downgrades c");
+    let dir_b = take_offline(b);
+    set_trust(&a, &id_c, "public").await;
+    let (ea, ka) = private_state(&a);
+    assert_eq!(ea, e0 + 1);
+    println!("[Step 2/3] b comes back");
+    let b = restart(dir_b).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 3/3] b has c as public and a's new key");
+    wait_trust(&b, &id_c, json!("public")).await;
+    wait_epoch(&b, e0 + 1).await;
+    assert_eq!(private_state(&b).1, ka);
+    drop(c);
+}
+
+#[tokio::test]
+async fn member_that_missed_a_rotation_catches_up_from_an_upgraded_minter() {
+    // The minter's file comes from an older version: no `private_minted`.
+    let (a, b, c, id_b, id_c) = trio().await;
+    let (e0, _) = private_state(&a);
+    let dir_c = take_offline(c);
+    set_trust(&a, &id_b, "public").await;
+    let (ea, ka) = private_state(&a);
+    assert_eq!(ea, e0 + 1);
+    drop(b);
+    let dir_a = take_offline(a);
+    edit_membership(&dir_a, |v| {
+        v.as_object_mut().unwrap().remove("private_minted");
+    });
+    let a = restart(dir_a).await;
+    let c = restart(dir_c).await;
+    wait_online(&a, &id_c).await;
+    wait_epoch(&c, e0 + 1).await;
+    assert_eq!(private_state(&c).1, ka);
+}
+
+/// a hosts b (full) and c (public). Returns (a, b, c, id_b, id_c).
+async fn trio_with_guest() -> (N, N, N, String, String) {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    pair_nodes(&a, &c, Some(false)).await;
+    let id_c = c.id().await;
+    wait_online(&a, &id_c).await;
+    wait_member(&b, &id_c).await;
+    (a, b, c, id_b, id_c)
+}
+
+#[tokio::test]
+async fn public_device_cannot_change_anyones_trust() {
+    let (a, b, c, id_b, id_c) = trio_with_guest().await;
+    let id_a = a.id().await;
+    let (e0, _) = private_state(&a);
+    println!("[Step 1/3] c marks a and b as full on its own side, then downgrades b");
+    set_trust(&c, &id_a, "full").await;
+    set_trust(&c, &id_b, "full").await;
+    set_trust(&c, &id_b, "public").await;
+    wait_online(&c, &id_a).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    println!("[Step 2/3] nobody else follows c");
+    assert_eq!(trust_at(&a, &id_b).await, "full");
+    assert_eq!(trust_at(&a, &id_c).await, "public");
+    assert_eq!(trust_at(&b, &id_c).await, "public");
+    assert_eq!(private_state(&a).0, e0);
+    println!("[Step 3/3] no device can raise itself: there is no own entry to change");
+    let (s, _) = c
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id_c}/trust"),
+            Some(json!({"trust": "full"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(trust_at(&a, &id_c).await, "public");
+    assert_eq!(trust_at(&b, &id_c).await, "public");
+}
+
+#[tokio::test]
+async fn last_change_wins_and_an_older_one_is_ignored() {
+    let (a, b, c, id_b, id_c) = trio().await;
+    let id_a = a.id().await;
+    println!("[Step 1/4] a downgrades c, then b takes c back into Private");
+    set_trust(&a, &id_c, "public").await;
+    wait_trust(&b, &id_c, json!("public")).await;
+    set_trust(&b, &id_c, "full").await;
+    wait_trust(&a, &id_c, json!("full")).await;
+    println!("[Step 2/4] b is restored from an old copy that still has a's older decision");
+    let dir_b = take_offline(b);
+    edit_membership(&dir_b, |v| {
+        for m in v["members"].as_array_mut().unwrap() {
+            if m["node_id"] == id_c.as_str() {
+                m["trust"] = json!("public");
+            }
+        }
+        for ch in v["changes"].as_array_mut().unwrap() {
+            if ch["node_id"] == id_c.as_str() {
+                ch["state"] = json!("public");
+                ch["ts"] = json!(1);
+                ch["by"] = json!(id_a);
+            }
+        }
+    });
+    let b = restart(dir_b).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 3/4] a ignores the stale decision and b takes the newer one");
+    wait_trust(&b, &id_c, json!("full")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(trust_at(&a, &id_c).await, "full");
+    println!("[Step 4/4] c is full everywhere");
+    assert_eq!(trust_at(&b, &id_c).await, "full");
+    drop(c);
+}
+
+/// Name `n` shows for member `id` (`Null` when not a member).
+async fn name_at(n: &N, id: &str) -> Value {
+    let (_, v) = n.json("GET", "/api/nodes", None).await;
+    v.as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["node_id"] == id)
+        .map(|x| x["name"].clone())
+        .unwrap_or(Value::Null)
+}
+
+async fn wait_name(n: &N, id: &str, want: &str) {
+    for _ in 0..150 {
+        if name_at(n, id).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{id}: expected name {want}, got {}", name_at(n, id).await);
+}
+
+#[tokio::test]
+async fn a_rename_reaches_every_member_also_one_that_was_offline() {
+    let (a, b, c, id_b, id_c) = trio().await;
+    println!("[Step 1/3] c goes offline, b renames itself");
+    let dir_c = take_offline(c);
+    let (s, v) = b
+        .json(
+            "PATCH",
+            "/api/settings",
+            Some(json!({"node_name": "bravo"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    println!("[Step 2/3] a shows the new name");
+    wait_name(&a, &id_b, "bravo").await;
+    println!("[Step 3/3] c learns it when it is back");
+    let c = restart(dir_c).await;
+    wait_online(&b, &id_c).await;
+    wait_name(&c, &id_b, "bravo").await;
+    assert_eq!(name_at(&c, &a.id().await).await, "alpha");
+}
+
+#[tokio::test]
+async fn a_guest_rename_is_taken_too() {
+    let (a, b, c, _id_b, id_c) = trio_with_guest().await;
+    let (s, _) = c
+        .json("PATCH", "/api/settings", Some(json!({"node_name": "vps"})))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    wait_name(&a, &id_c, "vps").await;
+    drop(b);
 }

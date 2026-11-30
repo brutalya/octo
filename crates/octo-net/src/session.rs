@@ -235,13 +235,13 @@ impl Sessions {
         Ok(())
     }
 
-    /// Starts a handshake to a member; returns the frame to send.
+    /// Starts a handshake to a member (or a removed member, to tell it); returns the frame.
     pub fn connect(&mut self, m: &Membership, peer: NodeId) -> Result<Vec<u8>> {
-        let member = m.get(&peer).ok_or(NetError::NotMember)?;
+        let pubkey = m.session_key(&peer).ok_or(NetError::NotMember)?;
         let pro = prologue(m);
         let mut hs = Builder::new(IK_PARAMS.parse()?)
             .local_private_key(self.key.secret())?
-            .remote_public_key(&member.pubkey)?
+            .remote_public_key(&pubkey)?
             .prologue(&pro)?
             .build_initiator()?;
         self.last_ts_out = now_ms().max(self.last_ts_out + 1);
@@ -270,7 +270,7 @@ impl Sessions {
     }
 
     fn on_hs1(&mut self, m: &Membership, from: NodeId, body: &[u8]) -> Result<Handled> {
-        let member = m.get(&from).ok_or(NetError::NotMember)?;
+        let pubkey = m.session_key(&from).ok_or(NetError::NotMember)?;
         // Simultaneous connect: the smaller node id stays initiator, the other one yields.
         if self.init_pending(&from) && self.key.node_id() < from {
             return Ok(Handled::Ignored);
@@ -284,7 +284,7 @@ impl Sessions {
         let n = hs.read_message(body, &mut pl)?;
         let ts = u64::from_be_bytes(pl[..n].try_into().map_err(|_| NetError::Malformed)?);
         // The static key that actually authenticated must be the member we think `from` is.
-        if hs.get_remote_static() != Some(member.pubkey.as_slice()) {
+        if hs.get_remote_static() != Some(pubkey.as_slice()) {
             return Err(NetError::NotMember);
         }
         if self.last_ts_in.get(&from).is_some_and(|last| ts <= *last) {

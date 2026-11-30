@@ -70,7 +70,7 @@ impl PrivateKey {
     }
 }
 
-/// Per-member trust, a local policy of each node. `Full` members may use this node's private
+/// Network-wide trust of a member. `Full` members may use the private
 /// space and hold the private key; `Public` members only reach public data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +101,9 @@ pub struct Member {
     /// accepted from other nodes.
     #[serde(default)]
     pub agents: bool,
+    /// When the member last renamed itself (its own clock, Unix ms; 0 = name from pairing).
+    #[serde(default)]
+    pub name_ts: u64,
 }
 
 impl Member {
@@ -120,6 +123,7 @@ impl Member {
             added_at,
             trust: Trust::Public,
             agents: false,
+            name_ts: 0,
         }
     }
 
@@ -148,6 +152,42 @@ mod hex32 {
     }
 }
 
+/// A member's network-wide state, as last decided by a full member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberState {
+    Full,
+    Public,
+    Removed,
+}
+
+impl From<Trust> for MemberState {
+    fn from(t: Trust) -> Self {
+        match t {
+            Trust::Full => Self::Full,
+            Trust::Public => Self::Public,
+        }
+    }
+}
+
+/// One decision about a member's trust or membership. The latest per member wins, ordered by
+/// `(ts, by)`: an older or replayed decision changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub node_id: NodeId,
+    pub state: MemberState,
+    /// Unix milliseconds on the device that made it.
+    pub ts: u64,
+    /// The device that made it.
+    pub by: NodeId,
+}
+
+impl Change {
+    fn order(&self) -> (u64, NodeId) {
+        (self.ts, self.by)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     network_key: String,
@@ -158,6 +198,20 @@ struct Stored {
     private_epoch: u64,
     #[serde(default)]
     private_minted: bool,
+    /// Latest decision per member (network-wide trust).
+    #[serde(default)]
+    changes: Vec<Change>,
+    /// Removed members (tombstones): their connects are answered with a `removed` notice.
+    #[serde(default)]
+    removed: Vec<Member>,
+    /// Name of the device that removed this one from its last network.
+    #[serde(default)]
+    removed_by: Option<String>,
+    /// This device's display name as last told to the members, and when it was set.
+    #[serde(default)]
+    own_name: Option<String>,
+    #[serde(default)]
+    own_name_ts: u64,
 }
 
 #[derive(Clone)]
@@ -167,9 +221,12 @@ pub struct Membership {
     members: Vec<Member>,
     /// Private space key and its epoch; `None` on a node that is only public-trusted.
     private: Option<(u64, PrivateKey)>,
-    /// This node made the current private key (created the network or rotated it), so it knows
-    /// who it went to. A key received from a member is not ours to hand out.
+    /// This node made the current private key (created the network or rotated it).
     minted: bool,
+    changes: Vec<Change>,
+    removed: Vec<Member>,
+    removed_by: Option<String>,
+    own_name: Option<(String, u64)>,
 }
 
 fn decode_key(s: &str) -> Result<[u8; 32]> {
@@ -180,16 +237,32 @@ fn decode_key(s: &str) -> Result<[u8; 32]> {
         .map_err(|_| NetError::Malformed)
 }
 
+fn trust_for(state: MemberState) -> Trust {
+    if state == MemberState::Full {
+        Trust::Full
+    } else {
+        Trust::Public
+    }
+}
+
 impl Membership {
-    /// In-memory store (tests, joiners before persistence is wired).
-    pub fn ephemeral(key: NetworkKey) -> Self {
+    fn fresh(path: Option<PathBuf>, key: NetworkKey) -> Self {
         Self {
-            path: None,
+            path,
             key,
             members: Vec::new(),
             private: Some((1, PrivateKey::generate())),
             minted: true,
+            changes: Vec::new(),
+            removed: Vec::new(),
+            removed_by: None,
+            own_name: None,
         }
+    }
+
+    /// In-memory store (tests, joiners before persistence is wired).
+    pub fn ephemeral(key: NetworkKey) -> Self {
+        Self::fresh(None, key)
     }
 
     /// Loads `path` (JSON, mode 0600) or creates a fresh single-node network.
@@ -199,7 +272,7 @@ impl Membership {
                 let b = Zeroizing::new(b);
                 let s: Stored = serde_json::from_slice(&b)?;
                 let k = decode_key(&s.network_key)?;
-                for m in &s.members {
+                for m in s.members.iter().chain(&s.removed) {
                     m.validate()?;
                 }
                 let private = match &s.private_key {
@@ -212,32 +285,23 @@ impl Membership {
                     members: s.members,
                     private,
                     minted: s.private_minted,
+                    changes: s.changes,
+                    removed: s.removed,
+                    removed_by: s.removed_by,
+                    own_name: s.own_name.map(|n| (n, s.own_name_ts)),
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let m = Self {
-                    path: Some(path.to_owned()),
-                    key: NetworkKey::generate(),
-                    members: Vec::new(),
-                    private: Some((1, PrivateKey::generate())),
-                    minted: true,
-                };
-                m.write(&m.key, &m.members, m.private.as_ref(), m.minted)?;
+                let m = Self::fresh(Some(path.to_owned()), NetworkKey::generate());
+                m.write(&m)?;
                 Ok(m)
             }
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Persists the given state (not necessarily `self`'s), so callers can save first and only
-    /// then assign: a failed save leaves memory untouched.
-    fn write(
-        &self,
-        key: &NetworkKey,
-        members: &[Member],
-        private: Option<&(u64, PrivateKey)>,
-        minted: bool,
-    ) -> Result<()> {
+    /// Persists `next` at this membership's path.
+    fn write(&self, next: &Membership) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -245,11 +309,19 @@ impl Membership {
             std::fs::create_dir_all(dir)?;
         }
         let stored = Stored {
-            network_key: HEXLOWER.encode(key.as_bytes()),
-            members: members.to_vec(),
-            private_key: private.map(|(_, k)| HEXLOWER.encode(k.as_bytes())),
-            private_epoch: private.map_or(0, |(e, _)| *e),
-            private_minted: minted,
+            network_key: HEXLOWER.encode(next.key.as_bytes()),
+            members: next.members.clone(),
+            private_key: next
+                .private
+                .as_ref()
+                .map(|(_, k)| HEXLOWER.encode(k.as_bytes())),
+            private_epoch: next.private.as_ref().map_or(0, |(e, _)| *e),
+            private_minted: next.minted,
+            changes: next.changes.clone(),
+            removed: next.removed.clone(),
+            removed_by: next.removed_by.clone(),
+            own_name: next.own_name.as_ref().map(|(n, _)| n.clone()),
+            own_name_ts: next.own_name.as_ref().map_or(0, |(_, t)| *t),
         };
         let json = Zeroizing::new(serde_json::to_vec_pretty(&stored)?);
         // Write a private temp file, then rename over the target: atomic and never world-readable.
@@ -263,6 +335,15 @@ impl Membership {
         Ok(())
     }
 
+    /// Saves `next` first and only then makes it the live state: a failed save leaves memory
+    /// untouched.
+    fn commit(&mut self, mut next: Membership) -> Result<()> {
+        next.path = self.path.clone();
+        self.write(&next)?;
+        *self = next;
+        Ok(())
+    }
+
     pub fn network_key(&self) -> &NetworkKey {
         &self.key
     }
@@ -272,7 +353,7 @@ impl Membership {
         self.private.as_ref().map(|(_, k)| k)
     }
 
-    /// Whether this node made the current private key (only then may it send it on request).
+    /// Whether this node made the current private key.
     pub fn minted_private(&self) -> bool {
         self.minted && self.private.is_some()
     }
@@ -287,11 +368,11 @@ impl Membership {
         let Some((e, _)) = &self.private else {
             return Ok(None);
         };
-        let next = (e + 1, PrivateKey::generate());
-        self.write(&self.key, &self.members, Some(&next), true)?;
-        let e = next.0;
-        self.private = Some(next);
-        self.minted = true;
+        let e = e + 1;
+        let mut next = self.clone();
+        next.private = Some((e, PrivateKey::generate()));
+        next.minted = true;
+        self.commit(next)?;
         Ok(Some(e))
     }
 
@@ -300,40 +381,38 @@ impl Membership {
         if epoch <= self.private_epoch() {
             return Ok(false);
         }
-        let next = (epoch, key.clone());
-        self.write(&self.key, &self.members, Some(&next), false)?;
-        self.private = Some(next);
-        self.minted = false;
+        let mut next = self.clone();
+        next.private = Some((epoch, key.clone()));
+        next.minted = false;
+        self.commit(next)?;
         Ok(true)
     }
 
     /// Changes a member's trust; false if there is no such member or nothing changed.
     pub fn set_trust(&mut self, id: &NodeId, trust: Trust) -> Result<bool> {
-        let mut members = self.members.clone();
-        let Some(m) = members.iter_mut().find(|m| &m.node_id == id) else {
+        let mut next = self.clone();
+        let Some(m) = next.members.iter_mut().find(|m| &m.node_id == id) else {
             return Ok(false);
         };
         if m.trust == trust {
             return Ok(false);
         }
         m.trust = trust;
-        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
-        self.members = members;
+        self.commit(next)?;
         Ok(true)
     }
 
     /// Changes the local `agents` permission; false if no such member or nothing changed.
     pub fn set_agents(&mut self, id: &NodeId, agents: bool) -> Result<bool> {
-        let mut members = self.members.clone();
-        let Some(m) = members.iter_mut().find(|m| &m.node_id == id) else {
+        let mut next = self.clone();
+        let Some(m) = next.members.iter_mut().find(|m| &m.node_id == id) else {
             return Ok(false);
         };
         if m.agents == agents {
             return Ok(false);
         }
         m.agents = agents;
-        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
-        self.members = members;
+        self.commit(next)?;
         Ok(true)
     }
 
@@ -364,33 +443,168 @@ impl Membership {
     }
 
     /// Adds or replaces by node id and persists (local decisions such as completing a pairing).
+    /// A tombstone of that node is dropped: it is a member again.
     pub fn put(&mut self, m: Member) -> Result<()> {
         m.validate()?;
-        let mut members: Vec<Member> = self
-            .members
-            .iter()
-            .filter(|x| x.node_id != m.node_id)
-            .cloned()
-            .collect();
-        members.push(m);
-        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
-        self.members = members;
-        Ok(())
+        let mut next = self.clone();
+        next.members.retain(|x| x.node_id != m.node_id);
+        next.removed.retain(|x| x.node_id != m.node_id);
+        next.members.push(m);
+        self.commit(next)
     }
 
     pub fn remove(&mut self, id: &NodeId) -> Result<bool> {
-        let members: Vec<Member> = self
-            .members
-            .iter()
-            .filter(|m| &m.node_id != id)
-            .cloned()
-            .collect();
-        if members.len() == self.members.len() {
+        if self.get(id).is_none() {
             return Ok(false);
         }
-        self.write(&self.key, &members, self.private.as_ref(), self.minted)?;
-        self.members = members;
+        let mut next = self.clone();
+        next.members.retain(|m| &m.node_id != id);
+        self.commit(next)?;
         Ok(true)
+    }
+
+    // ------------------------------------------------------------ network-wide trust
+
+    /// Latest decisions, one per member.
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+
+    pub fn change_of(&self, id: &NodeId) -> Option<&Change> {
+        self.changes.iter().find(|c| &c.node_id == id)
+    }
+
+    /// Removed members (tombstones).
+    pub fn removed(&self) -> &[Member] {
+        &self.removed
+    }
+
+    /// Whether `id` was removed from the network (and is not a member again).
+    pub fn is_removed(&self, id: &NodeId) -> bool {
+        self.removed.iter().any(|m| &m.node_id == id)
+    }
+
+    /// Static key an IK session with `id` must authenticate: a member's, or a removed member's
+    /// (whose connect is answered only with a `removed` notice).
+    pub fn session_key(&self, id: &NodeId) -> Option<[u8; 32]> {
+        self.get(id)
+            .or_else(|| self.removed.iter().find(|m| &m.node_id == id))
+            .map(|m| m.pubkey)
+    }
+
+    /// A decision made on this device (`by` = this node) about member `target` at `now_ms`.
+    /// Its timestamp is later than the decision it replaces, whatever the clocks say. `None`
+    /// when `target` is not a member.
+    pub fn record_local(
+        &mut self,
+        by: NodeId,
+        target: &NodeId,
+        state: MemberState,
+        now_ms: u64,
+    ) -> Result<Option<Change>> {
+        if self.get(target).is_none() {
+            return Ok(None);
+        }
+        let after = self.change_of(target).map_or(0, |c| c.ts.saturating_add(1));
+        let change = Change {
+            node_id: *target,
+            state,
+            ts: now_ms.max(after),
+            by,
+        };
+        let mut next = self.clone();
+        next.apply_state(&change);
+        self.commit(next)?;
+        Ok(Some(change))
+    }
+
+    /// A decision received from member `from`. Taken only when `from` is a full member, the
+    /// target is known here (member or removed), it does not raise the sender's or the maker's
+    /// own trust, and it is newer than the decision on record. Returns whether it was taken.
+    pub fn apply_change(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
+        if self.trust_of(from) != Some(Trust::Full) || !self.accepts(c) {
+            return Ok(false);
+        }
+        if c.state == MemberState::Full && (c.node_id == *from || c.node_id == c.by) {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        next.apply_state(c);
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    /// Target known and `c` newer than the decision on record.
+    fn accepts(&self, c: &Change) -> bool {
+        let known = self.get(&c.node_id).is_some() || self.is_removed(&c.node_id);
+        known
+            && self
+                .change_of(&c.node_id)
+                .is_none_or(|old| c.order() > old.order())
+    }
+
+    /// Records `c` and applies it to the member list (in memory only).
+    fn apply_state(&mut self, c: &Change) {
+        self.changes.retain(|x| x.node_id != c.node_id);
+        self.changes.push(c.clone());
+        let id = c.node_id;
+        if c.state == MemberState::Removed {
+            if let Some(pos) = self.members.iter().position(|m| m.node_id == id) {
+                let m = self.members.remove(pos);
+                self.removed.retain(|x| x.node_id != id);
+                self.removed.push(m);
+            }
+            return;
+        }
+        if let Some(pos) = self.removed.iter().position(|m| m.node_id == id) {
+            let m = self.removed.remove(pos);
+            self.members.push(m);
+        }
+        if let Some(m) = self.members.iter_mut().find(|m| m.node_id == id) {
+            m.trust = trust_for(c.state);
+        }
+    }
+
+    /// Adds a member announced by full member `from`, with the decision that added it. A known
+    /// member is never overwritten, and a node with a decision on record (e.g. removed) comes
+    /// back only with a newer decision. Returns whether it was added.
+    pub fn add_announced(&mut self, from: &NodeId, m: Member, c: Option<&Change>) -> Result<bool> {
+        m.validate()?;
+        if self.trust_of(from) != Some(Trust::Full) {
+            return Err(NetError::NotMember);
+        }
+        if self.get(&m.node_id).is_some() || m.node_id == *from {
+            return Ok(false);
+        }
+        let c = c.filter(|c| c.node_id == m.node_id && c.state != MemberState::Removed);
+        let recorded = self.change_of(&m.node_id).map(Change::order);
+        match (c, recorded) {
+            (None, Some(_)) => return Ok(false),
+            (Some(c), Some(old)) if c.order() <= old => return Ok(false),
+            _ => {}
+        }
+        let mut m = m;
+        let mut next = self.clone();
+        next.removed.retain(|x| x.node_id != m.node_id);
+        if let Some(c) = c {
+            m.trust = trust_for(c.state);
+            next.changes.retain(|x| x.node_id != c.node_id);
+            next.changes.push(c.clone());
+        }
+        next.members.push(m);
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    /// Name of the device that removed this one from its last network.
+    pub fn removed_by(&self) -> Option<&str> {
+        self.removed_by.as_deref()
+    }
+
+    pub fn set_removed_by(&mut self, name: Option<String>) -> Result<()> {
+        let mut next = self.clone();
+        next.removed_by = name;
+        self.commit(next)
     }
 
     /// A copy that never writes to disk. Long protocol steps (pairing) run on it without holding
@@ -434,6 +648,8 @@ impl Membership {
         self.adopt_minted(key, members, private, false)
     }
 
+    /// A new network: the old one's decisions, tombstones and removal notice are gone (this
+    /// device's own name stays).
     fn adopt_minted(
         &mut self,
         key: NetworkKey,
@@ -441,11 +657,57 @@ impl Membership {
         private: Option<(u64, PrivateKey)>,
         minted: bool,
     ) -> Result<()> {
-        self.write(&key, &members, private.as_ref(), minted)?;
-        self.key = key;
-        self.members = members;
-        self.private = private;
-        self.minted = minted;
-        Ok(())
+        self.commit(Self {
+            path: None,
+            key,
+            members,
+            private,
+            minted,
+            changes: Vec::new(),
+            removed: Vec::new(),
+            removed_by: None,
+            own_name: self.own_name.clone(),
+        })
+    }
+
+    // ------------------------------------------------------------ display names
+
+    /// This device's name as last told to the members, with when it was set.
+    pub fn own_name(&self) -> Option<(&str, u64)> {
+        self.own_name.as_ref().map(|(n, t)| (n.as_str(), *t))
+    }
+
+    /// Records this device's current name. Returns the new timestamp when it changed (later
+    /// than the previous one, whatever the clock says), `None` when it is the same.
+    pub fn set_own_name(&mut self, name: &str, now_ms: u64) -> Result<Option<u64>> {
+        let after = match &self.own_name {
+            Some((n, _)) if n == name => return Ok(None),
+            Some((_, t)) => t.saturating_add(1),
+            None => 0,
+        };
+        let ts = now_ms.max(after);
+        let mut next = self.clone();
+        next.own_name = Some((name.to_owned(), ts));
+        self.commit(next)?;
+        Ok(Some(ts))
+    }
+
+    /// Member `from` renamed itself (any member, only its own entry). Taken when the name is a
+    /// valid display name and newer than the one on record. Returns whether it was taken.
+    pub fn apply_name(&mut self, from: &NodeId, name: &str, ts: u64) -> Result<bool> {
+        if !valid_display_name(name) {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        let Some(m) = next.members.iter_mut().find(|m| &m.node_id == from) else {
+            return Ok(false);
+        };
+        if ts <= m.name_ts {
+            return Ok(false);
+        }
+        m.name = name.to_owned();
+        m.name_ts = ts;
+        self.commit(next)?;
+        Ok(true)
     }
 }
