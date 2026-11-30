@@ -484,6 +484,55 @@ async fn tunneled_sse_ends_with_an_error_when_the_peer_goes_offline_without_poll
     );
 }
 
+/// Seconds until `watcher` lists `peer` with `online == want`, asking every `every` like the UI.
+async fn time_until_online_is(watcher: &N, peer: &str, want: bool, every: Duration) -> Duration {
+    let t = std::time::Instant::now();
+    loop {
+        let (_, v) = watcher.json("GET", "/api/nodes", None).await;
+        let now = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == peer)
+            .map(|n| n["online"] == true);
+        if now == Some(want) || t.elapsed() > Duration::from_secs(40) {
+            return t.elapsed();
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[tokio::test]
+async fn stopped_peer_is_offline_within_15s_while_the_ui_polls() {
+    // a hosts b and c; b stops right after a's and c's lists saw it online, and both keep
+    // asking for the list at the web UI's pace (every 5 s).
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    pair_nodes(&a, &c, Some(true)).await;
+    wait_online(&c, &id_b).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 1/3] b stops just after a fresh successful ping");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(b);
+    println!("[Step 2/3] a and c poll the device list every 5 s");
+    let every = Duration::from_secs(5);
+    let (on_a, on_c) = tokio::join!(
+        time_until_online_is(&a, &id_b, false, every),
+        time_until_online_is(&c, &id_b, false, every),
+    );
+    println!("[Step 3/3] offline on a after {on_a:?}, on c after {on_c:?}");
+    // Polls land at 0, 5, 10, 15 s: the one at 15 s (plus the time the calls take) must
+    // already see the verdict.
+    let limit = Duration::from_secs(16);
+    assert!(on_a < limit, "a: {on_a:?}");
+    assert!(on_c < limit, "c: {on_c:?}");
+}
+
 #[tokio::test]
 async fn non_member_and_unknown_nodes_rejected() {
     let (a, b, _id_b) = paired(None, None).await;
