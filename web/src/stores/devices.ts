@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { api, ApiError } from '../api/client';
 import { useNodesStore } from './nodes';
-import type { AccessView, Thread } from '../api/types';
+import type { AccessView, NodeInfo, Thread } from '../api/types';
 
 interface DevicesState {
   /** Last known threads per device (node id), newest first. */
@@ -10,7 +10,10 @@ interface DevicesState {
   access: Record<string, AccessView>;
   /** When each member last answered (ms). */
   accessAt: Record<string, number>;
-  /** Fetches this device and every online member; an offline or failing device keeps its list. */
+  /**
+   * Fetches this device and every online member; each device shows as soon as it answers, and an
+   * offline or failing device keeps its list.
+   */
   load: () => Promise<void>;
 }
 
@@ -51,79 +54,99 @@ function writeCache(lists: Record<string, Thread[]>, access: Record<string, Acce
   }
 }
 
-let inflight: Promise<void> | null = null;
+/** Requests on the way (`<node>/threads`, `<node>/access`): a slow device is not asked twice. */
+const pending = new Map<string, Promise<void>>();
 /** Members reachable at the previous load: one that just came online is asked right away. */
 let wasOnline = new Set<string>();
 /** Access rarely changes: asked when a member comes online, then at most this often. */
 const ACCESS_TTL = 5 * 60_000;
 
+/** Runs `f` unless the same request is still on the way. */
+function once(key: string, f: () => Promise<void>): Promise<void> {
+  let p = pending.get(key);
+  if (!p) {
+    p = f().finally(() => pending.delete(key));
+    pending.set(key, p);
+  }
+  return p;
+}
+
 const cached = readCache();
 
-export const useDevicesStore = create<DevicesState>((set, get) => ({
-  lists: cached.lists,
-  access: cached.access,
-  accessAt: {},
-  load: () => {
-    inflight ??= (async () => {
+interface Answer {
+  lists?: Record<string, Thread[]>;
+  access?: Record<string, AccessView>;
+  accessAt?: Record<string, number>;
+}
+
+export const useDevicesStore = create<DevicesState>((set, get) => {
+  /**
+   * Takes in what one device answered (or nothing, to apply the node list alone), so each device
+   * shows as soon as it answers and a slow one holds up no other.
+   */
+  const apply = (got: Answer) => {
+    const s = get();
+    const merged = { ...s.lists, ...got.lists };
+    const access = { ...s.access, ...got.access };
+    const accessAt = { ...s.accessAt, ...got.accessAt };
+    // Gone: unpaired (no longer a member) or the device said this one may not use its agents.
+    // An unreachable device is neither: it keeps its last known list.
+    const nodes = useNodesStore.getState().nodes;
+    const known = new Set(nodes.map((n) => n.node_id));
+    const unpaired = (id: string) => nodes.length > 0 && !known.has(id);
+    const only = <T,>(o: Record<string, T>, drop: (id: string) => boolean) =>
+      Object.fromEntries(Object.entries(o).filter(([id]) => !drop(id)));
+    const lists = only(merged, (id) => unpaired(id) || access[id]?.agents === false);
+    const accessKept = only(access, unpaired);
+    const accessAtKept = only(accessAt, unpaired);
+    set({ lists, access: accessKept, accessAt: accessAtKept });
+    const open = useNodesStore.getState().selectedId;
+    if (open && accessKept[open]?.agents === false) useNodesStore.getState().revoke(open);
+    if (nodes.length > 0) {
+      writeCache(lists, accessKept, new Set(nodes.filter((n) => !n.is_self).map((n) => n.node_id)));
+    }
+  };
+
+  const threadsOf = (n: NodeInfo) =>
+    once(`${n.node_id}/threads`, async () => {
+      try {
+        const list = await api.threadsOn(n.is_self ? null : n.node_id);
+        apply({ lists: { [n.node_id]: list } });
+      } catch {
+        // no answer this time: the last list stays
+      }
+    });
+
+  const accessOf = (id: string) =>
+    once(`${id}/access`, async () => {
+      let a: AccessView;
+      try {
+        a = await api.accessOn(id);
+      } catch (e) {
+        // A device older than 0.2.11 refuses the question itself (403): listed as before,
+        // and it still enforces its own rules on every request.
+        if (!(e instanceof ApiError && e.status === 403)) return; // unreachable now: asked again later
+        a = { agents: true, private_files: false };
+      }
+      apply({ access: { [id]: a }, accessAt: { [id]: Date.now() } });
+    });
+
+  return {
+    lists: cached.lists,
+    access: cached.access,
+    accessAt: {},
+    load: async () => {
       const reachable = useNodesStore.getState().nodes.filter((n) => n.is_self || n.online);
-      const got = await Promise.all(
-        reachable.map(async (n) => {
-          try {
-            return [n.node_id, await api.threadsOn(n.is_self ? null : n.node_id)] as const;
-          } catch {
-            return null;
-          }
-        }),
-      );
       const now = Date.now();
-      const { accessAt: at } = get();
+      const at = get().accessAt;
       const members = reachable.filter((n) => !n.is_self);
       const stale = members.filter(
         (n) => !wasOnline.has(n.node_id) || !(n.node_id in at) || now - at[n.node_id] >= ACCESS_TTL,
       );
       wasOnline = new Set(members.map((n) => n.node_id));
-      const asked = await Promise.all(
-        stale.map(async (n) => {
-          try {
-            return [n.node_id, await api.accessOn(n.node_id)] as const;
-          } catch (e) {
-            // A device older than 0.2.11 refuses the question itself (403): listed as before,
-            // and it still enforces its own rules on every request.
-            if (e instanceof ApiError && e.status === 403) {
-              return [n.node_id, { agents: true, private_files: false }] as const;
-            }
-            return null; // unreachable now: asked again on the next load
-          }
-        }),
-      );
-      const merged = { ...get().lists };
-      for (const g of got) if (g) merged[g[0]] = g[1];
-      const access = { ...get().access };
-      const accessAt = { ...get().accessAt };
-      for (const a of asked) {
-        if (!a) continue;
-        access[a[0]] = a[1];
-        accessAt[a[0]] = now;
-      }
-      // Gone: unpaired (no longer a member) or the device said this one may not use its agents.
-      // An unreachable device is neither: it keeps its last known list.
-      const nodes = useNodesStore.getState().nodes;
-      const known = new Set(nodes.map((n) => n.node_id));
-      const unpaired = (id: string) => nodes.length > 0 && !known.has(id);
-      const only = <T,>(o: Record<string, T>, drop: (id: string) => boolean) =>
-        Object.fromEntries(Object.entries(o).filter(([id]) => !drop(id)));
-      const lists = only(merged, (id) => unpaired(id) || access[id]?.agents === false);
-      const accessKept = only(access, unpaired);
-      const accessAtKept = only(accessAt, unpaired);
-      set({ lists, access: accessKept, accessAt: accessAtKept });
-      const open = useNodesStore.getState().selectedId;
-      if (open && accessKept[open]?.agents === false) useNodesStore.getState().revoke(open);
-      if (nodes.length > 0) {
-        writeCache(lists, accessKept, new Set(nodes.filter((n) => !n.is_self).map((n) => n.node_id)));
-      }
-    })().finally(() => {
-      inflight = null;
-    });
-    return inflight;
-  },
-}));
+      // Unpaired devices go at once, without waiting for any answer.
+      apply({});
+      await Promise.all([...reachable.map(threadsOf), ...stale.map((n) => accessOf(n.node_id))]);
+    },
+  };
+});

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { FilesPanel } from './FilesPanel';
@@ -14,6 +14,7 @@ const th = (id: string, space: Thread['space']): Thread => ({
 });
 const load = vi.fn(async () => {});
 const upload = vi.fn(async () => [] as FileEntry[]);
+const realLoadOthers = useFilesStore.getState().loadOthers;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -236,6 +237,37 @@ describe('FilesPanel', () => {
       render(<FilesPanel />);
       await userEvent.click(screen.getByText('pc.md'));
       expect(screen.getByRole('status')).toHaveTextContent('pc is offline');
+    });
+  });
+
+  describe('a device paired just now (#101)', () => {
+    const me = { node_id: 'me', name: 'Alpha', is_self: true, online: true, trust: null, agents: null };
+    const beta = { node_id: 'beta', name: 'Beta', is_self: false, online: false, trust: 'full' as const, agents: true };
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('is not left "offline" once its session is up', async () => {
+      console.log('[Step 1/3] pairing confirmed: Beta is a member, its session not up yet');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/nodes/beta/files/public') {
+            return new Response(JSON.stringify([{ path: 'public-Beta.txt', kind: 'file', size: 9, modified: 1 }]));
+          }
+          return new Response('[]');
+        }),
+      );
+      useFilesStore.setState({ loadOthers: realLoadOthers, links: {}, others: { private: [], public: [] } });
+      useNodesStore.setState({ nodes: [me, beta], selectedId: null });
+      render(<FilesPanel />);
+      expect(await screen.findByText('Beta is offline')).toBeInTheDocument();
+
+      console.log('[Step 2/3] the next node poll reports Beta online');
+      act(() => useNodesStore.setState({ nodes: [me, { ...beta, online: true }] }));
+
+      console.log('[Step 3/3] Beta is asked at once: its files show, the offline line goes');
+      expect(await screen.findByText('public-Beta.txt', {}, { timeout: 1000 })).toBeInTheDocument();
+      expect(screen.queryByText('Beta is offline')).toBeNull();
     });
   });
 

@@ -393,5 +393,58 @@ describe('files store', () => {
       expect(f.mock.calls.map((c) => c[0])).toContain('/api/nodes/pc/files/public/content?path=old.txt');
       expect(f.mock.calls.some((c) => String(c[0]).includes('/nodes/lin/'))).toBe(false);
     });
+
+    it('one device that times out holds up no other; its cached files stay (#95)', async () => {
+      console.log('[Step 1/4] cache from the previous run: Beta and Gamma each with one Public file');
+      const beta = { id: 'beta', name: 'Beta' };
+      const gamma = { id: 'gamma', name: 'Gamma' };
+      const betaFiles = [{ path: 'public-Beta.txt', kind: 'file' as const, size: 9, modified: 1 }];
+      const gammaFiles = [{ path: 'public-Gamma.txt', kind: 'file' as const, size: 9, modified: 1 }];
+      localStorage.setItem(CACHE, JSON.stringify({ beta: betaFiles, gamma: gammaFiles }));
+      vi.resetModules();
+      const fresh = (await import('./files')).useFilesStore;
+
+      console.log('[Step 2/4] Beta (stale online) does not answer yet; Gamma answers at once');
+      let betaReply: (r: Response) => void = () => {};
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) =>
+          url.startsWith('/api/nodes/beta/')
+            ? new Promise<Response>((res) => (betaReply = res))
+            : Promise.resolve(json(gammaFiles)),
+        ),
+      );
+      const done = fresh.getState().loadOthers('public', [beta, gamma]);
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+
+      console.log('[Step 3/4] Gamma is live, Beta shows its cached files while connecting');
+      expect(fresh.getState().others.public).toEqual([
+        { ...beta, entries: betaFiles, stale: 'connecting' },
+        { ...gamma, entries: gammaFiles },
+      ]);
+      expect(fresh.getState().links.gamma.state).toBe('online');
+
+      console.log('[Step 4/4] Beta fails: still listed from cache, the cache keeps it');
+      betaReply(down());
+      await done;
+      expect(fresh.getState().others.public.map((h) => h.id)).toEqual(['beta', 'gamma']);
+      expect(fresh.getState().others.public[0].entries).toEqual(betaFiles);
+      expect(JSON.parse(localStorage.getItem(CACHE) ?? '{}')).toEqual({ beta: betaFiles, gamma: gammaFiles });
+    });
+
+    it('a late miss from an older load does not undo a newer "offline"', async () => {
+      console.log('[Step 1/3] Beta is asked and hangs');
+      const beta = { id: 'beta', name: 'Beta' };
+      let betaReply: (r: Response) => void = () => {};
+      vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((res) => (betaReply = res))));
+      const old = state().loadOthers('public', [beta]);
+      console.log('[Step 2/3] the node list now reports Beta offline: a new load marks it so');
+      await state().loadOthers('public', [{ ...beta, online: false }]);
+      expect(state().links.beta.state).toBe('offline');
+      console.log('[Step 3/3] the old request finally fails: Beta stays offline');
+      betaReply(down());
+      await old;
+      expect(state().links.beta.state).toBe('offline');
+    });
   });
 });
