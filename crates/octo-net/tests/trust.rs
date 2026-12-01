@@ -140,9 +140,10 @@ fn announced_trust_only_from_full_members() {
     let mut cm = Member::new(c.public(), "c");
     cm.trust = Trust::Full;
     let msg = announcement(&cm).unwrap();
-    // From a public member: ignored entirely.
-    assert!(apply_control(&mut m, &b.node_id(), &msg).is_err());
-    assert!(m.get(&c.node_id()).is_none());
+    // From a public member: the device is added, but only as a guest (its label is not taken).
+    apply_control(&mut m, &b.node_id(), &msg).unwrap();
+    assert_eq!(m.get(&c.node_id()).unwrap().trust, Trust::Public);
+    m.remove(&c.node_id()).unwrap();
     // From a full member: trust is taken over.
     apply_control(&mut m, &a.node_id(), &msg).unwrap();
     assert_eq!(m.get(&c.node_id()).unwrap().trust, Trust::Full);

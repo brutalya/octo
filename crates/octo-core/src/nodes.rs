@@ -12,10 +12,32 @@ pub enum TrustLevel {
     Public,
 }
 
+/// The first characters of a node id: enough to tell two devices with one name apart.
+pub fn short_id(node_id: &str) -> &str {
+    node_id.get(..4).unwrap_or(node_id)
+}
+
+/// `(node_id, name)` entries whose names are the same (ignoring case and outer spaces) get
+/// the short id after the name: `octo (ab12)`.
+pub fn distinct_names(entries: &mut [(String, String)]) {
+    let key = |n: &str| n.trim().to_lowercase();
+    let keys: Vec<String> = entries.iter().map(|(_, n)| key(n)).collect();
+    for (i, (id, name)) in entries.iter_mut().enumerate() {
+        if keys
+            .iter()
+            .enumerate()
+            .any(|(j, k)| j != i && *k == keys[i])
+        {
+            *name = format!("{name} ({})", short_id(id));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NodeInfo {
     pub node_id: String,
+    /// Display name; followed by the short id when another listed device has the same name.
     pub name: String,
     pub is_self: bool,
     pub online: bool,
@@ -108,5 +130,7 @@ pub struct RelayCheck {
 #[ts(export)]
 pub struct PairingPending {
     pub sas: String,
+    /// The other device's name; followed by its short id when this device or a member has
+    /// the same name.
     pub peer_name: String,
 }

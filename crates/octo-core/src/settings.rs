@@ -64,7 +64,8 @@ pub struct SettingsView {
     pub node_name: Option<String>,
     pub network_name: Option<String>,
     pub public_sync: bool,
-    /// What the UI prefills when `node_name` is not chosen yet: host name or platform.
+    /// What the UI prefills when `node_name` is not chosen yet: host name, or platform and
+    /// short id.
     pub suggested_name: String,
 }
 
@@ -130,7 +131,28 @@ fn valid_url(u: &str, schemes: &[&str]) -> bool {
 /// A readable default for the device name: the host name, or the platform when the host
 /// name says nothing (Android reports `localhost`).
 pub fn suggested_name() -> String {
-    let host = ["HOSTNAME", "COMPUTERNAME"]
+    suggested_name_for(host_name(), "")
+}
+
+/// The suggestion for the device with id `node_id`: `host`, or else the platform followed by
+/// the short id (every device of a platform would otherwise get the same suggestion).
+pub fn suggested_name_for(host: Option<String>, node_id: &str) -> String {
+    host.unwrap_or_else(|| {
+        let platform = if cfg!(target_os = "android") {
+            "Android device"
+        } else {
+            "This device"
+        };
+        match crate::nodes::short_id(node_id) {
+            "" => platform.into(),
+            id => format!("{platform} {id}"),
+        }
+    })
+}
+
+/// The host name, when it says something.
+fn host_name() -> Option<String> {
+    ["HOSTNAME", "COMPUTERNAME"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .chain(std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
@@ -142,14 +164,7 @@ pub fn suggested_name() -> String {
                 .take(64)
                 .collect::<String>()
         })
-        .find(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"));
-    host.unwrap_or_else(|| {
-        if cfg!(target_os = "android") {
-            "Android device".into()
-        } else {
-            "This device".into()
-        }
-    })
+        .find(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"))
 }
 
 pub fn mask_key(key: &str) -> String {
@@ -164,6 +179,11 @@ pub fn mask_key(key: &str) -> String {
 
 impl Settings {
     pub fn view(&self) -> SettingsView {
+        self.view_for("")
+    }
+
+    /// The view on the device with id `node_id` (its suggested name is distinct).
+    pub fn view_for(&self, node_id: &str) -> SettingsView {
         SettingsView {
             ollama_url: self.ollama_url.clone(),
             openrouter_api_key: self.openrouter_api_key.as_deref().map(mask_key),
@@ -172,7 +192,7 @@ impl Settings {
             node_name: self.node_name.clone(),
             network_name: self.network_name.clone(),
             public_sync: self.public_sync,
-            suggested_name: suggested_name(),
+            suggested_name: suggested_name_for(host_name(), node_id),
         }
     }
 

@@ -201,6 +201,84 @@ fn removed_member_comes_back_only_with_a_newer_decision() {
 }
 
 #[test]
+fn a_known_member_takes_the_newer_decision_carried_by_an_announcement() {
+    // #94: b was made public, left, and was paired again as full by a. The re-pairing
+    // announcement names a member this device already has: its decision is taken like a
+    // `member_state` (newer wins), name and key stay.
+    let (mut m, a, b, c) = network(None);
+    let (ida, idb, idc) = (a.node_id(), b.node_id(), c.node_id());
+    let down = change(&idb, MemberState::Public, 100, &ida);
+    assert!(m.apply_change(&ida, &down).unwrap());
+    let mut again = Member::new(b.public(), "renamed");
+    again.trust = Trust::Full;
+    println!("[Step 1/4] an older or equal decision changes nothing");
+    for ts in [50, 100] {
+        let msg =
+            announcement_with(&again, Some(&change(&idb, MemberState::Full, ts, &ida))).unwrap();
+        let got = handle_control(&mut m, &ida, &msg).unwrap();
+        assert!(got.changed.is_empty());
+        assert_eq!(m.trust_of(&idb), Some(Trust::Public));
+    }
+    println!("[Step 2/4] the newer one wins and is reported");
+    let up = change(&idb, MemberState::Full, 200, &ida);
+    let msg = announcement_with(&again, Some(&up)).unwrap();
+    let got = handle_control(&mut m, &ida, &msg).unwrap();
+    assert_eq!(got.changed, vec![(idb, MemberState::Full)]);
+    assert_eq!(m.trust_of(&idb), Some(Trust::Full));
+    assert_eq!(m.change_of(&idb), Some(&up));
+    assert_eq!(
+        m.get(&idb).unwrap().name,
+        "b",
+        "an announcement never renames"
+    );
+    println!("[Step 3/4] a guest cannot carry a decision");
+    let msg =
+        announcement_with(&again, Some(&change(&idb, MemberState::Public, 300, &ida))).unwrap();
+    assert!(
+        handle_control(&mut m, &idc, &msg)
+            .unwrap()
+            .changed
+            .is_empty()
+    );
+    assert_eq!(m.trust_of(&idb), Some(Trust::Full));
+    println!("[Step 4/4] an announcement never removes a member");
+    let msg =
+        announcement_with(&again, Some(&change(&idb, MemberState::Removed, 400, &ida))).unwrap();
+    handle_control(&mut m, &ida, &msg).unwrap();
+    assert_eq!(m.trust_of(&idb), Some(Trust::Full));
+}
+
+#[test]
+fn a_device_announced_by_a_guest_joins_as_a_guest() {
+    // #93: a guest (c) paired a new device. Membership is network-wide, so the device is
+    // added here too, but a guest's decisions do not count: it is a guest whatever c said.
+    let (mut m, _a, _b, c) = network(None);
+    let idc = c.node_id();
+    let d = NodeKey::generate();
+    let mut dm = Member::new(d.public(), "d");
+    dm.trust = Trust::Full;
+    let by_c = change(&d.node_id(), MemberState::Full, 100, &idc);
+    let msg = announcement_with(&dm, Some(&by_c)).unwrap();
+    let got = handle_control(&mut m, &idc, &msg).unwrap();
+    assert!(got.changed.is_empty());
+    assert_eq!(m.trust_of(&d.node_id()), Some(Trust::Public));
+    assert!(
+        m.change_of(&d.node_id()).is_none(),
+        "c's decision is not recorded"
+    );
+    println!("[Step 2/2] a guest cannot bring back a removed device");
+    let (mut m, a, _b, c) = network(None);
+    let gone = change(&d.node_id(), MemberState::Removed, 100, &a.node_id());
+    m.add(Member::new(d.public(), "d")).unwrap();
+    assert!(m.apply_change(&a.node_id(), &gone).unwrap());
+    let back = change(&d.node_id(), MemberState::Full, 200, &c.node_id());
+    let msg = announcement_with(&dm, Some(&back)).unwrap();
+    handle_control(&mut m, &c.node_id(), &msg).unwrap();
+    assert!(m.is_removed(&d.node_id()));
+    assert!(m.get(&d.node_id()).is_none());
+}
+
+#[test]
 fn control_messages_report_what_changed() {
     let (mut m, a, b, c) = network(None);
     let (ida, idb, idc) = (a.node_id(), b.node_id(), c.node_id());

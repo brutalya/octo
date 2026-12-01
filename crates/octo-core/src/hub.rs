@@ -42,6 +42,8 @@ pub struct Hub {
     import_lock: Mutex<()>,
     /// Ollama vision capability per (url, model), for the process lifetime.
     vision: Mutex<HashMap<(String, String), bool>>,
+    /// This device's node id (stamps private-file revisions, makes the suggested name distinct).
+    node_id: String,
 }
 
 impl Hub {
@@ -64,6 +66,7 @@ impl Hub {
             settings: RwLock::new(settings),
             http,
             vision: Mutex::new(HashMap::new()),
+            node_id: node_id.to_owned(),
             approvals: ApprovalBroker::new(config.approval_timeout),
             run_tokens: Arc::default(),
             runs: Arc::default(),
@@ -88,7 +91,7 @@ impl Hub {
     }
 
     pub fn settings(&self) -> SettingsView {
-        self.settings_snapshot().view()
+        self.settings_snapshot().view_for(&self.node_id)
     }
 
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<SettingsView, CoreError> {
@@ -98,7 +101,7 @@ impl Hub {
         next.save(&self.config.settings_path())?;
         *s = next;
         self.net.send_replace(s.net());
-        Ok(s.view())
+        Ok(s.view_for(&self.node_id))
     }
 
     pub async fn providers(&self) -> Vec<ProviderStatus> {

@@ -12,7 +12,7 @@ use octo_core::Hub;
 use octo_core::files::FilesError;
 use octo_core::nodes::{
     AccessView, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingStage, PairingState,
-    RelayCheck, RelayStatus, TrustLevel,
+    RelayCheck, RelayStatus, TrustLevel, distinct_names,
 };
 use octo_core::settings::NetSettings;
 use octo_core::shares::ShareError;
@@ -149,6 +149,7 @@ enum Pair {
     Pending {
         sas: String,
         peer_name: String,
+        peer_id: NodeId,
         decide: Option<oneshot::Sender<Decision>>,
     },
 }
@@ -492,6 +493,15 @@ impl Node {
                 }),
                 agents: Some(mem.agents),
             });
+        }
+        // Two devices with one name stay apart: each such entry gets its short id.
+        let mut names: Vec<(String, String)> = out
+            .iter()
+            .map(|n| (n.node_id.clone(), n.name.clone()))
+            .collect();
+        distinct_names(&mut names);
+        for (n, (_, name)) in out.iter_mut().zip(names) {
+            n.name = name;
         }
         out
     }
@@ -941,12 +951,33 @@ impl Node {
 
     pub fn pending(&self) -> Option<PairingPending> {
         match &self.sh.pair().st {
-            Pair::Pending { sas, peer_name, .. } => Some(PairingPending {
+            Pair::Pending {
+                sas,
+                peer_name,
+                peer_id,
+                ..
+            } => Some(PairingPending {
                 sas: sas.clone(),
-                peer_name: peer_name.clone(),
+                peer_name: self.distinct_peer_name(peer_name, peer_id),
             }),
             _ => None,
         }
+    }
+
+    /// The other device's name on the numbers card, with its short id when this device or a
+    /// member (other than itself) has the same name.
+    fn distinct_peer_name(&self, name: &str, id: &NodeId) -> String {
+        let m = self.sh.membership();
+        let others = m
+            .members()
+            .iter()
+            .filter(|x| x.node_id != *id)
+            .map(|x| x.name.clone())
+            .chain([self.sh.name()]);
+        let mut all: Vec<(String, String)> = vec![(id.to_string(), name.to_owned())];
+        all.extend(others.map(|n| (String::new(), n)));
+        distinct_names(&mut all);
+        all.swap_remove(0).1
     }
 
     /// `trust_private` is the host user's choice for the new device (ignored on the joiner);
@@ -1205,13 +1236,20 @@ fn ping_verdict(prev: Option<(bool, u32)>, ok: bool) -> (bool, bool, (bool, u32)
 
 // ---------------------------------------------------------------- pairing flows
 
-fn set_pending(sh: &Shared, gen_: u64, sas: &str, peer_name: &str) -> oneshot::Receiver<Decision> {
+fn set_pending(
+    sh: &Shared,
+    gen_: u64,
+    sas: &str,
+    peer_name: &str,
+    peer_id: NodeId,
+) -> oneshot::Receiver<Decision> {
     let (tx, rx) = oneshot::channel();
     let mut p = sh.pair();
     if p.gen_ == gen_ {
         p.st = Pair::Pending {
             sas: sas.to_owned(),
             peer_name: peer_name.to_owned(),
+            peer_id,
             decide: Some(tx),
         };
     }
@@ -1224,7 +1262,13 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
         Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
     pending.set_network_name(sh.hub.settings().network_name);
-    let mut rx = set_pending(sh, gen_, pending.sas(), pending.peer_name());
+    let mut rx = set_pending(
+        sh,
+        gen_,
+        pending.sas(),
+        pending.peer_name(),
+        pending.peer_node_id(),
+    );
     // While the user decides, the joiner may reject or vanish: that ends the card at once.
     let decision = tokio::select! {
         d = &mut rx => d.ok(),
@@ -1284,7 +1328,7 @@ async fn join_flow(sh: &Arc<Shared>, gen_: u64, code: PairingCode, name: String)
         Ok(p) => p,
         Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
-    let mut rx = set_pending(sh, gen_, jp.sas(), jp.host_name());
+    let mut rx = set_pending(sh, gen_, jp.sas(), jp.host_name(), code.token.host);
     let decision = tokio::select! {
         d = &mut rx => d.ok(),
         e = jp.watch() => return sh.fail_pair(gen_, pairing::describe(&e)),

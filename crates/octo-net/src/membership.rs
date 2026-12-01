@@ -565,18 +565,18 @@ impl Membership {
         }
     }
 
-    /// Adds a member announced by full member `from`, with the decision that added it. A known
-    /// member is never overwritten, and a node with a decision on record (e.g. removed) comes
-    /// back only with a newer decision. Returns whether it was added.
+    /// Adds a member announced by member `from`, with the decision that added it. Membership is
+    /// network-wide, so a guest (`public` here) may announce too, but its decisions do not
+    /// count: the device it brings is a guest here and its label and record are dropped. A
+    /// known member is never overwritten, and a node with a decision on record (e.g. removed)
+    /// comes back only with a newer decision from a full member. Returns whether it was added.
     pub fn add_announced(&mut self, from: &NodeId, m: Member, c: Option<&Change>) -> Result<bool> {
         m.validate()?;
-        if self.trust_of(from) != Some(Trust::Full) {
-            return Err(NetError::NotMember);
-        }
+        let full = self.trust_of(from).ok_or(NetError::NotMember)? == Trust::Full;
         if self.get(&m.node_id).is_some() || m.node_id == *from {
             return Ok(false);
         }
-        let c = c.filter(|c| c.node_id == m.node_id && c.state != MemberState::Removed);
+        let c = c.filter(|c| full && c.node_id == m.node_id && c.state != MemberState::Removed);
         let recorded = self.change_of(&m.node_id).map(Change::order);
         match (c, recorded) {
             (None, Some(_)) => return Ok(false),
@@ -584,6 +584,9 @@ impl Membership {
             _ => {}
         }
         let mut m = m;
+        if !full {
+            m.trust = Trust::Public;
+        }
         let mut next = self.clone();
         next.removed.retain(|x| x.node_id != m.node_id);
         if let Some(c) = c {

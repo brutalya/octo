@@ -1006,7 +1006,20 @@ pub fn handle_control(
     let mut out = Applied::default();
     match serde_json::from_slice::<Control>(plaintext)? {
         Control::MemberAdded { member, change } => {
-            apply_announcement_with(membership, from, member, change.as_ref())?;
+            // A member this device already has: only the decision it carries can matter (a
+            // re-pairing), taken like a `member_state`. Name, key and the rest stay.
+            let known = membership.get(&member.node_id).is_some();
+            match change
+                .as_ref()
+                .filter(|c| known && c.node_id == member.node_id && c.state != MemberState::Removed)
+            {
+                Some(c) => {
+                    if membership.apply_change(from, c)? {
+                        out.changed.push((c.node_id, c.state));
+                    }
+                }
+                None => apply_announcement_with(membership, from, member, change.as_ref())?,
+            }
         }
         Control::PrivateKey { epoch, key } => {
             if trust != Trust::Full {
