@@ -631,15 +631,17 @@ impl Membership {
             .is_some_and(|c| c.state == MemberState::Public)
     }
 
-    /// A decision about this device received from member `from`. Taken only from a full
-    /// member, as `full` or `public` (a removal comes as the `removed` notice), and only when
-    /// newer than the one on record. Returns whether it was taken.
+    /// A decision about this device received from member `from` over its session. Taken from
+    /// any member (the own state only gates what this device offers, adding devices; full
+    /// members still ignore announcements from guests), as `full` or `public` (a removal comes
+    /// as the `removed` notice), and only when newer than the one on record. Returns whether
+    /// it was taken.
     pub fn apply_own(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
         let newer = self
             .own_state
             .as_ref()
             .is_none_or(|old| c.order() > old.order());
-        if self.trust_of(from) != Some(Trust::Full)
+        if self.get(from).is_none()
             || !self.is_me(&c.node_id)
             || c.state == MemberState::Removed
             || !newer

@@ -249,8 +249,9 @@ fn a_known_member_takes_the_newer_decision_carried_by_an_announcement() {
 }
 
 #[test]
-fn a_device_learns_its_own_state_from_a_full_member() {
-    // #93: a device made public is told, keeps that, and knows it is a guest.
+fn a_device_learns_its_own_state_from_any_member() {
+    // #93: a device made public is told, keeps that, and knows it is a guest. Its own state
+    // only gates what this device offers (adding devices), so any member may tell it.
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("m.json");
     let me = NodeKey::generate().node_id();
@@ -267,9 +268,10 @@ fn a_device_learns_its_own_state_from_a_full_member() {
     assert!(got.own_changed);
     assert!(m.is_guest());
     assert_eq!(m.own_state(), Some(&down));
-    println!("[Step 2/5] a guest cannot raise it, an older record changes nothing");
-    let up = change(&me, MemberState::Full, 20, &idc);
-    handle_control(&mut m, &idc, &state_message(&up).unwrap()).unwrap();
+    println!("[Step 2/5] an older record changes nothing, a stranger is not heard");
+    let stranger = NodeKey::generate().node_id();
+    let up = change(&me, MemberState::Full, 20, &stranger);
+    assert!(handle_control(&mut m, &stranger, &state_message(&up).unwrap()).is_err());
     let stale = change(&me, MemberState::Full, 5, &ida);
     let msgs = log_messages(&[stale]).unwrap();
     handle_control(&mut m, &ida, &msgs[0]).unwrap();
@@ -282,10 +284,10 @@ fn a_device_learns_its_own_state_from_a_full_member() {
     let mut m = Membership::load_or_create(&p).unwrap();
     m.set_me(me);
     assert!(m.is_guest());
-    println!("[Step 5/5] a full member takes it back into Private (in a log too)");
-    let up = change(&me, MemberState::Full, 40, &ida);
+    println!("[Step 5/5] a member this device has as public takes it back (in a log too)");
+    let up = change(&me, MemberState::Full, 40, &idc);
     let msgs = log_messages(std::slice::from_ref(&up)).unwrap();
-    let got = handle_control(&mut m, &ida, &msgs[0]).unwrap();
+    let got = handle_control(&mut m, &idc, &msgs[0]).unwrap();
     assert!(got.own_changed && got.changed.is_empty());
     assert!(!m.is_guest());
     assert_eq!(m.own_state(), Some(&up));

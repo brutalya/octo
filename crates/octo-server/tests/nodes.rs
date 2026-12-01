@@ -2389,6 +2389,26 @@ async fn a_device_joined_as_a_guest_cannot_add_devices() {
 }
 
 #[tokio::test]
+async fn a_guest_joiner_raised_to_full_can_add_devices_without_pairing_again() {
+    // b joined as a guest, so it has a as `public`; a's decision about b itself is still
+    // taken (its own state only gates what b offers).
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(false)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    assert_eq!(network(&b).await["guest"], true);
+    println!("[Step 1/2] a raises b to full; b knows within 5 s");
+    set_trust(&a, &id_b, "full").await;
+    assert!(guest_within(&b, false, Duration::from_secs(5)).await);
+    println!("[Step 2/2] b can invite");
+    let (s, v) = b.json("POST", "/api/pairing/invite", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    post_ok(&b, "/api/pairing/cancel", None).await;
+}
+
+#[tokio::test]
 async fn a_re_paired_device_has_its_new_trust_on_every_member_within_seconds() {
     // #94 (testplan S5): c kept b's old `public` while its session with a stayed up.
     let (a, b, c, id_b, id_c) = trio().await;
