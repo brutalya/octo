@@ -1,4 +1,4 @@
-use octo_core::settings::{Settings, SettingsPatch, mask_key};
+use octo_core::settings::{Settings, SettingsPatch, mask_key, suggested_name_for};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -187,4 +187,33 @@ fn view_offers_a_usable_suggested_name() {
     assert!(!n.is_empty() && n.chars().count() <= 64, "{n:?}");
     assert!(!n.chars().any(char::is_control), "{n:?}");
     assert_eq!(v.node_name, None, "a suggestion is not a chosen name");
+}
+
+#[test]
+fn a_generic_suggestion_carries_a_short_id_so_two_devices_differ() {
+    // #100: a host name tells devices apart; the platform fallback alone does not.
+    assert_eq!(
+        suggested_name_for(Some("devbox".into()), "abcdefgh"),
+        "devbox"
+    );
+    let x = suggested_name_for(None, "abcdefgh");
+    let y = suggested_name_for(None, "wxyzabcd");
+    assert_ne!(x, y);
+    assert!(x.ends_with(" abcd"), "{x}");
+    assert!(x.chars().count() <= 64);
+    let v = Settings::default().view_for("abcdefgh");
+    assert!(v.suggested_name.chars().count() <= 64);
+}
+
+#[test]
+fn colliding_device_names_get_a_short_id() {
+    use octo_core::nodes::distinct_names;
+    let mut v = vec![
+        ("abcdefgh".to_string(), "octo".to_string()),
+        ("wxyzabcd".to_string(), "OCTO".to_string()),
+        ("mnopqrst".to_string(), "Laptop".to_string()),
+    ];
+    distinct_names(&mut v);
+    let names: Vec<&str> = v.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(names, ["octo (abcd)", "OCTO (wxyz)", "Laptop"]);
 }

@@ -132,6 +132,14 @@ describe('Network: in a network', () => {
     expect(screen.getByRole('button', { name: 'Add device' })).toBeDisabled();
   });
 
+  it('a guest device cannot add devices and says why', async () => {
+    network = { ...joined, removed_by: null, guest: true };
+    render(<Network />);
+    await screen.findByLabelText('Node name');
+    expect(screen.getByRole('button', { name: 'Add device' })).toBeDisabled();
+    expect(screen.getByText('Only a device marked Mine can add devices')).toBeInTheDocument();
+  });
+
   it('add device shows code with countdown, then SAS and confirm', async () => {
     render(<Network />);
     await screen.findByLabelText('Node name');

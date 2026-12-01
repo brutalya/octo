@@ -162,18 +162,20 @@ async fn pair_nodes_agents(
     assert_eq!(s, StatusCode::OK, "{inv}");
     assert!(inv["expires_at"].as_u64().unwrap() > 0);
     let code = inv["code"].as_str().unwrap().to_string();
+    // The joiner introduces itself with its own name, as the UI does.
+    let name = b.json("GET", "/api/settings", None).await.1["node_name"].clone();
     let (s, _) = b
         .json(
             "POST",
             "/api/pairing/join",
-            Some(json!({"code": code, "name": "beta"})),
+            Some(json!({"code": code, "name": name})),
         )
         .await;
     assert!(s.is_success());
     let (pa, pb) = (a.pending().await, b.pending().await);
     assert_eq!(pa["sas"], pb["sas"]);
     assert_eq!(pa["sas"].as_str().unwrap().len(), 6);
-    assert_eq!(pa["peer_name"], "beta");
+    assert_eq!(pa["peer_name"], name);
     // Busy while a pairing is in flight.
     let (s, _) = a.json("POST", "/api/pairing/invite", None).await;
     assert_eq!(s, StatusCode::CONFLICT);
@@ -1247,7 +1249,8 @@ async fn pairing_confirm_carries_allow_agents_on_both_sides() {
     let url = relay().await;
     let a = start(&url, "alpha", None, None).await;
     let b = start(&url, "beta", None, None).await;
-    pair_nodes_agents(&a, &b, Some(false), Some(true), Some(false)).await;
+    // b hosts c later: only a device in Private (full) may add devices.
+    pair_nodes_agents(&a, &b, Some(true), Some(true), Some(false)).await;
     let (id_a, id_b) = (a.id().await, b.id().await);
     wait_online(&a, &id_b).await;
     wait_member(&b, &id_a).await;
@@ -1553,7 +1556,7 @@ async fn network_view_and_create() {
     let a = start("", "alpha", None, None).await;
     assert_eq!(
         network(&a).await,
-        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null})
+        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null, "guest": false})
     );
 
     println!("[Step 2/4] a bad relay code is refused and changes nothing");
@@ -1578,7 +1581,7 @@ async fn network_view_and_create() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v,
-        json!({"joined": true, "name": "Home", "relay_host": "127.0.0.1", "devices": 1, "removed_by": null})
+        json!({"joined": true, "name": "Home", "relay_host": "127.0.0.1", "devices": 1, "removed_by": null, "guest": false})
     );
     assert_eq!(relay_of(&a).await, url);
 
@@ -1649,7 +1652,7 @@ async fn leave_then_join_another_network() {
     );
     assert_eq!(
         network(&a).await,
-        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null})
+        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null, "guest": false})
     );
     let (_, nodes) = a.json("GET", "/api/nodes", None).await;
     assert!(
@@ -2317,6 +2320,162 @@ async fn last_change_wins_and_an_older_one_is_ignored() {
     println!("[Step 4/4] c is full everywhere");
     assert_eq!(trust_at(&b, &id_c).await, "full");
     drop(c);
+}
+
+/// Polls `n` for up to `within` until it grants `id` the trust `want`.
+async fn trust_within(n: &N, id: &str, want: Value, within: Duration) -> bool {
+    let end = std::time::Instant::now() + within;
+    while std::time::Instant::now() < end {
+        if trust_at(n, id).await == want {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Polls `n` for up to `within` until `GET /api/network` says `guest == want`.
+async fn guest_within(n: &N, want: bool, within: Duration) -> bool {
+    let end = std::time::Instant::now() + within;
+    while std::time::Instant::now() < end {
+        if network(n).await["guest"] == want {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_downgraded_device_is_told_and_cannot_add_devices() {
+    // #93 (testplan S3): b takes a out of Private. a is told within seconds, refuses to invite
+    // (so c cannot join through a guest and nothing is one-sided), and can invite again once
+    // it is back in Private.
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let (id_a, id_b) = (a.id().await, b.id().await);
+    wait_online(&a, &id_b).await;
+    assert_eq!(network(&a).await["guest"], false);
+    println!("[Step 1/4] b takes a out of Private; a knows within 5 s");
+    set_trust(&b, &id_a, "public").await;
+    assert!(guest_within(&a, true, Duration::from_secs(5)).await);
+    assert_eq!(network(&b).await["guest"], false);
+    println!("[Step 2/4] a cannot invite: c cannot join through it");
+    let (s, v) = a.json("POST", "/api/pairing/invite", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(err(&v).contains("Mine"), "{v}");
+    println!("[Step 3/4] no one-sided state: a and b list each other only, c is alone");
+    assert_eq!(node_count(&a).await, 2);
+    assert_eq!(node_count(&b).await, 2);
+    assert_eq!(node_count(&c).await, 1);
+    println!("[Step 4/4] b takes a back into Private: a can invite again");
+    set_trust(&b, &id_a, "full").await;
+    assert!(guest_within(&a, false, Duration::from_secs(5)).await);
+    pair_nodes(&a, &c, Some(true)).await;
+    let id_c = c.id().await;
+    wait_online(&a, &id_c).await;
+    wait_trust(&b, &id_c, json!("full")).await;
+}
+
+#[tokio::test]
+async fn a_device_joined_as_a_guest_cannot_add_devices() {
+    let (_a, b, _id_b) = paired_trust(None, None, Some(false)).await;
+    assert_eq!(network(&b).await["guest"], true);
+    let (s, _) = b.json("POST", "/api/pairing/invite", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_guest_joiner_raised_to_full_can_add_devices_without_pairing_again() {
+    // b joined as a guest, so it has a as `public`; a's decision about b itself is still
+    // taken (its own state only gates what b offers).
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(false)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    assert_eq!(network(&b).await["guest"], true);
+    println!("[Step 1/2] a raises b to full; b knows within 5 s");
+    set_trust(&a, &id_b, "full").await;
+    assert!(guest_within(&b, false, Duration::from_secs(5)).await);
+    println!("[Step 2/2] b can invite");
+    let (s, v) = b.json("POST", "/api/pairing/invite", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    post_ok(&b, "/api/pairing/cancel", None).await;
+}
+
+#[tokio::test]
+async fn a_re_paired_device_has_its_new_trust_on_every_member_within_seconds() {
+    // #94 (testplan S5): c kept b's old `public` while its session with a stayed up.
+    let (a, b, c, id_b, id_c) = trio().await;
+    println!("[Step 1/3] a takes b out of Private; c follows");
+    set_trust(&a, &id_b, "public").await;
+    wait_trust(&c, &id_b, json!("public")).await;
+    println!("[Step 2/3] b leaves and a pairs it again as full");
+    let r = b.call("POST", "/api/network/leave", None).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    pair_nodes(&a, &b, Some(true)).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 3/3] c has b as full within 5 s, b has c as full");
+    assert!(
+        trust_within(&c, &id_b, json!("full"), Duration::from_secs(5)).await,
+        "c still has b as {}",
+        trust_at(&c, &id_b).await
+    );
+    wait_trust(&b, &id_c, json!("full")).await;
+    wait_online(&c, &id_b).await;
+}
+
+#[tokio::test]
+async fn devices_with_the_same_name_are_told_apart() {
+    // #100: two devices with one name. Where both appear (the device list, the numbers card)
+    // each carries a short id.
+    let url = relay().await;
+    let a = start(&url, "octo", None, None).await;
+    let b = start(&url, "octo", None, None).await;
+    let (id_a, id_b) = (a.id().await, b.id().await);
+    let tag = |id: &str| format!("octo ({})", &id[..4]);
+    println!("[Step 1/3] the numbers card names the other device with its id on both sides");
+    let (_, inv) = a.json("POST", "/api/pairing/invite", None).await;
+    let (s, v) = b
+        .json(
+            "POST",
+            "/api/pairing/join",
+            Some(json!({"code": inv["code"], "name": "octo"})),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (pa, pb) = (a.pending().await, b.pending().await);
+    assert_eq!(pa["peer_name"], tag(&id_b), "{pa}");
+    assert_eq!(pb["peer_name"], tag(&id_a), "{pb}");
+    println!("[Step 2/3] paired: each list shows both with their ids");
+    post_ok(
+        &a,
+        "/api/pairing/confirm",
+        Some(json!({"trust_private": true})),
+    )
+    .await;
+    post_ok(&b, "/api/pairing/confirm", None).await;
+    wait_online(&a, &id_b).await;
+    for n in [&a, &b] {
+        assert_eq!(name_at(n, &id_a).await, tag(&id_a).as_str());
+        assert_eq!(name_at(n, &id_b).await, tag(&id_b).as_str());
+    }
+    println!("[Step 3/3] once b is renamed, no id is shown any more");
+    let (s, _) = b
+        .json(
+            "PATCH",
+            "/api/settings",
+            Some(json!({"node_name": "Laptop"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    wait_name(&a, &id_b, "Laptop").await;
+    assert_eq!(name_at(&a, &id_a).await, "octo");
 }
 
 /// Name `n` shows for member `id` (`Null` when not a member).

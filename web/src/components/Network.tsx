@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
@@ -81,6 +81,7 @@ function clock(ms: number): string {
 export function Network() {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [net, setNet] = useState<NetworkView | null>(null);
+  const guestNote = useId();
   const [view, setView] = useState<View>('choose');
   const [address, setAddress] = useState('');
   const [relayKey, setRelayKey] = useState('');
@@ -871,13 +872,19 @@ export function Network() {
 
         {pairingCard ?? (
           <button
-            disabled={!named}
+            disabled={!named || net?.guest === true}
+            aria-describedby={net?.guest ? guestNote : undefined}
             onClick={() => void invite()}
             className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"
           >
             <Plus size={17} />
             Add device
           </button>
+        )}
+        {!pairingCard && net?.guest && (
+          <span id={guestNote} className="text-sm text-slate-500">
+            Only a device marked Mine can add devices
+          </span>
         )}
         {errorLine}
       </section>

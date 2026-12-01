@@ -212,6 +212,9 @@ struct Stored {
     own_name: Option<String>,
     #[serde(default)]
     own_name_ts: u64,
+    /// The latest decision about this device itself, as a full member told it.
+    #[serde(default)]
+    own_state: Option<Change>,
 }
 
 #[derive(Clone)]
@@ -227,6 +230,10 @@ pub struct Membership {
     removed: Vec<Member>,
     removed_by: Option<String>,
     own_name: Option<(String, u64)>,
+    /// The latest decision about this device (a full member made it public, or full again).
+    own_state: Option<Change>,
+    /// This device's node id (not stored): decisions about it are its own state.
+    me: Option<NodeId>,
 }
 
 fn decode_key(s: &str) -> Result<[u8; 32]> {
@@ -257,6 +264,8 @@ impl Membership {
             removed: Vec::new(),
             removed_by: None,
             own_name: None,
+            own_state: None,
+            me: None,
         }
     }
 
@@ -289,6 +298,8 @@ impl Membership {
                     removed: s.removed,
                     removed_by: s.removed_by,
                     own_name: s.own_name.map(|n| (n, s.own_name_ts)),
+                    own_state: s.own_state,
+                    me: None,
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -322,6 +333,7 @@ impl Membership {
             removed_by: next.removed_by.clone(),
             own_name: next.own_name.as_ref().map(|(n, _)| n.clone()),
             own_name_ts: next.own_name.as_ref().map_or(0, |(_, t)| *t),
+            own_state: next.own_state.clone(),
         };
         let json = Zeroizing::new(serde_json::to_vec_pretty(&stored)?);
         // Write a private temp file, then rename over the target: atomic and never world-readable.
@@ -596,6 +608,52 @@ impl Membership {
         Ok(true)
     }
 
+    /// Sets this device's node id, so decisions about it are taken as its own state.
+    pub fn set_me(&mut self, id: NodeId) {
+        self.me = Some(id);
+    }
+
+    /// Whether `id` is this device.
+    pub fn is_me(&self, id: &NodeId) -> bool {
+        self.me.as_ref() == Some(id)
+    }
+
+    /// The latest decision about this device, if a full member made one.
+    pub fn own_state(&self) -> Option<&Change> {
+        self.own_state.as_ref()
+    }
+
+    /// This device is a guest (`public`) in the network as far as it knows: it may not add
+    /// devices.
+    pub fn is_guest(&self) -> bool {
+        self.own_state
+            .as_ref()
+            .is_some_and(|c| c.state == MemberState::Public)
+    }
+
+    /// A decision about this device received from member `from` over its session. Taken from
+    /// any member (the own state only gates what this device offers, adding devices; full
+    /// members still ignore announcements from guests), as `full` or `public` (a removal comes
+    /// as the `removed` notice), and only when newer than the one on record. Returns whether
+    /// it was taken.
+    pub fn apply_own(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
+        let newer = self
+            .own_state
+            .as_ref()
+            .is_none_or(|old| c.order() > old.order());
+        if self.get(from).is_none()
+            || !self.is_me(&c.node_id)
+            || c.state == MemberState::Removed
+            || !newer
+        {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        next.own_state = Some(c.clone());
+        self.commit(next)?;
+        Ok(true)
+    }
+
     /// Name of the device that removed this one from its last network.
     pub fn removed_by(&self) -> Option<&str> {
         self.removed_by.as_deref()
@@ -627,6 +685,7 @@ impl Membership {
             other.members.clone(),
             other.private.clone(),
             other.minted,
+            other.own_state.clone(),
         )?;
         Ok(true)
     }
@@ -635,17 +694,19 @@ impl Membership {
     pub fn reset(&mut self) -> Result<()> {
         let key = NetworkKey::generate();
         let private = Some((1, PrivateKey::generate()));
-        self.adopt_minted(key, Vec::new(), private, true)
+        self.adopt_minted(key, Vec::new(), private, true, None)
     }
 
-    /// Replaces key and members (a joining node adopting the host's network).
+    /// Replaces key and members (a joining node adopting the host's network); `own` is how
+    /// the host let this device in.
     pub(crate) fn adopt(
         &mut self,
         key: NetworkKey,
         members: Vec<Member>,
         private: Option<(u64, PrivateKey)>,
+        own: Change,
     ) -> Result<()> {
-        self.adopt_minted(key, members, private, false)
+        self.adopt_minted(key, members, private, false, Some(own))
     }
 
     /// A new network: the old one's decisions, tombstones and removal notice are gone (this
@@ -656,6 +717,7 @@ impl Membership {
         members: Vec<Member>,
         private: Option<(u64, PrivateKey)>,
         minted: bool,
+        own_state: Option<Change>,
     ) -> Result<()> {
         self.commit(Self {
             path: None,
@@ -667,6 +729,8 @@ impl Membership {
             removed: Vec::new(),
             removed_by: None,
             own_name: self.own_name.clone(),
+            own_state,
+            me: self.me,
         })
     }
 

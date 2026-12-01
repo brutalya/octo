@@ -201,6 +201,112 @@ fn removed_member_comes_back_only_with_a_newer_decision() {
 }
 
 #[test]
+fn a_known_member_takes_the_newer_decision_carried_by_an_announcement() {
+    // #94: b was made public, left, and was paired again as full by a. The re-pairing
+    // announcement names a member this device already has: its decision is taken like a
+    // `member_state` (newer wins), name and key stay.
+    let (mut m, a, b, c) = network(None);
+    let (ida, idb, idc) = (a.node_id(), b.node_id(), c.node_id());
+    let down = change(&idb, MemberState::Public, 100, &ida);
+    assert!(m.apply_change(&ida, &down).unwrap());
+    let mut again = Member::new(b.public(), "renamed");
+    again.trust = Trust::Full;
+    println!("[Step 1/4] an older or equal decision changes nothing");
+    for ts in [50, 100] {
+        let msg =
+            announcement_with(&again, Some(&change(&idb, MemberState::Full, ts, &ida))).unwrap();
+        let got = handle_control(&mut m, &ida, &msg).unwrap();
+        assert!(got.changed.is_empty());
+        assert_eq!(m.trust_of(&idb), Some(Trust::Public));
+    }
+    println!("[Step 2/4] the newer one wins and is reported");
+    let up = change(&idb, MemberState::Full, 200, &ida);
+    let msg = announcement_with(&again, Some(&up)).unwrap();
+    let got = handle_control(&mut m, &ida, &msg).unwrap();
+    assert_eq!(got.changed, vec![(idb, MemberState::Full)]);
+    assert_eq!(m.trust_of(&idb), Some(Trust::Full));
+    assert_eq!(m.change_of(&idb), Some(&up));
+    assert_eq!(
+        m.get(&idb).unwrap().name,
+        "b",
+        "an announcement never renames"
+    );
+    println!("[Step 3/4] a guest cannot carry a decision");
+    let msg =
+        announcement_with(&again, Some(&change(&idb, MemberState::Public, 300, &ida))).unwrap();
+    assert!(
+        handle_control(&mut m, &idc, &msg)
+            .unwrap()
+            .changed
+            .is_empty()
+    );
+    assert_eq!(m.trust_of(&idb), Some(Trust::Full));
+    println!("[Step 4/4] an announcement never removes a member");
+    let msg =
+        announcement_with(&again, Some(&change(&idb, MemberState::Removed, 400, &ida))).unwrap();
+    handle_control(&mut m, &ida, &msg).unwrap();
+    assert_eq!(m.trust_of(&idb), Some(Trust::Full));
+}
+
+#[test]
+fn a_device_learns_its_own_state_from_any_member() {
+    // #93: a device made public is told, keeps that, and knows it is a guest. Its own state
+    // only gates what this device offers (adding devices), so any member may tell it.
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let me = NodeKey::generate().node_id();
+    let (mut m, a, _b, c) = network(Some(&p));
+    m.set_me(me);
+    let (ida, idc) = (a.node_id(), c.node_id());
+    assert!(
+        !m.is_guest(),
+        "a device that made its network is not a guest"
+    );
+    println!("[Step 1/5] a full member makes this device public");
+    let down = change(&me, MemberState::Public, 10, &ida);
+    let got = handle_control(&mut m, &ida, &state_message(&down).unwrap()).unwrap();
+    assert!(got.own_changed);
+    assert!(m.is_guest());
+    assert_eq!(m.own_state(), Some(&down));
+    println!("[Step 2/5] an older record changes nothing, a stranger is not heard");
+    let stranger = NodeKey::generate().node_id();
+    let up = change(&me, MemberState::Full, 20, &stranger);
+    assert!(handle_control(&mut m, &stranger, &state_message(&up).unwrap()).is_err());
+    let stale = change(&me, MemberState::Full, 5, &ida);
+    let msgs = log_messages(&[stale]).unwrap();
+    handle_control(&mut m, &ida, &msgs[0]).unwrap();
+    assert!(m.is_guest());
+    println!("[Step 3/5] a removal is not taken this way (the removed notice does that)");
+    let gone = change(&me, MemberState::Removed, 30, &ida);
+    handle_control(&mut m, &ida, &state_message(&gone).unwrap()).unwrap();
+    assert!(m.is_guest());
+    println!("[Step 4/5] it survives a restart");
+    let mut m = Membership::load_or_create(&p).unwrap();
+    m.set_me(me);
+    assert!(m.is_guest());
+    println!("[Step 5/5] a member this device has as public takes it back (in a log too)");
+    let up = change(&me, MemberState::Full, 40, &idc);
+    let msgs = log_messages(std::slice::from_ref(&up)).unwrap();
+    let got = handle_control(&mut m, &idc, &msgs[0]).unwrap();
+    assert!(got.own_changed && got.changed.is_empty());
+    assert!(!m.is_guest());
+    assert_eq!(m.own_state(), Some(&up));
+}
+
+#[test]
+fn a_reset_forgets_the_own_state() {
+    let (mut m, a, _b, _c) = network(None);
+    let me = NodeKey::generate().node_id();
+    m.set_me(me);
+    let down = change(&me, MemberState::Public, 10, &a.node_id());
+    handle_control(&mut m, &a.node_id(), &state_message(&down).unwrap()).unwrap();
+    assert!(m.is_guest());
+    m.reset().unwrap();
+    assert!(!m.is_guest());
+    assert_eq!(m.own_state(), None);
+}
+
+#[test]
 fn control_messages_report_what_changed() {
     let (mut m, a, b, c) = network(None);
     let (ida, idb, idc) = (a.node_id(), b.node_id(), c.node_id());

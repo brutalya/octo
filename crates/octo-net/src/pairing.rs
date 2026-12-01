@@ -862,8 +862,19 @@ impl JoinPending {
                 m.trust = Trust::Public;
             }
         }
+        // How the host let this device in (a guest without the key); any later decision wins.
+        let own = Change {
+            node_id: self.own,
+            state: if private.is_some() {
+                MemberState::Full
+            } else {
+                MemberState::Public
+            },
+            ts: 0,
+            by: host.node_id,
+        };
         members.push(host);
-        membership.adopt(NetworkKey::from_bytes(key), members, private)?;
+        membership.adopt(NetworkKey::from_bytes(key), members, private, own)?;
         Ok(())
     }
 
@@ -986,6 +997,8 @@ pub struct Applied {
     pub removed_by: Option<NodeId>,
     /// The sender renamed itself.
     pub renamed: bool,
+    /// A full member changed this device's own state (`Membership::own_state`).
+    pub own_changed: bool,
 }
 
 /// Applies a control message received over an IK session from `from`: `member_added` or
@@ -1006,7 +1019,20 @@ pub fn handle_control(
     let mut out = Applied::default();
     match serde_json::from_slice::<Control>(plaintext)? {
         Control::MemberAdded { member, change } => {
-            apply_announcement_with(membership, from, member, change.as_ref())?;
+            // A member this device already has: only the decision it carries can matter (a
+            // re-pairing), taken like a `member_state`. Name, key and the rest stay.
+            let known = membership.get(&member.node_id).is_some();
+            match change
+                .as_ref()
+                .filter(|c| known && c.node_id == member.node_id && c.state != MemberState::Removed)
+            {
+                Some(c) => {
+                    if membership.apply_change(from, c)? {
+                        out.changed.push((c.node_id, c.state));
+                    }
+                }
+                None => apply_announcement_with(membership, from, member, change.as_ref())?,
+            }
         }
         Control::PrivateKey { epoch, key } => {
             if trust != Trust::Full {
@@ -1015,16 +1041,10 @@ pub fn handle_control(
             let key = PrivateKey::from_bytes(decode32(&key)?);
             membership.adopt_private(epoch, &key)?;
         }
-        Control::MemberState(c) => {
-            if membership.apply_change(from, &c)? {
-                out.changed.push((c.node_id, c.state));
-            }
-        }
+        Control::MemberState(c) => apply_record(membership, from, &c, &mut out)?,
         Control::MemberLog { changes } => {
             for c in changes {
-                if membership.apply_change(from, &c)? {
-                    out.changed.push((c.node_id, c.state));
-                }
+                apply_record(membership, from, &c, &mut out)?;
             }
         }
         Control::Removed { by } => {
@@ -1037,6 +1057,21 @@ pub fn handle_control(
         }
     }
     Ok(out)
+}
+
+/// One decision from `from`: about this device it is its own state, else about a member.
+fn apply_record(
+    membership: &mut Membership,
+    from: &NodeId,
+    c: &Change,
+    out: &mut Applied,
+) -> Result<()> {
+    if membership.is_me(&c.node_id) {
+        out.own_changed |= membership.apply_own(from, c)?;
+    } else if membership.apply_change(from, c)? {
+        out.changed.push((c.node_id, c.state));
+    }
+    Ok(())
 }
 
 /// Applies a parsed announcement from `from`. Only a full-trust member may announce, and an

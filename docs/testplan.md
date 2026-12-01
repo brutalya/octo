@@ -50,7 +50,7 @@ A runs `POST /api/network/create {relay_url: $RELAY}` first.
 | P13 | Garbage, truncated, `http://` and wrong-relay-key codes | 4xx with a readable error; no crash; state idle |
 | P14 | Second invite while one runs; join while inviting | Defined behaviour (one wins, the other is refused clearly) |
 | P15 | Restart A or B while pairing is pending | No partial membership after the restart |
-| P16 | Pair with both devices using the default name | Both are distinguishable in the lists (name or id) |
+| P16 | Pair with both devices using the default name | Both are distinguishable in the lists and on the numbers card (same names carry a short id) |
 
 ## 2. Further pairings (three devices)
 
@@ -60,9 +60,9 @@ Continues from P1 (A and B paired, both `full`).
 |---|---|---|
 | S1 | C joins via A | A, B and C all list each other; B learns C from A's announcement; all online < 5 s |
 | S2 | C joins via B (not the creator) | Same as S1 |
-| S3 | B trusts A as `public`, then C joins via A | B ignores the announcement (only `full` members can announce) |
+| S3 | B trusts A as `public`, then C tries to join via A | A shows it is a guest within 5 s (`GET /api/network` `guest: true`, Add device disabled); A's invite is refused (403), C joins nothing; no device lists a member the other side does not have. B makes A `full` again: A can invite |
 | S4 | A removes B (`DELETE /api/nodes/B`) | B gone on A; A gone from B's reachable list or B shows no access; no crash |
-| S5 | B leaves (`POST /api/network/leave`), then joins again with a new code | Clean re-pair, no duplicates, old trust not resurrected |
+| S5 | B leaves (`POST /api/network/leave`), then joins again with a new code | Clean re-pair, no duplicates, old trust not resurrected: the new trust is on every member < 5 s |
 | S6 | Announcement replays an existing member with other trust or name | Ignored |
 
 ## 3. Presence and reconnection
