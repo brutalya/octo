@@ -51,6 +51,15 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// While a tunneled request or stream to a peer is open, its liveness is checked this often
 /// (one ping at a time), so a lost peer ends it without anyone polling `GET /api/nodes`.
 const TUNNEL_PING_EVERY: Duration = Duration::from_secs(2);
+/// While the relay link is up, each member that is online is pinged at least this often even
+/// when nobody asks (`liveness`): a stop is reported within this plus two `PING_TIMEOUT`s.
+const LIVENESS_EVERY: Duration = Duration::from_secs(3);
+/// A peer's answered ping defers ours by this much more than `LIVENESS_EVERY`, so the peer's
+/// next ping (same interval, some jitter) arrives first and only one side keeps pinging.
+const PEER_PING_GRACE: Duration = Duration::from_millis(500);
+/// Members not online are pinged this often in the background, so one that comes back is
+/// noticed without a caller (a dial costs one handshake message).
+const LIVENESS_OFFLINE_EVERY: Duration = Duration::from_secs(30);
 const DEFAULT_NAME: &str = "octo";
 /// Last event of a tunneled event stream whose peer was lost (same shape as an agent error).
 const UNREACHABLE_EVENT: &[u8] =
@@ -173,6 +182,11 @@ struct Shared {
     pings: Mutex<HashMap<NodeId, (bool, u32)>>,
     /// Peers a member ping is running for (at most one per peer).
     pinging: Mutex<std::collections::HashSet<NodeId>>,
+    /// When the last ping per peer started (any caller); spaces the background pings.
+    ping_started: Mutex<HashMap<NodeId, tokio::time::Instant>>,
+    /// When each peer last pinged us and got our answer: proof it is alive (and its session
+    /// to us works both ways), so our own background ping to it waits (`ping_due`).
+    pinged_by: Mutex<HashMap<NodeId, tokio::time::Instant>>,
     /// Open tunneled requests per peer; an entry means its liveness watcher runs.
     tunnels: Mutex<HashMap<NodeId, usize>>,
     /// Peers a Public auto-sync pull is running from (at most one per peer).
@@ -410,6 +424,8 @@ impl Node {
             public_pulls: Mutex::new(std::collections::HashSet::new()),
             pings: Mutex::new(HashMap::new()),
             pinging: Mutex::new(std::collections::HashSet::new()),
+            ping_started: Mutex::new(HashMap::new()),
+            pinged_by: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),
@@ -426,6 +442,7 @@ impl Node {
         });
         let hint_task = tokio::spawn(debounce_hints(sh.clone()));
         sh.spawn(shares::share_worker(sh.clone(), share_rx));
+        sh.spawn(liveness(sh.clone()));
         Ok(Arc::new(Self {
             sh,
             task,
@@ -1020,6 +1037,10 @@ fn start_ping(sh: &Arc<Shared>, peer: NodeId) {
     if !claim(&sh.pinging, peer) {
         return;
     }
+    sh.ping_started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(peer, tokio::time::Instant::now());
     let sh2 = sh.clone();
     sh.spawn(async move {
         // A first miss of a member that was online is confirmed by the next ping at once, not
@@ -1030,6 +1051,74 @@ fn start_ping(sh: &Arc<Shared>, peer: NodeId) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&peer);
     });
+}
+
+/// Keeps the `online` answers fresh while nobody asks: while the relay link is up, pings each
+/// member when `ping_due` says so. Sleeps until the next one is due.
+async fn liveness(sh: Arc<Shared>) {
+    loop {
+        let up = sh
+            .link
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(LinkStatus::online);
+        let now = tokio::time::Instant::now();
+        let mut wake = now + LIVENESS_EVERY;
+        if up {
+            let known = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let started = sh
+                .ping_started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let heard = sh
+                .pinged_by
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let running = sh.pinging.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for mem in sh.membership().members() {
+                let id = mem.node_id;
+                if running.contains(&id) {
+                    continue; // its end is not known yet: looked at again by `wake`
+                }
+                let online = known.get(&id).is_some_and(|p| p.0);
+                let due = ping_due(
+                    now,
+                    online,
+                    started.get(&id).copied(),
+                    heard.get(&id).copied(),
+                );
+                if due <= now {
+                    start_ping(&sh, id);
+                } else {
+                    wake = wake.min(due);
+                }
+            }
+        }
+        tokio::time::sleep_until(wake).await;
+    }
+}
+
+/// When the next background ping to a member is due: `LIVENESS_EVERY` after our last ping to
+/// an online member (`started`, from any caller), or `PEER_PING_GRACE` more after its last
+/// answered ping to us (`heard`), whichever is later, so two peers do not both ping each other; `LIVENESS_OFFLINE_EVERY`
+/// after our last ping to a member not online. Never pinged: at once.
+fn ping_due(
+    now: tokio::time::Instant,
+    online: bool,
+    started: Option<tokio::time::Instant>,
+    heard: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let Some(started) = started else {
+        return now;
+    };
+    if !online {
+        return started + LIVENESS_OFFLINE_EVERY;
+    }
+    let mine = started + LIVENESS_EVERY;
+    heard.map_or(mine, |h| mine.max(h + LIVENESS_EVERY + PEER_PING_GRACE))
 }
 
 /// Opens a mux stream on the session behind `link`.
@@ -1395,8 +1484,12 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
         return;
     };
     if head.method == "PING" {
-        let _ = f.send_head(&respond(204)).await;
-        let _ = f.finish().await;
+        if f.send_head(&respond(204)).await.is_ok() && f.finish().await.is_ok() {
+            sh.pinged_by
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(peer, tokio::time::Instant::now());
+        }
         return;
     }
     let mut body = Vec::new();
@@ -2287,6 +2380,27 @@ mod tests {
 
     fn msg(t: &str, extra: &str) -> Vec<u8> {
         format!(r#"{{"t":"{t}"{extra}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn background_ping_is_deferred_while_the_peer_pings_us() {
+        let t0 = tokio::time::Instant::now();
+        let s = Duration::from_secs;
+        println!("[Step 1/3] never pinged: due at once");
+        assert_eq!(ping_due(t0, true, None, None), t0);
+        println!("[Step 2/3] our last ping 3 s ago, the peer's ping 1 s ago: skipped");
+        let h = t0 + s(2);
+        let due = ping_due(t0 + s(3), true, Some(t0), Some(h));
+        assert!(due > t0 + s(3), "skipped while the peer pinged us recently");
+        // The peer pings every LIVENESS_EVERY: its next ping arrives before ours is due, so
+        // only one of the two keeps pinging.
+        assert!(ping_due(h + LIVENESS_EVERY, true, Some(t0), Some(h)) > h + LIVENESS_EVERY);
+        // Peer silent since then: due a little over one interval after its last ping, which
+        // keeps a stop under the R1 bound (this plus two ping timeouts < 15 s).
+        let due = ping_due(t0 + s(5), true, Some(t0), Some(h));
+        assert!(due - h + 2 * PING_TIMEOUT < s(15), "{:?}", due - h);
+        println!("[Step 3/3] a member not online is not deferred by its pings");
+        assert_eq!(ping_due(t0, false, Some(t0), Some(t0 + s(20))), t0 + s(30));
     }
 
     #[test]
