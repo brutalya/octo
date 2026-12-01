@@ -39,7 +39,25 @@ fn fake() -> PathBuf {
 }
 
 async fn start(relay_url: &str, name: &str) -> N {
-    let dir = tempfile::tempdir().unwrap();
+    let n = boot(tempfile::tempdir().unwrap());
+    let (s, _) = n
+        .json(
+            "PATCH",
+            "/api/settings",
+            Some(json!({"relay_url": relay_url, "node_name": name})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    n
+}
+
+/// Stops the node and returns its data directory (the device is offline).
+fn stop(n: N) -> tempfile::TempDir {
+    n.dir
+}
+
+/// A node on `dir` (settings, keys and shares as left there).
+fn boot(dir: tempfile::TempDir) -> N {
     let cfg = Config {
         data_dir: dir.path().to_path_buf(),
         claude_bin: fake(),
@@ -65,20 +83,11 @@ async fn start(relay_url: &str, name: &str) -> N {
             ..Default::default()
         },
     );
-    let n = N {
+    N {
         app,
         _node: node,
         dir,
-    };
-    let (s, _) = n
-        .json(
-            "PATCH",
-            "/api/settings",
-            Some(json!({"relay_url": relay_url, "node_name": name})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK);
-    n
+    }
 }
 
 impl N {
@@ -802,4 +811,146 @@ async fn concurrent_removals_end_with_a_key_for_the_remaining_members_only() {
     wait_no_unit(&d, &unit).await;
     wait_members(&a, &unit, &[&id_a, &id_b]).await;
     wait_members(&b, &unit, &[&id_a, &id_b]).await;
+}
+
+async fn add(n: &N, unit: &str, node: &str) {
+    let (s, v) = n
+        .json(
+            "POST",
+            &format!("/api/shares/{unit}/members"),
+            Some(json!({"node_id": node})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+/// #92 (testplan H12): c added by b, not by the creator a, gets every member and a's files,
+/// also after c and then a restart.
+#[tokio::test]
+async fn a_member_added_by_a_non_creator_gets_every_member_and_file() {
+    let (a, b, c) = trio().await;
+    let (id_a, id_b, id_c) = (a.id().await, b.id().await, c.id().await);
+    let all = [id_a.as_str(), id_b.as_str(), id_c.as_str()];
+    let (unit, fid) = share_docs(&a, &b).await;
+    println!("[Step 1/3] b adds c");
+    add(&b, &unit, &id_c).await;
+    for n in [&a, &b, &c] {
+        wait_members(n, &unit, &all).await;
+    }
+    println!("[Step 2/3] c lists a's files and gets one from a");
+    wait_file(&c, &unit, "sub/b.txt", |e| e["holders"] == json!([id_a])).await;
+    fetch(&c, &unit, &fid).await;
+    assert_eq!(c.content(&unit, &fid).await.unwrap(), b"hello");
+    println!("[Step 3/3] c restarts, then a: still converged");
+    let c = boot(stop(c));
+    let a = boot(stop(a));
+    for n in [&a, &c] {
+        wait_members(n, &unit, &all).await;
+    }
+    let e = wait_file(&c, &unit, "sub/b.txt", |e| e["online"] == true).await;
+    fetch(&c, &unit, e["file_id"].as_str().unwrap()).await;
+    assert_eq!(
+        c.content(&unit, e["file_id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        b"two"
+    );
+}
+
+/// #92: b adds c while a (the creator) is offline; c works with b at once and gets a as a
+/// member and its files when a is back.
+#[tokio::test]
+async fn a_member_added_while_the_creator_is_offline_gets_it_when_it_returns() {
+    let (a, b, c) = trio().await;
+    let (id_a, id_b, id_c) = (a.id().await, b.id().await, c.id().await);
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+    println!("[Step 1/3] a goes offline; b adds c");
+    let dir_a = stop(a);
+    add(&b, &unit, &id_c).await;
+    wait_members(&c, &unit, &[&id_b, &id_c]).await;
+    println!("[Step 2/3] c gets b's copy while a is away");
+    let e = wait_file(&c, &unit, "a.txt", |e| e["holders"] == json!([id_b])).await;
+    fetch(&c, &unit, e["file_id"].as_str().unwrap()).await;
+    assert_eq!(c.content(&unit, &fid).await.unwrap(), b"hello");
+    println!("[Step 3/3] a returns: all three converge");
+    let a = boot(dir_a);
+    let all = [id_a.as_str(), id_b.as_str(), id_c.as_str()];
+    for n in [&a, &b, &c] {
+        wait_members(n, &unit, &all).await;
+    }
+    wait_file(&c, &unit, "sub/b.txt", |e| e["holders"] == json!([id_a])).await;
+}
+
+/// #97 and #99 (testplan H2, H3, H11, H21, F6): the share API answers as the spec says.
+#[tokio::test]
+async fn share_api_errors_follow_the_spec() {
+    let (a, b) = pair_two().await;
+    let id_a = a.id().await;
+    let (unit, fid) = share_docs(&a, &b).await;
+    println!("[Step 1/4] content not held here is a conflict");
+    let (s, _) = b
+        .json(
+            "GET",
+            &format!("/api/shares/{unit}/files/{fid}/content"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = b
+        .json(
+            "GET",
+            &format!("/api/shares/{unit}/files/aaaaaaaaaaaaaaaaaaaaaaaaaa/content"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    println!("[Step 2/4] Get all of a folder counts its files, not the folder");
+    let v = b
+        .ok("POST", &format!("/api/shares/{unit}/fetch?path=sub"), None)
+        .await;
+    assert_eq!(v, json!({"fetched": 1}));
+    println!("[Step 3/4] no nested shares, no blank names");
+    a.put_private("outer/docs2/n.txt", b"n").await;
+    a.ok(
+        "POST",
+        "/api/shares",
+        Some(json!({"from_path": "outer/docs2"})),
+    )
+    .await;
+    let (s, _) = a
+        .json("POST", "/api/shares", Some(json!({"from_path": "outer"})))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = a
+        .json("POST", "/api/shares", Some(json!({"name": "   "})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = a
+        .json(
+            "PATCH",
+            &format!("/api/shares/{unit}"),
+            Some(json!({"name": "   "})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(a.units().await.len(), 2);
+    println!("[Step 4/4] the only holder is offline: a 502 that says so");
+    drop(stop(a));
+    let (s, v) = b
+        .json(
+            "POST",
+            &format!("/api/shares/{unit}/files/{fid}/fetch"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let msg = v["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("online"), "{v}");
+    let (s, v) = b
+        .json("GET", &format!("/api/nodes/{id_a}/files/public"), None)
+        .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let msg = v["error"].as_str().unwrap_or_default();
+    assert!(!msg.is_empty() && msg != "internal error", "{v}");
 }

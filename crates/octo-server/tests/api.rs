@@ -403,3 +403,75 @@ async fn server_errors_do_not_leak_internals() {
     let v = json_of(r).await;
     assert_eq!(v, json!({"error": "internal error"}));
 }
+
+/// #96: API answers carry Private titles, messages and file names; the browser must never
+/// store them. Static assets stay cacheable.
+#[tokio::test]
+async fn api_responses_are_never_stored_by_the_browser() {
+    let embedded = octo_server::WebAssets::Embedded(Arc::new(|p: &str| match p {
+        "index.html" => Some((b"<html>octo</html>".to_vec(), "text/html".to_string())),
+        "assets/app.js" => Some((b"1".to_vec(), "text/javascript".to_string())),
+        _ => None,
+    }));
+    let (app, _d) = web_app(embedded);
+    println!("[Step 1/3] a thread exists");
+    let id = new_thread(&app, "claude", "public").await;
+    println!("[Step 2/3] every /api answer says no-store, errors included");
+    for uri in [
+        "/api/threads".to_string(),
+        format!("/api/threads/{id}/messages"),
+        "/api/files/private".to_string(),
+        "/api/settings".to_string(),
+        "/api/threads/nope/messages".to_string(),
+        "/api/doesnotexist".to_string(),
+    ] {
+        let r = call(&app, "GET", &uri, None).await;
+        assert_eq!(
+            r.headers()
+                .get("cache-control")
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store"),
+            "{uri}"
+        );
+    }
+    println!("[Step 3/3] static assets are not marked no-store");
+    let r = call(&app, "GET", "/assets/app.js", None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(
+        r.headers()
+            .get("cache-control")
+            .is_none_or(|v| v != "no-store")
+    );
+}
+
+/// #98: an unknown /api path is a JSON 404 for every method, never the web UI's index.html.
+#[tokio::test]
+async fn unknown_api_paths_are_json_404_not_the_web_ui() {
+    let embedded = octo_server::WebAssets::Embedded(Arc::new(|p: &str| match p {
+        "index.html" => Some((b"<html>octo</html>".to_vec(), "text/html".to_string())),
+        _ => None,
+    }));
+    let (app, _d) = web_app(embedded);
+    for (method, uri) in [
+        ("GET", "/api/doesnotexist"),
+        ("GET", "/api/sync/private/manifest"),
+        ("POST", "/api/doesnotexist"),
+        ("DELETE", "/api/a/b/c"),
+    ] {
+        let r = call(&app, method, uri, None).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        assert!(
+            r.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json"),
+            "{method} {uri}"
+        );
+        assert_eq!(json_of(r).await, json!({"error": "not found"}));
+    }
+    // a known route with the wrong method stays 405; client routes still get the web UI
+    let r = call(&app, "PUT", "/api/threads", None).await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let r = call(&app, "GET", "/some/client/route", None).await;
+    assert_eq!(text(r).await, "<html>octo</html>");
+}

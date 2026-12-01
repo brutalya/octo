@@ -65,3 +65,18 @@ async fn no_token_means_open() {
     let (app, _d) = router(None);
     assert_eq!(status(&app, "/api/providers", None).await, StatusCode::OK);
 }
+
+/// #98: with a token, an unknown /api path is refused (401) without the token and is a 404
+/// with it; never the web UI.
+#[tokio::test]
+async fn unknown_api_paths_are_404_behind_the_token() {
+    let (app, _d) = router(Some("s3cret"));
+    assert_eq!(
+        status(&app, "/api/doesnotexist", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&app, "/api/doesnotexist", Some("Bearer s3cret")).await,
+        StatusCode::NOT_FOUND
+    );
+}

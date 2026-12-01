@@ -249,6 +249,9 @@ impl Shares {
             },
             departed: false,
             epoch_seen: 1,
+            vouched: vec![],
+            presented: vec![],
+            refused: BTreeMap::new(),
         }
     }
 
@@ -261,6 +264,31 @@ impl Shares {
             return Err(ShareError::Invalid("cannot share the whole Private space"));
         }
         let mut g = self.lock();
+        // no nested shares: nothing inside a unit, no folder holding one
+        for i in g.values().filter(|i| !i.departed) {
+            let at = match i.unit.kind {
+                UnitKind::Folder => i.local.mount.clone(),
+                UnitKind::File => {
+                    let shown = i.listed(p).into_iter().next().map(|l| l.path);
+                    let first = || Some(i.entries.first()?.versions.first()?.path.clone());
+                    match shown.or_else(first) {
+                        Some(f) => join(&i.local.mount, &f),
+                        None => continue,
+                    }
+                }
+            };
+            if at.is_empty() {
+                continue;
+            }
+            if under(&path, &at) {
+                return Err(ShareError::Conflict("already shared"));
+            }
+            if under(&at, &path) {
+                return Err(ShareError::Conflict(
+                    "a shared folder or file is inside this folder",
+                ));
+            }
+        }
         let list = self.private.list()?;
         let target = list
             .iter()
@@ -560,13 +588,26 @@ impl Shares {
         self.read(id, |i| Ok(i.effective(p))).unwrap_or_default()
     }
 
-    /// Active units `peer` is an effective member of.
+    /// Active units `peer` is an effective member of, or a member not confirmed here yet (a
+    /// pull is how it presents itself, see `merge`).
     pub fn units_with(&self, peer: &str, p: &Peers) -> Vec<String> {
         self.lock()
             .values()
-            .filter(|i| !i.departed && i.is_effective(peer, p) && i.is_member(&self.me))
+            .filter(|i| !i.departed && i.pullable(peer, p) && i.is_member(&self.me))
             .map(|i| i.unit.id.clone())
             .collect()
+    }
+
+    /// A pull of `id` from `peer` failed. A member only vouched for is left alone after a few
+    /// failures (see `units_with`) until a record about it changes.
+    pub fn pull_failed(&self, id: &str, peer: &str, p: &Peers) {
+        if let Some(i) = self.lock().get_mut(id)
+            && !i.is_effective(peer, p)
+            && i.vouched_member(peer, p)
+        {
+            let n = i.refused.entry(peer.to_string()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
     }
 
     /// Catch-up for `peer` when a session opens, for every unit it has a record in: the whole
@@ -634,29 +675,37 @@ impl Shares {
                     },
                     departed: false,
                     epoch_seen: 0,
+                    vouched: vec![],
+                    presented: vec![],
+                    refused: BTreeMap::new(),
                 };
                 if !idx.put_rec(sender) {
                     return Ok(LogOutcome::default());
                 }
-                for r in &log.members {
-                    idx.take_rec(r, from, p);
-                }
+                idx.take_log(&log.members, from, p);
                 if !idx.is_member(&self.me) {
                     return Ok(LogOutcome::default());
                 }
                 idx.hold_mut(&self.me, |_| {});
+                // every member known so far, confirmed or not: a pull from one that is not
+                // confirmed yet is how it presents itself when its own log went missing
+                let mut pull = idx.others(p);
+                pull.extend(
+                    idx.vouched
+                        .iter()
+                        .filter(|r| idx.vouched_member(&r.node_id, p) && r.node_id != self.me)
+                        .map(|r| r.node_id.clone()),
+                );
                 (
                     idx,
                     LogOutcome {
                         joined: true,
+                        pull,
                         ..Default::default()
                     },
                 )
             }
             Some(cur) => {
-                if !cur.is_effective(from, p) {
-                    return Ok(LogOutcome::default());
-                }
                 let mut next = cur.clone();
                 let out = self.merge_log(&g, &mut next, &log, from, p)?;
                 (next, out)
@@ -681,6 +730,15 @@ impl Shares {
         if log.unit.id != idx.unit.id {
             return Ok(out);
         }
+        let was_effective = idx.is_effective(from, p);
+        let taken = idx.take_log(&log.members, from, p);
+        // (a sender that just left was effective when it wrote that)
+        if !was_effective {
+            if !idx.is_effective(from, p) {
+                return Ok(out);
+            }
+            out.pull.push(from.to_string());
+        }
         let name_ok = valid_name(&log.unit.name)
             && log.unit.name_ver.by == from
             && log.unit.name_ver.ts <= max_ts();
@@ -689,12 +747,22 @@ impl Shares {
             idx.unit.name_ver = log.unit.name_ver.clone();
         }
         let was_departed = idx.departed;
-        let mut gone = vec![];
-        for r in &log.members {
-            if idx.take_rec(r, from, p) && r.node_id != self.me && r.state != RecState::Member {
-                gone.push(r.clone());
-            }
-        }
+        let others = |r: &&MemberRec| r.node_id != self.me && r.node_id != from;
+        let gone: Vec<&MemberRec> = taken
+            .iter()
+            .filter(|r| r.node_id != self.me && r.state != RecState::Member)
+            .collect();
+        // members added by others: this device tells them about itself (its own records)
+        // (only those still effective once the whole log is taken)
+        let mut added: Vec<String> = taken
+            .iter()
+            .filter(others)
+            .filter(|r| r.state == RecState::Member)
+            .map(|r| r.node_id.clone())
+            .collect();
+        added.sort();
+        added.dedup();
+        added.retain(|n| idx.is_effective(n, p));
         for r in &gone {
             idx.holdings.retain(|h| h.node_id != r.node_id);
         }
@@ -716,7 +784,8 @@ impl Shares {
         }
         if !was_departed {
             let left = gone.iter().any(|r| r.state == RecState::Left);
-            out.broadcast = self.rerotate(idx, left, p);
+            let rotated = self.rerotate(idx, left, p);
+            out.broadcast = introduce(idx, rotated, &added);
         }
         Ok(out)
     }
@@ -756,7 +825,9 @@ impl Shares {
         let acceptable = from != self.me
             && cur.is_effective(from, p)
             && cur.is_member(&self.me)
-            && (key.minter == from || cur.is_effective(&key.minter, p))
+            && (key.minter == from
+                || cur.is_effective(&key.minter, p)
+                || cur.vouched_member(&key.minter, p))
             && key.epoch <= floor.saturating_add(MAX_EPOCH_JUMP);
         if !acceptable {
             return Ok(KeyOutcome::default());
@@ -838,7 +909,7 @@ impl Shares {
             .get(id)
             .filter(|i| !i.departed)
             .ok_or(ShareError::NotFound)?;
-        if !cur.is_effective(from, p) || from == self.me {
+        if from == self.me {
             return Err(ShareError::NotMember);
         }
         let mut next = cur.clone();
@@ -846,7 +917,12 @@ impl Shares {
             unit: m.unit,
             members: m.members,
         };
+        // a member not confirmed here yet presents itself with its own manifest
+        let was_effective = cur.is_effective(from, p);
         let out = self.merge_log(&g, &mut next, &log, from, p)?;
+        if !was_effective && !next.is_effective(from, p) {
+            return Err(ShareError::NotMember);
+        }
         if !next.departed {
             next.merge_entries(&m.entries);
             next.merge_holdings(&m.holdings, &self.me);
@@ -965,7 +1041,10 @@ impl Shares {
             .get(id)
             .filter(|i| !i.departed)
             .ok_or(ShareError::NotFound)?;
-        let v = i.held_here(fid, &self.me).ok_or(ShareError::NotFound)?;
+        i.entry(fid).ok_or(ShareError::NotFound)?;
+        let v = i
+            .held_here(fid, &self.me)
+            .ok_or(ShareError::Conflict("not on this device"))?;
         if v.hash.is_empty() {
             return Err(FilesError::IsDir.into());
         }
@@ -1467,6 +1546,31 @@ impl Shares {
         })?;
         Ok(out)
     }
+}
+
+/// Adds to `b` (or a new broadcast) this device's log and current key for members just added
+/// by others: they take this device's own records only from itself (see `Index::confirm`).
+fn introduce(idx: &Index, b: Option<Broadcast>, added: &[String]) -> Option<Broadcast> {
+    if added.is_empty() {
+        return b;
+    }
+    let mut b = b.unwrap_or_else(|| Broadcast {
+        log: idx.log(),
+        to: vec![],
+        notice: vec![],
+        key: idx.key.clone(),
+        key_to: vec![],
+    });
+    b.log = idx.log();
+    for n in added {
+        if !b.to.contains(n) {
+            b.to.push(n.clone());
+        }
+        if !b.key_to.contains(n) {
+            b.key_to.push(n.clone());
+        }
+    }
+    Some(b)
 }
 
 fn seal_ad(id: &str, k: &UnitKey, label: &str) -> String {

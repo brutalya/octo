@@ -171,8 +171,11 @@ pub struct LogOutcome {
     /// This device left the unit (it keeps its held files as unshared Private files).
     pub departed: bool,
     /// Something to send (this device rotated the key: a leave, or a key that reached a
-    /// device no longer a member).
+    /// device no longer a member; or it introduces itself to members added by others).
     pub broadcast: Option<Broadcast>,
+    /// Devices to pull this unit from now (the sender, when it just became a member here;
+    /// every member known when this device joined).
+    pub pull: Vec<String>,
 }
 
 /// This device's view of the network, given by the node for every decision.
@@ -280,6 +283,9 @@ pub enum ShareError {
     NotMember,
     #[error("share key mismatch")]
     Key,
+    /// No device holding the content answered (all offline or unreachable).
+    #[error("no device holding this file is online")]
+    Offline,
     #[error(transparent)]
     Files(#[from] FilesError),
 }
@@ -331,6 +337,40 @@ struct Index {
     /// Highest key epoch seen for this unit (a rotation goes above it).
     #[serde(default)]
     epoch_seen: u64,
+    /// Records about other devices that effective members hold but did not write (one per
+    /// device, newest). Never taken or sent on their own: see `confirm`.
+    #[serde(default)]
+    vouched: Vec<MemberRec>,
+    /// A device's own `member` record as that device presented it (one per device, newest).
+    #[serde(default)]
+    presented: Vec<MemberRec>,
+    /// Failed pulls from members only vouched for, by device (memory only; reset when a
+    /// record about it changes).
+    #[serde(skip)]
+    refused: BTreeMap<String, u32>,
+}
+
+/// Most devices a unit keeps vouched or presented records for.
+const MAX_PENDING: usize = 4096;
+
+/// Pulls from a member only vouched for that may fail before it is left alone.
+const MAX_REFUSED: u32 = 3;
+
+/// Keeps `r` in `list` when it is newer than the one there for the same device. Returns
+/// whether it did.
+fn note(list: &mut Vec<MemberRec>, r: &MemberRec) -> bool {
+    match list.iter().position(|x| x.node_id == r.node_id) {
+        Some(i) if list[i].order() >= r.order() => false,
+        Some(i) => {
+            list[i] = r.clone();
+            true
+        }
+        None if list.len() < MAX_PENDING => {
+            list.push(r.clone());
+            true
+        }
+        None => false,
+    }
 }
 
 impl Index {
@@ -391,6 +431,113 @@ impl Index {
     /// session of their author, never relayed) and is an effective member here.
     fn take_rec(&mut self, r: &MemberRec, from: &str, p: &Peers) -> bool {
         r.by == from && self.is_effective(from, p) && self.put_rec(r)
+    }
+
+    /// A device's own `member` record is taken when that device presented it itself (over its
+    /// own session) and an effective member here holds the very same record: neither a
+    /// relayed record nor a self-claim is enough alone. Returns whether it was taken.
+    fn confirm(&mut self, node: &str) -> bool {
+        let v = self.vouched.iter().find(|r| r.node_id == node);
+        let mine = self.presented.iter().find(|r| r.node_id == node);
+        match (v, mine) {
+            (Some(v), Some(m)) if v == m && v.state == RecState::Member => {
+                let r = v.clone();
+                self.put_rec(&r)
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes `from`'s own `member` record from a log it sent, and takes it if confirmed.
+    fn present(&mut self, members: &[MemberRec], from: &str) -> bool {
+        let own = members.iter().find(|r| {
+            r.node_id == from
+                && r.state == RecState::Member
+                && r.unit == self.unit.id
+                && valid_node(&r.by)
+                && r.ts <= max_ts()
+        });
+        match own {
+            Some(r) => {
+                if note(&mut self.presented, r) {
+                    self.refused.remove(from);
+                }
+                self.confirm(from)
+            }
+            None => false,
+        }
+    }
+
+    /// `node` is a member as far as an effective member here knows, not yet confirmed by
+    /// itself (see `confirm`), and nothing here says otherwise.
+    fn vouched_member(&self, node: &str, p: &Peers) -> bool {
+        p.is_full(node)
+            && self.rec(node).is_none()
+            && self
+                .vouched
+                .iter()
+                .any(|r| r.node_id == node && r.state == RecState::Member)
+    }
+
+    /// Takes what a log from `from` may change here: the records `from` wrote while it is an
+    /// effective member, its own membership when confirmed; records it holds about others
+    /// are only noted (`vouched`). Returns the records taken.
+    fn take_log(&mut self, members: &[MemberRec], from: &str, p: &Peers) -> Vec<MemberRec> {
+        let mut taken = vec![];
+        if !p.is_full(from) {
+            return taken;
+        }
+        if !self.is_effective(from, p) {
+            let confirmed = self.present(members, from);
+            self.prune();
+            if !confirmed {
+                return taken;
+            }
+            taken.extend(self.rec(from).cloned());
+        }
+        for r in members {
+            if r.by == from {
+                if self.take_rec(r, from, p) {
+                    taken.push(r.clone());
+                }
+            } else if r.node_id != from
+                && r.unit == self.unit.id
+                && r.node_id != p.me
+                && p.is_full(&r.node_id)
+                && valid_node(&r.by)
+                && r.ts <= max_ts()
+                && self.is_effective(from, p)
+            {
+                if note(&mut self.vouched, r) {
+                    self.refused.remove(&r.node_id);
+                }
+                if self.confirm(&r.node_id) {
+                    taken.extend(self.rec(&r.node_id).cloned());
+                }
+            }
+        }
+        self.prune();
+        taken
+    }
+
+    /// Drops vouched and presented records that the record on file is at least as new as.
+    fn prune(&mut self) {
+        let members = &self.members;
+        let newer = |x: &MemberRec| {
+            !members
+                .iter()
+                .any(|m| m.node_id == x.node_id && m.order() >= x.order())
+        };
+        self.vouched.retain(newer);
+        self.presented.retain(newer);
+    }
+
+    /// Pulls from `node` are worth trying: an effective member, or one vouched for that has
+    /// not refused too often since anything about it changed.
+    fn pullable(&self, node: &str, p: &Peers) -> bool {
+        self.is_effective(node, p)
+            || (self.vouched_member(node, p)
+                && self.refused.get(node).copied().unwrap_or(0) < MAX_REFUSED)
     }
 
     /// A record about `node` written here, later than the one it replaces.
@@ -551,11 +698,22 @@ impl Index {
         Some(k)
     }
 
-    /// The current key was minted for a device that is no longer an effective member.
+    /// The current key was minted for a device that is no longer an effective member (not
+    /// `full`, or left or removed, also as another member reports it). A device this one has
+    /// not heard of at all does not count: a member added elsewhere is told about the others
+    /// by them, possibly later.
     fn stale_key(&self, p: &Peers) -> bool {
-        self.key
-            .as_ref()
-            .is_some_and(|k| k.members.iter().any(|m| !self.is_effective(m, p)))
+        self.key.as_ref().is_some_and(|k| {
+            k.members.iter().any(|m| match self.rec(m) {
+                _ if !p.is_full(m) => true,
+                Some(r) => r.state != RecState::Member,
+                // another member says it left or was removed, and nothing here says otherwise
+                None => self
+                    .vouched
+                    .iter()
+                    .any(|v| v.node_id == *m && v.state != RecState::Member),
+            })
+        })
     }
 
     /// The redacted log a device that is not an effective member gets: no name, only its own
@@ -666,7 +824,9 @@ pub(crate) fn valid_node(s: &str) -> bool {
 
 /// A unit name usable as one path component (a folder unit's mount).
 pub(crate) fn valid_name(s: &str) -> bool {
-    !s.is_empty() && !s.contains('/') && crate::files::path::normalize(s).is_ok_and(|n| n == s)
+    !s.trim().is_empty()
+        && !s.contains('/')
+        && crate::files::path::normalize(s).is_ok_and(|n| n == s)
 }
 
 pub(crate) fn is_hash(h: &str) -> bool {
@@ -768,6 +928,91 @@ fn under(path: &str, dir: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const U: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn r(node: &str, state: RecState, ts: u64, by: &str) -> MemberRec {
+        MemberRec {
+            unit: U.into(),
+            node_id: node.into(),
+            state,
+            ts,
+            by: by.into(),
+        }
+    }
+
+    /// Device `c`'s index of a unit created by `a` at ts 1, which `b` (ts 2) added `c` to.
+    fn index_on_c() -> Index {
+        Index {
+            unit: Unit {
+                id: U.into(),
+                kind: UnitKind::Folder,
+                name: "docs".into(),
+                creator: "a".into(),
+                created_ts: 1,
+                name_ver: Ver::default(),
+            },
+            members: vec![
+                r("b", RecState::Member, 2, "a"),
+                r("c", RecState::Member, 3, "b"),
+            ],
+            entries: vec![],
+            holdings: vec![],
+            key: None,
+            local: Local::default(),
+            departed: false,
+            epoch_seen: 1,
+            vouched: vec![],
+            presented: vec![],
+            refused: BTreeMap::new(),
+        }
+    }
+
+    fn peers_of(me: &str, full: &[&str]) -> Peers {
+        Peers {
+            me: me.into(),
+            full: full.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Review of #104: only devices that are `full` here are noted, and a noted record goes
+    /// once the record on file is as new.
+    #[test]
+    fn pending_records_only_for_full_devices_and_dropped_once_taken() {
+        let p = peers_of("c", &["a", "b"]);
+        let mut i = index_on_c();
+        let mut log = vec![r("a", RecState::Member, 1, "a")];
+        for n in 0..50 {
+            log.push(r(&format!("ghost{n}"), RecState::Member, 5, "a"));
+        }
+        i.take_log(&log, "b", &p);
+        assert_eq!(i.vouched.len(), 1, "{:?}", i.vouched);
+        // an invented id presenting itself is not full here: nothing noted
+        i.take_log(&[r("ghost1", RecState::Member, 5, "a")], "ghost1", &p);
+        assert!(i.presented.is_empty());
+        // a presents itself: taken, and nothing about it stays pending
+        let taken = i.take_log(&[r("a", RecState::Member, 1, "a")], "a", &p);
+        assert_eq!(taken, vec![r("a", RecState::Member, 1, "a")]);
+        assert!(i.vouched.is_empty(), "{:?}", i.vouched);
+        assert!(i.presented.is_empty(), "{:?}", i.presented);
+    }
+
+    /// Review of #104: a key that reached a device another member says was removed is stale
+    /// when nothing here says otherwise.
+    #[test]
+    fn a_key_for_a_vouched_removed_device_is_stale() {
+        let p = peers_of("c", &["a", "b", "r"]);
+        let mut i = index_on_c();
+        i.key = Some(UnitKey::generate(
+            1,
+            "b",
+            vec!["b".into(), "c".into(), "r".into()],
+        ));
+        assert!(!i.stale_key(&p), "r is just not heard of yet");
+        i.take_log(&[r("r", RecState::Removed, 9, "a")], "b", &p);
+        assert!(i.stale_key(&p));
+    }
 
     #[test]
     fn ids_are_base32() {
