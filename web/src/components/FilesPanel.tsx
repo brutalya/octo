@@ -61,10 +61,12 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
   const device = nodes.find((n) => n.is_self)?.name ?? 'this device';
   // The other devices whose public files join the tree (Private ones come in shared folders).
   // Every member counts, online or not: one that drops out for a moment keeps its files on
-  // screen (it is just not asked), so the tree does not flicker with the online status.
+  // screen (it is just not asked), so the tree does not flicker with the online status. A change
+  // of that status pulls again at once: a device that just came online (a new pairing, a
+  // reconnect) is asked right away instead of staying "offline" until the next refresh.
   const othersKey = nodes
     .filter((n) => !n.is_self)
-    .map((n) => n.node_id)
+    .map((n) => `${n.node_id}:${n.online}`)
     .join(',');
   const shown = sheet || !collapsed;
   // Auto-sync is this device's own setting.
