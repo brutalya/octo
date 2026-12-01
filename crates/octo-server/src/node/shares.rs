@@ -169,6 +169,11 @@ async fn on_share_ctl(sh: &Arc<Shared>, from: NodeId, bytes: &[u8]) -> Result<()
             if out.joined {
                 trigger_sync(sh, from);
             }
+            for n in &out.pull {
+                if let Ok(peer) = NodeId::parse(n) {
+                    trigger_sync(sh, peer);
+                }
+            }
         }
         ShareCtl::ShareKey {
             unit,
@@ -348,7 +353,7 @@ async fn download(
             Err(e) => eprintln!("octo: share {unit}: blob from {peer}: {e}"),
         }
     }
-    Err(NodeError::Unreachable)
+    Err(NodeError::Share(ShareError::Offline))
 }
 
 /// Brings `f` here (Get / autosync): never replaces a file held here.
@@ -625,16 +630,22 @@ impl Node {
         let (s, p) = self.share_ctx()?;
         let (s2, u, path) = (s.clone(), id.to_string(), path.to_string());
         let plans = blocking(move || s2.fetch_plans_under(&u, &path, &p)).await?;
-        let mut n = 0;
+        let (mut n, mut any) = (0, false);
         let mut failed = None;
         for f in plans {
             match get_version(&self.sh, &s, id, &f, true).await {
-                Ok(true) => n += 1,
+                Ok(true) => {
+                    any = true;
+                    // folders come along; only files are counted
+                    if !f.hash.is_empty() {
+                        n += 1;
+                    }
+                }
                 Ok(false) => {}
                 Err(e) => failed = Some(e),
             }
         }
-        if n > 0 {
+        if any {
             self.sh.share_changed(id);
         }
         match failed {

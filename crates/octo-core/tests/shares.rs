@@ -998,3 +998,282 @@ fn concurrent_save_as_copy_makes_distinct_copies() {
         .collect();
     assert_eq!(copies.len(), 4, "{copies:?}");
 }
+
+// ---------------------------------------------------------------- 0.2.18 release test fixes
+
+/// The device after a restart: its store opened again from disk.
+fn reopen(d: Dev) -> Dev {
+    let Dev {
+        id,
+        private,
+        shares,
+        _dir,
+    } = d;
+    drop(shares);
+    let shares = Shares::open(
+        &_dir.path().join("private").join("shares"),
+        Key::from_bytes([7; 32]),
+        &id,
+        private.clone(),
+    )
+    .unwrap();
+    Dev {
+        id,
+        private,
+        shares,
+        _dir,
+    }
+}
+
+/// Delivers `first` (sent by `from`) and everything it makes the receivers send, the way the
+/// node's share worker does, to the devices in `online` (the others miss it).
+fn flood(first: Broadcast, from: &str, online: &[&Dev]) {
+    let mut queue = std::collections::VecDeque::from([(first, from.to_string())]);
+    let mut rounds = 0;
+    while let Some((bc, from)) = queue.pop_front() {
+        rounds += 1;
+        assert!(rounds < 100, "messages never settle");
+        for d in online {
+            if d.id == from {
+                continue;
+            }
+            let mut logs = vec![];
+            if bc.to.contains(&d.id) {
+                logs.push(bc.log.clone());
+            }
+            logs.extend(
+                bc.notice
+                    .iter()
+                    .filter(|(n, _)| *n == d.id)
+                    .map(|(_, l)| l.clone()),
+            );
+            for l in logs {
+                let out = d.shares.apply_log(l, &from, &p(d)).unwrap();
+                if let Some(nb) = out.broadcast {
+                    queue.push_back((nb, d.id.clone()));
+                }
+            }
+            if let Some(k) = &bc.key
+                && bc.key_to.contains(&d.id)
+            {
+                let out = d
+                    .shares
+                    .apply_key(&bc.log.unit.id, k.clone(), &from, &p(d))
+                    .unwrap();
+                if let Some(nb) = out.broadcast {
+                    queue.push_back((nb, d.id.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// What `from` seals for the unit opens on `to`.
+fn opens(from: &Dev, to: &Dev, unit: &str) {
+    let sealed = from.shares.seal(unit, "manifest", b"m").unwrap();
+    assert_eq!(
+        to.shares.unseal(unit, "manifest", &sealed).unwrap(),
+        b"m",
+        "{} cannot open what {} seals",
+        to.id,
+        from.id
+    );
+}
+
+/// #92: c added by b (not the creator a) learns a as a member, gets the key and a's files,
+/// also after restarts.
+#[test]
+fn a_member_added_by_a_non_creator_learns_every_member() {
+    let (a, b, c) = (dev("a"), dev("b"), dev("c"));
+    let unit = shared_with_b(&a, &b);
+    println!("[Step 1/3] b adds c, everyone online");
+    let bc = b.shares.add_member(&unit, "c", &p(&b)).unwrap();
+    flood(bc, "b", &[&a, &b, &c]);
+    for d in [&a, &b, &c] {
+        assert_eq!(members(d, &unit), vec!["a", "b", "c"], "on {}", d.id);
+    }
+    println!("[Step 2/3] c opens what a and b serve and gets a's file");
+    opens(&a, &c, &unit);
+    opens(&b, &c, &unit);
+    opens(&c, &a, &unit);
+    pull(&c, &b, &unit);
+    pull(&c, &a, &unit);
+    assert_eq!(find(&listed(&c, &unit), "a.txt").holders, vec!["a"]);
+    get(&a, &c, &unit, "a.txt");
+    println!("[Step 3/3] c and a restart: nothing is lost");
+    let c = reopen(c);
+    let a = reopen(a);
+    assert_eq!(members(&c, &unit), vec!["a", "b", "c"]);
+    assert_eq!(members(&a, &unit), vec!["a", "b", "c"]);
+    opens(&a, &c, &unit);
+    pull(&c, &a, &unit);
+    get(&a, &c, &unit, "sub/b.txt");
+}
+
+/// #92: b adds c while a (the creator) is offline. c works with b at once and learns a when a
+/// returns, whatever comes first, across a restart of c.
+#[test]
+fn a_member_added_while_the_creator_is_offline_learns_it_when_it_returns() {
+    let (a, b, c) = (dev("a"), dev("b"), dev("c"));
+    let unit = shared_with_b(&a, &b);
+    get(&a, &b, &unit, "a.txt");
+    println!("[Step 1/4] a is offline; b adds c");
+    let bc = b.shares.add_member(&unit, "c", &p(&b)).unwrap();
+    flood(bc.clone(), "b", &[&b, &c]);
+    assert_eq!(members(&c, &unit), vec!["b", "c"]);
+    println!("[Step 2/4] c already opens b's data and gets b's copy");
+    opens(&b, &c, &unit);
+    assert_eq!(
+        c.shares.key(&unit).unwrap().epoch,
+        b.shares.key(&unit).unwrap().epoch
+    );
+    pull(&c, &b, &unit);
+    get(&b, &c, &unit, "a.txt");
+    println!("[Step 3/4] c restarts; a returns and opens sessions before it hears from b");
+    let c = reopen(c);
+    assert!(a.shares.logs_for("c", &p(&a)).is_empty());
+    for l in c.shares.logs_for("a", &p(&c)) {
+        a.shares.apply_log(l, "c", &p(&a)).unwrap();
+    }
+    println!("[Step 4/4] a gets b's queued log and introduces itself to c");
+    flood(bc, "b", &[&a, &c]);
+    for d in [&a, &b, &c] {
+        assert_eq!(members(d, &unit), vec!["a", "b", "c"], "on {}", d.id);
+    }
+    opens(&a, &c, &unit);
+    pull(&c, &a, &unit);
+    pull(&a, &c, &unit);
+    let mut h = find(&listed(&c, &unit), "a.txt").holders.clone();
+    h.sort();
+    assert_eq!(h, vec!["a", "b", "c"]);
+}
+
+/// #92: when a's introduction is lost, the session catch-up or the next pull from a makes up
+/// for it.
+#[test]
+fn a_lost_introduction_is_made_up_by_catch_up_or_a_pull() {
+    let (a, b, c, x) = (dev("a"), dev("b"), dev("c"), dev("x"));
+    let unit = shared_with_b(&a, &b);
+    let bc = b.shares.add_member(&unit, "c", &p(&b)).unwrap();
+    deliver(&bc, &b, &[&a, &c]);
+    let bx = b.shares.add_member(&unit, "x", &p(&b)).unwrap();
+    deliver(&bx, &b, &[&a, &c, &x]);
+    assert_eq!(members(&c, &unit), vec!["b", "c", "x"]);
+    println!("[Step 1/2] catch-up: a's log when a session with c opens");
+    for l in a.shares.logs_for("c", &p(&a)) {
+        c.shares.apply_log(l, "a", &p(&c)).unwrap();
+    }
+    assert_eq!(members(&c, &unit), vec!["a", "b", "c", "x"]);
+    println!("[Step 2/2] pull: x reads a's manifest, which a presents itself");
+    pull(&x, &a, &unit);
+    assert_eq!(members(&x, &unit), vec!["a", "b", "c", "x"]);
+    assert_eq!(find(&listed(&x, &unit), "a.txt").holders, vec!["a"]);
+}
+
+/// #92 keeps the review rules: a device's own record is taken from itself only when an
+/// effective member here holds the very same record; nothing else is relayed.
+#[test]
+fn a_member_is_taken_only_as_another_member_knows_it() {
+    let (a, b, c, r) = (dev("a"), dev("b"), dev("c"), dev("r"));
+    let unit = shared_with(&a, &[&b, &r]);
+    let old_r = a
+        .shares
+        .log(&unit)
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.node_id == "r")
+        .unwrap();
+    println!("[Step 1/3] a removes r; then b adds c");
+    let rm = a.shares.remove_member(&unit, "r", &p(&a)).unwrap();
+    flood(rm, "a", &[&a, &b, &r]);
+    let bc = b.shares.add_member(&unit, "c", &p(&b)).unwrap();
+    flood(bc, "b", &[&a, &b, &c]);
+    assert_eq!(members(&c, &unit), vec!["a", "b", "c"]);
+    println!("[Step 2/3] r presents its old record to c: refused");
+    let u = c.shares.log(&unit).unwrap().unit;
+    let log = UnitLog {
+        unit: u.clone(),
+        members: vec![old_r],
+    };
+    c.shares.apply_log(log, "r", &p(&c)).unwrap();
+    assert_eq!(members(&c, &unit), vec!["a", "b", "c"]);
+    println!("[Step 3/3] x, never added, claims a membership: refused, also in a manifest");
+    let claim = rec(&unit, "x", RecState::Member, now(), "a");
+    let log = UnitLog {
+        unit: u,
+        members: vec![claim.clone()],
+    };
+    c.shares.apply_log(log, "x", &p(&c)).unwrap();
+    let mut m = a.shares.manifest_for(&unit, "c", &p(&a)).unwrap();
+    m.members = vec![claim];
+    assert!(c.shares.merge(&unit, m, "x", &p(&c)).is_err());
+    assert_eq!(members(&c, &unit), vec!["a", "b", "c"]);
+    assert!(c.shares.manifest_for(&unit, "x", &p(&c)).is_err());
+}
+
+/// #92: a new member does not rotate the key away from a member it has not heard from yet
+/// (here c has the smallest id among the members it knows).
+#[test]
+fn a_new_member_keeps_the_key_of_members_it_has_not_heard_from() {
+    let (x, r, c) = (dev("x"), dev("r"), dev("c"));
+    let unit = shared_with(&x, &[&r]);
+    let bc = r.shares.add_member(&unit, "c", &p(&r)).unwrap();
+    let k = bc.key.clone().unwrap();
+    let out = c.shares.apply_log(bc.log.clone(), "r", &p(&c)).unwrap();
+    assert!(out.joined);
+    assert!(out.broadcast.is_none());
+    let out = c.shares.apply_key(&unit, k.clone(), "r", &p(&c)).unwrap();
+    assert!(out.adopted, "the key x minted, sent by r");
+    assert!(out.broadcast.is_none(), "c must not rotate");
+    assert_eq!(c.shares.key(&unit).unwrap().epoch, k.epoch);
+}
+
+/// #97: no nested shares (a folder holding a unit, or anything inside one) and no blank names.
+#[test]
+fn nested_shares_and_blank_names_are_refused() {
+    let a = dev("a");
+    a.private.write("outer/docs2/n.txt", b"n").unwrap();
+    a.private.write("outer/o.txt", b"o").unwrap();
+    a.private.write("f/x.txt", b"x").unwrap();
+    a.private.write("f/y.txt", b"y").unwrap();
+    let unit = a.shares.share_path("outer/docs2", &p(&a)).unwrap().id;
+    a.shares.share_path("f/x.txt", &p(&a)).unwrap();
+    for path in ["outer", "f", "outer/docs2", "outer/docs2/n.txt", "f/x.txt"] {
+        assert!(a.shares.share_path(path, &p(&a)).is_err(), "{path}");
+    }
+    assert_eq!(a.shares.units(&p(&a)).len(), 2);
+    assert_eq!(a.private.read("outer/o.txt").unwrap(), b"o");
+    assert_eq!(a.private.read("f/y.txt").unwrap(), b"y");
+    a.shares.share_path("f/y.txt", &p(&a)).unwrap();
+    for bad in ["   ", " ", "\t", " \u{3000} "] {
+        assert!(
+            matches!(a.shares.create(bad, &p(&a)), Err(ShareError::Invalid(_))),
+            "{bad:?}"
+        );
+        assert!(
+            matches!(
+                a.shares.rename_unit(&unit, bad, &p(&a)),
+                Err(ShareError::Invalid(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(a.shares.units(&p(&a)).len(), 3);
+}
+
+/// #99: content not held here is a conflict (409), an unknown entry is not found (404).
+#[test]
+fn content_not_held_here_is_a_conflict() {
+    let (a, b) = (dev("a"), dev("b"));
+    let unit = shared_with_b(&a, &b);
+    let fid = find(&listed(&b, &unit), "a.txt").file_id.clone();
+    assert!(matches!(
+        b.shares.content(&unit, &fid),
+        Err(ShareError::Conflict(_))
+    ));
+    assert!(matches!(
+        b.shares.content(&unit, "aaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        Err(ShareError::NotFound)
+    ));
+}

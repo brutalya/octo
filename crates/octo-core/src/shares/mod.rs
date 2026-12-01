@@ -171,8 +171,11 @@ pub struct LogOutcome {
     /// This device left the unit (it keeps its held files as unshared Private files).
     pub departed: bool,
     /// Something to send (this device rotated the key: a leave, or a key that reached a
-    /// device no longer a member).
+    /// device no longer a member; or it introduces itself to members added by others).
     pub broadcast: Option<Broadcast>,
+    /// Devices to pull this unit from now (the sender, when it just became a member here;
+    /// every member known when this device joined).
+    pub pull: Vec<String>,
 }
 
 /// This device's view of the network, given by the node for every decision.
@@ -280,6 +283,9 @@ pub enum ShareError {
     NotMember,
     #[error("share key mismatch")]
     Key,
+    /// No device holding the content answered (all offline or unreachable).
+    #[error("no device holding this file is online")]
+    Offline,
     #[error(transparent)]
     Files(#[from] FilesError),
 }
@@ -331,6 +337,26 @@ struct Index {
     /// Highest key epoch seen for this unit (a rotation goes above it).
     #[serde(default)]
     epoch_seen: u64,
+    /// Records about other devices that effective members hold but did not write (one per
+    /// device, newest). Never taken or sent on their own: see `confirm`.
+    #[serde(default)]
+    vouched: Vec<MemberRec>,
+    /// A device's own `member` record as that device presented it (one per device, newest).
+    #[serde(default)]
+    presented: Vec<MemberRec>,
+}
+
+/// Most devices a unit keeps vouched or presented records for.
+const MAX_PENDING: usize = 4096;
+
+/// Keeps `r` in `list` when it is newer than the one there for the same device.
+fn note(list: &mut Vec<MemberRec>, r: &MemberRec) {
+    match list.iter().position(|x| x.node_id == r.node_id) {
+        Some(i) if list[i].order() >= r.order() => {}
+        Some(i) => list[i] = r.clone(),
+        None if list.len() < MAX_PENDING => list.push(r.clone()),
+        None => {}
+    }
 }
 
 impl Index {
@@ -391,6 +417,85 @@ impl Index {
     /// session of their author, never relayed) and is an effective member here.
     fn take_rec(&mut self, r: &MemberRec, from: &str, p: &Peers) -> bool {
         r.by == from && self.is_effective(from, p) && self.put_rec(r)
+    }
+
+    /// A device's own `member` record is taken when that device presented it itself (over its
+    /// own session) and an effective member here holds the very same record: neither a
+    /// relayed record nor a self-claim is enough alone. Returns whether it was taken.
+    fn confirm(&mut self, node: &str) -> bool {
+        let v = self.vouched.iter().find(|r| r.node_id == node);
+        let mine = self.presented.iter().find(|r| r.node_id == node);
+        match (v, mine) {
+            (Some(v), Some(m)) if v == m && v.state == RecState::Member => {
+                let r = v.clone();
+                self.put_rec(&r)
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes `from`'s own `member` record from a log it sent, and takes it if confirmed.
+    fn present(&mut self, members: &[MemberRec], from: &str) -> bool {
+        let own = members.iter().find(|r| {
+            r.node_id == from
+                && r.state == RecState::Member
+                && r.unit == self.unit.id
+                && valid_node(&r.by)
+                && r.ts <= max_ts()
+        });
+        match own {
+            Some(r) => {
+                note(&mut self.presented, r);
+                self.confirm(from)
+            }
+            None => false,
+        }
+    }
+
+    /// `node` is a member as far as an effective member here knows, not yet confirmed by
+    /// itself (see `confirm`), and nothing here says otherwise.
+    fn vouched_member(&self, node: &str, p: &Peers) -> bool {
+        p.is_full(node)
+            && self.rec(node).is_none()
+            && self
+                .vouched
+                .iter()
+                .any(|r| r.node_id == node && r.state == RecState::Member)
+    }
+
+    /// Takes what a log from `from` may change here: the records `from` wrote while it is an
+    /// effective member, its own membership when confirmed; records it holds about others
+    /// are only noted (`vouched`). Returns the records taken.
+    fn take_log(&mut self, members: &[MemberRec], from: &str, p: &Peers) -> Vec<MemberRec> {
+        let mut taken = vec![];
+        if !p.is_full(from) {
+            return taken;
+        }
+        if !self.is_effective(from, p) {
+            if !self.present(members, from) {
+                return taken;
+            }
+            taken.extend(self.rec(from).cloned());
+        }
+        for r in members {
+            if r.by == from {
+                if self.take_rec(r, from, p) {
+                    taken.push(r.clone());
+                }
+            } else if r.node_id != from
+                && r.unit == self.unit.id
+                && valid_node(&r.node_id)
+                && valid_node(&r.by)
+                && r.ts <= max_ts()
+                && self.is_effective(from, p)
+            {
+                note(&mut self.vouched, r);
+                if self.confirm(&r.node_id) {
+                    taken.push(r.clone());
+                }
+            }
+        }
+        taken
     }
 
     /// A record about `node` written here, later than the one it replaces.
@@ -551,11 +656,15 @@ impl Index {
         Some(k)
     }
 
-    /// The current key was minted for a device that is no longer an effective member.
+    /// The current key was minted for a device that is no longer an effective member (not
+    /// `full`, or left or removed). A device this one has not heard of yet does not count: a
+    /// member added elsewhere is told about the others by them, possibly later.
     fn stale_key(&self, p: &Peers) -> bool {
-        self.key
-            .as_ref()
-            .is_some_and(|k| k.members.iter().any(|m| !self.is_effective(m, p)))
+        self.key.as_ref().is_some_and(|k| {
+            k.members
+                .iter()
+                .any(|m| !p.is_full(m) || self.rec(m).is_some_and(|r| r.state != RecState::Member))
+        })
     }
 
     /// The redacted log a device that is not an effective member gets: no name, only its own
@@ -666,7 +775,9 @@ pub(crate) fn valid_node(s: &str) -> bool {
 
 /// A unit name usable as one path component (a folder unit's mount).
 pub(crate) fn valid_name(s: &str) -> bool {
-    !s.is_empty() && !s.contains('/') && crate::files::path::normalize(s).is_ok_and(|n| n == s)
+    !s.trim().is_empty()
+        && !s.contains('/')
+        && crate::files::path::normalize(s).is_ok_and(|n| n == s)
 }
 
 pub(crate) fn is_hash(h: &str) -> bool {

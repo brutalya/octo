@@ -306,6 +306,8 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         }
         None => local,
     };
+    // an unknown /api path is an API error, never the web UI
+    let api = api.fallback(api_not_found);
     let guard_host = token.is_none();
     let api = match token {
         Some(t) => api.layer(middleware::from_fn_with_state(
@@ -314,6 +316,8 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         )),
         None => api,
     };
+    // API answers carry Private data: the browser must not keep them (static assets may)
+    let api = api.layer(middleware::map_response(no_store));
     // The MCP route authenticates by its per-run token, not by the bearer token; it is not
     // reachable through the tunnel (only `/api` is dispatched there).
     let router = Router::new()
@@ -355,6 +359,18 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     } else {
         router
     }
+}
+
+async fn api_not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
+}
+
+async fn no_store(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 /// Host header value (optionally with port) against the allowed host names.
@@ -758,6 +774,8 @@ impl IntoResponse for NodeError {
                 eprintln!("octo: node error: {e}");
                 "network error".to_string()
             }
+            // 502: the text says which device or file could not be reached
+            _ if status == StatusCode::BAD_GATEWAY => self.to_string(),
             _ if status.is_server_error() => {
                 eprintln!("octo: {status}: {self}");
                 "internal error".to_string()

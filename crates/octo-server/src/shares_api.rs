@@ -54,6 +54,7 @@ pub(crate) fn status(e: &ShareError) -> StatusCode {
         ShareError::Invalid(_) => StatusCode::BAD_REQUEST,
         ShareError::Conflict(_) | ShareError::Key => StatusCode::CONFLICT,
         ShareError::NotMember => StatusCode::FORBIDDEN,
+        ShareError::Offline => StatusCode::BAD_GATEWAY,
         ShareError::Files(f) => match f {
             FilesError::NotFound => StatusCode::NOT_FOUND,
             FilesError::Exists | FilesError::NotEmpty => StatusCode::CONFLICT,
