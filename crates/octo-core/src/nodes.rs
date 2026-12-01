@@ -107,6 +107,9 @@ pub struct NetworkView {
     /// Name of the device that removed this one from its last network (until dismissed or a
     /// new network is created or joined).
     pub removed_by: Option<String>,
+    /// This device is a guest (`public`) in the network, as a full member told it: it cannot
+    /// add devices.
+    pub guest: bool,
 }
 
 /// What the caller may do on this node: run CLI agents (the node's switch for the caller) and

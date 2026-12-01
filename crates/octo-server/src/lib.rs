@@ -765,6 +765,7 @@ impl IntoResponse for NodeError {
             NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             NodeError::Busy | NodeError::InNetwork => StatusCode::CONFLICT,
             NodeError::NoPending | NodeError::UnknownNode => StatusCode::NOT_FOUND,
+            NodeError::Guest => StatusCode::FORBIDDEN,
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
             NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             NodeError::Share(e) => shares_api::status(e),

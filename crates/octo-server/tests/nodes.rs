@@ -1249,7 +1249,8 @@ async fn pairing_confirm_carries_allow_agents_on_both_sides() {
     let url = relay().await;
     let a = start(&url, "alpha", None, None).await;
     let b = start(&url, "beta", None, None).await;
-    pair_nodes_agents(&a, &b, Some(false), Some(true), Some(false)).await;
+    // b hosts c later: only a device in Private (full) may add devices.
+    pair_nodes_agents(&a, &b, Some(true), Some(true), Some(false)).await;
     let (id_a, id_b) = (a.id().await, b.id().await);
     wait_online(&a, &id_b).await;
     wait_member(&b, &id_a).await;
@@ -1555,7 +1556,7 @@ async fn network_view_and_create() {
     let a = start("", "alpha", None, None).await;
     assert_eq!(
         network(&a).await,
-        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null})
+        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null, "guest": false})
     );
 
     println!("[Step 2/4] a bad relay code is refused and changes nothing");
@@ -1580,7 +1581,7 @@ async fn network_view_and_create() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v,
-        json!({"joined": true, "name": "Home", "relay_host": "127.0.0.1", "devices": 1, "removed_by": null})
+        json!({"joined": true, "name": "Home", "relay_host": "127.0.0.1", "devices": 1, "removed_by": null, "guest": false})
     );
     assert_eq!(relay_of(&a).await, url);
 
@@ -1651,7 +1652,7 @@ async fn leave_then_join_another_network() {
     );
     assert_eq!(
         network(&a).await,
-        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null})
+        json!({"joined": false, "name": null, "relay_host": null, "devices": 1, "removed_by": null, "guest": false})
     );
     let (_, nodes) = a.json("GET", "/api/nodes", None).await;
     assert!(
@@ -2333,11 +2334,23 @@ async fn trust_within(n: &N, id: &str, want: Value, within: Duration) -> bool {
     false
 }
 
+/// Polls `n` for up to `within` until `GET /api/network` says `guest == want`.
+async fn guest_within(n: &N, want: bool, within: Duration) -> bool {
+    let end = std::time::Instant::now() + within;
+    while std::time::Instant::now() < end {
+        if network(n).await["guest"] == want {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 #[tokio::test]
-async fn a_device_a_guest_pairs_is_a_guest_on_full_members_and_nothing_is_one_sided() {
-    // #93 (testplan S3): b made a a guest, then a pairs c as full. Membership is network-wide:
-    // b takes c in as a guest (a's decision does not count on b), so no device keeps a member
-    // that does not know it.
+async fn a_downgraded_device_is_told_and_cannot_add_devices() {
+    // #93 (testplan S3): b takes a out of Private. a is told within seconds, refuses to invite
+    // (so c cannot join through a guest and nothing is one-sided), and can invite again once
+    // it is back in Private.
     let url = relay().await;
     let a = start(&url, "alpha", None, None).await;
     let b = start(&url, "beta", None, None).await;
@@ -2345,20 +2358,34 @@ async fn a_device_a_guest_pairs_is_a_guest_on_full_members_and_nothing_is_one_si
     pair_nodes(&a, &b, Some(true)).await;
     let (id_a, id_b) = (a.id().await, b.id().await);
     wait_online(&a, &id_b).await;
-    println!("[Step 1/3] b takes a out of Private");
+    assert_eq!(network(&a).await["guest"], false);
+    println!("[Step 1/4] b takes a out of Private; a knows within 5 s");
     set_trust(&b, &id_a, "public").await;
-    println!("[Step 2/3] a pairs c as full");
+    assert!(guest_within(&a, true, Duration::from_secs(5)).await);
+    assert_eq!(network(&b).await["guest"], false);
+    println!("[Step 2/4] a cannot invite: c cannot join through it");
+    let (s, v) = a.json("POST", "/api/pairing/invite", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(err(&v).contains("Mine"), "{v}");
+    println!("[Step 3/4] no one-sided state: a and b list each other only, c is alone");
+    assert_eq!(node_count(&a).await, 2);
+    assert_eq!(node_count(&b).await, 2);
+    assert_eq!(node_count(&c).await, 1);
+    println!("[Step 4/4] b takes a back into Private: a can invite again");
+    set_trust(&b, &id_a, "full").await;
+    assert!(guest_within(&a, false, Duration::from_secs(5)).await);
     pair_nodes(&a, &c, Some(true)).await;
     let id_c = c.id().await;
     wait_online(&a, &id_c).await;
-    println!("[Step 3/3] b has c as a guest and every pair reaches each other");
-    wait_trust(&b, &id_c, json!("public")).await;
-    wait_online(&c, &id_b).await;
-    wait_online(&b, &id_c).await;
-    assert_eq!(trust_at(&b, &id_a).await, "public");
-    assert_eq!(trust_at(&a, &id_c).await, "full");
-    assert_eq!(trust_at(&c, &id_a).await, "full");
-    assert_eq!(trust_at(&c, &id_b).await, "full");
+    wait_trust(&b, &id_c, json!("full")).await;
+}
+
+#[tokio::test]
+async fn a_device_joined_as_a_guest_cannot_add_devices() {
+    let (_a, b, _id_b) = paired_trust(None, None, Some(false)).await;
+    assert_eq!(network(&b).await["guest"], true);
+    let (s, _) = b.json("POST", "/api/pairing/invite", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

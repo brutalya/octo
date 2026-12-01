@@ -100,6 +100,8 @@ pub enum NodeError {
     UnknownNode,
     #[error("this device is already in a network; leave it first")]
     InNetwork,
+    #[error("Only a device marked Mine can add devices; this one is a guest in the network")]
+    Guest,
     #[error("the relay code must be a ws:// or wss:// address")]
     BadRelay,
     #[error("invalid path")]
@@ -398,7 +400,8 @@ impl Node {
                 "the hub was opened with another node id than keys/node.key",
             )));
         }
-        let members = Membership::load_or_create(&data_dir.join("membership.json"))?;
+        let mut members = Membership::load_or_create(&data_dir.join("membership.json"))?;
+        members.set_me(key.node_id());
         let ts_path = data_dir.join("keys").join("ik_ts.json");
         let sessions = Sessions::with_store(key.clone(), &ts_path)?;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -646,12 +649,13 @@ impl Node {
     }
 
     /// Changes a member's network-wide trust: the decision goes to every full member, which
-    /// apply it too. Taking a device out of Private also takes it out of every share unit
+    /// apply it too, and to the member itself (it keeps its own state: a guest cannot add
+    /// devices). Taking a device out of Private also takes it out of every share unit
     /// (the membership private key is retired: never rotated or sent).
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
-        let (change, full) = {
+        let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
             let old = g.trust_of(&peer).ok_or(NodeError::UnknownNode)?;
             if old == trust {
@@ -660,13 +664,14 @@ impl Node {
             let change = g
                 .record_local(me, &peer, trust.into(), now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
-            let full: Vec<NodeId> = full_members(&g)
+            let mut to: Vec<NodeId> = full_members(&g)
                 .into_iter()
                 .filter(|x| *x != peer)
                 .collect();
-            (change, full)
+            to.push(peer);
+            (change, to)
         };
-        self.announce_change(&change, &full).await;
+        self.announce_change(&change, &to).await;
         if trust == Trust::Public {
             let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
@@ -741,6 +746,9 @@ impl Node {
     pub async fn invite(&self) -> Result<PairingInvite, NodeError> {
         if let Some(i) = self.running_invite() {
             return Ok(i);
+        }
+        if self.sh.membership().is_guest() {
+            return Err(NodeError::Guest);
         }
         let url = self.relay_url()?;
         let gen_ = self.reserve(Pair::Starting)?;
@@ -855,6 +863,7 @@ impl Node {
             relay_host,
             devices: u32::try_from(others + 1).unwrap_or(u32::MAX),
             removed_by: m.removed_by().map(str::to_owned),
+            guest: m.is_guest(),
         }
     }
 
@@ -1734,6 +1743,7 @@ async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::Receiver<Cmd
                     trigger_sync(&a.sh, p);
                     trigger_public(&a.sh, p);
                 }
+                a.remind_guests().await;
             }
             r = net_rx.changed(), if net_open => {
                 if r.is_err() {
@@ -2019,6 +2029,24 @@ impl Actor {
                     return self.on_removed(from, by);
                 }
                 self.on_changes(&applied.changed);
+            }
+        }
+    }
+
+    /// Each online guest hears the decision about itself again (it got it when the decision
+    /// was made, `set_trust`; this catches up one that missed it, e.g. across a restart of the
+    /// device that made it). Full members get it in the log on session open.
+    async fn remind_guests(&mut self) {
+        let m = self.sh.membership();
+        let msgs: Vec<(NodeId, Vec<u8>)> = self
+            .peers
+            .keys()
+            .filter(|p| m.trust_of(p) == Some(Trust::Public))
+            .filter_map(|p| Some((*p, pairing::state_message(m.change_of(p)?).ok()?)))
+            .collect();
+        for (p, msg) in msgs {
+            if self.sessions.is_established(&p) {
+                self.send_ctl(p, &msg).await;
             }
         }
     }

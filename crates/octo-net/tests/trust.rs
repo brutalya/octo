@@ -55,6 +55,17 @@ async fn welcome_with_private_key_for_full_trust() {
     assert_eq!(mb.get(&ka.node_id()).unwrap().trust, Trust::Full);
 }
 
+#[tokio::test]
+async fn a_joiner_knows_whether_it_joined_as_a_guest() {
+    // #93: a device the host let in without Private is a guest from the start.
+    let (_, mb, ka, kb) = pair(Trust::Public).await;
+    assert!(mb.is_guest());
+    let own = mb.own_state().unwrap();
+    assert_eq!((own.node_id, own.by), (kb.node_id(), ka.node_id()));
+    let (_, mb, _, _) = pair(Trust::Full).await;
+    assert!(!mb.is_guest());
+}
+
 #[test]
 fn rotation_and_adoption_by_epoch() {
     let d = tempfile::tempdir().unwrap();
@@ -140,10 +151,9 @@ fn announced_trust_only_from_full_members() {
     let mut cm = Member::new(c.public(), "c");
     cm.trust = Trust::Full;
     let msg = announcement(&cm).unwrap();
-    // From a public member: the device is added, but only as a guest (its label is not taken).
-    apply_control(&mut m, &b.node_id(), &msg).unwrap();
-    assert_eq!(m.get(&c.node_id()).unwrap().trust, Trust::Public);
-    m.remove(&c.node_id()).unwrap();
+    // From a public member: ignored entirely.
+    assert!(apply_control(&mut m, &b.node_id(), &msg).is_err());
+    assert!(m.get(&c.node_id()).is_none());
     // From a full member: trust is taken over.
     apply_control(&mut m, &a.node_id(), &msg).unwrap();
     assert_eq!(m.get(&c.node_id()).unwrap().trust, Trust::Full);

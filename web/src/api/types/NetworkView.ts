@@ -17,4 +17,9 @@ devices: number,
  * Name of the device that removed this one from its last network (until dismissed or a
  * new network is created or joined).
  */
-removed_by: string | null, };
+removed_by: string | null, 
+/**
+ * This device is a guest (`public`) in the network, as a full member told it: it cannot
+ * add devices.
+ */
+guest: boolean, };

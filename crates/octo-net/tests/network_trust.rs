@@ -249,33 +249,59 @@ fn a_known_member_takes_the_newer_decision_carried_by_an_announcement() {
 }
 
 #[test]
-fn a_device_announced_by_a_guest_joins_as_a_guest() {
-    // #93: a guest (c) paired a new device. Membership is network-wide, so the device is
-    // added here too, but a guest's decisions do not count: it is a guest whatever c said.
-    let (mut m, _a, _b, c) = network(None);
-    let idc = c.node_id();
-    let d = NodeKey::generate();
-    let mut dm = Member::new(d.public(), "d");
-    dm.trust = Trust::Full;
-    let by_c = change(&d.node_id(), MemberState::Full, 100, &idc);
-    let msg = announcement_with(&dm, Some(&by_c)).unwrap();
-    let got = handle_control(&mut m, &idc, &msg).unwrap();
-    assert!(got.changed.is_empty());
-    assert_eq!(m.trust_of(&d.node_id()), Some(Trust::Public));
+fn a_device_learns_its_own_state_from_a_full_member() {
+    // #93: a device made public is told, keeps that, and knows it is a guest.
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let me = NodeKey::generate().node_id();
+    let (mut m, a, _b, c) = network(Some(&p));
+    m.set_me(me);
+    let (ida, idc) = (a.node_id(), c.node_id());
     assert!(
-        m.change_of(&d.node_id()).is_none(),
-        "c's decision is not recorded"
+        !m.is_guest(),
+        "a device that made its network is not a guest"
     );
-    println!("[Step 2/2] a guest cannot bring back a removed device");
-    let (mut m, a, _b, c) = network(None);
-    let gone = change(&d.node_id(), MemberState::Removed, 100, &a.node_id());
-    m.add(Member::new(d.public(), "d")).unwrap();
-    assert!(m.apply_change(&a.node_id(), &gone).unwrap());
-    let back = change(&d.node_id(), MemberState::Full, 200, &c.node_id());
-    let msg = announcement_with(&dm, Some(&back)).unwrap();
-    handle_control(&mut m, &c.node_id(), &msg).unwrap();
-    assert!(m.is_removed(&d.node_id()));
-    assert!(m.get(&d.node_id()).is_none());
+    println!("[Step 1/5] a full member makes this device public");
+    let down = change(&me, MemberState::Public, 10, &ida);
+    let got = handle_control(&mut m, &ida, &state_message(&down).unwrap()).unwrap();
+    assert!(got.own_changed);
+    assert!(m.is_guest());
+    assert_eq!(m.own_state(), Some(&down));
+    println!("[Step 2/5] a guest cannot raise it, an older record changes nothing");
+    let up = change(&me, MemberState::Full, 20, &idc);
+    handle_control(&mut m, &idc, &state_message(&up).unwrap()).unwrap();
+    let stale = change(&me, MemberState::Full, 5, &ida);
+    let msgs = log_messages(&[stale]).unwrap();
+    handle_control(&mut m, &ida, &msgs[0]).unwrap();
+    assert!(m.is_guest());
+    println!("[Step 3/5] a removal is not taken this way (the removed notice does that)");
+    let gone = change(&me, MemberState::Removed, 30, &ida);
+    handle_control(&mut m, &ida, &state_message(&gone).unwrap()).unwrap();
+    assert!(m.is_guest());
+    println!("[Step 4/5] it survives a restart");
+    let mut m = Membership::load_or_create(&p).unwrap();
+    m.set_me(me);
+    assert!(m.is_guest());
+    println!("[Step 5/5] a full member takes it back into Private (in a log too)");
+    let up = change(&me, MemberState::Full, 40, &ida);
+    let msgs = log_messages(std::slice::from_ref(&up)).unwrap();
+    let got = handle_control(&mut m, &ida, &msgs[0]).unwrap();
+    assert!(got.own_changed && got.changed.is_empty());
+    assert!(!m.is_guest());
+    assert_eq!(m.own_state(), Some(&up));
+}
+
+#[test]
+fn a_reset_forgets_the_own_state() {
+    let (mut m, a, _b, _c) = network(None);
+    let me = NodeKey::generate().node_id();
+    m.set_me(me);
+    let down = change(&me, MemberState::Public, 10, &a.node_id());
+    handle_control(&mut m, &a.node_id(), &state_message(&down).unwrap()).unwrap();
+    assert!(m.is_guest());
+    m.reset().unwrap();
+    assert!(!m.is_guest());
+    assert_eq!(m.own_state(), None);
 }
 
 #[test]
