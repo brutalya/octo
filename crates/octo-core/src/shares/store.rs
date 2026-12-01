@@ -251,6 +251,7 @@ impl Shares {
             epoch_seen: 1,
             vouched: vec![],
             presented: vec![],
+            refused: BTreeMap::new(),
         }
     }
 
@@ -592,13 +593,21 @@ impl Shares {
     pub fn units_with(&self, peer: &str, p: &Peers) -> Vec<String> {
         self.lock()
             .values()
-            .filter(|i| {
-                !i.departed
-                    && (i.is_effective(peer, p) || i.vouched_member(peer, p))
-                    && i.is_member(&self.me)
-            })
+            .filter(|i| !i.departed && i.pullable(peer, p) && i.is_member(&self.me))
             .map(|i| i.unit.id.clone())
             .collect()
+    }
+
+    /// A pull of `id` from `peer` failed. A member only vouched for is left alone after a few
+    /// failures (see `units_with`) until a record about it changes.
+    pub fn pull_failed(&self, id: &str, peer: &str, p: &Peers) {
+        if let Some(i) = self.lock().get_mut(id)
+            && !i.is_effective(peer, p)
+            && i.vouched_member(peer, p)
+        {
+            let n = i.refused.entry(peer.to_string()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
     }
 
     /// Catch-up for `peer` when a session opens, for every unit it has a record in: the whole
@@ -668,6 +677,7 @@ impl Shares {
                     epoch_seen: 0,
                     vouched: vec![],
                     presented: vec![],
+                    refused: BTreeMap::new(),
                 };
                 if !idx.put_rec(sender) {
                     return Ok(LogOutcome::default());
@@ -743,12 +753,16 @@ impl Shares {
             .filter(|r| r.node_id != self.me && r.state != RecState::Member)
             .collect();
         // members added by others: this device tells them about itself (its own records)
-        let added: Vec<String> = taken
+        // (only those still effective once the whole log is taken)
+        let mut added: Vec<String> = taken
             .iter()
             .filter(others)
-            .filter(|r| r.state == RecState::Member && p.is_full(&r.node_id))
+            .filter(|r| r.state == RecState::Member)
             .map(|r| r.node_id.clone())
             .collect();
+        added.sort();
+        added.dedup();
+        added.retain(|n| idx.is_effective(n, p));
         for r in &gone {
             idx.holdings.retain(|h| h.node_id != r.node_id);
         }

@@ -1277,3 +1277,48 @@ fn content_not_held_here_is_a_conflict() {
         Err(ShareError::NotFound)
     ));
 }
+
+/// Review of #104: a log that adds a device and removes it again never sends it the log or
+/// the key.
+#[test]
+fn a_device_added_and_removed_in_one_log_is_not_introduced_to() {
+    let (a, b) = (dev("a"), dev("b"));
+    let unit = shared_with_b(&a, &b);
+    let mut log = b.shares.log(&unit).unwrap();
+    let t = now();
+    log.members.push(rec(&unit, "x", RecState::Member, t, "b"));
+    log.members
+        .push(rec(&unit, "x", RecState::Removed, t + 1, "b"));
+    let out = a.shares.apply_log(log, "b", &p(&a)).unwrap();
+    if let Some(bc) = out.broadcast {
+        assert!(!bc.to.contains(&"x".to_string()), "{bc:?}");
+        assert!(!bc.key_to.contains(&"x".to_string()), "{bc:?}");
+    }
+    assert_eq!(members(&a, &unit), vec!["a", "b"]);
+}
+
+/// Review of #104: pulls from a member that is only vouched for stop after a few refusals,
+/// until something about it changes.
+#[test]
+fn pulls_from_an_unconfirmed_member_stop_after_refusals() {
+    let (a, b, c) = (dev("a"), dev("b"), dev("c"));
+    let unit = shared_with_b(&a, &b);
+    let bc = b.shares.add_member(&unit, "c", &p(&b)).unwrap();
+    deliver(&bc, &b, &[&c]);
+    assert_eq!(c.shares.units_with("a", &p(&c)), vec![unit.clone()]);
+    for _ in 0..3 {
+        c.shares.pull_failed(&unit, "a", &p(&c));
+    }
+    assert!(c.shares.units_with("a", &p(&c)).is_empty());
+    // b vouches a newer record for a: pulls resume
+    let mut log = b.shares.log(&unit).unwrap();
+    log.members
+        .push(rec(&unit, "a", RecState::Member, now() + 5, "z"));
+    c.shares.apply_log(log, "b", &p(&c)).unwrap();
+    assert_eq!(c.shares.units_with("a", &p(&c)), vec![unit.clone()]);
+    // an effective member is never dropped by failures
+    for _ in 0..5 {
+        c.shares.pull_failed(&unit, "b", &p(&c));
+    }
+    assert_eq!(c.shares.units_with("b", &p(&c)), vec![unit]);
+}

@@ -267,6 +267,8 @@ pub(super) async fn shares_once(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
     for unit in units {
         let uri = format!("{SHARES_PREFIX}{unit}/manifest");
         let Some(sealed) = peer_get(sh, peer, &uri, MAX_MANIFEST).await else {
+            // a member only vouched for that keeps refusing is left alone for a while
+            shares.pull_failed(&unit, &peer.to_string(), &sh.peers());
             complete = false;
             continue;
         };
@@ -287,6 +289,7 @@ pub(super) async fn shares_once(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
             Err(e) => {
                 // Usually a key that has not arrived yet: retried.
                 eprintln!("octo: share {unit} from {peer}: {e}");
+                shares.pull_failed(&unit, &peer.to_string(), &sh.peers());
                 complete = false;
                 continue;
             }
