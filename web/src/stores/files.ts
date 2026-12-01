@@ -67,6 +67,9 @@ const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 
 export const useFilesStore = create<FilesState>((set, get) => {
   const misses = new Map<string, number>();
+  /** Per `<space>/<device>`: the last loadOthers call that asked it (only its answer is taken). */
+  const latest = new Map<string, number>();
+  let calls = 0;
   /** The last load failed for a real reason (not just no answer); a later good load clears it. */
   let loadFailed = false;
 
@@ -187,48 +190,61 @@ export const useFilesStore = create<FilesState>((set, get) => {
             return kept ?? (cached ? { id: d.id, name: d.name, entries: cached, stale: 'connecting' } : null);
           })
           .filter((h): h is Holder => h !== null);
-        const links = { ...s.links };
-        for (const d of devices) links[d.id] ??= { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
+        const links: Record<string, DeviceLink> = {};
+        for (const d of devices) {
+          links[d.id] = s.links[d.id] ?? { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
+        }
         return { others: { ...s.others, [space]: next }, links };
       });
-      const got = await Promise.all(
-        devices.map(async (d) => {
-          if (d.online === false) return undefined; // not asked
-          try {
-            return await api.filesOn(d.id, space);
-          } catch {
-            return null; // no answer this time
+      for (const k of [...misses.keys()]) if (!devices.some((d) => d.id === k)) misses.delete(k);
+      if (space === 'public') pruneCache(devices.map((d) => d.id));
+
+      const call = ++calls;
+      for (const d of devices) latest.set(`${space}/${d.id}`, call);
+
+      /** Takes in one device's answer (`undefined` = not asked) as soon as it comes. */
+      const settle = (d: (typeof devices)[number], entries: FileEntry[] | null | undefined) => {
+        // A newer load has asked (or marked) this device since: its outcome counts, not this one.
+        if (latest.get(`${space}/${d.id}`) !== call) return;
+        let state: Reach;
+        if (entries) {
+          misses.delete(d.id);
+          state = 'online';
+        } else {
+          state = entries === undefined ? 'offline' : miss(d.id);
+        }
+        set((s) => {
+          if (!(d.id in s.links)) return s; // left the network while it was asked
+          const at = s.others[space].findIndex((h) => h.id === d.id);
+          const prev = at >= 0 ? s.others[space][at] : undefined;
+          // A device that did not answer keeps its last list, so the tree does not flicker.
+          const holder: Holder | undefined = entries
+            ? { id: d.id, name: d.name, entries }
+            : prev && { ...prev, name: d.name, stale: state as 'connecting' | 'offline' };
+          let next = s.others[space];
+          if (holder && prev) next = next.map((h, i) => (i === at ? holder : h));
+          else if (holder) {
+            // In the order of `devices`, among the holders shown.
+            const rank = (h: Holder) => devices.findIndex((x) => x.id === h.id);
+            next = [...next, holder].sort((a, b) => rank(a) - rank(b));
           }
+          return { others: { ...s.others, [space]: next }, links: { ...s.links, [d.id]: { name: d.name, state } } };
+        });
+        if (entries && space === 'public') putCache(d.id, entries);
+      };
+
+      await Promise.all(
+        devices.map(async (d) => {
+          if (d.online === false) return settle(d, undefined); // not asked
+          let entries: FileEntry[] | null;
+          try {
+            entries = await api.filesOn(d.id, space);
+          } catch {
+            entries = null; // no answer this time
+          }
+          settle(d, entries);
         }),
       );
-      const fresh: Record<string, FileEntry[]> = {};
-      set((s) => {
-        const before = new Map(s.others[space].map((h) => [h.id, h]));
-        const links: Record<string, DeviceLink> = {};
-        const next: Holder[] = [];
-        devices.forEach((d, i) => {
-          const entries = got[i];
-          let state: Reach;
-          if (entries) {
-            misses.delete(d.id);
-            state = 'online';
-            next.push({ id: d.id, name: d.name, entries });
-            fresh[d.id] = entries;
-          } else {
-            state = entries === undefined ? 'offline' : miss(d.id);
-            // A device that did not answer keeps its last list, so the tree does not flicker.
-            const prev = before.get(d.id);
-            if (prev) next.push({ ...prev, name: d.name, stale: state as 'connecting' | 'offline' });
-          }
-          links[d.id] = { name: d.name, state };
-        });
-        for (const k of [...misses.keys()]) if (!devices.some((d) => d.id === k)) misses.delete(k);
-        return { others: { ...s.others, [space]: next }, links };
-      });
-      if (space === 'public') {
-        pruneCache(devices.map((d) => d.id));
-        for (const [id, entries] of Object.entries(fresh)) putCache(id, entries);
-      }
     },
     getHere: async (space, items) => {
       let done = 0;

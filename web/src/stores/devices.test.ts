@@ -207,3 +207,85 @@ describe('cache across restarts', () => {
     expect(stored().lists.lap).toHaveLength(1);
   });
 });
+
+describe('one slow device does not hold up the others (#95)', () => {
+  const me = { node_id: 'me', name: 'Alpha', is_self: true, online: true, trust: null, agents: null };
+  // Beta stopped, but this node has not noticed yet: still reported online.
+  const beta = { node_id: 'beta', name: 'Beta', is_self: false, online: true, trust: 'full' as const, agents: true };
+  const gamma = { node_id: 'gamma', name: 'Gamma', is_self: false, online: true, trust: 'full' as const, agents: true };
+  const allowed = { agents: true, private_files: true };
+  const stored = () => JSON.parse(localStorage.getItem('octo.devices') ?? '{}');
+  const ids = (l: { id: string }[] | undefined) => (l ?? []).map((t) => t.id);
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  it('Gamma answers at once while Beta times out; Beta keeps its cached chats in state and storage', async () => {
+    console.log('[Step 1/4] cache from the previous run: Beta and Gamma with one Public chat each');
+    localStorage.setItem(
+      'octo.devices',
+      JSON.stringify({
+        lists: { beta: [thread('beta-chat')], gamma: [thread('gamma-old')] },
+        access: { beta: allowed, gamma: allowed },
+      }),
+    );
+    vi.resetModules();
+    const devices = (await import('./devices')).useDevicesStore;
+    const nodes = (await import('./nodes')).useNodesStore;
+    expect(ids(devices.getState().lists.beta)).toEqual(['beta-chat']);
+
+    console.log('[Step 2/4] Beta does not answer (yet); Gamma and this device answer right away');
+    const betaReplies: ((r: Response) => void)[] = [];
+    f.mockImplementation((url: string) => {
+      if (url.startsWith('/api/nodes/beta/')) return new Promise<Response>((res) => betaReplies.push(res));
+      if (url === '/api/nodes/gamma/threads') return Promise.resolve(new Response(JSON.stringify([thread('gamma-new')])));
+      if (url === '/api/nodes/gamma/access') return Promise.resolve(new Response(JSON.stringify(allowed)));
+      return Promise.resolve(new Response(JSON.stringify([thread('mine')])));
+    });
+    nodes.setState({ nodes: [me, beta, gamma] });
+    const done = devices.getState().load();
+    await flush();
+
+    console.log('[Step 3/4] Gamma is shown and cached before Beta answers; Beta keeps its cache');
+    let s = devices.getState();
+    expect(ids(s.lists.gamma)).toEqual(['gamma-new']);
+    expect(s.access.gamma).toEqual(allowed);
+    expect(ids(s.lists.beta)).toEqual(['beta-chat']);
+    expect(ids(stored().lists.gamma)).toEqual(['gamma-new']);
+    expect(ids(stored().lists.beta)).toEqual(['beta-chat']);
+
+    console.log('[Step 4/4] Beta finally fails (502): nothing of it is dropped');
+    const fail = () => new Response('{"error":"node unreachable"}', { status: 502 });
+    for (const r of betaReplies) r(fail());
+    await flush();
+    for (const r of betaReplies) r(fail());
+    await done;
+    s = devices.getState();
+    expect(ids(s.lists.beta)).toEqual(['beta-chat']);
+    expect(s.access.beta).toEqual(allowed);
+    expect(ids(stored().lists.beta)).toEqual(['beta-chat']);
+    expect(stored().access.beta).toEqual(allowed);
+  });
+
+  it('a later load refreshes Gamma while Beta is still pending, without asking Beta twice', async () => {
+    const betaCalls: string[] = [];
+    let gammaN = 0;
+    f.mockImplementation((url: string) => {
+      if (url.startsWith('/api/nodes/beta/')) {
+        betaCalls.push(url);
+        return new Promise<Response>(() => {});
+      }
+      if (url === '/api/nodes/gamma/threads') return Promise.resolve(new Response(JSON.stringify([thread(`g${++gammaN}`)])));
+      if (url === '/api/nodes/gamma/access') return Promise.resolve(new Response(JSON.stringify(allowed)));
+      return Promise.resolve(new Response('[]'));
+    });
+    useNodesStore.setState({ nodes: [me, beta, gamma] });
+    useDevicesStore.setState({ lists: {}, access: {}, accessAt: {} });
+    void useDevicesStore.getState().load();
+    await flush();
+    void useDevicesStore.getState().load();
+    await flush();
+    expect(ids(useDevicesStore.getState().lists.gamma)).toEqual(['g2']);
+    expect(betaCalls.filter((u) => u.endsWith('/threads'))).toHaveLength(1);
+  });
+});
