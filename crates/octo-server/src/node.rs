@@ -51,6 +51,12 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// While a tunneled request or stream to a peer is open, its liveness is checked this often
 /// (one ping at a time), so a lost peer ends it without anyone polling `GET /api/nodes`.
 const TUNNEL_PING_EVERY: Duration = Duration::from_secs(2);
+/// While the relay link is up, each member that is online is pinged at least this often even
+/// when nobody asks (`liveness`): a stop is reported within this plus two `PING_TIMEOUT`s.
+const LIVENESS_EVERY: Duration = Duration::from_secs(3);
+/// Members not online are pinged this often in the background, so one that comes back is
+/// noticed without a caller (a dial costs one handshake message).
+const LIVENESS_OFFLINE_EVERY: Duration = Duration::from_secs(30);
 const DEFAULT_NAME: &str = "octo";
 /// Last event of a tunneled event stream whose peer was lost (same shape as an agent error).
 const UNREACHABLE_EVENT: &[u8] =
@@ -173,6 +179,8 @@ struct Shared {
     pings: Mutex<HashMap<NodeId, (bool, u32)>>,
     /// Peers a member ping is running for (at most one per peer).
     pinging: Mutex<std::collections::HashSet<NodeId>>,
+    /// When the last ping per peer started (any caller); spaces the background pings.
+    ping_started: Mutex<HashMap<NodeId, tokio::time::Instant>>,
     /// Open tunneled requests per peer; an entry means its liveness watcher runs.
     tunnels: Mutex<HashMap<NodeId, usize>>,
     /// Peers a Public auto-sync pull is running from (at most one per peer).
@@ -410,6 +418,7 @@ impl Node {
             public_pulls: Mutex::new(std::collections::HashSet::new()),
             pings: Mutex::new(HashMap::new()),
             pinging: Mutex::new(std::collections::HashSet::new()),
+            ping_started: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),
@@ -426,6 +435,7 @@ impl Node {
         });
         let hint_task = tokio::spawn(debounce_hints(sh.clone()));
         sh.spawn(shares::share_worker(sh.clone(), share_rx));
+        sh.spawn(liveness(sh.clone()));
         Ok(Arc::new(Self {
             sh,
             task,
@@ -1020,6 +1030,10 @@ fn start_ping(sh: &Arc<Shared>, peer: NodeId) {
     if !claim(&sh.pinging, peer) {
         return;
     }
+    sh.ping_started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(peer, tokio::time::Instant::now());
     let sh2 = sh.clone();
     sh.spawn(async move {
         // A first miss of a member that was online is confirmed by the next ping at once, not
@@ -1030,6 +1044,49 @@ fn start_ping(sh: &Arc<Shared>, peer: NodeId) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&peer);
     });
+}
+
+/// Keeps the `online` answers fresh while nobody asks: while the relay link is up, pings each
+/// member whose last ping (from any caller) started `LIVENESS_EVERY` ago, or
+/// `LIVENESS_OFFLINE_EVERY` for a member not online. Sleeps until the next one is due.
+async fn liveness(sh: Arc<Shared>) {
+    loop {
+        let up = sh
+            .link
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(LinkStatus::online);
+        let now = tokio::time::Instant::now();
+        let mut wake = now + LIVENESS_EVERY;
+        if up {
+            let known = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let started = sh
+                .ping_started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let running = sh.pinging.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for mem in sh.membership().members() {
+                let id = mem.node_id;
+                if running.contains(&id) {
+                    continue; // its end is not known yet: looked at again by `wake`
+                }
+                let every = if known.get(&id).is_some_and(|p| p.0) {
+                    LIVENESS_EVERY
+                } else {
+                    LIVENESS_OFFLINE_EVERY
+                };
+                let due = started.get(&id).map_or(now, |t| *t + every);
+                if due <= now {
+                    start_ping(&sh, id);
+                } else {
+                    wake = wake.min(due);
+                }
+            }
+        }
+        tokio::time::sleep_until(wake).await;
+    }
 }
 
 /// Opens a mux stream on the session behind `link`.

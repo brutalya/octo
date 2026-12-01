@@ -534,6 +534,42 @@ async fn stopped_peer_is_offline_within_15s_while_the_ui_polls() {
 }
 
 #[tokio::test]
+async fn stopped_peer_is_offline_within_15s_after_a_quiet_period() {
+    // Nothing asks a for the list: b stops, and the first call comes 12 s later (the UI was
+    // closed and opens again). That call, or the next ones, must say offline < 15 s after the
+    // stop (testplan R1): the verdict cannot wait for a caller to start the pings.
+    let (a, b, id_b) = paired(None, None).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 1/3] b stops while nothing polls a");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(b);
+    let stop = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    println!("[Step 2/3] the UI opens on a and polls every second");
+    let offline_at = loop {
+        let t = std::time::Instant::now();
+        let (_, v) = a.json("GET", "/api/nodes", None).await;
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "list took {:?}",
+            t.elapsed()
+        );
+        let online = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == id_b.as_str())
+            .map(|n| n["online"] == true);
+        if online == Some(false) || stop.elapsed() > Duration::from_secs(40) {
+            break stop.elapsed();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    println!("[Step 3/3] offline on a {offline_at:?} after the stop");
+    assert!(offline_at < Duration::from_secs(15), "{offline_at:?}");
+}
+
+#[tokio::test]
 async fn non_member_and_unknown_nodes_rejected() {
     let (a, b, _id_b) = paired(None, None).await;
     let id_a = a.id().await;
