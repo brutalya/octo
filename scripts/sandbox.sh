@@ -44,7 +44,7 @@ start_one() {
     return 0
   fi
   n=$dir/n$1
-  mkdir -p "$n/home" "$n/data"
+  mkdir -p "$n/home/.gemini/antigravity-cli" "$n/data"  # agy confirm mode needs its settings dir
   alive "$n/pid" && return 0
   HOME=$n/home setsid nohup "$bin" --addr "127.0.0.1:$((BASE + $1))" --data-dir "$n/data" \
     --token-file "$n/token" --web-dir "$web" --claude-bin "$fake" --agy-bin "$fake" \

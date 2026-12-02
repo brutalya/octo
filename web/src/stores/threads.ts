@@ -48,6 +48,8 @@ interface ThreadsState {
 
 export const useThreadsStore = create<ThreadsState>((set, get) => {
   let creating = false;
+  /** Threads this page created or imported, in order: a list fetched before them lacks them. */
+  const added: Thread[] = [];
 
   /** Runs `f` with the node generation; failures land in `error`, stale outcomes are dropped. */
   const run = async (f: (live: () => boolean) => Promise<void>) => {
@@ -90,8 +92,11 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
     // The list is newest first; with nothing open the newest thread opens.
     load: () =>
       run(async (live) => {
-        const threads = await api.threads();
+        const mark = added.length;
+        const fetched = await api.threads();
         if (!live()) return;
+        const missing = added.slice(mark).filter((t) => !fetched.some((x) => x.id === t.id) && get().threads.some((x) => x.id === t.id));
+        const threads = [...missing.reverse(), ...fetched];
         const { activeId } = get();
         const keep = activeId !== null && threads.some((t) => t.id === activeId);
         set({ threads, activeId: keep ? activeId : (threads[0]?.id ?? null), error: null });
@@ -106,6 +111,7 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
       once(async (live) => {
         const t = await api.createThread(provider, space, approval, model);
         if (!live()) return;
+        added.push(t);
         set({ threads: [t, ...get().threads], activeId: t.id, error: null });
         save();
       }),
@@ -113,6 +119,7 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
       once(async (live) => {
         const t = await api.importSession(kind, externalId);
         if (!live()) return;
+        added.push(t);
         const rest = get().threads.filter((x) => x.id !== t.id);
         const known = rest.length !== get().threads.length;
         set({ threads: known ? get().threads.map((x) => (x.id === t.id ? t : x)) : [t, ...rest], activeId: t.id, error: null });

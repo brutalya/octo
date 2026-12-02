@@ -169,3 +169,23 @@ describe('threads cache', () => {
     expect(fresh.useThreadsStore.getState().threads).toEqual([]);
   });
 });
+
+describe('threads store: a chat created while the list loads', () => {
+  it('stays in the list and stays open when the older list answers last', async () => {
+    let answer: () => void = () => {};
+    const late = new Promise<void>((r) => (answer = r));
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/threads' && init?.method === 'POST') return json({ ...thread, id: 'new' });
+      await late;
+      return json([thread]); // listed before the new chat existed
+    }));
+    const st = useThreadsStore.getState();
+    const loading = st.load();
+    await st.create('claude', 'public', 'confirm');
+    answer();
+    await loading;
+    const s = useThreadsStore.getState();
+    expect(s.threads.map((t) => t.id)).toEqual(['new', 't1']);
+    expect(s.activeId).toBe('new');
+  });
+});
