@@ -115,16 +115,17 @@ describe('FilesPanel', () => {
       ]);
     });
 
-    it('picked files go to the chat; ones only elsewhere are brought here first', async () => {
+    it('picked files go to the chat; ones only elsewhere are fetched on this node first', async () => {
       console.log('[Step 1/3] this device runs the chat; b.md is only on pc');
       useNodesStore.setState({ selectedId: null });
-      const getHere = vi.fn(async () => {
-        useFilesStore.setState({ entries: { private: [], public: [f('a.md'), f('b.md')] } });
-        return 1;
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/files/public/fetch') return new Response(null, { status: 204 });
+        return new Response('[]');
       });
+      vi.stubGlobal('fetch', fetchMock);
       useFilesStore.setState({
         loadOthers,
-        getHere,
         entries: { private: [], public: [f('a.md')] },
         others: { private: [], public: [{ id: 'pc', name: 'pc', entries: [f('b.md')] }] },
       });
@@ -132,48 +133,139 @@ describe('FilesPanel', () => {
       console.log('[Step 2/3] pick both and attach');
       await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
       expect(screen.getByText('2 selected')).toBeInTheDocument();
+      const clearBtn = screen.getByRole('button', { name: 'Clear' });
+      expect(clearBtn.textContent).toBe('');
       await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
-      console.log('[Step 3/3] b.md was copied here, both are attached, the bar is gone');
-      expect(getHere).toHaveBeenCalledWith('public', [expect.objectContaining({ path: 'b.md', here: false })]);
-      expect(useAttachStore.getState().fromFiles).toEqual([
-        { space: 'public', path: 'a.md' },
-        { space: 'public', path: 'b.md' },
-      ]);
+      console.log('[Step 3/3] b.md was fetched on this node, both are attached, the bar is gone');
+      await vi.waitFor(() =>
+        expect(useAttachStore.getState().fromFiles).toEqual([
+          { space: 'public', path: 'a.md' },
+          { space: 'public', path: 'b.md' },
+        ]),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/files/public/fetch',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ path: 'b.md', from: ['pc'] }),
+        }),
+      );
       expect(screen.queryByText(/selected/)).toBeNull();
+      vi.unstubAllGlobals();
     });
 
-    it('a chat on another device only takes files that device has, nothing is copied', async () => {
-      console.log('[Step 1/2] the chat runs on pc; a.md is on this phone only, b.md is on pc');
-      const getHere = vi.fn(async () => 0);
+    it('when chat runs on another device, missing Public files are fetched on the chat node and attached with spinner', async () => {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => (release = r));
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/nodes/pc/files/public/fetch') {
+          await gate;
+          return new Response(null, { status: 204 });
+        }
+        return new Response('[]');
+      });
+      vi.stubGlobal('fetch', fetchMock);
       useFilesStore.setState({
         loadOthers,
-        getHere,
         entries: { private: [], public: [f('a.md')] },
         others: { private: [], public: [{ id: 'pc', name: 'pc', entries: [f('b.md')] }] },
       });
       render(<FilesPanel />);
       await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
-      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
-      console.log('[Step 2/2] only b.md is attached');
-      expect(getHere).not.toHaveBeenCalled();
-      expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'public', path: 'b.md' }]);
+      const clickPromise = userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      await vi.waitFor(() => expect(screen.getByText('Getting 1 file on pc…')).toBeInTheDocument());
+      expect(screen.getByRole('button', { name: 'Clear' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Attach to chat' })).toBeDisabled();
+      release();
+      await clickPromise;
+      await vi.waitFor(() =>
+        expect(useAttachStore.getState().fromFiles).toEqual([
+          { space: 'public', path: 'b.md' },
+          { space: 'public', path: 'a.md' },
+        ]),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/nodes/pc/files/public/fetch',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ path: 'a.md', from: ['me'] }),
+        }),
+      );
+      vi.unstubAllGlobals();
     });
 
-    it('Private files of this device cannot go to a chat on another device', async () => {
+    it('when a picked file has an offline holder, shows reason line and still attaches the rest', async () => {
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        return new Response('[]');
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      useFilesStore.setState({
+        loadOthers,
+        entries: { private: [], public: [] },
+        others: {
+          private: [],
+          public: [
+            { id: 'pc', name: 'pc', entries: [f('b.md')] },
+            { id: 'off', name: 'laptop', entries: [f('cold.md')], stale: 'offline' },
+          ],
+        },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'public', path: 'b.md' }]);
+      expect(screen.getByRole('status')).toHaveTextContent('cold.md: laptop is offline');
+      vi.unstubAllGlobals();
+    });
+
+    it('Private files of this device show disabled checkbox and reason line when chat is on another device', async () => {
       useThreadsStore.setState({ activeId: 'b' });
       useFilesStore.setState({ loadOthers, entries: { private: [f('s.md')], public: [] } });
       render(<FilesPanel />);
-      await userEvent.click(screen.getByRole('checkbox', { name: 'Select s.md' }));
+      const cb = screen.getByRole('checkbox', { name: 'Select s.md' });
+      expect(cb).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(cb);
+      expect(screen.getByRole('status')).toHaveTextContent('s.md is not shared with pc');
       expect(screen.queryByRole('button', { name: 'Attach to chat' })).toBeNull();
     });
 
-    it('files of the other space cannot go to this chat', async () => {
+    it('files of the other space show disabled checkbox and reason line instead of bar hint', async () => {
       useFilesStore.setState({ loadOthers, entries: { private: [f('s.md')], public: [] } });
       render(<FilesPanel />);
       await userEvent.click(screen.getByRole('tab', { name: 'Private' }));
-      await userEvent.click(screen.getByRole('checkbox', { name: 'Select s.md' }));
+      const cb = screen.getByRole('checkbox', { name: 'Select s.md' });
+      expect(cb).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(cb);
       expect(screen.getByText('Open a private chat to attach')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Attach to chat' })).toBeNull();
+    });
+
+    it('attachPicked includes shared entries and fetches missing shared file on chat node', async () => {
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/nodes/pc/shares/U1/files/F1/fetch') return new Response(null, { status: 204 });
+        return new Response('[]');
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      useThreadsStore.setState({ activeId: 'b' });
+      useFilesStore.setState({ loadOthers, entries: { private: [], public: [] } });
+      useSharesStore.setState({
+        load: vi.fn(async () => {}),
+        units: [{ id: 'U1', kind: 'folder', name: 'Plans', creator: 'me', members: ['me', 'pc'], autosync: false, mount: 'Plans' }],
+        files: {
+          U1: [{ file_id: 'F1', path: 'spec.txt', kind: 'file', size: 10, modified: 1, holders: ['me'], here: true, online: true, outdated: null }],
+        },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select Plans' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      expect(fetchMock).toHaveBeenCalledWith('/api/nodes/pc/shares/U1/files/F1/fetch', expect.objectContaining({ method: 'POST' }));
+      expect(useAttachStore.getState().fromFiles).toEqual([
+        { space: 'private', path: 'Plans/spec.txt', unit: 'U1', file_id: 'F1' },
+      ]);
+      vi.unstubAllGlobals();
     });
   });
 

@@ -1,17 +1,44 @@
 import { useEffect, useRef, useState } from 'react';
 import { useChatStore } from '../stores/chat';
 import type { Message, PendingApproval } from '../api/types';
-import { SquareTerminal } from 'lucide-react';
+import { File as FileIcon, SquareTerminal } from 'lucide-react';
 import { Markdown } from './Markdown';
 
 const EMPTY: Message[] = [];
 const NO_APPROVALS: PendingApproval[] = [];
 
-function Bubble({ role, content }: { role: Message['role']; content: string }) {
+function Bubble({
+  role,
+  content,
+  attachments,
+}: {
+  role: Message['role'];
+  content: string;
+  attachments: Message['attachments'];
+}) {
   if (role === 'user') {
     return (
-      <div className="ml-auto max-w-[85%] whitespace-pre-wrap rounded-2xl [overflow-wrap:anywhere] bg-slate-100 px-3 py-2 text-sm text-slate-800">
-        {content}
+      <div className="ml-auto flex max-w-[85%] flex-col items-end gap-1">
+        <div className="whitespace-pre-wrap rounded-2xl [overflow-wrap:anywhere] bg-slate-100 px-3 py-2 text-sm text-slate-800">
+          {content}
+        </div>
+        {attachments.length > 0 && (
+          <ul aria-label="Attachments" className="flex flex-wrap justify-end gap-1">
+            {attachments.map((a, i) => {
+              const name = a.path.split('/').pop() || a.path;
+              return (
+                <li
+                  key={`${a.space}:${a.unit ?? ''}:${a.file_id ?? ''}:${a.path}:${i}`}
+                  title={a.path}
+                  className="flex max-w-56 items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600"
+                >
+                  <FileIcon size={12} className="shrink-0 text-slate-400" aria-hidden="true" />
+                  <span className="truncate">{name}</span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
     );
   }
@@ -86,7 +113,7 @@ export function Feed({ threadId }: { threadId: string }) {
     >
       <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-4 px-4 py-6">
         {messages.map((m) => (
-          <Bubble key={m.id} role={m.role} content={m.content} />
+          <Bubble key={m.id} role={m.role} content={m.content} attachments={m.attachments} />
         ))}
         <div aria-live="polite">
           {streaming &&

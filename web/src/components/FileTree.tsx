@@ -5,11 +5,11 @@ import { useSharesStore } from '../stores/shares';
 import { useNodesStore } from '../stores/nodes';
 import { api } from '../api/client';
 import { ShareDialog, type ShareTarget } from './ShareDialog';
-import { nodeName, otherMembers, withShares } from '../lib/shareTree';
+import { attachDisableReason, folderDisableReason, mergedSpaceEntries, nodeName, otherMembers } from '../lib/shareTree';
 import type { ShareDetails, ShareUnit } from '../api/shares';
 import { useClickOutside } from '../lib/useClickOutside';
 import { buildTree, type TreeNode } from '../lib/tree';
-import { mergeDevices, missingUnder, type Reach, type SharedEntry } from '../lib/shared';
+import { missingUnder, type Reach, type SharedEntry } from '../lib/shared';
 import type { FileEntry, Space } from '../api/types';
 
 export const DRAG_TYPE = 'application/x-octo-file';
@@ -48,23 +48,51 @@ function NameInput({ initial, onDone }: { initial: string; onDone: (name: string
   );
 }
 
-/** A checkbox that also shows "some inside are picked". */
-function Pick({ label, state, onChange }: { label: string; state: 'all' | 'some' | 'none'; onChange: (on: boolean) => void }) {
+/** A checkbox that also shows "some inside are picked" and supports disabled reasons. */
+function Pick({
+  label,
+  state,
+  disabledReason,
+  onChange,
+  onDisabledClick,
+}: {
+  label: string;
+  state: 'all' | 'some' | 'none';
+  disabledReason?: string | null;
+  onChange: (on: boolean) => void;
+  onDisabledClick?: (reason: string) => void;
+}) {
+  const disabled = !!disabledReason;
   return (
     <span className="relative flex h-4 w-4 shrink-0 items-center justify-center max-md:h-5 max-md:w-5">
       <input
         type="checkbox"
         aria-label={label}
-        checked={state === 'all'}
+        aria-disabled={disabled || undefined}
+        title={disabledReason ?? undefined}
+        checked={!disabled && state === 'all'}
         ref={(el) => {
-          if (el) el.indeterminate = state === 'some';
+          if (el) el.indeterminate = !disabled && state === 'some';
         }}
-        onClick={(e) => e.stopPropagation()}
-        onChange={(e) => onChange(e.target.checked)}
-        className="peer absolute inset-0 m-0 cursor-pointer appearance-none rounded border border-slate-300 checked:border-indigo-500 checked:bg-indigo-500 indeterminate:border-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (disabledReason) {
+            e.preventDefault();
+            onDisabledClick?.(disabledReason);
+          }
+        }}
+        onChange={(e) => {
+          if (disabledReason) return;
+          onChange(e.target.checked);
+        }}
+        className={`peer absolute inset-0 m-0 appearance-none rounded border focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 ${
+          disabled
+            ? 'cursor-not-allowed border-slate-300/60 bg-slate-200/50'
+            : 'cursor-pointer border-slate-300 checked:border-indigo-500 checked:bg-indigo-500 indeterminate:border-indigo-500'
+        }`}
       />
-      {state === 'all' && <Check size={12} strokeWidth={3.5} aria-hidden="true" className="pointer-events-none relative text-slate-50" />}
-      {state === 'some' && <Minus size={12} strokeWidth={3.5} aria-hidden="true" className="pointer-events-none relative text-indigo-500" />}
+      {!disabled && state === 'all' && <Check size={12} strokeWidth={3.5} aria-hidden="true" className="pointer-events-none relative text-slate-50" />}
+      {!disabled && state === 'some' && <Minus size={12} strokeWidth={3.5} aria-hidden="true" className="pointer-events-none relative text-indigo-500" />}
     </span>
   );
 }
@@ -78,16 +106,20 @@ const fmtSize = (n: number) =>
  */
 export function FileTree({
   space,
+  threadSpace = space,
   device = 'this device',
   chatNode = null,
   selected,
   onSelect,
+  onDisabledPick,
   onAttach,
   autoSync,
   newRoot = false,
   onNewRootDone,
 }: {
   space: Space;
+  /** Active thread's space (null when no thread is open). */
+  threadSpace?: Space | null;
   /** Name of this device (where "here" is). */
   device?: string;
   /** The device the open chat runs on (null = this one): only files it can read are attachable. */
@@ -95,6 +127,8 @@ export function FileTree({
   /** Picked file paths; with `onSelect` the rows get checkboxes. */
   selected?: Set<string>;
   onSelect?: (paths: string[], on: boolean) => void;
+  /** Called when the user clicks a disabled checkbox to show the reason. */
+  onDisabledPick?: (reason: string) => void;
   /** Offered in a file's menu when a chat can take it. */
   onAttach?: (e: SharedEntry) => void;
   /** This device's Public auto-sync. */
@@ -138,9 +172,9 @@ export function FileTree({
   const unitFiles = useSharesStore((s) => s.files);
   const nodes = useNodesStore((s) => s.nodes);
   const me = nodes.find((n) => n.is_self)?.node_id ?? null;
-  const own = mergeDevices({ id: null, name: device, entries }, others);
+  const chatDeviceName = chatNode ? nodeName(chatNode, nodes) : device;
   // Private: the shared folders and files sit in place in the same tree.
-  const merged = space === 'private' ? withShares(own, units, unitFiles, me, nodes) : own;
+  const merged = mergedSpaceEntries(space, device, entries, others, units, unitFiles, me, nodes);
   const sharedWith = (u: ShareUnit) => {
     const names = otherMembers(u, me, nodes).map((m) => m.name);
     return names.length ? `Shared with ${names.join(', ')}` : 'Shared with no other device';
@@ -156,13 +190,13 @@ export function FileTree({
       return next;
     });
 
-  const filesUnder = (dir: string) =>
-    merged.filter((e) => e.kind === 'file' && (dir === '' || e.path.startsWith(dir + '/'))).map((e) => e.path);
-  /** Files a chat can take: shared ones are read only through the share API. */
-  const pickUnder = (dir: string) => {
-    const shared = new Set(merged.filter((e) => e.share).map((e) => e.path));
-    return filesUnder(dir).filter((p) => !shared.has(p));
-  };
+  const fileEntriesUnder = (dir: string) =>
+    merged.filter((e) => e.kind === 'file' && (dir === '' || e.path.startsWith(dir + '/')));
+  const filesUnder = (dir: string) => fileEntriesUnder(dir).map((e) => e.path);
+  const attachableUnder = (dir: string) =>
+    fileEntriesUnder(dir)
+      .filter((e) => attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null)
+      .map((e) => e.path);
   /** The unit an entry belongs to and its path inside it ('' = the shared folder itself). */
   const inUnit = (e: SharedEntry | undefined) => (e?.share ? { unit: e.share.unit, rel: e.share.file?.path ?? '' } : null);
   const pickState = (paths: string[]): 'all' | 'some' | 'none' => {
@@ -215,11 +249,8 @@ export function FileTree({
     closeMenu();
     setNotice(why);
   };
-  /** The open chat can read the file where it runs. */
+  /** The open chat holds this file on its device (for drag-and-drop). */
   const onChat = (e: SharedEntry) => (chatNode === null ? e.here : e.on.some((h) => h.id === chatNode));
-  /** What stands in the way of attaching: this device's chat needs the file here (fetched if need be), another's needs that device. */
-  const attachBlock = (e: SharedEntry) =>
-    chatNode === null ? (e.here || fetchable(e) ? [] : e.on) : e.on.filter((h) => h.id === chatNode && h.stale);
 
   const elsewhere = (e: SharedEntry) => {
     if (e.here) return null;
@@ -259,7 +290,14 @@ export function FileTree({
     const isDir = entry.kind === 'dir';
     const open = expanded.has(entry.path);
     const renaming = editing?.kind === 'rename' && editing.path === entry.path;
-    const inside = entry.share ? [] : isDir ? pickUnder(entry.path) : [entry.path];
+    const dirFiles = isDir ? fileEntriesUnder(entry.path) : [];
+    const showPick = !!onSelect && (!isDir || dirFiles.length > 0);
+    const inside = isDir ? attachableUnder(entry.path) : [entry.path];
+    const disabledReason = isDir
+      ? dirFiles.length > 0
+        ? folderDisableReason(entry.path, dirFiles, space, threadSpace, chatNode, chatDeviceName)
+        : null
+      : attachDisableReason(entry, space, threadSpace, chatNode, chatDeviceName);
     const shareFile = entry.share?.file;
     const outdated = shareFile?.outdated;
     // The shared folder itself, or a shared single file: marked, members on hover.
@@ -268,8 +306,17 @@ export function FileTree({
       <li key={entry.path}>
         {/* The name is the button; the checkbox and actions sit beside it, never inside. */}
         <div
-          draggable={!isDir && !entry.share && onChat(entry)}
-          onDragStart={(e) => e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ space, path: entry.path }))}
+          draggable={!isDir && disabledReason === null && onChat(entry)}
+          onDragStart={(e) =>
+            e.dataTransfer.setData(
+              DRAG_TYPE,
+              JSON.stringify(
+                entry.share && shareFile
+                  ? { space, path: entry.path, unit: entry.share.unit.id, file_id: shareFile.file_id }
+                  : { space, path: entry.path },
+              ),
+            )
+          }
           onContextMenu={(e) => {
             e.preventDefault();
             setMenu({ x: e.clientX, y: e.clientY, entry });
@@ -279,10 +326,16 @@ export function FileTree({
             entry.here ? 'text-slate-600' : 'text-slate-400'
           } ${cachedOnly(entry) ? 'opacity-60' : ''} ${!isDir && selected?.has(entry.path) ? 'bg-indigo-50' : ''}`}
         >
-          {onSelect && inside.length > 0 && (
-            <Pick label={`Select ${n.name}`} state={pickState(inside)} onChange={(on) => onSelect(inside, on)} />
+          {showPick && (
+            <Pick
+              label={`Select ${n.name}`}
+              state={pickState(inside)}
+              disabledReason={disabledReason}
+              onChange={(on) => onSelect(inside, on)}
+              onDisabledClick={onDisabledPick}
+            />
           )}
-          {onSelect && inside.length === 0 && <span className="w-4 shrink-0 max-md:w-5" />}
+          {onSelect && !showPick && <span className="w-4 shrink-0 max-md:w-5" />}
           {renaming ? (
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
               {isDir ? <ChevronRight size={14} className="shrink-0" /> : <span className="w-3.5 shrink-0" />}
@@ -480,6 +533,11 @@ export function FileTree({
             Get on {device}
           </button>
         )}
+        {!isDir && onAttach && attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null && (
+          <button role="menuitem" className={item} onClick={act(() => onAttach(e))}>
+            Attach to chat
+          </button>
+        )}
         {isDir && (
           <>
             <button
@@ -649,11 +707,6 @@ export function FileTree({
               </span>
             </button>
           )}
-          {isRoot && space === 'private' && (
-            <button role="menuitem" className={item} onClick={act(() => setDialog({ kind: 'new' }))}>
-              New shared folder
-            </button>
-          )}
           {shareItem}
           {!isRoot && (
             <>
@@ -681,8 +734,8 @@ export function FileTree({
             Get on {device}
           </button>
         )}
-        {onAttach && (chatNode === null || onChat(e)) && (
-          <button role="menuitem" className={item} onClick={unless(attachBlock(e), act(() => onAttach(e)))}>
+        {onAttach && attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null && (
+          <button role="menuitem" className={item} onClick={act(() => onAttach(e))}>
             Attach to chat
           </button>
         )}
@@ -703,7 +756,10 @@ export function FileTree({
     );
   };
 
-  const all = pickUnder('');
+  const rootFiles = fileEntriesUnder('');
+  const all = attachableUnder('');
+  const rootDisabled =
+    rootFiles.length > 0 ? folderDisableReason('', rootFiles, space, threadSpace, chatNode, chatDeviceName) : null;
   const rootOpen = expanded.has('');
   return (
     <>
@@ -728,7 +784,15 @@ export function FileTree({
         }}
         className="flex items-center gap-1.5 rounded border-b border-slate-200 py-1 pl-1 pr-1 text-sm max-md:min-h-11"
       >
-        {onSelect && all.length > 0 && <Pick label={`Select all in ${label}`} state={pickState(all)} onChange={(on) => onSelect(all, on)} />}
+        {onSelect && rootFiles.length > 0 && (
+          <Pick
+            label={`Select all in ${label}`}
+            state={pickState(all)}
+            disabledReason={rootDisabled}
+            onChange={(on) => onSelect(all, on)}
+            onDisabledClick={onDisabledPick}
+          />
+        )}
         <button aria-expanded={rootOpen} onClick={() => toggle('')} className="flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-left">
           {rootOpen ? <ChevronDown size={14} className="shrink-0 text-slate-400" /> : <ChevronRight size={14} className="shrink-0 text-slate-400" />}
           {space === 'private' ? <Lock size={14} className="shrink-0 text-violet-400" /> : <HardDrive size={14} className="shrink-0 text-slate-500" />}

@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
-import { FolderPlus, Lock, PanelRightClose, PanelRightOpen, Upload, X } from 'lucide-react';
+import { FolderPlus, Loader2, Lock, PanelRightClose, PanelRightOpen, Upload, X } from 'lucide-react';
 import { useFilesStore } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
 import { FileTree } from './FileTree';
-import { mergeDevices, type SharedEntry } from '../lib/shared';
-import { api } from '../api/client';
-import type { Space } from '../api/types';
+import type { Reach, SharedEntry } from '../lib/shared';
+import { attachDisableReason, baseName, mergedSpaceEntries, nodeName } from '../lib/shareTree';
+import { api, ApiError } from '../api/client';
+import { errMsg } from '../lib/format';
+import type { AttachmentRef, Space } from '../api/types';
 
-/** Most files one message can carry (the server's limit). */
+/** Most files and total bytes one message can carry (the server's limits). */
 const MAX_ATTACH = 10;
+const MAX_TOTAL_BYTES = 40 * 1024 * 1024;
 
 const REFRESH_MS = 20_000;
 const RETRY_MS = 3_000;
@@ -47,18 +50,29 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
   const [choice, setChoice] = useState<{ forThread: Space | null; space: Space } | null>(null);
   const [newRoot, setNewRoot] = useState(false);
   const [over, setOver] = useState(false);
-  const [picked, setPicked] = useState<{ space: Space; paths: Set<string> }>({ space: 'public', paths: new Set() });
+  const [picked, setPicked] = useState<{ ctx: string; paths: Set<string> }>({ ctx: '', paths: new Set() });
   const [busy, setBusy] = useState(false);
+  const [fetchCount, setFetchCount] = useState(0);
+  const [reasonState, setReasonState] = useState<{ ctx: string; text: string } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const nodes = useNodesStore((s) => s.nodes);
   const selectedId = useNodesStore((s) => s.selectedId);
+  const entries = useFilesStore((s) => s.entries);
+  const others = useFilesStore((s) => s.others);
+  const units = useSharesStore((s) => s.units);
+  const unitFiles = useSharesStore((s) => s.files);
 
   // An explicit tab pick is kept until the active thread's space changes.
   const space: Space = choice && choice.forThread === threadSpace ? choice.space : (threadSpace ?? 'public');
-  const selected = picked.space === space ? picked.paths : new Set<string>();
+  const ctx = `${space}:${threadSpace ?? ''}:${selectedId ?? ''}`;
+  const selected = picked.ctx === ctx ? picked.paths : new Set<string>();
+  const reason = reasonState?.ctx === ctx ? reasonState.text : null;
+  const setReason = (text: string | null) => setReasonState(text ? { ctx, text } : null);
 
   // Files are this device's, whichever device is open for chats; "here" is this device.
+  const me = nodes.find((n) => n.is_self)?.node_id ?? null;
   const device = nodes.find((n) => n.is_self)?.name ?? 'this device';
+  const chatDeviceName = selectedId ? nodeName(selectedId, nodes) : device;
   // The other devices whose public files join the tree (Private ones come in shared folders).
   // Every member counts, online or not: one that drops out for a moment keeps its files on
   // screen (it is just not asked), so the tree does not flicker with the online status. A change
@@ -119,42 +133,143 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
     .filter(([, l]) => l.state === 'offline')
     .map(([, l]) => l.name);
 
-  const select = (paths: string[], on: boolean) =>
+  const select = (paths: string[], on: boolean) => {
+    setReason(null);
     setPicked(() => {
       const next = new Set(selected);
       for (const p of paths) {
         if (on) next.add(p);
         else next.delete(p);
       }
-      return { space, paths: next };
+      return { ctx, paths: next };
     });
+  };
 
-  // A chat reads attachments on its own device (`selectedId`; null = this one). Private files
-  // are this device's and never go to another device's chat.
-  const canAttach = threadSpace === space && (space === 'public' || !selectedId);
-  /** On this device's chat, files that are only elsewhere come here first; another device's chat takes what that device has. */
+  const canAttach = threadSpace === space && (space === 'public' || !selectedId || units.some((u) => u.members.includes(selectedId)));
+  const allMerged = mergedSpaceEntries(space, device, entries[space], others[space], units, unitFiles, me, nodes);
+  const byPath = new Map(allMerged.map((e) => [e.path, e]));
+  let totalBytes = 0;
+  for (const p of selected) totalBytes += byPath.get(p)?.size ?? 0;
+
+  /**
+   * Attaches `items` to the active chat. Files missing on the chat device are fetched directly on
+   * that node from an online holder first; offline holders are reported in `reason` while the rest
+   * still attaches.
+   */
   const attach = async (items: SharedEntry[]) => {
-    setBusy(true);
-    try {
-      let ready: SharedEntry[];
-      if (selectedId) {
-        ready = items.filter((e) => e.on.some((h) => h.id === selectedId));
-      } else {
-        const missing = items.filter((e) => !e.here);
-        if (missing.length) await useFilesStore.getState().getHere(space, missing);
-        const here = new Set(useFilesStore.getState().entries[space].map((e) => e.path));
-        ready = items.filter((e) => here.has(e.path));
+    const chatNode = selectedId;
+    const chatNodeId = chatNode ?? me;
+    const ready: SharedEntry[] = [];
+    const failures: string[] = [];
+    const toFetch: { entry: SharedEntry; fromIds: string[]; label: string }[] = [];
+
+    for (const e of items) {
+      const why = attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName);
+      if (why) {
+        failures.push(why);
+        continue;
       }
-      useAttachStore.getState().add(ready.map((e) => ({ space, path: e.path })));
-      setPicked({ space, paths: new Set() });
+      const heldOnChat = e.share?.file
+        ? chatNode === null
+          ? e.here
+          : e.share.file.holders.includes(chatNode)
+        : chatNode === null
+          ? e.here
+          : e.on.some((h) => h.id === chatNode);
+      if (heldOnChat) {
+        ready.push(e);
+        continue;
+      }
+      if (e.share?.file) {
+        const otherHolders = e.share.file.holders.filter((h) => h !== chatNodeId);
+        const onlineHolders = e.share.file.online
+          ? otherHolders.filter((h) => h === me || nodes.find((n) => n.node_id === h)?.online !== false)
+          : [];
+        if (onlineHolders.length === 0) {
+          const names = otherHolders.map((h) => (h === me ? device : nodeName(h, nodes)));
+          const who = names.length ? names.join(', ') : chatDeviceName;
+          failures.push(`${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`);
+        } else {
+          const label = onlineHolders.map((h) => (h === me ? device : nodeName(h, nodes))).join(', ');
+          toFetch.push({ entry: e, fromIds: onlineHolders, label });
+        }
+      } else {
+        const candidates: { id: string; name: string; stale?: Reach }[] = [];
+        if (e.here && me && me !== chatNodeId) candidates.push({ id: me, name: device });
+        for (const h of e.on) {
+          if (h.id && h.id !== chatNodeId) candidates.push({ id: h.id, name: h.name, stale: h.stale });
+        }
+        const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
+        if (onlineHolders.length === 0) {
+          const names = candidates.map((c) => c.name);
+          const who = names.length ? names.join(', ') : chatDeviceName;
+          failures.push(`${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`);
+        } else {
+          toFetch.push({
+            entry: e,
+            fromIds: onlineHolders.map((c) => c.id),
+            label: onlineHolders.map((c) => c.name).join(', '),
+          });
+        }
+      }
+    }
+
+    if (toFetch.length > 0) {
+      setFetchCount(toFetch.length);
+      setBusy(true);
+      try {
+        for (const item of toFetch) {
+          try {
+            if (item.entry.share?.file) {
+              await api.shareFetchOn(chatNode, item.entry.share.unit.id, item.entry.share.file.file_id);
+            } else {
+              await api.publicFetchOn(chatNode, item.entry.path, item.fromIds);
+            }
+            ready.push(item.entry);
+          } catch (err) {
+            const msg =
+              (err instanceof ApiError && err.status === 502) || /offline|unreachable/i.test(errMsg(err))
+                ? `${item.label} is offline`
+                : errMsg(err);
+            failures.push(`${baseName(item.entry.path)}: ${msg}`);
+          }
+        }
+        if (chatNode === null) {
+          if (space === 'public') void useFilesStore.getState().load('public');
+          else void useSharesStore.getState().load();
+        }
+      } finally {
+        setBusy(false);
+        setFetchCount(0);
+      }
+    }
+
+    const refs: AttachmentRef[] = ready.map((e) =>
+      e.share?.file
+        ? { space: 'private', path: e.path, unit: e.share.unit.id, file_id: e.share.file.file_id }
+        : { space, path: e.path },
+    );
+    if (refs.length > 0) useAttachStore.getState().add(refs);
+    setPicked({ ctx, paths: new Set() });
+    if (failures.length > 0) {
+      setReason(failures.join('; '));
+    } else {
+      setReason(null);
       if (sheet) onClose?.();
-    } finally {
-      setBusy(false);
     }
   };
+
   const attachPicked = () => {
     const st = useFilesStore.getState();
-    const all = new Map(mergeDevices({ id: null, name: device, entries: st.entries[space] }, st.others[space]).map((e) => [e.path, e]));
+    const sh = useSharesStore.getState();
+    const ns = useNodesStore.getState().nodes;
+    const selfId = ns.find((n) => n.is_self)?.node_id ?? null;
+    const all = new Map(
+      mergedSpaceEntries(space, device, st.entries[space], st.others[space], sh.units, sh.files, selfId, ns).map((e) => [
+        e.path,
+        e,
+      ]),
+    );
     void attach([...selected].map((p) => all.get(p)).filter((e): e is SharedEntry => !!e));
   };
 
@@ -234,7 +349,10 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
               key={t.space}
               role="tab"
               aria-selected={space === t.space}
-              onClick={() => setChoice({ forThread: threadSpace, space: t.space })}
+              onClick={() => {
+                setReason(null);
+                setChoice({ forThread: threadSpace, space: t.space });
+              }}
               className={`flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md text-xs max-md:h-10 ${
                 space === t.space ? 'bg-slate-200 text-slate-800' : 'text-slate-500 hover:text-slate-800'
               }`}
@@ -259,10 +377,12 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
       >
         <FileTree
           space={space}
+          threadSpace={threadSpace}
           device={device}
           selected={selected}
           onSelect={select}
-          onAttach={canAttach ? (e) => void attach([e]) : undefined}
+          onDisabledPick={(why) => setReason(why)}
+          onAttach={(e) => void attach([e])}
           chatNode={selectedId}
           autoSync={space === 'public' && publicSync !== null ? { on: publicSync, toggle: toggleSync } : undefined}
           newRoot={newRoot}
@@ -280,24 +400,46 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
           </button>
         </div>
       )}
+      {reason && (
+        <div role="status" className="truncate px-3 py-1 text-xs text-slate-500" title={reason}>
+          {reason}
+        </div>
+      )}
       {selected.size > 0 && (
         <div className="flex items-center gap-2 border-t border-slate-200 bg-slate-50 px-3 py-2">
-          <span className="min-w-0 flex-1 truncate text-sm text-slate-700">
-            {busy ? `Getting files on ${device}…` : `${selected.size} selected`}
-            {!busy && !canAttach && <span className="block text-xs text-slate-400">Open a {space} chat to attach</span>}
-            {!busy && canAttach && selected.size > MAX_ATTACH && <span className="block text-xs text-slate-400">Up to {MAX_ATTACH} files</span>}
+          <span className={`min-w-0 flex-1 ${busy ? 'text-xs leading-tight text-slate-600' : 'truncate text-sm text-slate-700'}`}>
+            {busy ? (
+              <span className="flex items-center gap-1.5">
+                <Loader2 size={14} className="shrink-0 animate-spin" aria-hidden="true" />
+                <span>
+                  Getting {fetchCount} {fetchCount === 1 ? 'file' : 'files'} on {chatDeviceName}…
+                </span>
+              </span>
+            ) : (
+              `${selected.size} selected`
+            )}
+            {!busy && selected.size > MAX_ATTACH && <span className="block text-xs text-slate-400">Up to {MAX_ATTACH} files</span>}
+            {!busy && selected.size <= MAX_ATTACH && totalBytes > MAX_TOTAL_BYTES && (
+              <span className="block text-xs text-slate-400">Up to 40 MB total</span>
+            )}
           </span>
           <button
-            onClick={() => setPicked({ space, paths: new Set() })}
-            className="h-9 rounded-md px-2 text-sm text-slate-500 hover:bg-slate-100 hover:text-slate-800 max-md:h-11"
+            aria-label="Clear"
+            title="Clear"
+            disabled={busy}
+            onClick={() => {
+              setPicked({ ctx, paths: new Set() });
+              setReason(null);
+            }}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40 max-md:h-11 max-md:w-11"
           >
-            Clear
+            <X size={16} />
           </button>
           {canAttach && (
             <button
-              disabled={busy || selected.size > MAX_ATTACH}
+              disabled={busy || selected.size > MAX_ATTACH || totalBytes > MAX_TOTAL_BYTES}
               onClick={attachPicked}
-              className="h-9 rounded-md bg-indigo-500 px-3 text-sm font-medium text-slate-50 hover:bg-indigo-600 disabled:opacity-40 max-md:h-11"
+              className="h-9 shrink-0 rounded-md bg-indigo-500 px-3 text-sm font-medium text-slate-50 hover:bg-indigo-600 disabled:opacity-40 max-md:h-11"
             >
               Attach to chat
             </button>

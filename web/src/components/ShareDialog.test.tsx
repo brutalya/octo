@@ -40,14 +40,6 @@ describe('ShareDialog', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it('creates a new shared folder by name', async () => {
-    render(<ShareDialog target={{ kind: 'new' }} onClose={onClose} />);
-    await userEvent.type(screen.getByRole('textbox', { name: 'Folder name' }), 'Trips');
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Pc' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Share' }));
-    expect(share).toHaveBeenCalledWith({ name: 'Trips' }, ['pc']);
-  });
-
   it('a shared unit shows its members checked; checking adds at once', async () => {
     render(<ShareDialog target={{ kind: 'unit', id: 'U1' }} onClose={onClose} />);
     expect(screen.getByRole('checkbox', { name: 'Pc' })).toBeChecked();

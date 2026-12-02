@@ -2,6 +2,6 @@
 import type { Space } from "./Space";
 
 /**
- * Reference to a file in a space, attached to a user message.
+ * Reference to a file in a space (or a shared unit), attached to a user message.
  */
-export type AttachmentRef = { space: Space, path: string, };
+export type AttachmentRef = { space: Space, path: string, unit?: string, file_id?: string, };
