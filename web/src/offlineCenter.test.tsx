@@ -91,10 +91,10 @@ describe('remembered device still listed online but gone (#107)', () => {
     nodes = [node('me', 'Home', true), node('beta', 'Beta', false, true)];
     remote = { beta: () => json({ error: 'node unreachable' }, 502) };
     render(<App />);
-    console.log('[Step 2/3] the restore of Beta fails');
+    console.log('[Step 2/3] the restore of Beta fails, also when asked again');
     await waitFor(() => expect(useNodesStore.getState().nodes).toHaveLength(2));
     console.log('[Step 3/3] this device is open on its chat with a composer');
-    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('mine'));
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('mine'), { timeout: 3000 });
     await waitFor(() => expect(screen.getByRole('textbox')).toBeInTheDocument());
     expect(screen.queryByText('Start a thread')).toBeNull();
     expect(useNodesStore.getState().selectedId).toBeNull();
@@ -107,8 +107,13 @@ describe('remembered device still listed online but gone (#107)', () => {
     nodes = [node('me', 'Home', true), node('beta', 'Beta', false, true)];
     remote = { beta: () => new Promise<Response>(() => {}) as unknown as Response };
     render(<App />);
+    // Before the device list answers either: no start page.
+    expect(screen.queryByText('Start a thread')).toBeNull();
     await waitFor(() => expect(useNodesStore.getState().selectedId).toBe('beta'));
     expect(useThreadsStore.getState().threads).toEqual([]);
+    // Nothing is known about Beta's chats yet: the center says it is connecting, not that there are none.
+    expect(await screen.findByText('Connecting to Beta')).toBeInTheDocument();
+    expect(screen.queryByText('Start a thread')).toBeNull();
     console.log('[Step 2/3] the next device list reports Beta offline');
     nodes = [node('me', 'Home', true), node('beta', 'Beta', false, false)];
     await act(async () => {
@@ -119,6 +124,27 @@ describe('remembered device still listed online but gone (#107)', () => {
     expect(useNodesStore.getState().selectedId).toBeNull();
     await waitFor(() => expect(screen.getByRole('textbox')).toBeInTheDocument());
     expect(screen.queryByText('Start a thread')).toBeNull();
+  });
+
+  it('one failed load of a device that stays online is retried, not given up', async () => {
+    console.log('[Step 1/3] octo.node is Beta, online; the first chat list request hits a tunnel reset');
+    localStorage.setItem('octo.node', 'beta');
+    nodes = [node('me', 'Home', true), node('beta', 'Beta', false, true)];
+    let lists = 0;
+    remote = {
+      beta: (url) => {
+        if (!url.endsWith('/threads')) return json([]);
+        lists++;
+        return lists === 1 ? json({ error: 'stream reset' }, 502) : json([t('b1', 'Beta chat')]);
+      },
+    };
+    render(<App />);
+    console.log('[Step 2/3] the list is asked again');
+    await waitFor(() => expect(lists).toBe(2), { timeout: 3000 });
+    console.log('[Step 3/3] Beta stays open on its chat');
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('b1'));
+    expect(useNodesStore.getState().selectedId).toBe('beta');
+    expect(localStorage.getItem('octo.node')).toBe('beta');
   });
 
   it('a device whose chats loaded stays open when it goes offline later', async () => {
