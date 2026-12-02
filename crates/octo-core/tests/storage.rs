@@ -20,7 +20,7 @@ fn migrations_set_version_and_are_idempotent() {
     .unwrap();
     drop(s);
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 4);
+    assert_eq!(s.user_version().unwrap(), 5);
     assert_eq!(s.list_threads().unwrap().len(), 1);
 }
 
@@ -178,7 +178,7 @@ fn migration_2_keeps_old_threads_as_confirm() {
         .unwrap();
     }
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 4);
+    assert_eq!(s.user_version().unwrap(), 5);
     assert_eq!(
         s.get_thread("x").unwrap().unwrap().approval,
         Approval::Confirm
@@ -256,7 +256,7 @@ fn migrates_a_version_2_database() {
         .unwrap();
     }
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 4);
+    assert_eq!(s.user_version().unwrap(), 5);
     assert_eq!(s.get_thread("t").unwrap().unwrap().model, None);
     assert!(s.list_messages("t").unwrap()[0].attachments.is_empty());
 }
@@ -440,4 +440,31 @@ fn attachments_roundtrip_in_one_transaction() {
     s.add_message_with(&t.id, Role::User, "hi", std::slice::from_ref(&a))
         .unwrap();
     assert_eq!(s.list_messages(&t.id).unwrap()[0].attachments, vec![a]);
+}
+
+#[test]
+fn model_and_effort_can_be_changed() {
+    use octo_core::providers::Effort;
+    let s = db();
+    let t = s
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Confirm,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(t.effort, None);
+    assert!(
+        s.set_model(&t.id, Some("opus"), Some(Effort::High))
+            .unwrap()
+    );
+    let got = s.get_thread(&t.id).unwrap().unwrap();
+    assert_eq!(got.model.as_deref(), Some("opus"));
+    assert_eq!(got.effort, Some(Effort::High));
+    assert!(s.set_model(&t.id, None, None).unwrap());
+    let got = s.get_thread(&t.id).unwrap().unwrap();
+    assert_eq!((got.model, got.effort), (None, None));
+    assert!(!s.set_model("nope", None, None).unwrap());
 }

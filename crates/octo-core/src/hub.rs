@@ -10,8 +10,9 @@ use crate::import::{self, SessionData, SessionSummary};
 use crate::policy::PolicyError;
 use crate::policy::{check_attachment, check_thread};
 use crate::providers::{
-    AgentEvent, AgyAcpDirs, ChatMessage, CliExtra, ImageData, Invocation, ModelInfo, ProviderKind,
-    ProviderStatus, acp, build_invocation, detect, history, ollama, openrouter,
+    AgentEvent, AgyAcpDirs, ChatMessage, CliExtra, Effort, ImageData, Invocation, ModelInfo,
+    ProviderKind, ProviderStatus, acp, antigravity, build_invocation, cli_models, detect, history,
+    ollama, openrouter,
 };
 use crate::registry::ProcessRegistry;
 use crate::run::{RunCtl, cli_events, drive};
@@ -43,6 +44,8 @@ pub struct Hub {
     import_lock: Mutex<()>,
     /// Ollama vision capability per (url, model), for the process lifetime.
     vision: Mutex<HashMap<(String, String), bool>>,
+    /// Model lists of the CLI agents that have to be asked (agy), with when they were read.
+    cli_models: Mutex<HashMap<ProviderKind, (std::time::Instant, Vec<ModelInfo>)>>,
     /// This device's node id (stamps private-file revisions, makes the suggested name distinct).
     node_id: String,
 }
@@ -67,6 +70,7 @@ impl Hub {
             settings: RwLock::new(settings),
             http,
             vision: Mutex::new(HashMap::new()),
+            cli_models: Mutex::new(HashMap::new()),
             node_id: node_id.to_owned(),
             approvals: ApprovalBroker::new(config.approval_timeout),
             run_tokens: Arc::default(),
@@ -114,8 +118,29 @@ impl Hub {
         .await
     }
 
-    /// Models of an HTTP provider; CLI providers have no model list.
+    /// Models a provider offers. A CLI's list is kept for a while: asking agy takes seconds.
     pub async fn models(&self, kind: ProviderKind) -> Result<Vec<ModelInfo>, CoreError> {
+        const KEEP: Duration = Duration::from_secs(600);
+        if !kind.is_http() {
+            let cached = self
+                .cli_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&kind)
+                .filter(|(at, _)| at.elapsed() < KEEP)
+                .map(|(_, m)| m.clone());
+            if let Some(m) = cached {
+                return Ok(m);
+            }
+            let m = cli_models(kind, &self.config, &self.registry).await;
+            if !m.is_empty() {
+                self.cli_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(kind, (std::time::Instant::now(), m.clone()));
+            }
+            return Ok(m);
+        }
         let s = self.settings_snapshot();
         match kind {
             ProviderKind::Ollama => ollama::models(&self.http, &s.ollama_url).await,
@@ -151,9 +176,7 @@ impl Hub {
     ) -> Result<Thread, CoreError> {
         check_thread(space, provider, &self.settings_snapshot().ollama_url)?;
         let model = model.map(str::trim).filter(|m| !m.is_empty());
-        if provider.is_http() && model.is_none() {
-            return Err(CoreError::Invalid("model is required"));
-        }
+        check_model(provider, model, None)?;
         let cwd = (!provider.is_http()).then(|| {
             cwd.map(str::trim)
                 .filter(|c| !c.is_empty())
@@ -186,6 +209,22 @@ impl Hub {
     /// Applies from the next run on; a running process keeps its flags.
     pub fn set_approval(&self, id: &str, approval: Approval) -> Result<Thread, CoreError> {
         if !self.storage.set_approval(id, approval)? {
+            return Err(CoreError::NotFound);
+        }
+        self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
+    }
+
+    /// Model for the next turns; the conversation goes on in the same session.
+    pub fn set_model(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Result<Thread, CoreError> {
+        let thread = self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        check_model(thread.provider, model, effort)?;
+        if !self.storage.set_model(id, model, effort)? {
             return Err(CoreError::NotFound);
         }
         self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
@@ -761,6 +800,7 @@ impl Hub {
         };
         let extra = CliExtra {
             model: thread.model.as_deref(),
+            effort: thread.effort,
             add_dir: (thread.space == Space::Public).then(|| self.files.public_dir()),
             mcp_url,
             agy_acp: agy_acp.as_ref(),
@@ -782,7 +822,7 @@ impl Hub {
                     prompt: prompt.to_string(),
                     session: thread.external_session_id.clone(),
                     cwd,
-                    model: thread.model.clone(),
+                    model: antigravity::model_id(thread.model.as_deref(), thread.effort),
                 },
             });
         }
@@ -982,4 +1022,34 @@ enum Plan {
         images: Vec<ImageData>,
         ollama_url: String,
     },
+}
+
+/// A model id goes to a CLI as an argument and to HTTP APIs: it must not look like a flag
+/// and has no whitespace or control characters. HTTP providers need one and have no effort.
+fn check_model(
+    provider: ProviderKind,
+    model: Option<&str>,
+    effort: Option<Effort>,
+) -> Result<(), CoreError> {
+    if let Some(m) = model {
+        let bad = m.len() > 200
+            || m.starts_with('-')
+            || m.chars().any(|c| c.is_whitespace() || c.is_control());
+        if bad {
+            return Err(CoreError::Invalid("invalid model"));
+        }
+    }
+    // agy's effort is part of the model id; its default model has none
+    if provider == ProviderKind::Antigravity && model.is_none() && effort.is_some() {
+        return Err(CoreError::Invalid("effort needs a model"));
+    }
+    if provider.is_http() {
+        if model.is_none() {
+            return Err(CoreError::Invalid("model is required"));
+        }
+        if effort.is_some() {
+            return Err(CoreError::Invalid("this provider has no reasoning effort"));
+        }
+    }
+    Ok(())
 }

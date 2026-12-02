@@ -457,7 +457,10 @@ async fn providers_and_models_lists() {
         (r[0].id.as_str(), r[0].name.as_str()),
         ("openai/gpt-x", "OpenAI: GPT X")
     );
-    assert!(e.hub.models(ProviderKind::Claude).await.unwrap().is_empty());
+    assert_eq!(
+        e.hub.models(ProviderKind::Claude).await.unwrap()[0].id,
+        "opus"
+    );
 
     let down = env("http://127.0.0.1:1", "http://127.0.0.1:1", None);
     let st = down.hub.providers().await;

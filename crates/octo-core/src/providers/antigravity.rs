@@ -1,4 +1,4 @@
-use super::{AgentEvent, CliExtra, str_of};
+use super::{AgentEvent, CliExtra, Effort, ModelInfo, str_of};
 use crate::storage::Approval;
 use serde_json::Value;
 
@@ -24,8 +24,8 @@ pub fn args(
     .map(String::from)
     .to_vec();
     a.push(settings.to_string());
-    if let Some(m) = extra.model {
-        a.extend(["--model".into(), m.into()]);
+    if let Some(m) = model_id(extra.model, extra.effort) {
+        a.extend(["--model".into(), m]);
     }
     if let Some(d) = extra.add_dir {
         a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
@@ -54,6 +54,64 @@ fn acp_args(extra: CliExtra<'_>) -> Vec<String> {
         a.push(format!("--add-dir={}", d.to_string_lossy()));
     }
     a
+}
+
+/// agy has no effort flag: the effort is part of the model id (`<model>-<effort>`). The
+/// CLI's default model takes no effort.
+pub fn model_id(model: Option<&str>, effort: Option<Effort>) -> Option<String> {
+    let m = model?;
+    Some(match effort {
+        Some(e) => format!("{m}-{}", e.as_str()),
+        None => m.to_string(),
+    })
+}
+
+/// Parses `agy models` (`<id>\t<name>` per line). Ids ending in `-<effort>` are one model
+/// with those efforts. Lines that are not a model are skipped.
+pub fn parse_models(out: &str) -> Vec<ModelInfo> {
+    let mut models: Vec<ModelInfo> = Vec::new();
+    for line in out.lines() {
+        let Some((id, name)) = line.trim().split_once('\t') else {
+            continue;
+        };
+        let (id, name) = (id.trim(), name.trim());
+        if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let split = Effort::ALL.into_iter().find_map(|e| {
+            id.strip_suffix(e.as_str())
+                .and_then(|b| b.strip_suffix('-'))
+                .filter(|b| !b.is_empty())
+                .map(|b| (b, e))
+        });
+        let (base, effort) = match split {
+            Some((b, e)) => (b, Some(e)),
+            None => (id, None),
+        };
+        let name = match name.rsplit_once(" (") {
+            Some((n, _)) if effort.is_some() => n,
+            _ => name,
+        };
+        let i = match models.iter().position(|m| m.id == base) {
+            Some(i) => i,
+            None => {
+                models.push(ModelInfo {
+                    id: base.into(),
+                    name: name.into(),
+                    efforts: vec![],
+                });
+                models.len() - 1
+            }
+        };
+        if let Some(e) = effort {
+            let efforts = &mut models[i].efforts;
+            if !efforts.contains(&e) {
+                efforts.push(e);
+                efforts.sort_by_key(|x| Effort::ALL.iter().position(|y| y == x));
+            }
+        }
+    }
+    models
 }
 
 pub fn stdin(prompt: &str) -> String {

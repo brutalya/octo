@@ -8,6 +8,20 @@ import { useAttachStore } from '../stores/attach';
 import { attachDir } from '../lib/files';
 
 describe('ChatInput', () => {
+  it('shows the model of its thread under the text', () => {
+    const thread = {
+      id: 't1', title: 'T', provider: 'claude', space: 'public', approval: 'confirm', model: 'opus', effort: 'max',
+      cwd: null, origin: 'octo', created_at: 0, updated_at: 0,
+    } as const;
+    render(<ChatInput thread={thread} streaming={false} onSend={() => {}} onStop={() => {}} />);
+    expect(screen.getByRole('button', { name: /^Model: opus · Max/ })).toBeInTheDocument();
+  });
+
+  it('has no model chip without a thread', () => {
+    render(<ChatInput streaming={false} onSend={() => {}} onStop={() => {}} />);
+    expect(screen.queryByRole('button', { name: /^Model/ })).toBeNull();
+  });
+
   it('Enter sends and clears', async () => {
     const onSend = vi.fn();
     render(<ChatInput streaming={false} onSend={onSend} onStop={() => {}} />);

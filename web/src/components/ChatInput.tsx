@@ -5,10 +5,13 @@ import { useFilesStore } from '../stores/files';
 import { DRAG_TYPE } from './FileTree';
 import { useAttachStore } from '../stores/attach';
 import { attachDir, pastedName, uniqueName } from '../lib/files';
-import type { AttachmentRef, Space } from '../api/types';
+import { ModelPicker } from './ModelPicker';
+import type { AttachmentRef, Space, Thread } from '../api/types';
 
 interface Props {
   space?: Space;
+  /** The chat's thread: its model is shown and picked under the text. */
+  thread?: Thread;
   /** Title of the chat: files sent from here are kept in a folder named after it. */
   title?: string | null;
   streaming: boolean;
@@ -19,7 +22,7 @@ interface Props {
   onStop: () => void;
 }
 
-export function ChatInput({ space, title, streaming, disabled, placeholder, onSend, onStop }: Props) {
+export function ChatInput({ space, thread, title, streaming, disabled, placeholder, onSend, onStop }: Props) {
   const [value, setValue] = useState('');
   const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
   const [showPicked, setShowPicked] = useState(false);
@@ -186,30 +189,7 @@ export function ChatInput({ space, title, streaming, disabled, placeholder, onSe
           ))}
         </ul>
       )}
-      <div className="flex items-end gap-1.5 rounded-2xl border border-slate-200 bg-white p-1.5 focus-within:border-indigo-300">
-        {space && (
-          <>
-            <input
-              ref={fileInput}
-              type="file"
-              multiple
-              aria-label="Upload attachment"
-              className="hidden"
-              onChange={(e) => {
-                const files = Array.from(e.target.files ?? []);
-                e.target.value = '';
-                void uploadAndAttach(files);
-              }}
-            />
-            <button
-              aria-label="Attach"
-              onClick={() => fileInput.current?.click()}
-              className="rounded-xl p-2.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-            >
-              <Paperclip size={16} />
-            </button>
-          </>
-        )}
+      <div className="flex flex-col rounded-2xl border border-slate-200 bg-white p-1.5 focus-within:border-indigo-300">
         <textarea
           value={value}
           onChange={(e) => setValue(e.target.value)}
@@ -217,26 +197,53 @@ export function ChatInput({ space, title, streaming, disabled, placeholder, onSe
           onPaste={onPaste}
           rows={1}
           placeholder={placeholder}
-          className="max-h-48 min-h-10 flex-1 resize-none bg-transparent px-1 py-2.5 text-sm text-slate-800 outline-none placeholder:text-slate-400"
+          className="max-h-48 min-h-10 w-full resize-none bg-transparent px-2 py-2 text-sm text-slate-800 outline-none placeholder:text-slate-400"
         />
-        {streaming ? (
-          <button
-            aria-label="Stop"
-            onClick={onStop}
-            className="rounded-xl bg-slate-100 p-2.5 text-slate-700 hover:bg-slate-200"
-          >
-            <Square size={16} />
-          </button>
-        ) : (
-          <button
-            aria-label="Send"
-            disabled={disabled}
-            onClick={submit}
-            className="rounded-xl bg-indigo-500 p-2.5 text-slate-50 hover:bg-indigo-600 disabled:opacity-40"
-          >
-            <ArrowUp size={16} />
-          </button>
-        )}
+        <div className="flex items-center gap-1">
+          {space && (
+            <>
+              <input
+                ref={fileInput}
+                type="file"
+                multiple
+                aria-label="Upload attachment"
+                className="hidden"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  e.target.value = '';
+                  void uploadAndAttach(files);
+                }}
+              />
+              <button
+                aria-label="Attach"
+                onClick={() => fileInput.current?.click()}
+                className="rounded-xl p-2.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              >
+                <Paperclip size={16} />
+              </button>
+            </>
+          )}
+          {thread && <ModelPicker thread={thread} />}
+          <span className="flex-1" />
+          {streaming ? (
+            <button
+              aria-label="Stop"
+              onClick={onStop}
+              className="rounded-xl bg-slate-100 p-2.5 text-slate-700 hover:bg-slate-200"
+            >
+              <Square size={16} />
+            </button>
+          ) : (
+            <button
+              aria-label="Send"
+              disabled={disabled}
+              onClick={submit}
+              className="rounded-xl bg-indigo-500 p-2.5 text-slate-50 hover:bg-indigo-600 disabled:opacity-40"
+            >
+              <ArrowUp size={16} />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

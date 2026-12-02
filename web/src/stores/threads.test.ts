@@ -3,7 +3,7 @@ import { useThreadsStore } from './threads';
 import type { Thread } from '../api/types';
 
 const thread: Thread = {
-  id: 't1', title: '', provider: 'claude', space: 'public', approval: 'confirm', model: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
+  id: 't1', title: '', provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
 };
 const json = (v: unknown) =>
   new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -30,6 +30,17 @@ describe('threads store approval', () => {
     expect(init.method).toBe('PATCH');
     expect(JSON.parse(init.body as string)).toEqual({ approval: 'auto' });
     expect(useThreadsStore.getState().threads[0].approval).toBe('auto');
+  });
+
+  it('setModel PATCHes model and effort and updates the thread', async () => {
+    const f = vi.fn(async () => json({ ...thread, model: 'opus', effort: 'max' }));
+    vi.stubGlobal('fetch', f);
+    await useThreadsStore.getState().setModel('t1', 'opus', 'max');
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('/api/threads/t1');
+    expect(init.method).toBe('PATCH');
+    expect(JSON.parse(init.body as string)).toEqual({ model: 'opus', effort: 'max' });
+    expect(useThreadsStore.getState().threads[0]).toMatchObject({ model: 'opus', effort: 'max' });
   });
 });
 

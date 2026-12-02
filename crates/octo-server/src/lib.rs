@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use node::{Node, NodeError};
 use octo_core::files::{Files, FilesError};
-use octo_core::providers::ProviderKind;
+use octo_core::providers::{Effort, ProviderKind};
 use octo_core::settings::SettingsPatch;
 use octo_core::storage::{Approval, AttachmentRef, Space};
 use octo_core::{CoreError, Hub};
@@ -232,7 +232,20 @@ struct NewThread {
 
 #[derive(Deserialize)]
 struct PatchThread {
-    approval: Approval,
+    approval: Option<Approval>,
+    /// Present (also as `null`, the CLI's default) to change the model and its effort.
+    #[serde(default, deserialize_with = "present")]
+    model: Option<Option<String>>,
+    effort: Option<Effort>,
+}
+
+/// Tells a field sent as `null` from a missing one.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -582,7 +595,16 @@ async fn patch_thread(
     Path(id): Path<String>,
     Json(b): Json<PatchThread>,
 ) -> ApiResult<impl IntoResponse> {
-    Ok(Json(h.set_approval(&id, b.approval)?))
+    let mut thread = None;
+    if let Some(m) = b.model {
+        thread = Some(h.set_model(&id, m.as_deref(), b.effort)?);
+    } else if b.effort.is_some() {
+        return Err(CoreError::Invalid("effort needs a model").into());
+    }
+    if let Some(a) = b.approval {
+        thread = Some(h.set_approval(&id, a)?);
+    }
+    Ok(Json(thread.ok_or(CoreError::Invalid("nothing to change"))?))
 }
 
 async fn delete_thread(State(h): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
