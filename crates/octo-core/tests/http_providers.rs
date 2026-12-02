@@ -1103,18 +1103,34 @@ async fn shared_unit_attachment_read_membership_denial_and_policy() {
     );
     wait_idle(&a.hub, &priv_t.id).await;
 
-    // 2. Legacy { space: Private, path } ref also resolves through shares
-    let path_ref = aref(Space::Private, "project/spec.txt");
+    // 2. Shared files are not readable via legacy { space: Private, path } without unit+file_id,
+    // while old { space, path } refs keep working for unshared Private files.
+    let shared_path_ref = aref(Space::Private, "project/spec.txt");
+    assert!(matches!(
+        a.hub
+            .send_message(&priv_t.id, "missing unit", &[shared_path_ref])
+            .await,
+        Err(CoreError::Files(octo_core::files::FilesError::NotFound))
+    ));
+    a.hub
+        .files()
+        .write(
+            Space::Private,
+            "unshared/note.txt",
+            b"unshared private note",
+        )
+        .unwrap();
+    let unshared_ref = aref(Space::Private, "unshared/note.txt");
     collect(
         a.hub
-            .send_message(&priv_t.id, "read path", &[path_ref])
+            .send_message(&priv_t.id, "read path", &[unshared_ref])
             .await
             .unwrap(),
     )
     .await;
     assert_eq!(
         prompt_of(&seen.last_body()),
-        "read path\n\nproject/spec.txt:\n```\nshared spec content\n```"
+        "read path\n\nunshared/note.txt:\n```\nunshared private note\n```"
     );
     wait_idle(&a.hub, &priv_t.id).await;
 

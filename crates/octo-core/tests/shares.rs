@@ -1324,7 +1324,7 @@ fn pulls_from_an_unconfirmed_member_stop_after_refusals() {
 }
 
 #[test]
-fn private_reads_resolve_shares_in_files() {
+fn shared_path_is_not_readable_via_files_read_or_size() {
     use octo_core::files::Files;
     use octo_core::storage::Space;
 
@@ -1338,15 +1338,26 @@ fn private_reads_resolve_shares_in_files() {
     let pa = peers("a", &["b"]);
     let pb = peers("b", &["a"]);
     let u = fa.shares().unwrap().share_path("docs", &pa).unwrap();
+    let fid = fa.shares().unwrap().files(&u.id, &pa).unwrap()[0]
+        .file_id
+        .clone();
 
-    // Unshared private read is gone once moved into unit, so Files::size/read must resolve via shares.
-    assert_eq!(fa.size(Space::Private, "docs/a.txt").unwrap(), 13);
+    // Once moved into the share unit, Files::size and Files::read must NOT fall back to shares:
+    // shared content is accessible only through Shares (unit + file_id), never by raw Private path.
+    assert!(matches!(
+        fa.size(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+    assert!(matches!(
+        fa.read(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
     assert_eq!(
-        fa.read(Space::Private, "docs/a.txt").unwrap(),
+        fa.shares().unwrap().attach_read(&u.id, &fid).unwrap(),
         b"shared-secret"
     );
 
-    // Deliver unit to b (not held locally yet).
+    // Deliver unit metadata to b (not held locally yet).
     let bc = fa.shares().unwrap().add_member(&u.id, "b", &pa).unwrap();
     fb.shares().unwrap().apply_log(bc.log, "a", &pb).unwrap();
     if let Some(k) = bc.key {
