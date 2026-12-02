@@ -36,8 +36,15 @@ fn fake() -> PathBuf {
     ))
 }
 
+/// A pairing peer that vanished is given up after this in tests (production: one minute).
+const PAIR_GRACE: Duration = Duration::from_secs(3);
+
 async fn start(relay_url: &str, name: &str, token: Option<&str>, seed: Option<&str>) -> N {
-    start_opts(relay_url, name, token, seed, NodeOpts::default()).await
+    let opts = NodeOpts {
+        pair_grace: PAIR_GRACE,
+        ..Default::default()
+    };
+    start_opts(relay_url, name, token, seed, opts).await
 }
 
 async fn start_opts(
@@ -2113,6 +2120,143 @@ async fn second_joiner_on_one_code_gets_an_error() {
         a.json("GET", "/api/pairing", None).await.1["stage"],
         "confirm"
     );
+}
+
+// ---------------------------------------------------------------- #112: joiner away a while
+
+/// TCP proxy in front of the relay that cuts one device off: `cut` closes its connections and
+/// refuses new ones until `restore` (a phone app sent to the background).
+struct CutProxy {
+    url: String,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+    cuts: tokio::sync::watch::Sender<u64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CutProxy {
+    async fn start(relay_url: &str) -> Self {
+        let target: std::net::SocketAddr = relay_url
+            .trim_start_matches("ws://")
+            .trim_end_matches("/relay")
+            .parse()
+            .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/relay", l.local_addr().unwrap());
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cuts, _) = tokio::sync::watch::channel(0u64);
+        let (b, c) = (blocked.clone(), cuts.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = l.accept().await {
+                if b.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let mut cut = c.subscribe();
+                tokio::spawn(async move {
+                    let Ok(mut out) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => {}
+                        _ = cut.changed() => {}
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            blocked,
+            cuts,
+            task,
+        }
+    }
+
+    fn cut(&self) {
+        self.blocked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cuts.send_modify(|n| *n += 1);
+    }
+
+    fn restore(&self) {
+        self.blocked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for CutProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn stage(n: &N) -> Value {
+    n.json("GET", "/api/pairing", None).await.1["stage"].clone()
+}
+
+/// #112: the joiner confirms and its relay link is cut (the app went to the background) while
+/// the host confirms. Back within the grace, the pairing completes on both sides.
+#[tokio::test]
+async fn joiner_cut_off_after_its_confirm_resumes_and_pairs() {
+    let url = relay().await;
+    let proxy = CutProxy::start(&url).await;
+    let opts = NodeOpts {
+        pair_grace: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let a = start_opts(&url, "alpha", None, None, opts.clone()).await;
+    let b = start_opts(&url, "beta", None, None, opts).await;
+    println!("[Step 1/4] the joiner uses the code through a proxy it can be cut off by");
+    let (_, inv) = a.json("POST", "/api/pairing/invite", None).await;
+    let code = inv["code"].as_str().unwrap().replacen(&url, &proxy.url, 1);
+    join_with(&b, &json!(code)).await;
+    a.pending().await;
+    b.pending().await;
+    println!("[Step 2/4] the joiner confirms and is cut off; the host confirms meanwhile");
+    post_ok(&b, "/api/pairing/confirm", None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    proxy.cut();
+    post_ok(
+        &a,
+        "/api/pairing/confirm",
+        Some(json!({"trust_private": true})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(stage(&a).await, "finishing");
+    assert_eq!(stage(&b).await, "finishing");
+    println!("[Step 3/4] the joiner is back (and its app wakes the node)");
+    proxy.restore();
+    post_ok(&b, "/api/network/wake", None).await;
+    println!("[Step 4/4] both list each other, no error");
+    let v = pairing_ended(&a).await;
+    assert_eq!(v["error"], Value::Null, "{v}");
+    let v = pairing_ended(&b).await;
+    assert_eq!(v["error"], Value::Null, "{v}");
+    assert_eq!(member_count(&a), 1);
+    assert_eq!(member_count(&b), 1);
+}
+
+/// With the grace, a peer that just disappears is waited for; one whose user cancels says so
+/// at once instead.
+#[tokio::test]
+async fn cancel_while_confirming_reaches_the_other_side_at_once() {
+    let url = relay().await;
+    let opts = NodeOpts {
+        pair_grace: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let a = start_opts(&url, "alpha", None, None, opts.clone()).await;
+    let b = start_opts(&url, "beta", None, None, opts).await;
+    to_confirm(&a, &b).await;
+    println!("[Step 1/2] the host cancels while both see the numbers");
+    let t0 = std::time::Instant::now();
+    post_ok(&a, "/api/pairing/cancel", None).await;
+    println!("[Step 2/2] the joiner hears it at once");
+    let v = pairing_ended(&b).await;
+    assert_eq!(err(&v), octo_net::pairing::REJECTED, "{v}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert_eq!(member_count(&a), 0);
+    assert_eq!(member_count(&b), 0);
+    assert_eq!(pairing_ended(&a).await["error"], Value::Null);
 }
 
 // ---------------------------------------------------------------- network-wide trust (#78)

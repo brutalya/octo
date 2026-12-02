@@ -355,20 +355,37 @@ fn eph() -> Membership {
     Membership::ephemeral(NetworkKey::generate())
 }
 
+/// How long a vanished peer is waited for in these tests (production: `PEER_GRACE`).
+const GRACE: Duration = Duration::from_secs(3);
+
 /// Host + joiner up to the SAS on both sides.
 async fn handshake(
     relay_url: &str,
     host_name: &str,
 ) -> (HostPending, JoinPending, NodeKey, NodeKey) {
+    handshake_via(relay_url, relay_url, host_name, GRACE).await
+}
+
+/// Like [`handshake`], with the joiner reaching the relay at `joiner_url` (a proxy that can
+/// cut it off) and both sides waiting `grace` for a peer that is away.
+async fn handshake_via(
+    relay_url: &str,
+    joiner_url: &str,
+    host_name: &str,
+    grace: Duration,
+) -> (HostPending, JoinPending, NodeKey, NodeKey) {
     let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
     let mut host = PairHost::start(relay_url, &ka, host_name, TTL)
         .await
         .unwrap();
-    let code = host.code();
+    let mut code = host.code();
+    code.relay_url = joiner_url.to_owned();
     let kb2 = kb.clone();
     let j = tokio::spawn(async move { join(&code, &kb2, "phone", TTL).await });
-    let hp = host.wait_peer().await.unwrap();
-    let jp = j.await.unwrap().unwrap();
+    let mut hp = host.wait_peer().await.unwrap();
+    let mut jp = j.await.unwrap().unwrap();
+    hp.set_grace(grace);
+    jp.set_grace(grace);
     (hp, jp, ka, kb)
 }
 
@@ -634,4 +651,158 @@ async fn cancelled_code_is_reported_as_gone() {
         .err()
         .unwrap();
     assert_eq!(describe(&e), pairing_mod::CODE_GONE);
+}
+
+// ---------------------------------------------------------------- #112: joiner away for a while
+
+/// The joiner confirms, then its relay link is cut (the phone app went to the background) while
+/// the host accepts. It comes back within the grace and the pairing completes on both sides.
+#[tokio::test]
+async fn joiner_cut_off_after_its_confirm_comes_back_and_pairs() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let proxy = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&url(addr), &proxy.url(), "laptop", Duration::from_secs(10)).await;
+    println!("[Step 1/4] the joiner confirms");
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        let w = jp.accept(&mut mb).await?;
+        w.ack().await?;
+        Ok::<_, octo_net::error::NetError>(mb)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("[Step 2/4] the joiner is cut off; the host accepts meanwhile");
+    proxy.cut();
+    let mut ma = eph();
+    let h = tokio::spawn(async move {
+        let r = hp.finish(true, Trust::Full, &mut ma).await;
+        (r, ma)
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!h.is_finished(), "the host must wait for the joiner");
+    assert!(!j.is_finished(), "the joiner must wait for its link");
+    println!("[Step 3/4] the joiner is back");
+    proxy.restore();
+    let (rh, ma) = tokio::time::timeout(Duration::from_secs(15), h)
+        .await
+        .expect("host must finish once the joiner is back")
+        .unwrap();
+    let mb = tokio::time::timeout(Duration::from_secs(15), j)
+        .await
+        .expect("joiner must finish once it is back")
+        .unwrap()
+        .unwrap();
+    println!("[Step 4/4] both stored each other");
+    assert_eq!(rh.unwrap().node_id, kb.node_id());
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.get(&ka.node_id()).is_some());
+}
+
+/// Cut off before confirming: neither side ends the pairing while the joiner is away; once
+/// back, its user confirms and the pairing completes.
+#[tokio::test]
+async fn joiner_cut_off_before_its_confirm_can_still_confirm() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let proxy = CutProxy::start(addr).await;
+    let (mut hp, mut jp, ka, kb) =
+        handshake_via(&url(addr), &proxy.url(), "laptop", Duration::from_secs(10)).await;
+    println!("[Step 1/3] the joiner is cut off while both users look at the numbers");
+    proxy.cut();
+    let (h, j) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), hp.watch()),
+        tokio::time::timeout(Duration::from_secs(3), jp.watch()),
+    );
+    assert!(
+        h.is_err(),
+        "host ended the pairing: {:?}",
+        h.map(|e| describe(&e))
+    );
+    assert!(
+        j.is_err(),
+        "joiner ended the pairing: {:?}",
+        j.map(|e| describe(&e))
+    );
+    println!("[Step 2/3] it is back; both accept");
+    proxy.restore();
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        jp.finish(true, &mut mb).await.map(|_| mb)
+    });
+    let mut ma = eph();
+    let rh = tokio::time::timeout(
+        Duration::from_secs(15),
+        hp.finish(true, Trust::Public, &mut ma),
+    )
+    .await
+    .expect("host must finish");
+    let mb = tokio::time::timeout(Duration::from_secs(15), j)
+        .await
+        .expect("joiner must finish")
+        .unwrap()
+        .unwrap();
+    println!("[Step 3/3] both stored each other");
+    assert!(rh.is_ok());
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.get(&ka.node_id()).is_some());
+}
+
+/// Away for longer than the grace: both sides fail and nothing is stored anywhere, also once
+/// the joiner is back.
+#[tokio::test]
+async fn joiner_away_longer_than_the_grace_fails_on_both_sides() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let proxy = CutProxy::start(addr).await;
+    let grace = Duration::from_secs(2);
+    let (hp, jp, ka, kb) = handshake_via(&url(addr), &proxy.url(), "laptop", grace).await;
+    println!("[Step 1/3] the joiner confirms and is cut off; the host accepts");
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        let r = jp.finish(true, &mut mb).await;
+        (r, mb)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    proxy.cut();
+    let t0 = StdInstant::now();
+    let mut ma = eph();
+    let rh = hp.finish(true, Trust::Full, &mut ma).await;
+    println!("[Step 2/3] the host gives up after the grace");
+    assert_eq!(describe(&rh.unwrap_err()), pairing_mod::PEER_GONE);
+    assert!(
+        t0.elapsed() < grace + Duration::from_secs(4),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert!(ma.get(&kb.node_id()).is_none());
+    println!("[Step 3/3] the joiner comes back too late and fails as well");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    proxy.restore();
+    let (rj, mb) = tokio::time::timeout(Duration::from_secs(15), j)
+        .await
+        .expect("joiner must fail, not hang")
+        .unwrap();
+    assert!(rj.is_err());
+    assert!(mb.get(&ka.node_id()).is_none());
+    assert!(mb.members().is_empty());
+}
+
+/// The joiner holds the welcome but the host is gone before the ack reaches it (it gave up):
+/// the ack fails, so the joiner undoes the network instead of keeping a one-sided pairing.
+#[tokio::test]
+async fn ack_to_a_host_that_gave_up_fails() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (hp, jp, _, _) = handshake(&url(addr), "laptop").await;
+    println!("[Step 1/3] the host accepts and sends the welcome");
+    let mut ma = eph();
+    let h = tokio::spawn(async move { hp.finish(true, Trust::Full, &mut ma).await });
+    let mut mb = eph();
+    let w = jp.accept(&mut mb).await.unwrap();
+    println!("[Step 2/3] the host is gone before the ack");
+    h.abort();
+    let _ = h.await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("[Step 3/3] the ack reports the failure");
+    let r = tokio::time::timeout(Duration::from_secs(10), w.ack())
+        .await
+        .expect("ack must not hang");
+    assert_eq!(describe(&r.unwrap_err()), pairing_mod::NOT_FINISHED);
 }
