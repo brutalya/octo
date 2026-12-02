@@ -66,6 +66,16 @@ pub struct RelayHandle {
 
 type LastError = Arc<Mutex<Option<String>>>;
 
+/// Wakes a link (see [`RelayHandle::wake`]); cheap to clone, does nothing once the link is gone.
+#[derive(Clone)]
+pub struct LinkWaker(Arc<Notify>);
+
+impl LinkWaker {
+    pub fn wake(&self) {
+        self.0.notify_one();
+    }
+}
+
 /// Read-only view of a link, cheap to clone: whether it is up and why the last attempt failed.
 #[derive(Clone)]
 pub struct LinkStatus {
@@ -180,6 +190,11 @@ impl RelayHandle {
     /// starts now.
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// A handle that wakes this link from elsewhere (see [`RelayHandle::wake`]).
+    pub fn waker(&self) -> LinkWaker {
+        LinkWaker(self.wake.clone())
     }
 
     pub fn status(&self) -> LinkStatus {

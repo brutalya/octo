@@ -45,12 +45,15 @@ A runs `POST /api/network/create {relay_url: $RELAY}` first.
 | P8 | Join with an expired code | Clear error, nothing stored |
 | P9 | A cancels the invite, then B joins | Join fails, nothing stored |
 | P10 | B is already in a network and joins A | Refused with "this device is already in a network; leave it first" (409); A stores nothing |
-| P11 | Fault: B stops right after both confirmed, before it stores the welcome | A must not keep B as a member (no one-sided pairing) |
-| P12 | Fault: the relay stops between the two confirms | No one-sided state; both report a failure |
+| P11 | Fault: B stops right after both confirmed, before it stores the welcome | A must not keep B as a member (no one-sided pairing); A reports the failure once B was silent for the grace (60 s) |
+| P12 | Fault: the relay stops between the two confirms | No one-sided state; both report a failure (within the grace, 60 s, if the relay stays down) |
 | P13 | Garbage, truncated, `http://` and wrong-relay-key codes | 4xx with a readable error; no crash; state idle |
 | P14 | Second invite while one runs; join while inviting | Defined behaviour (one wins, the other is refused clearly) |
 | P15 | Restart A or B while pairing is pending | No partial membership after the restart |
 | P16 | Pair with both devices using the default name | Both are distinguishable in the lists and on the numbers card (same names carry a short id) |
+| P17 | B joins through a TCP proxy in front of the relay (B's code with the proxy's address). After the numbers, B confirms; cut B's relay link for about 10 s (stop the proxy, start it again); A confirms meanwhile; then `POST /api/network/wake` on B (what the UI does when it is back in front) | Pairing completes as P1 on both sides, no error; until then both stay in `finishing` |
+| P18 | As P17, B cut off for about 70 s (longer than the 60 s grace) | A ends with "The other device disconnected" about 60 s after the cut; B fails too once back; nothing stored on either side |
+| P19 | A cancels (`POST /api/pairing/cancel`) while both see the numbers | B ends at once with "Rejected on the other device"; nothing stored |
 
 ## 2. Further pairings (three devices)
 

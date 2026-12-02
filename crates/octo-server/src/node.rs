@@ -21,7 +21,7 @@ use octo_net::identity::{NodeId, NodeKey};
 use octo_net::membership::{Change, MemberState, Membership, Trust};
 use octo_net::mux::{Mux, Stream};
 use octo_net::pairing::{self, PAIR_TTL, PairHost, PairingCode};
-use octo_net::relay_client::{Event, LinkStatus, RelayClientConfig, RelayHandle};
+use octo_net::relay_client::{Event, LinkStatus, LinkWaker, RelayClientConfig, RelayHandle};
 use octo_net::session::{Handled, Sessions};
 use shares::ShareMsg;
 use std::collections::HashMap;
@@ -72,6 +72,9 @@ pub struct NodeOpts {
     /// Sending a request: a piece of it (head, 1 MB of body, end) that does not go out within
     /// this long means the session stalled (a lost frame); the request is sent again once.
     pub stall_timeout: Duration,
+    /// How long a pairing waits for the other device while it is away (an app in the
+    /// background) or for this device's own pairing link.
+    pub pair_grace: Duration,
 }
 
 impl Default for NodeOpts {
@@ -79,6 +82,7 @@ impl Default for NodeOpts {
         Self {
             connect_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(20),
+            pair_grace: pairing::PEER_GRACE,
         }
     }
 }
@@ -164,6 +168,8 @@ struct PairSlot {
     invite: Option<PairingInvite>,
     /// Why the last pairing failed (see `PairingState::error`).
     error: Option<String>,
+    /// Wakes the relay link of the pairing in confirm or finishing (the app is back in front).
+    waker: Option<LinkWaker>,
 }
 
 struct Shared {
@@ -322,6 +328,7 @@ impl Shared {
             p.st = Pair::Idle;
             p.abort = None;
             p.invite = None;
+            p.waker = None;
         }
     }
 
@@ -333,16 +340,29 @@ impl Shared {
         }
     }
 
-    /// Ends the running invite or join (its code stops working). Idle: nothing to do.
+    /// Ends the running invite or join (its code stops working). Idle: nothing to do. While
+    /// the numbers are shown it is a reject, so the other device hears it at once instead of
+    /// waiting out the grace for a device that is away.
     fn cancel_pairing(&self) {
         let mut p = self.pair();
-        if let Some(a) = p.abort.take() {
-            a.abort();
+        let decide = match &mut p.st {
+            Pair::Pending { decide, .. } => decide.take(),
+            _ => None,
+        };
+        let abort = p.abort.take();
+        match decide.map(|tx| tx.send((false, Trust::Public, false))) {
+            Some(Ok(())) => {}
+            _ => {
+                if let Some(a) = abort {
+                    a.abort();
+                }
+            }
         }
         p.gen_ += 1;
         p.st = Pair::Idle;
         p.invite = None;
         p.error = None;
+        p.waker = None;
     }
 
     /// Leaves the network: ends any pairing, forgets members and tombstones (new network and
@@ -418,6 +438,7 @@ impl Node {
                 abort: None,
                 invite: None,
                 error: None,
+                waker: None,
             }),
             cmd: cmd_tx,
             ts_path,
@@ -901,6 +922,10 @@ impl Node {
     /// The UI is in front again (phone unlocked, app resumed): a relay link that died
     /// meanwhile is found and replaced within seconds instead of after its timeouts.
     pub async fn wake(&self) {
+        let pairing = self.sh.pair().waker.clone();
+        if let Some(w) = pairing {
+            w.wake();
+        }
         let _ = self.sh.cmd.send(Cmd::Wake).await;
     }
 
@@ -1251,6 +1276,7 @@ fn set_pending(
     sas: &str,
     peer_name: &str,
     peer_id: NodeId,
+    waker: LinkWaker,
 ) -> oneshot::Receiver<Decision> {
     let (tx, rx) = oneshot::channel();
     let mut p = sh.pair();
@@ -1261,6 +1287,7 @@ fn set_pending(
             peer_id,
             decide: Some(tx),
         };
+        p.waker = Some(waker);
     }
     rx
 }
@@ -1271,12 +1298,14 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
         Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
     pending.set_network_name(sh.hub.settings().network_name);
+    pending.set_grace(sh.opts.pair_grace);
     let mut rx = set_pending(
         sh,
         gen_,
         pending.sas(),
         pending.peer_name(),
         pending.peer_node_id(),
+        pending.waker(),
     );
     // While the user decides, the joiner may reject or vanish: that ends the card at once.
     let decision = tokio::select! {
@@ -1337,7 +1366,15 @@ async fn join_flow(sh: &Arc<Shared>, gen_: u64, code: PairingCode, name: String)
         Ok(p) => p,
         Err(e) => return sh.fail_pair(gen_, pairing::describe(&e)),
     };
-    let mut rx = set_pending(sh, gen_, jp.sas(), jp.host_name(), code.token.host);
+    jp.set_grace(sh.opts.pair_grace);
+    let mut rx = set_pending(
+        sh,
+        gen_,
+        jp.sas(),
+        jp.host_name(),
+        code.token.host,
+        jp.waker(),
+    );
     let decision = tokio::select! {
         d = &mut rx => d.ok(),
         e = jp.watch() => return sh.fail_pair(gen_, pairing::describe(&e)),

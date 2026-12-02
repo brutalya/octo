@@ -97,3 +97,151 @@ impl Drop for RelayProc {
         self.kill();
     }
 }
+
+/// Direction of traffic through a [`CutProxy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// From the device to the relay.
+    ToRelay,
+    /// From the relay to the device.
+    ToClient,
+}
+
+/// Per-connection switches of a [`CutProxy`].
+#[derive(Default)]
+struct ConnCtl {
+    drop_to_relay: std::sync::atomic::AtomicBool,
+    drop_to_client: std::sync::atomic::AtomicBool,
+    detach: tokio::sync::Notify,
+}
+
+/// TCP proxy in front of a relay that can cut one device off: `cut` closes every connection
+/// through it and refuses new ones until `restore` (a phone app sent to the background).
+/// `half_open` makes the open connections silently swallow one direction (a NAT or network
+/// switch that left a dead socket without an error); `reconnect` then closes the device's end
+/// only, so the relay keeps the stale connection until the device's new one replaces it.
+pub struct CutProxy {
+    pub addr: SocketAddr,
+    blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cuts: tokio::sync::watch::Sender<u64>,
+    conns: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<ConnCtl>>>>,
+    task: JoinHandle<()>,
+}
+
+/// Copies `from` to `to`, swallowing the bytes while `drop` is set. Returns at EOF or error.
+async fn pump<R, W>(mut from: R, mut to: W, drop: &std::sync::atomic::AtomicBool)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if drop.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+impl CutProxy {
+    pub async fn start(target: SocketAddr) -> Self {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cuts, _) = tokio::sync::watch::channel(0u64);
+        let conns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (b, c, cs) = (blocked.clone(), cuts.clone(), conns.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((inbound, _)) = l.accept().await {
+                if b.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue; // dropped at once: refused while cut off
+                }
+                let mut cut = c.subscribe();
+                let ctl = std::sync::Arc::new(ConnCtl::default());
+                cs.lock().unwrap().push(ctl.clone());
+                tokio::spawn(async move {
+                    let Ok(out) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let (ci, co) = inbound.into_split();
+                    let (mut ri, mut ro) = out.into_split();
+                    {
+                        let up = pump(ci, &mut ro, &ctl.drop_to_relay);
+                        let down = pump(&mut ri, co, &ctl.drop_to_client);
+                        tokio::select! {
+                            _ = up => return,
+                            _ = down => return,
+                            _ = cut.changed() => return,
+                            _ = ctl.detach.notified() => {}
+                        }
+                    }
+                    // Detached: the device's end is closed (both halves went with the pumps); the
+                    // relay's end stays open and anything sent into it is lost.
+                    let sink = std::sync::atomic::AtomicBool::new(true);
+                    tokio::select! {
+                        _ = pump(ri, tokio::io::sink(), &sink) => {}
+                        _ = cut.changed() => {}
+                    }
+                    drop(ro);
+                });
+            }
+        });
+        Self {
+            addr,
+            blocked,
+            cuts,
+            conns,
+            task,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        url(self.addr)
+    }
+
+    /// Closes every connection through the proxy and refuses new ones until `restore`.
+    pub fn cut(&self) {
+        self.blocked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cuts.send_modify(|n| *n += 1);
+    }
+
+    pub fn restore(&self) {
+        self.blocked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The connections open now swallow everything sent in `dir`, without an error on either
+    /// side. Later connections are not affected.
+    pub fn half_open(&self, dir: Dir) {
+        for c in self.conns.lock().unwrap().iter() {
+            let flag = match dir {
+                Dir::ToRelay => &c.drop_to_relay,
+                Dir::ToClient => &c.drop_to_client,
+            };
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Closes the device's end of the connections open now (it notices and reconnects) and
+    /// keeps the relay's end open: the relay drops it only when the new connection replaces it.
+    pub fn reconnect(&self) {
+        for c in self.conns.lock().unwrap().drain(..) {
+            c.detach.notify_one();
+        }
+    }
+}
+
+impl Drop for CutProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.cuts.send_modify(|n| *n += 1);
+    }
+}
