@@ -59,7 +59,7 @@ Multi-device checks (pairing, presence, access, files, UI on reload) follow `doc
 
 Bump the version in `crates/octo-desktop/tauri.conf.json` and `crates/octo-desktop/Cargo.toml` in a pull request. When it is merged, `release.yml` tags `v<version>` and publishes a release with the Windows, Linux and Android builds. Merges without a version change publish nothing.
 
-Updater signing key (one time, optional; without it releases build but have no auto-update):
+Updater signing key (one time, optional; without it releases build without updater artifacts; the app does not check for updates yet):
 
 ```
 cargo tauri signer generate -w ~/.tauri/octo.key

@@ -1,6 +1,6 @@
-# Interactive approvals (research, not implemented)
+# Interactive approvals (Claude built, agy deferred)
 
-Today `confirm` = non-interactive deny: claude `--permission-mode default` and agy `toolPermission=request-review` auto-deny anything needing a prompt in print mode (agy lists them in `result.denied_actions`; claude in `result.permission_denials`). Goal: ask the user in the UI instead.
+Before step 1, `confirm` = non-interactive deny: claude `--permission-mode default` and agy `toolPermission=request-review` auto-deny anything needing a prompt in print mode (agy lists them in `result.denied_actions`; claude in `result.permission_denials`). Goal: ask the user in the UI instead.
 
 ## Claude: `--permission-prompt-tool`
 `claude -p ... --permission-prompt-tool mcp__octo__approve --mcp-config <json>`. Claude calls this MCP tool whenever a tool use needs permission; the tool returns JSON text:
