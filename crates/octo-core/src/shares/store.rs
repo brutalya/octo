@@ -1034,6 +1034,54 @@ impl Shares {
         })
     }
 
+    /// Effective membership check for a given node in `id`.
+    pub fn is_effective_member(&self, id: &str, node: &str, p: &Peers) -> bool {
+        if !valid_id(id) {
+            return false;
+        }
+        self.lock()
+            .get(id)
+            .filter(|i| !i.departed)
+            .is_some_and(|i| i.is_effective(node, p))
+    }
+
+    fn attach_version<'a>(
+        &self,
+        g: &'a BTreeMap<String, Index>,
+        id: &str,
+        fid: &str,
+    ) -> Res<&'a Version> {
+        if !valid_id(id) {
+            return Err(ShareError::NotMember);
+        }
+        let i = g
+            .get(id)
+            .filter(|i| !i.departed && i.is_member(&self.me))
+            .ok_or(ShareError::NotMember)?;
+        let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+        let v = i
+            .held_here(fid, &self.me)
+            .ok_or(ShareError::Conflict("not on this device"))?;
+        if e.kind == FileKind::Dir || v.hash.is_empty() {
+            return Err(FilesError::IsDir.into());
+        }
+        Ok(v)
+    }
+
+    /// Returns `(path, size)` for a shared file held here, enforcing unit membership.
+    pub fn attach_info(&self, id: &str, fid: &str) -> Res<(String, u64)> {
+        let g = self.lock();
+        let v = self.attach_version(&g, id, fid)?;
+        Ok((v.path.clone(), v.size))
+    }
+
+    /// Reads and decrypts a shared file held here, enforcing unit membership.
+    pub fn attach_read(&self, id: &str, fid: &str) -> Res<Vec<u8>> {
+        let g = self.lock();
+        let v = self.attach_version(&g, id, fid)?;
+        self.read_blob(id, &v.hash)
+    }
+
     /// Content of the version held here.
     pub fn content(&self, id: &str, fid: &str) -> Res<Vec<u8>> {
         let g = self.lock();

@@ -240,12 +240,122 @@ describe('FileTree: shared Private folders and files', () => {
     expect(list).toHaveTextContent('Pc');
   });
 
-  it('an unshared Private file or folder can be shared; the root makes a new shared folder', async () => {
+  it('an unshared Private file or folder can be shared; the root menu omits New shared folder', async () => {
     render(<FileTree space="private" device="Laptop" />);
     await userEvent.click(within(menuOf('mine.md')).getByRole('menuitem', { name: 'Share' }));
     expect(screen.getByRole('dialog', { name: 'Share mine.md' })).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Close' }));
-    await userEvent.click(within(menuOf('Private')).getByRole('menuitem', { name: 'New shared folder' }));
-    expect(screen.getByRole('dialog', { name: 'New shared folder' })).toBeInTheDocument();
+    const rootMenu = menuOf('Private');
+    expect(within(rootMenu).getByRole('menuitem', { name: 'New folder' })).toBeInTheDocument();
+    expect(within(rootMenu).getByRole('menuitem', { name: 'Upload here' })).toBeInTheDocument();
+    expect(within(rootMenu).queryByRole('menuitem', { name: 'New shared folder' })).toBeNull();
+  });
+
+  describe('selecting and attaching shared Private entries', () => {
+    const emptyUnit: ShareUnit = { id: 'U3', kind: 'folder', name: 'EmptyShare', creator: 'me', members: ['me', 'pc'], autosync: false, mount: 'EmptyShare' };
+    const gammaOnlyUnit: ShareUnit = { id: 'U4', kind: 'folder', name: 'GammaOnly', creator: 'me', members: ['me', 'ph'], autosync: false, mount: 'GammaOnly' };
+
+    it('renders checkboxes on shared folders, shared files, and files inside shared folders, but not empty folders', async () => {
+      useSharesStore.setState({
+        units: [plans, tax, emptyUnit],
+        files: {
+          U1: [sub, newer, remote],
+          U2: [sf('T1', 'tax.pdf', ['me', 'pc'])],
+          U3: [],
+        },
+      });
+      const onSelect = vi.fn();
+      render(<FileTree space="private" device="Laptop" selected={new Set()} onSelect={onSelect} />);
+      expect(screen.getByRole('checkbox', { name: 'Select Plans' })).toBeInTheDocument();
+      expect(screen.getByRole('checkbox', { name: 'Select tax.pdf' })).toBeInTheDocument();
+      expect(screen.queryByRole('checkbox', { name: 'Select EmptyShare' })).toBeNull();
+      await openPlans();
+      expect(screen.getByRole('checkbox', { name: 'Select notes.md' })).toBeInTheDocument();
+      expect(screen.getByRole('checkbox', { name: 'Select far.md' })).toBeInTheDocument();
+      expect(screen.queryByRole('checkbox', { name: 'Select drafts' })).toBeNull();
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select Plans' }));
+      expect(onSelect).toHaveBeenCalledWith(['Plans/notes.md', 'Plans/far.md'], true);
+    });
+
+    it('enforces checkbox enablement rules and reports disabled reasons', async () => {
+      useSharesStore.setState({
+        units: [plans, tax, gammaOnlyUnit],
+        files: {
+          U1: [remote],
+          U2: [sf('T1', 'tax.pdf', ['me', 'pc'])],
+          U4: [sf('G1', 'secret.txt', ['me'])],
+        },
+      });
+      const onSelect = vi.fn();
+      const onDisabledPick = vi.fn();
+      const { rerender } = render(
+        <FileTree
+          space="private"
+          threadSpace="private"
+          device="Laptop"
+          chatNode="pc"
+          selected={new Set()}
+          onSelect={onSelect}
+          onDisabledPick={onDisabledPick}
+        />,
+      );
+      // Unshared Private file is disabled on a remote chat
+      const mineCb = screen.getByRole('checkbox', { name: 'Select mine.md' });
+      expect(mineCb).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(mineCb);
+      expect(onSelect).not.toHaveBeenCalled();
+      expect(onDisabledPick).toHaveBeenLastCalledWith('mine.md is not shared with Pc');
+
+      // Shared folder where chat device (Pc) is NOT a member is disabled
+      const gammaCb = screen.getByRole('checkbox', { name: 'Select GammaOnly' });
+      expect(gammaCb).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(gammaCb);
+      expect(onDisabledPick).toHaveBeenLastCalledWith('GammaOnly is not shared with Pc');
+
+      // Shared folder where chat device (Pc) IS a member is enabled (even if far.md is not on Pc? Here far.md is on Pc; test not-on-Pc too)
+      const plansCb = screen.getByRole('checkbox', { name: 'Select Plans' });
+      expect(plansCb).not.toHaveAttribute('aria-disabled');
+      await userEvent.click(plansCb);
+      expect(onSelect).toHaveBeenCalledWith(['Plans/far.md'], true);
+
+      // When tab space differs from chat space, all checkboxes are disabled
+      rerender(
+        <FileTree
+          space="private"
+          threadSpace="public"
+          device="Laptop"
+          chatNode={null}
+          selected={new Set()}
+          onSelect={onSelect}
+          onDisabledPick={onDisabledPick}
+        />,
+      );
+      const localCb = screen.getByRole('checkbox', { name: 'Select tax.pdf' });
+      expect(localCb).toHaveAttribute('aria-disabled', 'true');
+      await userEvent.click(localCb);
+      expect(onDisabledPick).toHaveBeenLastCalledWith('Open a private chat to attach');
+    });
+
+    it('menu Attach to chat follows the same rules as checkboxes for shared and unshared Private files', async () => {
+      useSharesStore.setState({
+        units: [plans, tax, gammaOnlyUnit],
+        files: {
+          U1: [alone], // only on 'me', not yet on 'pc', though 'pc' is a member
+          U2: [sf('T1', 'tax.pdf', ['me', 'pc'])],
+          U4: [sf('G1', 'secret.txt', ['me'])],
+        },
+      });
+      const onAttach = vi.fn();
+      render(<FileTree space="private" threadSpace="private" device="Laptop" chatNode="pc" onAttach={onAttach} />);
+      // Unshared Private file when chat runs on Pc: no Attach to chat
+      expect(within(menuOf('mine.md')).queryByRole('menuitem', { name: 'Attach to chat' })).toBeNull();
+      // Shared file in unit where Pc is not a member: no Attach to chat
+      await userEvent.click(screen.getByText('GammaOnly'));
+      expect(within(menuOf('secret.txt')).queryByRole('menuitem', { name: 'Attach to chat' })).toBeNull();
+      // Shared file in unit where Pc IS a member (even when Pc does not hold it yet): Attach to chat IS offered
+      await openPlans();
+      await userEvent.click(within(menuOf('solo.md')).getByRole('menuitem', { name: 'Attach to chat' }));
+      expect(onAttach).toHaveBeenCalledWith(expect.objectContaining({ path: 'Plans/solo.md' }));
+    });
   });
 });

@@ -203,10 +203,14 @@ export const api = {
   deleteFileOn: async (nodeId: string | null, space: Space, path: string): Promise<void> => {
     await requestAt(baseOf(nodeId), `/files/${space}?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
   },
-  // Shared Private folders and files: this device's own units, never routed to another device.
+  /** Copies a Public file directly onto `nodeId` (null = this node) from a holder. */
+  publicFetchOn: async (nodeId: string | null, path: string, from: string[] = []): Promise<void> => {
+    await requestAt(baseOf(nodeId), '/files/public/fetch', jsonInit('POST', { path, from }));
+  },
+  // Shared Private folders and files: this device's own units, never routed to another device (except fetch on a chat node).
   shares: async (): Promise<ShareUnit[]> => (await request('/shares', undefined, true)).json(),
-  /** Shares an existing Private folder or file in place (`from_path`) or makes a new empty folder (`name`). */
-  shareCreate: async (body: { from_path: string } | { name: string }): Promise<ShareUnit> =>
+  /** Shares an existing Private folder or file in place (`from_path`). */
+  shareCreate: async (body: { from_path: string }): Promise<ShareUnit> =>
     (await request('/shares', jsonInit('POST', body), true)).json(),
   sharePatch: async (id: string, patch: { name?: string; autosync?: boolean; mount?: string }): Promise<ShareUnit> =>
     (await request(`/shares/${id}`, jsonInit('PATCH', patch), true)).json(),
@@ -240,6 +244,10 @@ export const api = {
   },
   shareFetch: async (id: string, fid: string): Promise<void> => {
     await request(`/shares/${id}/files/${fid}/fetch`, { method: 'POST' }, true);
+  },
+  /** Fetches a shared unit file onto `nodeId` (null = this node) directly from a holder. */
+  shareFetchOn: async (nodeId: string | null, id: string, fid: string): Promise<void> => {
+    await requestAt(baseOf(nodeId), `/shares/${id}/files/${fid}/fetch`, { method: 'POST' });
   },
   /** Brings every file under `path` that is not here; returns how many. */
   shareFetchDir: async (id: string, path: string): Promise<number> => {

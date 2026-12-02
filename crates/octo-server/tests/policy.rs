@@ -306,3 +306,70 @@ fn forwarded_response_headers_are_sanitized() {
         assert_eq!(get(&h, "content-disposition"), None, "{bad}");
     }
 }
+
+#[test]
+fn shares_fetch_and_public_fetch_tunnel_policy() {
+    let fetch_share =
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files/bbbbbbbbbbbbbbbbbbbbbbbbbb/fetch";
+    assert!(path_allowed(fetch_share));
+    assert!(path_allowed("/api/files/public/fetch"));
+    assert!(!path_allowed("/api/shares"));
+    assert!(!path_allowed(
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files"
+    ));
+    assert!(!path_allowed(
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/members"
+    ));
+    assert!(!path_allowed(
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files/bbbbbbbbbbbbbbbbbbbbbbbbbb/content"
+    ));
+
+    assert!(tunnel_allows(Trust::Full, &req("POST", fetch_share)));
+    assert!(!tunnel_allows(Trust::Full, &req("GET", fetch_share)));
+    assert!(!tunnel_allows(Trust::Public, &req("POST", fetch_share)));
+    assert!(tunnel_allows(
+        Trust::Full,
+        &req("POST", "/api/files/public/fetch")
+    ));
+    assert!(tunnel_allows(
+        Trust::Public,
+        &req("POST", "/api/files/public/fetch")
+    ));
+}
+
+#[test]
+fn message_share_units_extraction_and_fail_closed() {
+    use octo_server::policy::{is_thread_messages, message_share_units};
+
+    assert!(is_thread_messages("/api/threads/t1/messages"));
+    assert!(is_thread_messages("/api/threads/t1/messages?foo=bar"));
+    assert!(!is_thread_messages("/api/threads//messages"));
+    assert!(!is_thread_messages("/api/threads/t1"));
+    assert!(!is_thread_messages("/api/threads/t1/messages/extra"));
+
+    assert_eq!(message_share_units(br#"{"content":"hi"}"#), Some(vec![]));
+    assert_eq!(
+        message_share_units(
+            br#"{"content":"hi","attachments":[{"space":"private","path":"a.txt"}]}"#
+        ),
+        Some(vec![])
+    );
+    assert_eq!(
+        message_share_units(
+            br#"{"content":"hi","attachments":[{"space":"private","path":"a.txt","unit":null}]}"#
+        ),
+        Some(vec![])
+    );
+    assert_eq!(
+        message_share_units(
+            br#"{"content":"hi","attachments":[{"space":"private","path":"a.txt","unit":"u1","file_id":"f1"}]}"#
+        ),
+        Some(vec!["u1".into()])
+    );
+    // Non-JSON, non-object, non-array attachments, non-object attachment, or non-string unit fail closed.
+    assert!(message_share_units(b"{not-json").is_none());
+    assert!(message_share_units(b"[]").is_none());
+    assert!(message_share_units(br#"{"attachments":null}"#).is_none());
+    assert!(message_share_units(br#"{"attachments":[123]}"#).is_none());
+    assert!(message_share_units(br#"{"attachments":[{"unit":123}]}"#).is_none());
+}

@@ -1,5 +1,6 @@
-import type { SharedEntry } from './shared';
+import { mergeDevices, type Holder, type SharedEntry } from './shared';
 import type { ShareFile, ShareUnit } from '../api/shares';
+import type { FileEntry, Space } from '../api/types';
 
 /** The devices a unit view names (from the node list). */
 export interface NodeRef {
@@ -16,6 +17,7 @@ export interface Member {
 }
 
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
+export const baseName = (p: string) => (p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p);
 
 /** A device's display name, or a short id while it is unknown. */
 export const nodeName = (id: string, nodes: NodeRef[]) => nodes.find((n) => n.node_id === id)?.name ?? id.slice(0, 8);
@@ -61,4 +63,62 @@ export function withShares(
   }
   const taken = new Set(shared.map((e) => e.path));
   return [...base.filter((e) => !taken.has(e.path)), ...shared];
+}
+
+/** Unified tree entries for a space, including shared Private folders and files. */
+export function mergedSpaceEntries(
+  space: Space,
+  device: string,
+  entries: FileEntry[],
+  others: Holder[],
+  units: ShareUnit[],
+  files: Record<string, ShareFile[]>,
+  me: string | null,
+  nodes: NodeRef[],
+): SharedEntry[] {
+  const own = mergeDevices({ id: null, name: device, entries }, others);
+  return space === 'private' ? withShares(own, units, files, me, nodes) : own;
+}
+
+/**
+ * Why a file cannot be attached to the active chat (`null` = attachable).
+ * Public: chat device holds it or any holder device is known.
+ * Private unshared: only when chat runs on this device (`chatNode === null`).
+ * Shared unit: when chat device is a member of that unit.
+ */
+export function attachDisableReason(
+  entry: SharedEntry,
+  space: Space,
+  threadSpace: Space | null,
+  chatNode: string | null,
+  chatDeviceName: string,
+): string | null {
+  if (threadSpace !== space) return `Open a ${space} chat to attach`;
+  const name = baseName(entry.path);
+  if (space === 'public') {
+    return entry.here || entry.on.length > 0 ? null : `${name} has no known device`;
+  }
+  if (!entry.share) {
+    return chatNode === null ? null : `${name} is not shared with ${chatDeviceName}`;
+  }
+  if (chatNode === null) return null;
+  return entry.share.unit.members.includes(chatNode) ? null : `${name} is not shared with ${chatDeviceName}`;
+}
+
+/** Why a folder checkbox is disabled when none of its files can be attached (`null` = enabled). */
+export function folderDisableReason(
+  folderPath: string,
+  allFiles: SharedEntry[],
+  space: Space,
+  threadSpace: Space | null,
+  chatNode: string | null,
+  chatDeviceName: string,
+): string | null {
+  if (threadSpace !== space) return `Open a ${space} chat to attach`;
+  const attachable = allFiles.some((f) => attachDisableReason(f, space, threadSpace, chatNode, chatDeviceName) === null);
+  if (attachable) return null;
+  if (folderPath === '') {
+    return attachDisableReason(allFiles[0], space, threadSpace, chatNode, chatDeviceName);
+  }
+  return `${baseName(folderPath)} is not shared with ${chatDeviceName}`;
 }

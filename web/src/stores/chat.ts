@@ -57,8 +57,13 @@ const watching = new WeakSet<AbortController>();
 const lost = new Set<string>();
 let localId = 0;
 
-function local(threadId: string, role: Message['role'], content: string): Message {
-  return { id: `local-${++localId}`, thread_id: threadId, role, content, attachments: [], created_at: Date.now() };
+function local(
+  threadId: string,
+  role: Message['role'],
+  content: string,
+  attachments: AttachmentRef[] = [],
+): Message {
+  return { id: `local-${++localId}`, thread_id: threadId, role, content, attachments, created_at: Date.now() };
 }
 
 const up = () => document.visibilityState === 'visible' && navigator.onLine !== false;
@@ -237,7 +242,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       lost.delete(threadId);
       const cancelled = () =>
         stopping.has(ctrl) || halt.signal.aborted || (ctrl.signal.aborted && ctrl.signal.reason !== DETACH);
-      const mine = local(threadId, 'user', content);
+      const mine = local(threadId, 'user', content, attachments);
       append(threadId, mine);
       // An HTTP error instead of a stream: the server stored nothing, the input gets the text back.
       let rejected = false;

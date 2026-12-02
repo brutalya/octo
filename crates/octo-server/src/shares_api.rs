@@ -47,6 +47,22 @@ pub(crate) fn routes(node: Arc<Node>) -> Router {
         .with_state(node)
 }
 
+/// HTTP status of a files error.
+pub(crate) fn files_status(f: &FilesError) -> StatusCode {
+    match f {
+        FilesError::NotFound => StatusCode::NOT_FOUND,
+        FilesError::Exists | FilesError::NotEmpty => StatusCode::CONFLICT,
+        FilesError::Path(_)
+        | FilesError::IsDir
+        | FilesError::NotDir
+        | FilesError::HashMismatch
+        | FilesError::Invalid => StatusCode::BAD_REQUEST,
+        FilesError::Crypto(_) | FilesError::Corrupt | FilesError::Serialize | FilesError::Io(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 /// HTTP status of a share error.
 pub(crate) fn status(e: &ShareError) -> StatusCode {
     match e {
@@ -55,19 +71,7 @@ pub(crate) fn status(e: &ShareError) -> StatusCode {
         ShareError::Conflict(_) | ShareError::Key => StatusCode::CONFLICT,
         ShareError::NotMember => StatusCode::FORBIDDEN,
         ShareError::Offline => StatusCode::BAD_GATEWAY,
-        ShareError::Files(f) => match f {
-            FilesError::NotFound => StatusCode::NOT_FOUND,
-            FilesError::Exists | FilesError::NotEmpty => StatusCode::CONFLICT,
-            FilesError::Path(_)
-            | FilesError::IsDir
-            | FilesError::NotDir
-            | FilesError::HashMismatch
-            | FilesError::Invalid => StatusCode::BAD_REQUEST,
-            FilesError::Crypto(_)
-            | FilesError::Corrupt
-            | FilesError::Serialize
-            | FilesError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        },
+        ShareError::Files(f) => files_status(f),
     }
 }
 
@@ -206,7 +210,7 @@ async fn delete(State(n): N, Path((id, fid)): Path<(String, String)>) -> R<Statu
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn fetch(State(n): N, Path((id, fid)): Path<(String, String)>) -> R<StatusCode> {
+pub(crate) async fn fetch(State(n): N, Path((id, fid)): Path<(String, String)>) -> R<StatusCode> {
     n.share_fetch(&id, &fid).await?;
     Ok(StatusCode::NO_CONTENT)
 }

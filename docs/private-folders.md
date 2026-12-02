@@ -43,7 +43,7 @@ Downgrade to `public` or removal from the network removes the device from every 
 No auto-migration. On upgrade each device keeps its current Private tree as its own unshared Private files; the 4b whole-space sync (`/api/sync/private/*`, `sync_hint`, private tombstones) is removed. Nothing is lost: full devices already hold their copies; the user shares what they want and deletes duplicates. The membership `private_key`/`private_epoch` (never used for data) is retired: still read, no longer sent. The per-member "Private files" switch keeps meaning `full` and is relabelled "Mine". Mixed versions: an old node's pulls get 404 and retry; its Private changes stop reaching updated nodes; update all devices.
 
 ## API
-Local only (the UI device's own units, like Private today):
+Local only (the UI device's own units, like Private today), except `POST /api/shares/:id/files/:file_id/fetch` which a `full` effective member may also invoke on a chat node through the tunnel to bring a missing shared file before attaching:
 | Method | Path | Notes |
 |---|---|---|
 | GET | /api/shares | `[{id, kind, name, creator, members: [node_id], autosync, mount}]` |
@@ -65,13 +65,13 @@ Local only (the UI device's own units, like Private today):
 | POST | /api/shares/:id/fetch?path= | fetch a dir's files not held here |
 | POST | /api/shares/:id/dir?path= | mkdir (folder units) |
 
-Tunnel (node to node, `full` effective members only): `GET /api/sync/shares/:id/manifest`, `GET /api/sync/shares/:id/blob/:hash`.
+Tunnel (node to node, `full` effective members only): `GET /api/sync/shares/:id/manifest`, `GET /api/sync/shares/:id/blob/:hash`, `POST /api/shares/:id/files/:file_id/fetch`.
 
 ## UI
 Files panel, Private tab: one tree of this device's Private files with shared folders and files in place at their mounts, marked with a share icon; members' device names on hover. Inside a shared folder, the Public "one cloud" view: files not here are dimmed and name their holders (offline holders marked), Get / Get all, Upload here, Auto-sync switch on the folder row. Outdated files show "newer on <device>" with Update / Keep mine / Save as copy, or "renamed on <device> to <name>" with Apply / Keep. File details list each device's version. Share menu on any Private folder or file: Share (dialog with a checkbox per `full` device, current members checked; unchecking confirms "Remove <device> from this folder"), Rename, Leave (confirm: "Files not on this device will no longer be listed"). Delete confirm: "Removes the copy on this device"; when no other member holds it: "No other device has this file". No unit index is cached in the browser.
 
 ## Out of scope
-Read-only members, sharing with guests, nested shares, relay mailbox (4b step 3), threads (4c), re-encrypting existing copies, delete everywhere, version history, automatic merging, turning a file unit into a folder.
+Read-only members, sharing with guests, nested shares, relay mailbox (4b step 3), re-encrypting existing copies, delete everywhere, version history, automatic merging, turning a file unit into a folder.
 
 ## Decisions
 1. **One member list per unit** (confirmed): a device added by any member joins the whole unit; removing a device removes it from the unit on all devices ("Remove <device> from this folder"); there is no stop-sharing between just two members. What a removed device already downloaded stays with it. Transfers are always direct from a holder, never relayed.
@@ -109,8 +109,8 @@ Core: `octo_core::shares` (store and rules, no network). Node: `octo-server/src/
 - A folder unit is a folder at its mount with a share icon (members on hover, an auto-sync icon when on); a file unit is a file in its mount folder with the same icon. Entries are shown like Public "one cloud" files: dimmed with their holders when not here, offline holders marked.
 - Outdated rows say "newer on <device>" or "renamed on <device>" (new name on hover and in the menu); a click opens the choice instead of the file. Menu: Update / Keep mine / Save as copy, Apply / Keep, Get, Versions (each version with its holders), Rename, Delete (confirm: "Removes the copy on this device" or "No other device has this file").
 - Unit menu: New folder, Upload here, Get all, Auto-sync, Share, Rename (unit name for every member, mount here), Leave (confirm). Share dialog: a checkbox per `full` device; on a unit, checking adds at once and unchecking asks "Remove <device> from this folder|file".
-- Any unshared Private folder or file has Share (not a folder that contains a unit: no nested shares); the Private root has New shared folder.
-- Shared files are not attachable to chats (the attachment path reads only unshared Private files).
+- Any unshared Private folder or file has Share (not a folder that contains a unit: no nested shares); the Private root menu offers New folder and Upload here.
+- Shared files and shared folders have selection checkboxes and can be attached to Private chats on any device that is a member of the unit (`AttachmentRef` carries `unit` and `file_id`). Unit content and sizes are served only through unit routes to `full` effective members (never via `/api/files/private` path reads), and `POST /api/threads/:id/messages` through the tunnel verifies that the caller is an effective member of every attached share unit. If the chat device is a member and lacks a picked file, it fetches the file directly from an online holder (`POST /api/nodes/<id>/shares/:unit/files/:fid/fetch`) before attaching; the browser downloads nothing. Non-members are refused.
 
 ## Still open
 1. **Delete everywhere** (future): an explicit button that asks every holder to drop its copy.

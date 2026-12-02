@@ -116,8 +116,10 @@ pub enum NodeError {
     Unreachable,
     #[error("{0}")]
     Net(#[from] NetError),
-    #[error("{0}")]
+    #[error("share: {0}")]
     Share(ShareError),
+    #[error("files: {0}")]
+    Files(FilesError),
     #[error("internal error")]
     Internal,
 }
@@ -278,6 +280,7 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .map(|m| Caller::Member {
+                id: *id,
                 trust: m.trust,
                 agents: m.agents,
             })
@@ -528,6 +531,76 @@ impl Node {
             n.name = name;
         }
         out
+    }
+
+    /// Brings a Public file `path` to this node directly from a holder (or any member).
+    pub async fn public_fetch(&self, path: &str, from: &[String]) -> Result<(), NodeError> {
+        use octo_core::storage::Space;
+        let norm = octo_core::files::path::normalize(path).map_err(|_| NodeError::BadPath)?;
+        if norm.is_empty() {
+            return Err(NodeError::BadPath);
+        }
+        let files = self.sh.hub.files().clone();
+        let p = norm.clone();
+        let have = tokio::task::spawn_blocking(move || files.size(Space::Public, &p))
+            .await
+            .map_err(|_| NodeError::Internal)?;
+        match have {
+            Ok(_) => return Ok(()),
+            Err(FilesError::NotFound) => {}
+            Err(e) => return Err(NodeError::Files(e)),
+        }
+        let me = self.node_id();
+        let mut candidates: Vec<NodeId> = Vec::new();
+        if !from.is_empty() {
+            for id in from {
+                if let Ok(peer) = NodeId::parse(id)
+                    && peer != me
+                    && self.sh.is_member(&peer)
+                    && !candidates.contains(&peer)
+                {
+                    candidates.push(peer);
+                }
+            }
+        } else {
+            let online = self
+                .sh
+                .pings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut rest = Vec::new();
+            for m in self.sh.membership().members() {
+                if m.node_id == me {
+                    continue;
+                }
+                if online.get(&m.node_id).is_some_and(|p| p.0) {
+                    candidates.push(m.node_id);
+                } else {
+                    rest.push(m.node_id);
+                }
+            }
+            candidates.extend(rest);
+        }
+        let q: String = url::form_urlencoded::byte_serialize(norm.as_bytes()).collect();
+        let uri = format!("/api/files/public/content?path={q}");
+        for peer in candidates {
+            let Some(data) = peer_get(&self.sh, peer, &uri, MAX_BLOB).await else {
+                continue;
+            };
+            let files = self.sh.hub.files().clone();
+            let p = norm.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if files.size(Space::Public, &p).is_ok() {
+                    return Ok(());
+                }
+                files.write(Space::Public, &p, &data).map(|_| ())
+            })
+            .await
+            .map_err(|_| NodeError::Internal)?;
+            return res.map_err(NodeError::Files);
+        }
+        Err(NodeError::Share(ShareError::Offline))
     }
 
     // ------------------------------------------------------------ forwarding
@@ -1450,6 +1523,7 @@ enum Caller {
     /// This node itself (`/api/nodes/<own id>/...`): no trust restrictions.
     Local,
     Member {
+        id: NodeId,
         trust: Trust,
         agents: bool,
     },
@@ -1464,7 +1538,7 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
                 agents: true,
                 private_files: true,
             },
-            Caller::Member { trust, agents } => AccessView {
+            Caller::Member { trust, agents, .. } => AccessView {
                 agents,
                 private_files: trust == Trust::Full,
             },
@@ -1480,7 +1554,11 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
     }
     let trust = match caller {
         Caller::Local => Trust::Full,
-        Caller::Member { trust, agents } => {
+        Caller::Member {
+            id: peer,
+            trust,
+            agents,
+        } => {
             // Fail closed: if the thread cannot be looked up, nothing is decided from a guess.
             let meta = match policy::thread_id(&head.uri) {
                 Some(id) => {
@@ -1510,6 +1588,28 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
             };
             if !policy::tunnel_allows(trust, agents, &req) {
                 return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
+            }
+            let mut required_units = Vec::new();
+            if let Some(unit_id) = policy::share_fetch_unit(&head.uri) {
+                required_units.push(unit_id.to_owned());
+            }
+            if head.method == "POST" && policy::is_thread_messages(&head.uri) {
+                let Some(units) = policy::message_share_units(&body) else {
+                    return reply(StatusCode::FORBIDDEN, "not a member of this share");
+                };
+                required_units.extend(units);
+            }
+            if !required_units.is_empty() {
+                let caller = peer.to_string();
+                let peers = sh.peers();
+                let ok = sh.shares().is_ok_and(|s| {
+                    required_units
+                        .iter()
+                        .all(|u| s.is_effective_member(u, &caller, &peers))
+                });
+                if !ok {
+                    return reply(StatusCode::FORBIDDEN, "not a member of this share");
+                }
             }
             trust
         }

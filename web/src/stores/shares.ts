@@ -15,8 +15,8 @@ interface SharesState {
   /** A refused action. */
   error: string | null;
   load: () => Promise<void>;
-  /** Shares a Private path in place (`from_path`) or makes a new folder (`name`), with these devices. */
-  share: (what: { from_path: string } | { name: string }, nodeIds: string[]) => Promise<ShareUnit | null>;
+  /** Shares a Private path in place (`from_path`) with these devices. */
+  share: (what: { from_path: string }, nodeIds: string[]) => Promise<ShareUnit | null>;
   addMember: (id: string, nodeId: string) => Promise<void>;
   removeMember: (id: string, nodeId: string) => Promise<void>;
   leave: (id: string) => Promise<void>;
@@ -77,7 +77,7 @@ export const useSharesStore = create<SharesState>((set, get) => {
         const u = await api.shareCreate(what);
         for (const n of nodeIds) await api.shareAddMember(u.id, n);
         return u;
-      }, 'from_path' in what),
+      }, true),
     addMember: async (id, nodeId) => {
       await run(() => api.shareAddMember(id, nodeId));
     },

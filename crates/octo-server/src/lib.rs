@@ -189,19 +189,8 @@ impl IntoResponse for ApiError {
             | CoreError::Settings(octo_core::settings::SettingsError::BadRelayUrl) => {
                 StatusCode::BAD_REQUEST
             }
-            CoreError::Files(e) => match e {
-                FilesError::NotFound => StatusCode::NOT_FOUND,
-                FilesError::Exists | FilesError::NotEmpty => StatusCode::CONFLICT,
-                FilesError::Path(_)
-                | FilesError::IsDir
-                | FilesError::NotDir
-                | FilesError::HashMismatch
-                | FilesError::Invalid => StatusCode::BAD_REQUEST,
-                FilesError::Crypto(_)
-                | FilesError::Corrupt
-                | FilesError::Serialize
-                | FilesError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            },
+            CoreError::Files(e) => shares_api::files_status(e),
+            CoreError::Share(e) => shares_api::status(e),
             CoreError::Settings(_)
             | CoreError::Storage(_)
             | CoreError::Internal(_)
@@ -312,7 +301,27 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     let local = local_api(hub);
     let api = match node {
         Some(n) => {
-            n.set_router(Router::new().nest("/api", local.clone()));
+            // Weak<Node> avoids an Arc<Node> <-> Router cycle in Node::set_router so Node::drop still runs.
+            let weak = Arc::downgrade(&n);
+            let fetch = Router::new()
+                .route(
+                    "/files/public/fetch",
+                    post({
+                        let weak = weak.clone();
+                        move |body: Json<PublicFetchBody>| async move {
+                            let n = weak.upgrade().ok_or(NodeError::Unreachable)?;
+                            public_fetch(State(n), body).await
+                        }
+                    }),
+                )
+                .route(
+                    "/shares/{id}/files/{fid}/fetch",
+                    post(move |path: Path<(String, String)>| async move {
+                        let n = weak.upgrade().ok_or(NodeError::Unreachable)?;
+                        shares_api::fetch(State(n), path).await
+                    }),
+                );
+            n.set_router(Router::new().nest("/api", local.clone().merge(fetch)));
             local
                 .merge(node_routes(n.clone()))
                 .merge(shares_api::routes(n))
@@ -804,6 +813,7 @@ impl IntoResponse for NodeError {
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
             NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             NodeError::Share(e) => shares_api::status(e),
+            NodeError::Files(e) => shares_api::files_status(e),
         };
         let msg = match &self {
             NodeError::Net(e) => {
@@ -824,6 +834,7 @@ impl IntoResponse for NodeError {
 
 fn node_routes(node: Arc<Node>) -> Router {
     Router::new()
+        .route("/files/public/fetch", post(public_fetch))
         .route("/nodes", get(list_nodes))
         .route("/nodes/{id}", axum::routing::delete(remove_node))
         .route("/nodes/{id}/trust", axum::routing::patch(set_node_trust))
@@ -844,6 +855,21 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/network/wake", post(network_wake))
         .route("/network/dismiss", post(network_dismiss))
         .with_state(node)
+}
+
+#[derive(Deserialize)]
+struct PublicFetchBody {
+    path: String,
+    #[serde(default)]
+    from: Vec<String>,
+}
+
+async fn public_fetch(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<PublicFetchBody>,
+) -> Result<StatusCode, NodeError> {
+    n.public_fetch(&b.path, &b.from).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_nodes(State(n): State<Arc<Node>>) -> impl IntoResponse {

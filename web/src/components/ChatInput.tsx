@@ -3,7 +3,7 @@ import { ArrowUp, Folder, Paperclip, Square, X } from 'lucide-react';
 import { api, currentNodeId } from '../api/client';
 import { useFilesStore } from '../stores/files';
 import { DRAG_TYPE } from './FileTree';
-import { useAttachStore } from '../stores/attach';
+import { sameAttachment, useAttachStore } from '../stores/attach';
 import { attachDir, pastedName, uniqueName } from '../lib/files';
 import { ModelPicker } from './ModelPicker';
 import { ContextPill } from './ContextPill';
@@ -72,13 +72,13 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
   };
 
   const add = (a: AttachmentRef) =>
-    setAttachments((cur) => (cur.some((x) => x.space === a.space && x.path === a.path) ? cur : [...cur, a]));
+    setAttachments((cur) => (cur.some((x) => sameAttachment(x, a)) ? cur : [...cur, a]));
 
   const submit = () => {
     const text = value.trim();
     if (!text || streaming || disabled) return;
     const own = attachments;
-    const fromPanel = picked.filter((p) => !own.some((a) => a.path === p.path));
+    const fromPanel = picked.filter((p) => !own.some((a) => sameAttachment(a, p)));
     setValue('');
     setAttachments([]);
     useAttachStore.getState().clear();
@@ -115,7 +115,13 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
     e.preventDefault();
     try {
       const a = JSON.parse(raw) as AttachmentRef;
-      if (space && a.space === space && typeof a.path === 'string') add({ space: a.space, path: a.path });
+      if (space && a.space === space && typeof a.path === 'string') {
+        add(
+          typeof a.unit === 'string' && typeof a.file_id === 'string'
+            ? { space: a.space, path: a.path, unit: a.unit, file_id: a.file_id }
+            : { space: a.space, path: a.path },
+        );
+      }
     } catch {
       // not ours
     }

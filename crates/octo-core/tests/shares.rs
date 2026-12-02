@@ -1322,3 +1322,56 @@ fn pulls_from_an_unconfirmed_member_stop_after_refusals() {
     }
     assert_eq!(c.shares.units_with("b", &p(&c)), vec![unit]);
 }
+
+#[test]
+fn shared_path_is_not_readable_via_files_read_or_size() {
+    use octo_core::files::Files;
+    use octo_core::storage::Space;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let fa = Files::open(dir_a.path(), "a").unwrap();
+    let fb = Files::open(dir_b.path(), "b").unwrap();
+
+    fa.write(Space::Private, "docs/a.txt", b"shared-secret")
+        .unwrap();
+    let pa = peers("a", &["b"]);
+    let pb = peers("b", &["a"]);
+    let u = fa.shares().unwrap().share_path("docs", &pa).unwrap();
+    let fid = fa.shares().unwrap().files(&u.id, &pa).unwrap()[0]
+        .file_id
+        .clone();
+
+    // Once moved into the share unit, Files::size and Files::read must NOT fall back to shares:
+    // shared content is accessible only through Shares (unit + file_id), never by raw Private path.
+    assert!(matches!(
+        fa.size(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+    assert!(matches!(
+        fa.read(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+    assert_eq!(
+        fa.shares().unwrap().attach_read(&u.id, &fid).unwrap(),
+        b"shared-secret"
+    );
+
+    // Deliver unit metadata to b (not held locally yet).
+    let bc = fa.shares().unwrap().add_member(&u.id, "b", &pa).unwrap();
+    fb.shares().unwrap().apply_log(bc.log, "a", &pb).unwrap();
+    if let Some(k) = bc.key {
+        fb.shares().unwrap().apply_key(&u.id, k, "a", &pb).unwrap();
+    }
+    let m = fa.shares().unwrap().manifest_for(&u.id, "b", &pa).unwrap();
+    fb.shares().unwrap().merge(&u.id, m, "a", &pb).unwrap();
+
+    assert!(matches!(
+        fb.size(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+    assert!(matches!(
+        fb.read(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+}

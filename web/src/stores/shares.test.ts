@@ -81,14 +81,6 @@ describe('shares store', () => {
     expect(calls(f)).toContain('GET /api/files/private');
   });
 
-  it('a new shared folder is created by name', async () => {
-    const f = server((url, init) => (url === '/api/shares' && init?.method === 'POST' ? json(unit) : undefined));
-    vi.stubGlobal('fetch', f);
-    await useSharesStore.getState().share({ name: 'Plans' }, []);
-    expect(body(f, 'POST /api/shares')).toEqual({ name: 'Plans' });
-    expect(calls(f)).not.toContain('POST /api/shares/U1/members');
-  });
-
   it('members are added and removed on the unit', async () => {
     const f = server();
     vi.stubGlobal('fetch', f);
@@ -166,7 +158,7 @@ describe('shares store', () => {
 
   it('a refused name shows the server reason', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'invalid name' }), { status: 400 })));
-    await useSharesStore.getState().share({ name: 'a/b' }, []);
+    await useSharesStore.getState().share({ from_path: 'a/b' }, []);
     expect(useSharesStore.getState().error).toBe('invalid name');
   });
 

@@ -23,6 +23,8 @@ pub enum CoreError {
     #[error(transparent)]
     Files(#[from] FilesError),
     #[error(transparent)]
+    Share(#[from] crate::shares::ShareError),
+    #[error(transparent)]
     Settings(#[from] SettingsError),
     #[error("storage: {0}")]
     Storage(#[from] rusqlite::Error),

@@ -23,8 +23,9 @@ pub struct TunnelReq<'a> {
 }
 
 /// Routes reachable through the tunnel (allow-list by first path segment after `/api/`):
-/// threads (incl. messages, cancel, run state), providers (incl. models), files, import, sync. Everything
-/// else (settings, pairing, nodes, unknown paths) is denied, so new routes are private by default.
+/// threads (incl. messages, cancel, run state), providers (incl. models), files, import, sync,
+/// and `POST /api/shares/{id}/files/{fid}/fetch`. Everything else (settings, pairing, nodes,
+/// other `/api/shares/*` routes, unknown paths) is denied, so new routes are private by default.
 const TUNNEL_ROUTES: [&str; 5] = ["threads", "providers", "files", "import", "sync"];
 
 /// Path segments after `/api/` (query dropped); empty if the path is not under `/api/`.
@@ -35,12 +36,53 @@ fn segments(path: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// True when `path` addresses `/api/threads/{id}/messages`.
+pub fn is_thread_messages(path: &str) -> bool {
+    let seg = segments(path);
+    matches!(seg.as_slice(), ["threads", id, "messages"] if !id.is_empty())
+}
+
+/// Collects every share unit id referenced in `attachments` of a `POST /api/threads/{id}/messages`
+/// JSON body. Fails closed (`None`) if the body is not a JSON object, `attachments` is present and
+/// not an array, or any attachment's `unit` field is not null/string.
+pub fn message_share_units(body: &[u8]) -> Option<Vec<String>> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if !v.is_object() {
+        return None;
+    }
+    let Some(atts) = v.get("attachments") else {
+        return Some(Vec::new());
+    };
+    let items = atts.as_array()?;
+    let mut units = Vec::new();
+    for item in items {
+        let obj = item.as_object()?;
+        match obj.get("unit") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(u)) => units.push(u.clone()),
+            Some(_) => return None,
+        }
+    }
+    Some(units)
+}
+
+/// Share unit id when `uri` is `/api/shares/{id}/files/{fid}/fetch`.
+pub fn share_fetch_unit(uri: &str) -> Option<&str> {
+    let seg = segments(uri);
+    match seg.as_slice() {
+        ["shares", id, "files", fid, "fetch"] if !id.is_empty() && !fid.is_empty() => Some(id),
+        _ => None,
+    }
+}
+
 /// Whether the tunnel exposes this path at all. Percent-escapes are refused outright: the
 /// private-space checks below compare raw segments, so `/api/files/%70rivate` must never reach
 /// a router that decodes it.
 pub fn path_allowed(uri: &str) -> bool {
     let seg = segments(uri);
-    seg.first().is_some_and(|f| TUNNEL_ROUTES.contains(f))
+    let route_ok =
+        seg.first().is_some_and(|f| TUNNEL_ROUTES.contains(f)) || share_fetch_unit(uri).is_some();
+    route_ok
         && seg
             .iter()
             .all(|s| *s != ".." && *s != "." && !s.contains('%'))
@@ -54,6 +96,11 @@ fn is_cli(p: ProviderKind) -> bool {
 /// make this request?
 pub fn tunnel_allows(trust: Trust, agents: bool, req: &TunnelReq) -> bool {
     let seg = segments(req.path);
+    if seg.first() == Some(&"shares") {
+        return trust == Trust::Full
+            && req.method == "POST"
+            && share_fetch_unit(req.path).is_some();
+    }
     if !agents {
         let cli_thread = req.thread_provider.is_some_and(is_cli);
         let sends = req.method == "POST" && seg.get(2) == Some(&"messages");

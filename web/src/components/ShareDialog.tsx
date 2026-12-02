@@ -4,8 +4,8 @@ import { useSharesStore } from '../stores/shares';
 import { useNodesStore } from '../stores/nodes';
 import { nodeName } from '../lib/shareTree';
 
-/** What is being shared: a Private path in place, a new empty folder, or a unit already shared. */
-export type ShareTarget = { kind: 'path'; path: string; dir: boolean } | { kind: 'new' } | { kind: 'unit'; id: string };
+/** What is being shared: a Private path in place, or a unit already shared. */
+export type ShareTarget = { kind: 'path'; path: string; dir: boolean } | { kind: 'unit'; id: string };
 
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1);
 
@@ -14,7 +14,6 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
   const nodes = useNodesStore((s) => s.nodes);
   const unit = useSharesStore((s) => (target.kind === 'unit' ? s.units.find((u) => u.id === target.id) : undefined));
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [name, setName] = useState('');
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -37,8 +36,7 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
     ...nodes.filter((n) => !n.is_self && n.trust === 'full').map((n) => n.node_id),
     ...[...members].filter((m) => m !== me && !nodes.some((n) => n.node_id === m)),
   ];
-  const title =
-    target.kind === 'new' ? 'New shared folder' : `Share ${target.kind === 'path' ? baseName(target.path) : (unit?.name ?? '')}`;
+  const title = `Share ${target.kind === 'path' ? baseName(target.path) : (unit?.name ?? '')}`;
   const what = (target.kind === 'unit' ? unit?.kind === 'file' : target.kind === 'path' && !target.dir) ? 'file' : 'folder';
 
   const toggle = (id: string, on: boolean) => {
@@ -58,12 +56,11 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
   const submit = async () => {
     if (target.kind === 'unit') return onClose();
     setBusy(true);
-    const what = target.kind === 'path' ? { from_path: target.path } : { name: name.trim() };
-    const u = await useSharesStore.getState().share(what, [...picked]);
+    const u = await useSharesStore.getState().share({ from_path: target.path }, [...picked]);
     setBusy(false);
     if (u) onClose();
   };
-  const ready = target.kind === 'unit' || (picked.size > 0 && (target.kind === 'path' || name.trim() !== ''));
+  const ready = target.kind === 'unit' || picked.size > 0;
 
   const btn = 'h-10 rounded-lg px-4 text-sm max-md:h-12';
   return (
@@ -87,16 +84,6 @@ export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose:
             <X size={16} />
           </button>
         </div>
-        {target.kind === 'new' && (
-          <input
-            autoFocus
-            aria-label="Folder name"
-            placeholder="Folder name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="h-10 rounded-lg border border-slate-300 px-3 text-sm text-slate-800 outline-none focus:border-indigo-500 max-md:h-12"
-          />
-        )}
         {ids.length === 0 ? (
           <p className="text-sm text-slate-500">No other device is Mine. Change that in Settings → Network.</p>
         ) : (

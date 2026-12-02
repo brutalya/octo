@@ -550,6 +550,8 @@ async fn attachments_are_inlined_and_stored_as_refs() {
     let refs = vec![AttachmentRef {
         space: Space::Private,
         path: "docs/a.txt".into(),
+        unit: None,
+        file_id: None,
     }];
     collect(e.hub.send_message(&t.id, "read it", &refs).await.unwrap()).await;
     assert_eq!(
@@ -587,6 +589,8 @@ async fn attachment_policy_and_media_checks_happen_before_anything_is_sent_or_st
     let cross = [AttachmentRef {
         space: Space::Private,
         path: "p.txt".into(),
+        unit: None,
+        file_id: None,
     }];
     assert!(matches!(
         e.hub.send_message(&t.id, "x", &cross).await,
@@ -595,6 +599,8 @@ async fn attachment_policy_and_media_checks_happen_before_anything_is_sent_or_st
     let bin = [AttachmentRef {
         space: Space::Public,
         path: "bin.dat".into(),
+        unit: None,
+        file_id: None,
     }];
     assert!(matches!(
         e.hub.send_message(&t.id, "x", &bin).await,
@@ -603,11 +609,15 @@ async fn attachment_policy_and_media_checks_happen_before_anything_is_sent_or_st
     let missing = [AttachmentRef {
         space: Space::Public,
         path: "nope.txt".into(),
+        unit: None,
+        file_id: None,
     }];
     assert!(e.hub.send_message(&t.id, "x", &missing).await.is_err());
     let evil = [AttachmentRef {
         space: Space::Public,
         path: "../x".into(),
+        unit: None,
+        file_id: None,
     }];
     assert!(e.hub.send_message(&t.id, "x", &evil).await.is_err());
     // a private thread cannot pull in public files either
@@ -624,6 +634,8 @@ async fn attachment_policy_and_media_checks_happen_before_anything_is_sent_or_st
     let pubref = [AttachmentRef {
         space: Space::Public,
         path: "bin.dat".into(),
+        unit: None,
+        file_id: None,
     }];
     assert!(matches!(
         e.hub.send_message(&pt.id, "x", &pubref).await,
@@ -742,6 +754,8 @@ fn aref(space: Space, path: &str) -> AttachmentRef {
     AttachmentRef {
         space,
         path: path.into(),
+        unit: None,
+        file_id: None,
     }
 }
 
@@ -1020,4 +1034,172 @@ async fn openrouter_turn_keeps_context_use_with_the_model_window() {
     assert_eq!(seen.last_body()["stream_options"]["include_usage"], true);
     wait_idle(&e.hub, &t.id).await;
     assert_eq!(context_of(&e.hub, &t.id), Some((75, Some(128_000))));
+}
+
+#[tokio::test]
+async fn shared_unit_attachment_read_membership_denial_and_policy() {
+    use octo_core::shares::{Peers, ShareError};
+    use std::collections::{HashMap, HashSet};
+
+    let (url, seen) = fake_ollama().await;
+    let a = env(&url, "", None);
+    let non_member = env(&url, "", None);
+
+    a.hub
+        .files()
+        .write(Space::Private, "project/spec.txt", b"shared spec content")
+        .unwrap();
+    let pa = Peers {
+        me: "test-node".into(),
+        full: HashSet::new(),
+        online: HashSet::new(),
+        names: HashMap::new(),
+    };
+    let unit = a
+        .hub
+        .files()
+        .shares()
+        .unwrap()
+        .share_path("project", &pa)
+        .unwrap();
+    let fid = a
+        .hub
+        .files()
+        .shares()
+        .unwrap()
+        .files(&unit.id, &pa)
+        .unwrap()[0]
+        .file_id
+        .clone();
+
+    let priv_t = a
+        .hub
+        .create_thread_in(
+            ProviderKind::Ollama,
+            Space::Private,
+            Approval::Confirm,
+            Some("m"),
+            None,
+        )
+        .unwrap();
+
+    // 1. Unit + file_id ref works in a Private thread
+    let shared_ref = AttachmentRef {
+        space: Space::Private,
+        path: "project/spec.txt".into(),
+        unit: Some(unit.id.clone()),
+        file_id: Some(fid.clone()),
+    };
+    collect(
+        a.hub
+            .send_message(&priv_t.id, "read unit", std::slice::from_ref(&shared_ref))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        prompt_of(&seen.last_body()),
+        "read unit\n\nproject/spec.txt:\n```\nshared spec content\n```"
+    );
+    wait_idle(&a.hub, &priv_t.id).await;
+
+    // 2. Shared files are not readable via legacy { space: Private, path } without unit+file_id,
+    // while old { space, path } refs keep working for unshared Private files.
+    let shared_path_ref = aref(Space::Private, "project/spec.txt");
+    assert!(matches!(
+        a.hub
+            .send_message(&priv_t.id, "missing unit", &[shared_path_ref])
+            .await,
+        Err(CoreError::Files(octo_core::files::FilesError::NotFound))
+    ));
+    a.hub
+        .files()
+        .write(
+            Space::Private,
+            "unshared/note.txt",
+            b"unshared private note",
+        )
+        .unwrap();
+    let unshared_ref = aref(Space::Private, "unshared/note.txt");
+    collect(
+        a.hub
+            .send_message(&priv_t.id, "read path", &[unshared_ref])
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        prompt_of(&seen.last_body()),
+        "read path\n\nunshared/note.txt:\n```\nunshared private note\n```"
+    );
+    wait_idle(&a.hub, &priv_t.id).await;
+
+    // 3. Public thread cannot attach shared Private unit (Private-only-local policy)
+    let pub_t = a
+        .hub
+        .create_thread_in(
+            ProviderKind::Ollama,
+            Space::Public,
+            Approval::Confirm,
+            Some("m"),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        a.hub
+            .send_message(&pub_t.id, "leak", std::slice::from_ref(&shared_ref))
+            .await,
+        Err(CoreError::Policy(_))
+    ));
+    let forged_public = AttachmentRef {
+        space: Space::Public,
+        path: "project/spec.txt".into(),
+        unit: Some(unit.id.clone()),
+        file_id: Some(fid.clone()),
+    };
+    assert!(matches!(
+        a.hub
+            .send_message(&pub_t.id, "leak", &[forged_public])
+            .await,
+        Err(CoreError::Policy(_))
+    ));
+
+    // 4. Non-member node gets ShareError::NotMember, never content
+    let nm_t = non_member
+        .hub
+        .create_thread_in(
+            ProviderKind::Ollama,
+            Space::Private,
+            Approval::Confirm,
+            Some("m"),
+            None,
+        )
+        .unwrap();
+    let err = non_member
+        .hub
+        .send_message(&nm_t.id, "steal", std::slice::from_ref(&shared_ref))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Share(ShareError::NotMember)),
+        "expected NotMember, got {err:?}"
+    );
+    assert!(non_member.hub.list_messages(&nm_t.id).unwrap().is_empty());
+
+    // 5. Departed member (after leave) also gets NotMember
+    a.hub
+        .files()
+        .shares()
+        .unwrap()
+        .leave(&unit.id, &pa)
+        .unwrap();
+    let err = a
+        .hub
+        .send_message(&priv_t.id, "after leave", &[shared_ref])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Share(ShareError::NotMember)),
+        "expected NotMember after leave, got {err:?}"
+    );
 }

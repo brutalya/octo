@@ -181,6 +181,20 @@ describe('FileTree', () => {
       expect(onAttach).toHaveBeenCalledWith(expect.objectContaining({ path: 'top.txt' }));
     });
 
+    it('Attach to chat is offered for a Public file held only by another device when chat runs on Beta (B8)', async () => {
+      useFilesStore.setState({
+        others: {
+          private: [],
+          public: [{ id: 'gamma', name: 'Gamma', entries: [{ path: 'gamma-only.txt', kind: 'file', size: 4, modified: 1 }] }],
+        },
+      });
+      const onAttach = vi.fn();
+      render(<FileTree space="public" threadSpace="public" chatNode="beta" onAttach={onAttach} />);
+      fireEvent.contextMenu(screen.getByText('gamma-only.txt'));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Attach to chat' }));
+      expect(onAttach).toHaveBeenCalledWith(expect.objectContaining({ path: 'gamma-only.txt' }));
+    });
+
     it('Upload here opens the file chooser from the click itself, then uploads into that folder', async () => {
       const upload = vi.fn(async () => []);
       useFilesStore.setState({ upload });

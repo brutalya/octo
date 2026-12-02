@@ -79,6 +79,31 @@ describe('chat store', () => {
     expect(useChatStore.getState().messages['t1'].at(-1)?.content).toBe('par');
   });
 
+  it('keeps attachments on the optimistic user message while streaming', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const enc = new TextEncoder();
+    const refs = [{ space: 'public' as const, path: 'docs/a.txt' }];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/messages')) {
+        const body = new ReadableStream<Uint8Array>({
+          async start(c) {
+            await gate;
+            c.enqueue(enc.encode('data: {"type":"done"}\n\n'));
+            c.close();
+          },
+        });
+        return new Response(body);
+      }
+      return json([thread]);
+    }));
+    const p = useChatStore.getState().send('t1', 'read it', refs);
+    await vi.waitFor(() => expect(useChatStore.getState().messages['t1']).toHaveLength(1));
+    expect(useChatStore.getState().messages['t1'][0].attachments).toEqual(refs);
+    release();
+    await p;
+  });
+
   it('error event persists as error message', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) =>
       url.endsWith('/messages')
