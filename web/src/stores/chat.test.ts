@@ -249,6 +249,45 @@ describe('chat store', () => {
   });
 });
 
+describe('chat store: a send that starts while the thread loads', () => {
+  it('keeps the sent message and the approval card the stream brought', async () => {
+    const enc = new TextEncoder();
+    let finish: () => void = () => {};
+    let answerLoad: () => void = () => {};
+    const loaded = new Promise<void>((r) => (answerLoad = r));
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/threads/t1/messages' && init?.method === 'POST') {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ type: 'approval', id: 'a1', tool: 'run_command', summary: 'ls', detail: null })}\n\n`));
+            finish = () => c.close();
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url === '/api/threads/t1/messages' || url === '/api/threads/t1/approvals') {
+        await loaded;
+        return json([]);
+      }
+      return json([thread]);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const st = useChatStore.getState();
+    const loading = Promise.all([st.load('t1'), st.loadApprovals('t1')]);
+    const sending = st.send('t1', 'ASK');
+    await vi.waitFor(() => expect(useChatStore.getState().approvals['t1']?.map((a) => a.id)).toEqual(['a1']));
+    answerLoad();
+    await loading;
+
+    const s = useChatStore.getState();
+    expect(s.messages['t1']?.map((m) => [m.role, m.content])).toEqual([['user', 'ASK']]);
+    expect(s.approvals['t1']?.map((a) => a.id)).toEqual(['a1']);
+    finish();
+    await sending;
+  });
+});
+
 describe('threads store', () => {
   it('create adds thread on top and activates it', async () => {
     const created: Thread = { ...thread, id: 't2', provider: 'antigravity' };

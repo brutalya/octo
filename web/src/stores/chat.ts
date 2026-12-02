@@ -44,6 +44,9 @@ const LINK_LOST = /^node unreachable$/i;
 
 /** Open streams, per thread. */
 const controllers = new Map<string, AbortController>();
+/** Sends started per thread: a load that a send overtook must not wipe what the send shows. */
+const sendCount = new Map<string, number>();
+const sendsOf = (threadId: string) => sendCount.get(threadId) ?? 0;
 /** Runs followed without a stream, per thread; aborted by a stop or a node switch. */
 const halts = new Map<string, AbortController>();
 /** Runs the user stopped: the stream may close before the cancel request answers (#108). */
@@ -200,8 +203,13 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     loadApprovals: async (threadId) => {
       const gen = nodeGeneration();
+      const sends = sendsOf(threadId);
       const list = await api.approvals(threadId).catch(() => null);
-      if (list && gen === nodeGeneration()) setApprovals(threadId, () => list);
+      if (!list || gen !== nodeGeneration()) return;
+      // A send started meanwhile may have brought cards this answer predates: keep them.
+      setApprovals(threadId, (cur) =>
+        sends === sendsOf(threadId) ? list : [...list, ...cur.filter((a) => !list.some((x) => x.id === a.id))],
+      );
     },
 
     resolveApproval: async (threadId, id, allow) => {
@@ -211,12 +219,15 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     load: async (threadId) => {
       const gen = nodeGeneration();
+      const sends = sendsOf(threadId);
       const msgs = await api.messages(threadId);
-      if (gen === nodeGeneration()) set((s) => ({ messages: { ...s.messages, [threadId]: msgs } }));
+      // A send started meanwhile shows its turn and reloads the history when it ends.
+      if (gen === nodeGeneration() && sends === sendsOf(threadId)) set((s) => ({ messages: { ...s.messages, [threadId]: msgs } }));
     },
 
     send: async (threadId, content, attachments) => {
       if (get().streaming[threadId]) return false;
+      sendCount.set(threadId, sendsOf(threadId) + 1);
       const gen = nodeGeneration();
       const live = () => gen === nodeGeneration();
       const ctrl = new AbortController();
