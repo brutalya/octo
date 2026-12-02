@@ -35,13 +35,18 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
             message: message.into(),
         }];
     }
-    match v["choices"][0]["delta"]["content"]
+    let mut out: Vec<AgentEvent> = v["choices"][0]["delta"]["content"]
         .as_str()
         .filter(|t| !t.is_empty())
-    {
-        Some(text) => vec![AgentEvent::TextDelta { text: text.into() }],
-        None => vec![],
+        .map(|text| AgentEvent::TextDelta { text: text.into() })
+        .into_iter()
+        .collect();
+    // the last chunk, with `stream_options.include_usage`: the next turn sends both
+    if let Some(prompt) = v["usage"]["prompt_tokens"].as_u64() {
+        let used = prompt + v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        out.push(AgentEvent::Usage { used, limit: None });
     }
+    out
 }
 
 pub fn parse_models(body: &str) -> Vec<ModelInfo> {
@@ -58,6 +63,7 @@ pub fn parse_models(body: &str) -> Vec<ModelInfo> {
                 id: id.into(),
                 name: m["name"].as_str().unwrap_or(id).into(),
                 efforts: vec![],
+                context: m["context_length"].as_u64(),
             })
         })
         .collect()
@@ -101,6 +107,7 @@ pub async fn models(
 /// Request body; with images the last message becomes `[text, image_url...]` content parts.
 pub fn body(model: &str, history: &[ChatMessage], images: &[ImageData]) -> Value {
     let mut body = chat_body(model, history);
+    body["stream_options"] = serde_json::json!({"include_usage": true});
     if !images.is_empty()
         && let Some(m) = last_message(&mut body)
     {

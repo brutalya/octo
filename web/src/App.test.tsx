@@ -9,7 +9,7 @@ import { useChatStore } from './stores/chat';
 import type { Thread } from './api/types';
 
 const t = (id: string, title: string): Thread => ({
-  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
+  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', context: null, created_at: 1, updated_at: 1,
 });
 
 function mockWidth(width: number) {

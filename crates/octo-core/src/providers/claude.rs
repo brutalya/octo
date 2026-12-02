@@ -62,6 +62,7 @@ pub fn models() -> Vec<ModelInfo> {
         id: id.into(),
         name: name.into(),
         efforts: Effort::ALL.to_vec(),
+        context: None,
     })
     .to_vec()
 }
@@ -94,9 +95,35 @@ pub fn parse(v: &Value) -> Vec<AgentEvent> {
                 message: str_of(&v["result"]).unwrap_or_else(|| "error".into()),
             }]
         }
-        Some("result") => vec![AgentEvent::Done],
+        Some("result") => usage(v).into_iter().chain([AgentEvent::Done]).collect(),
         _ => vec![],
     }
+}
+
+/// Tokens in context at the last API call of the turn (input, cache creation and cache
+/// read); the window is the largest `contextWindow` of the models used.
+fn usage(v: &Value) -> Option<AgentEvent> {
+    let u = &v["usage"];
+    let last = u["iterations"]
+        .as_array()
+        .and_then(|i| i.last())
+        .unwrap_or(u);
+    let keys = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    if keys.iter().all(|k| last[*k].is_null()) {
+        return None;
+    }
+    let used = keys.iter().filter_map(|k| last[*k].as_u64()).sum();
+    let limit = v["modelUsage"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|m| m["contextWindow"].as_u64())
+        .max();
+    Some(AgentEvent::Usage { used, limit })
 }
 
 pub(crate) fn tool_summary(input: &Value) -> String {

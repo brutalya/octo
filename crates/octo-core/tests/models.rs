@@ -32,11 +32,13 @@ fn agy_models_are_grouped_by_effort_suffix() {
                 id: "gemini-4-hydrogen".into(),
                 name: "Gemini 4 Hydrogen".into(),
                 efforts: vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],
+                context: None,
             },
             ModelInfo {
                 id: "other-flash".into(),
                 name: "Other Flash".into(),
                 efforts: vec![],
+                context: None,
             },
         ]
     );

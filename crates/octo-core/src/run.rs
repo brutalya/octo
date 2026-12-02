@@ -94,6 +94,8 @@ pub async fn drive(
 ) {
     let mut text = String::new();
     let mut finished = false;
+    // agy repeats a step's usage on each of its updates: written once per change
+    let mut saved_use = None;
     while let Some(mut e) = events.recv().await {
         if finished {
             break;
@@ -109,6 +111,12 @@ pub async fn drive(
                 }
             }
             AgentEvent::TextDelta { text: t } => text.push_str(t),
+            AgentEvent::Usage { used, limit } if saved_use != Some((*used, *limit)) => {
+                saved_use = Some((*used, *limit));
+                if let Err(err) = storage.set_context(thread_id, *used, *limit) {
+                    eprintln!("octo: cannot save context use: {err}");
+                }
+            }
             AgentEvent::Done => {
                 finished = true;
                 if let Err(err) = persist(storage, thread_id, Role::Assistant, &text) {

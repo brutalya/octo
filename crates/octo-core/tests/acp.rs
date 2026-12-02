@@ -246,3 +246,24 @@ fn updates_map_to_agent_events() {
         }]
     );
 }
+
+#[test]
+fn usage_update_reports_context_use_and_size() {
+    let ev = |u: Value| acp::update_events(&u);
+    assert_eq!(
+        ev(json!({"sessionUpdate":"usage_update","used":10849,"size":1048576})),
+        vec![AgentEvent::Usage {
+            used: 10849,
+            limit: Some(1_048_576)
+        }]
+    );
+    // agy sends used 0 when a session starts: nothing is known yet
+    assert!(ev(json!({"sessionUpdate":"usage_update","used":0,"size":1048576})).is_empty());
+    assert_eq!(
+        ev(json!({"sessionUpdate":"usage_update","used":5})),
+        vec![AgentEvent::Usage {
+            used: 5,
+            limit: None
+        }]
+    );
+}

@@ -99,3 +99,54 @@ fn claude_subagent_text_deltas_are_ignored() {
         .collect();
     assert_eq!(text(&evs), "main ok");
 }
+
+fn usage(evs: &[AgentEvent]) -> Vec<(u64, Option<u64>)> {
+    evs.iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage { used, limit } => Some((*used, *limit)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn claude_result_reports_context_use_before_done() {
+    // used = input + cache creation + cache read of the last API call; limit = contextWindow
+    let evs = events(ProviderKind::Claude, "claude_new.jsonl");
+    assert_eq!(usage(&evs), vec![(2 + 8844 + 9279, Some(1_000_000))]);
+    let n = evs.len();
+    assert!(matches!(evs[n - 2], AgentEvent::Usage { .. }));
+    assert_eq!(evs[n - 1], AgentEvent::Done);
+}
+
+#[test]
+fn claude_usage_counts_only_the_last_iteration() {
+    let l = r#"{"type":"result","is_error":false,"usage":{"input_tokens":30,"cache_creation_input_tokens":300,"cache_read_input_tokens":3000,"iterations":[{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000},{"input_tokens":20,"cache_creation_input_tokens":200,"cache_read_input_tokens":2000}]},"modelUsage":{"claude-haiku":{"contextWindow":200000},"claude-opus":{"contextWindow":1000000}}}"#;
+    let evs = parse_line(ProviderKind::Claude, l);
+    assert_eq!(usage(&evs), vec![(2220, Some(1_000_000))]);
+    assert_eq!(evs.last(), Some(&AgentEvent::Done));
+}
+
+#[test]
+fn claude_usage_without_iterations_or_window() {
+    let l = r#"{"type":"result","is_error":false,"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}"#;
+    assert_eq!(usage(&parse_line(ProviderKind::Claude, l)), vec![(6, None)]);
+    let bare = r#"{"type":"result","is_error":false}"#;
+    assert_eq!(
+        parse_line(ProviderKind::Claude, bare),
+        vec![AgentEvent::Done]
+    );
+}
+
+#[test]
+fn antigravity_reports_the_last_step_not_the_summed_result() {
+    // the result's usage is summed over all steps of the turn; the context is the last step
+    let evs = events(ProviderKind::Antigravity, "antigravity_resume.jsonl");
+    assert_eq!(usage(&evs).last(), Some(&(2320 + 15010, None)));
+    assert_eq!(evs.last(), Some(&AgentEvent::Done));
+    let result = r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":9,"cache_read_tokens":9}}}"#;
+    assert_eq!(
+        parse_line(ProviderKind::Antigravity, result),
+        vec![AgentEvent::Done]
+    );
+}

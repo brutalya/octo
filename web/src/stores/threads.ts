@@ -42,6 +42,8 @@ interface ThreadsState {
   importSession: (kind: ProviderKind, externalId: string) => Promise<void>;
   setApproval: (id: string, approval: Approval) => Promise<void>;
   setModel: (id: string, model: string | null, effort: Effort | null) => Promise<void>;
+  /** A turn reported its context use; a report without a limit keeps the known one. */
+  setContext: (id: string, used: number, limit: number | null) => void;
   remove: (id: string) => Promise<void>;
   select: (id: string | null) => void;
 }
@@ -138,6 +140,12 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
         if (!live()) return;
         set({ threads: get().threads.map((x) => (x.id === id ? t : x)), error: null });
         save();
+      }),
+    setContext: (id, used, limit) =>
+      set({
+        threads: get().threads.map((x) =>
+          x.id === id ? { ...x, context: { used, limit: limit ?? x.context?.limit ?? null } } : x,
+        ),
       }),
     remove: (id) =>
       run(async (live) => {

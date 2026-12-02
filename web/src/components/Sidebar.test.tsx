@@ -17,7 +17,7 @@ const providers: ProviderStatus[] = [
 
 const now = Date.now();
 const t = (id: string, title: string, ago = 0): Thread => ({
-  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', created_at: 1, updated_at: now - ago,
+  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', context: null, created_at: 1, updated_at: now - ago,
 });
 const node = (node_id: string, name: string, is_self = false, online = true): NodeInfo => ({
   node_id, name, is_self, online, trust: is_self ? null : 'full', agents: is_self ? null : true,

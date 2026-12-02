@@ -152,6 +152,13 @@ pub enum AgentEvent {
     ApprovalDone {
         id: String,
     },
+    /// Context use after the last model call: tokens in context and the model's window.
+    Usage {
+        #[ts(type = "number")]
+        used: u64,
+        #[ts(type = "number | null")]
+        limit: Option<u64>,
+    },
     Done,
     Error {
         message: String,
@@ -184,6 +191,10 @@ pub struct ModelInfo {
     pub name: String,
     /// Reasoning effort levels the model offers; empty when it has none.
     pub efforts: Vec<Effort>,
+    /// Context window in tokens, when the provider tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub context: Option<u64>,
 }
 
 /// Reasoning effort of a CLI agent's model.

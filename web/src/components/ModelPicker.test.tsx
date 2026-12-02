@@ -28,6 +28,7 @@ const thread = (over: Partial<Thread> = {}): Thread => ({
   effort: null,
   cwd: null,
   origin: 'octo',
+  context: null,
   created_at: 0,
   updated_at: 0,
   ...over,
