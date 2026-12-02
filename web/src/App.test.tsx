@@ -39,7 +39,7 @@ beforeEach(() => {
     load: vi.fn().mockResolvedValue(undefined),
     loadProviders: vi.fn().mockResolvedValue(undefined),
   } as never);
-  useChatStore.setState({ load: vi.fn().mockResolvedValue(undefined) } as never);
+  useChatStore.setState({ load: vi.fn().mockResolvedValue(undefined), resume: vi.fn().mockResolvedValue(undefined) } as never);
   useFilesStore.setState({ load: vi.fn().mockResolvedValue(undefined) } as never);
 });
 
@@ -235,5 +235,40 @@ describe('App loading', () => {
     await act(async () => {});
     expect(threadsLoad.mock.calls.length).toBe(2);
     expect(useThreadsStore.getState().threads).toEqual([]);
+  });
+
+  it('back in front, the open thread catches up with its run (#113)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    const resume = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ resume, streaming: {} } as never);
+    useNodesStore.setState({ nodes: [], selectedId: null });
+    render(<App />);
+    await act(async () => {});
+    console.log('[Step 1/2] opening the thread asks about its run once');
+    expect(resume).toHaveBeenCalledWith('a');
+    resume.mockClear();
+    console.log('[Step 2/2] the app comes back from the background');
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(resume).toHaveBeenCalledWith('a');
+    vi.unstubAllGlobals();
+  });
+
+  it('the open device coming back online catches the open thread up (#113)', async () => {
+    const resume = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ resume, streaming: {} } as never);
+    const node = { node_id: 'r', name: 'Beta', is_self: false, online: false, trust: 'full' as const, agents: true };
+    useNodesStore.setState({ nodes: [node], selectedId: 'r' });
+    render(<App />);
+    await act(async () => {});
+    console.log('[Step 1/2] a thread of Beta is open while Beta cannot be reached');
+    act(() => useThreadsStore.setState({ threads: [t('a', 'First')], activeId: 'a' }));
+    resume.mockClear();
+    console.log('[Step 2/2] the device list sees Beta again');
+    await act(async () => {
+      useNodesStore.setState({ nodes: [{ ...node, online: true }] });
+    });
+    expect(resume).toHaveBeenCalledWith('a');
   });
 });

@@ -124,16 +124,34 @@ export function App() {
 
   // Back in front (phone unlocked): check the link at once and refresh what is shown.
   useWakeOnResume(() => {
+    // The open thread's stream may have died meanwhile; its run went on on the device (#113).
+    const open = useThreadsStore.getState().activeId;
+    if (open) void useChatStore.getState().resume(open);
     void useNodesStore.getState().load().then(() => {
       void useThreadsStore.getState().load();
       void useDevicesStore.getState().load();
     });
   });
 
+  // The open device is back: fetch a reply it finished while it could not be reached.
+  useEffect(
+    () =>
+      useNodesStore.subscribe((s, prev) => {
+        const online = (st: typeof s) => st.nodes.find((n) => n.node_id === st.selectedId)?.online;
+        const open = useThreadsStore.getState().activeId;
+        if (open && s.selectedId === prev.selectedId && online(s) === true && online(prev) === false) {
+          void useChatStore.getState().resume(open);
+        }
+      }),
+    [],
+  );
+
   useEffect(() => {
     if (activeId && !useChatStore.getState().streaming[activeId]) {
       void useChatStore.getState().load(activeId).catch(() => {});
       void useChatStore.getState().loadApprovals(activeId);
+      // A run that goes on without this client's stream (reopened app) is followed to its end.
+      void useChatStore.getState().resume(activeId);
     }
   }, [activeId]);
 
