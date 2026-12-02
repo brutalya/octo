@@ -386,6 +386,56 @@ async fn tunneled_sse_streams_incrementally() {
 }
 
 #[tokio::test]
+async fn run_state_through_the_tunnel_outlives_the_stream() {
+    let (a, b, id_b) = paired(None, None).await;
+    allow_agents(&b, &a).await;
+    let (_, t) = b
+        .json(
+            "POST",
+            "/api/threads",
+            Some(json!({"provider": "claude", "space": "public"})),
+        )
+        .await;
+    let tid = t["id"].as_str().unwrap();
+    let run = format!("/api/nodes/{id_b}/threads/{tid}/run");
+    eprintln!("[Step 1/3] a starts a slow run on b, then drops its stream (app in background)");
+    let mut r = a
+        .call(
+            "POST",
+            &format!("/api/nodes/{id_b}/threads/{tid}/messages"),
+            Some(json!({"content": "SLOW"})),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), r.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(r);
+    eprintln!("[Step 2/3] a asks b for the run state: still running on b");
+    let (s, v) = a.json("GET", &run, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({"running": true}));
+    eprintln!("[Step 3/3] cancelled through the tunnel: not running");
+    a.json(
+        "POST",
+        &format!("/api/nodes/{id_b}/threads/{tid}/cancel"),
+        None,
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, v) = a.json("GET", &run, None).await;
+        if v == json!({"running": false}) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "still running: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
 async fn tunneled_sse_ends_with_an_error_when_the_peer_goes_offline() {
     let (a, b, id_b) = paired(None, None).await;
     allow_agents(&b, &a).await;
