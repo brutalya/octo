@@ -165,7 +165,7 @@ export function ModelPicker({ thread }: { thread: Thread }) {
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => (open ? close() : setOpen(true))}
-        className={`flex h-10 min-w-0 items-center gap-1.5 rounded-xl px-2.5 text-[13px] max-md:h-11 ${
+        className={`flex h-10 min-w-0 max-w-full items-center gap-1.5 rounded-xl px-2.5 text-[13px] max-md:h-11 ${
           open ? 'bg-slate-100 text-slate-800' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
         }`}
       >
