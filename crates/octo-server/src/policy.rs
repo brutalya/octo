@@ -23,7 +23,7 @@ pub struct TunnelReq<'a> {
 }
 
 /// Routes reachable through the tunnel (allow-list by first path segment after `/api/`):
-/// threads (incl. messages, cancel), providers (incl. models), files, import, sync. Everything
+/// threads (incl. messages, cancel, run state), providers (incl. models), files, import, sync. Everything
 /// else (settings, pairing, nodes, unknown paths) is denied, so new routes are private by default.
 const TUNNEL_ROUTES: [&str; 5] = ["threads", "providers", "files", "import", "sync"];
 

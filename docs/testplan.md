@@ -44,7 +44,7 @@ A runs `POST /api/network/create {relay_url: $RELAY}` first.
 | P7 | Reuse a code after a completed pairing | Join fails, clear error, nothing stored |
 | P8 | Join with an expired code | Clear error, nothing stored |
 | P9 | A cancels the invite, then B joins | Join fails, nothing stored |
-| P10 | B is already in a network and joins A | Refused with "already paired"; A stores nothing |
+| P10 | B is already in a network and joins A | Refused with "this device is already in a network; leave it first" (409); A stores nothing |
 | P11 | Fault: B stops right after both confirmed, before it stores the welcome | A must not keep B as a member (no one-sided pairing); A reports the failure once B was silent for the grace (60 s) |
 | P12 | Fault: the relay stops between the two confirms | No one-sided state; both report a failure (within the grace, 60 s, if the relay stays down) |
 | P13 | Garbage, truncated, `http://` and wrong-relay-key codes | 4xx with a readable error; no crash; state idle |
@@ -104,6 +104,7 @@ Continues from S1. On B create a Private and a Public thread, and a Private and 
 | G3 | `FAIL` prompt | Error shown in the chat, not a broken view |
 | G4 | B goes offline during a run | A shows the device offline; no hang; history kept |
 | G5 | Import an outside session on B from A | Works when agents are allowed; refused otherwise |
+| G6 | `SLOWREPLY` prompt (one line, the rest after 20 s) from A's UI on B; the client goes away mid-run: page hidden and its connections to A cut for 10-20 s (e.g. through a TCP proxy that drops them, as a phone in the background does), then shown and reconnected | The run goes on on B. While hidden nothing says offline; once shown the UI asks `GET /api/nodes/<B>/threads/<id>/run` until the run ends, then shows the stored reply without a reload. "<B> is offline" only when a fresh check gets no answer (as in G4), and it goes away once B answers again |
 
 ## 6. Public files (one shared space)
 
