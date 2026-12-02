@@ -229,6 +229,8 @@ fn message_attachments_roundtrip() {
     let refs = vec![AttachmentRef {
         space: Space::Private,
         path: "a/b.txt".into(),
+        unit: None,
+        file_id: None,
     }];
     s.add_message_with(&t.id, Role::User, "see", &refs).unwrap();
     s.add_message(&t.id, Role::Assistant, "ok").unwrap();
@@ -436,10 +438,60 @@ fn attachments_roundtrip_in_one_transaction() {
     let a = AttachmentRef {
         space: Space::Public,
         path: "a.txt".into(),
+        unit: None,
+        file_id: None,
     };
     s.add_message_with(&t.id, Role::User, "hi", std::slice::from_ref(&a))
         .unwrap();
     assert_eq!(s.list_messages(&t.id).unwrap()[0].attachments, vec![a]);
+}
+
+#[test]
+fn attachment_ref_backward_compatible_json_and_sqlite() {
+    use octo_core::storage::AttachmentRef;
+    let legacy: AttachmentRef =
+        serde_json::from_str(r#"{"space":"private","path":"docs/a.txt"}"#).unwrap();
+    assert_eq!(
+        legacy,
+        AttachmentRef {
+            space: Space::Private,
+            path: "docs/a.txt".into(),
+            unit: None,
+            file_id: None,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        serde_json::json!({"space": "private", "path": "docs/a.txt"})
+    );
+
+    let shared = AttachmentRef {
+        space: Space::Private,
+        path: "Plans/notes.md".into(),
+        unit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+        file_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+    };
+    let s = db();
+    let t = s
+        .create_thread_in(
+            ProviderKind::Ollama,
+            Space::Private,
+            Approval::Confirm,
+            Some("m"),
+            None,
+        )
+        .unwrap();
+    s.add_message_with(
+        &t.id,
+        Role::User,
+        "shared",
+        &[legacy.clone(), shared.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        s.list_messages(&t.id).unwrap()[0].attachments,
+        vec![legacy, shared]
+    );
 }
 
 #[test]

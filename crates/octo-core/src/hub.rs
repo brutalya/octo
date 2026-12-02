@@ -513,6 +513,14 @@ impl Hub {
     ) -> Result<(String, Vec<ImageData>), CoreError> {
         for a in attachments {
             check_attachment(thread.space, a.space)?;
+            if a.unit.is_some() != a.file_id.is_some() {
+                return Err(CoreError::Invalid(
+                    "attachment unit and file_id must be provided together",
+                ));
+            }
+            if a.unit.is_some() && a.space != Space::Private {
+                return Err(PolicyError::AttachmentSpace.into());
+            }
         }
         if attachments.len() > MAX_ATTACHMENTS {
             return Err(CoreError::TooLarge(format!(
@@ -526,11 +534,22 @@ impl Hub {
             let mut total = 0usize;
             for a in &refs {
                 // sizes first (metadata / index): nothing big is ever read or decrypted
-                let size = store.size(a.space, &a.path)? as usize;
+                let (label, size) = match (&a.unit, &a.file_id) {
+                    (Some(u), Some(fid)) => {
+                        let (unit_path, sz) = store.shares()?.attach_info(u, fid)?;
+                        let label = if a.path.is_empty() {
+                            unit_path
+                        } else {
+                            crate::files::path::normalize(&a.path)
+                                .map_err(crate::files::FilesError::from)?
+                        };
+                        (label, sz as usize)
+                    }
+                    _ => (a.path.clone(), store.size(a.space, &a.path)? as usize),
+                };
                 if size > MAX_READ_BYTES {
                     return Err(CoreError::UnsupportedMedia(format!(
-                        "{}: larger than 20 MB",
-                        a.path
+                        "{label}: larger than 20 MB"
                     )));
                 }
                 total += size;
@@ -539,8 +558,22 @@ impl Hub {
                 }
             }
             for a in &refs {
-                let data = store.read(a.space, &a.path)?;
-                out.push((a.path.clone(), a.space, load(&a.path, &data)?));
+                let (label, data) = match (&a.unit, &a.file_id) {
+                    (Some(u), Some(fid)) => {
+                        let shares = store.shares()?;
+                        let (unit_path, _) = shares.attach_info(u, fid)?;
+                        let data = shares.attach_read(u, fid)?;
+                        let label = if a.path.is_empty() {
+                            unit_path
+                        } else {
+                            crate::files::path::normalize(&a.path)
+                                .map_err(crate::files::FilesError::from)?
+                        };
+                        (label, data)
+                    }
+                    _ => (a.path.clone(), store.read(a.space, &a.path)?),
+                };
+                out.push((label.clone(), a.space, load(&label, &data)?));
             }
             Ok::<_, CoreError>(out)
         })

@@ -1322,3 +1322,45 @@ fn pulls_from_an_unconfirmed_member_stop_after_refusals() {
     }
     assert_eq!(c.shares.units_with("b", &p(&c)), vec![unit]);
 }
+
+#[test]
+fn private_reads_resolve_shares_in_files() {
+    use octo_core::files::Files;
+    use octo_core::storage::Space;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let fa = Files::open(dir_a.path(), "a").unwrap();
+    let fb = Files::open(dir_b.path(), "b").unwrap();
+
+    fa.write(Space::Private, "docs/a.txt", b"shared-secret")
+        .unwrap();
+    let pa = peers("a", &["b"]);
+    let pb = peers("b", &["a"]);
+    let u = fa.shares().unwrap().share_path("docs", &pa).unwrap();
+
+    // Unshared private read is gone once moved into unit, so Files::size/read must resolve via shares.
+    assert_eq!(fa.size(Space::Private, "docs/a.txt").unwrap(), 13);
+    assert_eq!(
+        fa.read(Space::Private, "docs/a.txt").unwrap(),
+        b"shared-secret"
+    );
+
+    // Deliver unit to b (not held locally yet).
+    let bc = fa.shares().unwrap().add_member(&u.id, "b", &pa).unwrap();
+    fb.shares().unwrap().apply_log(bc.log, "a", &pb).unwrap();
+    if let Some(k) = bc.key {
+        fb.shares().unwrap().apply_key(&u.id, k, "a", &pb).unwrap();
+    }
+    let m = fa.shares().unwrap().manifest_for(&u.id, "b", &pa).unwrap();
+    fb.shares().unwrap().merge(&u.id, m, "a", &pb).unwrap();
+
+    assert!(matches!(
+        fb.size(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+    assert!(matches!(
+        fb.read(Space::Private, "docs/a.txt"),
+        Err(FilesError::NotFound)
+    ));
+}

@@ -122,7 +122,14 @@ impl Files {
     pub fn size(&self, space: Space, path: &str) -> Result<u64, FilesError> {
         match space {
             Space::Public => self.public.size(path),
-            Space::Private => self.private()?.size(path),
+            Space::Private => match self.private()?.size(path) {
+                Ok(n) => Ok(n),
+                Err(FilesError::NotFound) => match self.resolve_share(path)? {
+                    Some((_, _, size)) => Ok(size),
+                    None => Err(FilesError::NotFound),
+                },
+                Err(e) => Err(e),
+            },
         }
     }
 
@@ -130,8 +137,44 @@ impl Files {
     pub fn read(&self, space: Space, path: &str) -> Result<Vec<u8>, FilesError> {
         match space {
             Space::Public => self.public.read(path),
-            Space::Private => self.private()?.read(path),
+            Space::Private => match self.private()?.read(path) {
+                Ok(d) => Ok(d),
+                Err(FilesError::NotFound) => match self.resolve_share(path)? {
+                    Some((unit, fid, _)) => {
+                        self.shares()?
+                            .attach_read(&unit, &fid)
+                            .map_err(|e| match e {
+                                ShareError::Files(f) => f,
+                                _ => FilesError::NotFound,
+                            })
+                    }
+                    None => Err(FilesError::NotFound),
+                },
+                Err(e) => Err(e),
+            },
         }
+    }
+
+    fn has_shares(&self) -> bool {
+        self.shares
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+            || self.private_root.join("shares").exists()
+    }
+
+    fn resolve_share(&self, path: &str) -> Result<Option<(String, String, u64)>, FilesError> {
+        let norm = path::normalize(path)?;
+        if norm.is_empty() {
+            return Err(FilesError::IsDir);
+        }
+        if !self.has_shares() {
+            return Ok(None);
+        }
+        self.shares()?.resolve_by_path(&norm).map_err(|e| match e {
+            ShareError::Files(f) => f,
+            _ => FilesError::NotFound,
+        })
     }
 
     /// The share units of this device (opened on first use, with the private store).

@@ -306,3 +306,33 @@ fn forwarded_response_headers_are_sanitized() {
         assert_eq!(get(&h, "content-disposition"), None, "{bad}");
     }
 }
+
+#[test]
+fn shares_fetch_and_public_fetch_tunnel_policy() {
+    let fetch_share =
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files/bbbbbbbbbbbbbbbbbbbbbbbbbb/fetch";
+    assert!(path_allowed(fetch_share));
+    assert!(path_allowed("/api/files/public/fetch"));
+    assert!(!path_allowed("/api/shares"));
+    assert!(!path_allowed(
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files"
+    ));
+    assert!(!path_allowed(
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/members"
+    ));
+    assert!(!path_allowed(
+        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files/bbbbbbbbbbbbbbbbbbbbbbbbbb/content"
+    ));
+
+    assert!(tunnel_allows(Trust::Full, &req("POST", fetch_share)));
+    assert!(!tunnel_allows(Trust::Full, &req("GET", fetch_share)));
+    assert!(!tunnel_allows(Trust::Public, &req("POST", fetch_share)));
+    assert!(tunnel_allows(
+        Trust::Full,
+        &req("POST", "/api/files/public/fetch")
+    ));
+    assert!(tunnel_allows(
+        Trust::Public,
+        &req("POST", "/api/files/public/fetch")
+    ));
+}

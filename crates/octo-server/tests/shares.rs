@@ -954,3 +954,72 @@ async fn share_api_errors_follow_the_spec() {
     let msg = v["error"].as_str().unwrap_or_default();
     assert!(!msg.is_empty() && msg != "internal error", "{v}");
 }
+
+#[tokio::test]
+async fn chat_node_fetches_missing_shared_and_public_files_and_denies_non_member() {
+    let (a, b, c) = trio().await;
+    let (id_a, id_b, id_c) = (a.id().await, b.id().await, c.id().await);
+    let (unit, fid) = share_docs(&a, &b).await;
+
+    // Beta does not hold a.txt yet; Gamma is NOT a member of the share unit.
+    assert_eq!(b.content(&unit, &fid).await, None);
+
+    // Non-member Gamma cannot trigger fetch on Alpha or Beta through the tunnel.
+    let (s, _) = c
+        .json(
+            "POST",
+            &format!("/api/nodes/{id_a}/shares/{unit}/files/{fid}/fetch"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = c
+        .json(
+            "POST",
+            &format!("/api/nodes/{id_b}/shares/{unit}/files/{fid}/fetch"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Alpha triggers fetch on Beta through the node proxy -> Beta fetches directly from Alpha.
+    let (s, _) = a
+        .json(
+            "POST",
+            &format!("/api/nodes/{id_b}/shares/{unit}/files/{fid}/fetch"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), b"hello");
+
+    // Public file on Gamma only: Alpha tells Beta to fetch it directly from Gamma.
+    c.upload("/api/files/public", "gamma-only.txt", b"from-gamma")
+        .await;
+    let (s, _) = a
+        .json(
+            "POST",
+            &format!("/api/nodes/{id_b}/files/public/fetch"),
+            Some(json!({"path": "gamma-only.txt", "from": [id_c]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, raw) = b
+        .raw("GET", "/api/files/public/content?path=gamma-only.txt")
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(raw, b"from-gamma");
+
+    // When Gamma is offline, fetching a Gamma-only file on Beta returns 502.
+    c.upload("/api/files/public", "offline-only.txt", b"gone")
+        .await;
+    drop(stop(c));
+    let (s, _) = a
+        .json(
+            "POST",
+            &format!("/api/nodes/{id_b}/files/public/fetch"),
+            Some(json!({"path": "offline-only.txt", "from": [id_c]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+}
