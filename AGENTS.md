@@ -22,6 +22,7 @@ Source of truth: this file + `docs/`. The old project `tasktree` is reference on
 - Minimal. No decorative headers, no badges, no emoji, no placeholder "coming soon" features, no explanatory text that the UI already makes obvious.
 - Show only configured/installed providers.
 - Icons: lucide-react. No CDN assets (works offline).
+- New or changed UI (new elements, controls, panels, dialogs, layout changes) needs the owner's approval before implementation: make mockups first, get an explicit OK, then build. Bug fixes that restore intended behaviour without changing the UI are exempt.
 
 ## Docs
 - README and `docs/deploy.md` must be updated in the same commit as any change to build, run, deploy, ports, flags or config.
