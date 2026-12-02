@@ -43,8 +43,25 @@ export function App() {
       void useThreadsStore.getState().load();
       void useThreadsStore.getState().loadProviders();
     }
+    /**
+     * The remembered device was reopened and its chats have not loaded yet. The device list can
+     * still call it online for a few seconds after it stopped: if its chats do not load, or the list
+     * then says it is offline, this device opens instead, as when it was known offline at once.
+     */
+    let restoring: string | null = null;
+    let disposed = false;
+    const fallBack = () => {
+      const id = restoring;
+      restoring = null;
+      if (!disposed && id !== null && useNodesStore.getState().selectedId === id) useNodesStore.getState().select(null);
+    };
+    const unsubscribe = useNodesStore.subscribe((s) => {
+      if (restoring !== null && s.nodes.some((n) => n.node_id === restoring && !n.online)) fallBack();
+    });
     void useNodesStore.getState().load().finally(() => {
-      if (useNodesStore.getState().selectedId === null) {
+      if (disposed) return;
+      const selectedId = useNodesStore.getState().selectedId;
+      if (selectedId === null) {
         // The remembered device was offline or turned this one away: this device opens instead.
         if (remoteFirst) {
           void useThreadsStore.getState().load();
@@ -54,11 +71,21 @@ export function App() {
       }
       // A stored remote device was restored: its data replaces the local list loaded above.
       useThreadsStore.setState({ threads: [], activeId: null, error: null });
-      void useThreadsStore.getState().load();
+      restoring = selectedId;
+      void useThreadsStore.getState().load().then(() => {
+        if (restoring === null) return;
+        const { threads, error } = useThreadsStore.getState();
+        if (useNodesStore.getState().selectedId === restoring && threads.length === 0 && error !== null) fallBack();
+        else restoring = null;
+      });
       void useThreadsStore.getState().loadProviders();
     });
     const poll = setInterval(() => void useNodesStore.getState().load(), 5000);
-    return () => clearInterval(poll);
+    return () => {
+      disposed = true;
+      unsubscribe();
+      clearInterval(poll);
+    };
   }, []);
 
   // Back in front (phone unlocked): check the link at once and refresh what is shown.

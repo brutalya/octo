@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useChatStore } from './chat';
 import { useThreadsStore } from './threads';
+import { setNodeBase } from '../api/client';
 import type { Message, Thread } from '../api/types';
 
 function sse(...events: object[]): Response {
@@ -193,6 +194,51 @@ describe('chat store', () => {
     await useChatStore.getState().stop('t1');
     await p;
     expect(order).toEqual(['cancel', 'abort']);
+  });
+
+  it('a stop whose stream closes before the cancel answers ends as cancelled, not as an error (#108)', async () => {
+    console.log('[Step 1/3] a run on another device streams its session event and stays open');
+    setNodeBase('b');
+    const enc = new TextEncoder();
+    let closeStream: () => void = () => {};
+    let answerCancel: () => void = () => {};
+    const history: Message[] = [
+      { id: 'm1', thread_id: 't1', role: 'user', content: 'SLOW please', attachments: [], created_at: 1 },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/nodes/b/threads/t1/messages' && init?.method === 'POST') {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode('event: session\ndata: {"type":"session","id":"s"}\n\n'));
+            closeStream = () => c.close();
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url === '/api/nodes/b/threads/t1/cancel') {
+        // The device kills the run and the tunneled stream closes before the 204 reaches the UI.
+        closeStream();
+        return new Promise<Response>((r) => (answerCancel = () => r(new Response(null, { status: 204 }))));
+      }
+      if (url === '/api/nodes/b/threads/t1/messages') return json(history);
+      return json([thread]);
+    }));
+    try {
+      const p = useChatStore.getState().send('t1', 'SLOW please');
+      await vi.waitFor(() => expect(useChatStore.getState().streaming['t1']).toBeDefined());
+      console.log('[Step 2/3] the user stops; the stream ends while the cancel is in flight');
+      const stopped = useChatStore.getState().stop('t1');
+      await p;
+      answerCancel();
+      await stopped;
+      console.log('[Step 3/3] no error is shown; history is the stored prompt');
+      const msgs = useChatStore.getState().messages['t1'];
+      expect(msgs.some((m) => m.role === 'error')).toBe(false);
+      expect(msgs).toEqual(history);
+      expect(useChatStore.getState().streaming['t1']).toBeUndefined();
+    } finally {
+      setNodeBase(null);
+    }
   });
 
   it('load fetches messages for a thread', async () => {
