@@ -12,13 +12,16 @@
 //! for up to `PEER_GRACE`: its link reconnects to the same pairing and a sealed message the
 //! relay could not deliver meanwhile is sent again (the receiver ignores copies it already read).
 //! Frames: `[2][kind][bytes]`, kind 0x21 msg1, 0x22 msg2, 0x23 msg3, 0x24 transport (JSON),
-//! 0x25 busy (plaintext: the code is taken), 0x26 heartbeat (plaintext, ignored).
+//! 0x25 busy (plaintext: the code is taken), 0x26 heartbeat (plaintext; body `[1]`: "I was off
+//! the relay, send again what I may have missed", older versions ignore the body).
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
 use crate::membership::{
     Change, Member, MemberState, Membership, NetworkKey, PrivateKey, Trust, valid_display_name,
 };
-use crate::relay_client::{ERR_PEER_UNAVAILABLE, Event, LinkWaker, RelayClientConfig, RelayHandle};
+use crate::relay_client::{
+    ERR_BUSY, ERR_PEER_UNAVAILABLE, Event, LinkWaker, RelayClientConfig, RelayHandle,
+};
 use blake2::{Blake2s256, Digest};
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,9 @@ const K_HS3: u8 = 0x23;
 const K_DATA: u8 = 0x24;
 const K_BUSY: u8 = 0x25;
 const K_BEAT: u8 = 0x26;
+/// Heartbeat body of a side that is back on the relay: the peer sends its unanswered message
+/// again (it may have gone into a connection the relay no longer delivers to).
+const BEAT_RESEND: u8 = 1;
 const BUF: usize = crate::NOISE_MAX;
 /// How long a relay connection attempt may take before pairing gives up.
 const RELAY_WAIT: Duration = Duration::from_secs(10);
@@ -47,8 +53,10 @@ const RELAY_WAIT: Duration = Duration::from_secs(10);
 const REPLY_WAIT: Duration = Duration::from_secs(10);
 /// How long the host waits for the joiner's `ack` after the welcome, on top of the grace.
 const ACK_WAIT: Duration = Duration::from_secs(15);
-/// How long the joiner waits for the host's `done` after its ack, on top of the grace.
-const DONE_WAIT: Duration = Duration::from_secs(10);
+/// How long the joiner waits for the host's `done` after its ack, on top of the grace. It
+/// outlasts the host's wait for the ack (which started earlier, at the welcome) by a few beats,
+/// so the joiner sees the host give up instead of timing out first.
+const DONE_WAIT: Duration = Duration::from_secs(25);
 /// Heartbeat after the handshake: a peer that sends none is away.
 const BEAT: Duration = Duration::from_secs(2);
 /// How long a pairing waits for a peer it does not hear from, or for its own relay link, before
@@ -246,10 +254,14 @@ fn seal(t: &mut TransportState, m: &PairMsg) -> Result<Vec<u8>> {
     Ok(frame(K_DATA, &out[..n]))
 }
 
-fn open(t: &mut TransportState, body: &[u8]) -> Result<PairMsg> {
+/// `None` when `body` does not open with the next nonce (a copy of a message already read; the
+/// transport state is unchanged). A message that opens but is no pairing message is an error.
+fn open(t: &mut TransportState, body: &[u8]) -> Result<Option<PairMsg>> {
     let mut pl = Zeroizing::new(vec![0u8; body.len()]);
-    let n = t.read_message(body, &mut pl)?;
-    Ok(serde_json::from_slice(&pl[..n])?)
+    let Ok(n) = t.read_message(body, &mut pl) else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&pl[..n])?))
 }
 
 fn relay_cfg(url: &str, key: &NodeKey, token: &PairingToken) -> RelayClientConfig {
@@ -341,10 +353,16 @@ struct Chan {
     /// The last sealed message until the peer answers with one: the relay drops frames for a
     /// peer that is away, so after a disruption it is sent again with every beat.
     unanswered: Option<Vec<u8>>,
-    /// Since `unanswered` went out, the peer was unreachable or this side's link dropped.
+    /// Since `unanswered` went out, it may have been lost: the peer was unreachable or busy,
+    /// this side's link dropped, the peer sent a copy of a message already read, or the peer
+    /// asked for it after it was off the relay.
     disrupted: bool,
-    /// Fail with `PEER_GONE` at the first "peer unavailable" instead of after the grace.
-    stop_on_unavailable: bool,
+    /// This side is back on the relay: beats ask the peer to send its unanswered message again
+    /// until a frame from the peer arrives.
+    ask_resend: bool,
+    /// A "peer unavailable" after this instant ends the pairing with `PEER_GONE` (the peer gave
+    /// up) instead of counting as a disruption.
+    gone_after: Option<Instant>,
 }
 
 impl Chan {
@@ -370,7 +388,8 @@ impl Chan {
             drops: 0,
             unanswered: None,
             disrupted: false,
-            stop_on_unavailable: false,
+            ask_resend: false,
+            gone_after: None,
         }
     }
 
@@ -419,6 +438,15 @@ impl Chan {
         }
     }
 
+    /// The unanswered message may not have reached the peer: send it again from the next beat
+    /// on (at once if this is news).
+    fn may_be_lost(&mut self) {
+        if self.unanswered.is_some() && !self.disrupted {
+            self.disrupted = true;
+            self.next_beat = Instant::now();
+        }
+    }
+
     /// Next message from the peer before `until` (`Timeout` then). Sends a heartbeat every
     /// `BEAT`. Waits up to the grace for a peer it does not hear from (`PEER_GONE` then) and for
     /// this side's own relay link (`RELAY_LOST`). Fails when the peer speaks another version or
@@ -441,8 +469,11 @@ impl Chan {
                 continue;
             }
             if self.down_since.take().is_some() {
-                // Back on the relay: tell the peer at once, with what it may have missed.
+                // Back on the relay: tell the peer at once, with what it may have missed, and
+                // ask for what this side may have missed (it may have gone into the old
+                // connection, which the relay kept until this one replaced it).
                 self.next_beat = now;
+                self.ask_resend = true;
             }
             if now >= self.heard_at + self.grace {
                 return Err(fail(PEER_GONE));
@@ -452,7 +483,8 @@ impl Chan {
             }
             if now >= self.next_beat {
                 self.next_beat = now + BEAT;
-                let _ = self.relay.send(self.peer, frame(K_BEAT, &[])).await;
+                let body: &[u8] = if self.ask_resend { &[BEAT_RESEND] } else { &[] };
+                let _ = self.relay.send(self.peer, frame(K_BEAT, body)).await;
                 if let (true, Some(f)) = (self.disrupted, &self.unanswered) {
                     let _ = self.relay.send(self.peer, f.clone()).await;
                 }
@@ -476,19 +508,25 @@ impl Chan {
                         continue;
                     }
                     self.heard_at = Instant::now();
+                    self.ask_resend = false;
                     if *v != PAIR_VERSION {
                         return Err(fail(UPDATE));
                     }
                     match *kind {
-                        // A copy of a message already read (sent again after a disruption) does
-                        // not open with the next nonce: ignored, the transport is unchanged.
-                        K_DATA => {
-                            if let Ok(m) = open(&mut self.t, body) {
+                        K_DATA => match open(&mut self.t, body) {
+                            Ok(Some(m)) => {
                                 self.unanswered = None;
                                 self.disrupted = false;
                                 return Ok(m);
                             }
-                        }
+                            // A copy of a message already read (sent again after a disruption)
+                            // does not open with the next nonce: ignored, the transport is
+                            // unchanged. The peer sends copies only while it waits for an
+                            // answer, so ours may be lost: send it again.
+                            Ok(None) => self.may_be_lost(),
+                            Err(_) => return Err(fail(BAD_ANSWER)),
+                        },
+                        K_BEAT if body.first() == Some(&BEAT_RESEND) => self.may_be_lost(),
                         K_BUSY => return Err(fail(TAKEN)),
                         _ => {}
                     }
@@ -498,11 +536,13 @@ impl Chan {
                         .busy_at
                         .is_none_or(|t| t.elapsed() > Duration::from_secs(2)) =>
                 {
-                    if self.stop_on_unavailable {
+                    if self.gone_after.is_some_and(|t| Instant::now() >= t) {
                         return Err(fail(PEER_GONE));
                     }
-                    self.disrupted |= self.unanswered.is_some();
+                    self.may_be_lost();
                 }
+                // The relay could not queue a frame for the peer: it may be ours.
+                Event::RelayError(ERR_BUSY) => self.may_be_lost(),
                 Event::Disconnected => self.link_down(Instant::now()),
                 _ => {}
             }
@@ -878,7 +918,11 @@ impl Welcomed {
     /// Sends the ack. With a host that answers `done`, waits for it: a host that is gone while
     /// this side's link stayed up never stored this device (it gave up), so this fails and the
     /// caller undoes the network. After a drop of this side's link that cannot be told apart
-    /// from a lost `done`, so the network is kept.
+    /// from a lost `done`, so the network is kept. The host is gone when it is not heard for the
+    /// grace, or reported unavailable once its own wait for the ack is surely over; before
+    /// that, "unavailable" may be a host that is away for a moment, so the ack is sent again.
+    /// The wait outlasts the host's wait for the ack (it is not cut by the code's deadline,
+    /// which bounds the host's), so it never ends while the host may still give up.
     pub async fn ack(mut self) -> Result<()> {
         if !self.done {
             let r = self.ch.send_now(&PairMsg::Ack).await;
@@ -894,11 +938,9 @@ impl Welcomed {
             return Err(e);
         }
         let drops = self.ch.drops;
-        self.ch.stop_on_unavailable = true;
-        let until = self
-            .ch
-            .deadline
-            .min(Instant::now() + self.ch.grace + DONE_WAIT);
+        let now = Instant::now();
+        self.ch.gone_after = Some(self.ch.deadline.min(now + self.ch.grace + ACK_WAIT));
+        let until = now + self.ch.grace + DONE_WAIT;
         let r = loop {
             match self.ch.recv(until).await {
                 Ok(PairMsg::Done) => break Ok(()),
@@ -1371,5 +1413,67 @@ mod tests {
             .unwrap();
         assert_eq!(describe(&e), UPDATE);
         drop(silent);
+    }
+
+    /// The host gives up on the ack at most `ACK_WAIT` after the grace, counted from the
+    /// welcome; the joiner's wait for `done` starts later (at its ack) and must outlast it by a
+    /// few beats, so it sees the host's abort or its absence instead of timing out first and
+    /// keeping a network the host never stored.
+    #[test]
+    fn joiner_waits_for_done_longer_than_the_host_waits_for_the_ack() {
+        assert!(
+            DONE_WAIT >= ACK_WAIT + 3 * BEAT,
+            "{DONE_WAIT:?} vs {ACK_WAIT:?}"
+        );
+    }
+
+    /// Transports of a completed XX handshake between `a` (initiator) and `b`.
+    fn transports(a: &NodeKey, b: &NodeKey) -> (TransportState, TransportState) {
+        let secret = [7u8; 16];
+        let mut i = xx_state(true, a, &secret).unwrap();
+        let mut r = xx_state(false, b, &secret).unwrap();
+        let (mut m, mut p) = (vec![0u8; BUF], vec![0u8; BUF]);
+        let n = i.write_message(&[], &mut m).unwrap();
+        r.read_message(&m[..n], &mut p).unwrap();
+        let n = r.write_message(&[], &mut m).unwrap();
+        i.read_message(&m[..n], &mut p).unwrap();
+        let n = i.write_message(&[], &mut m).unwrap();
+        r.read_message(&m[..n], &mut p).unwrap();
+        (
+            i.into_transport_mode().unwrap(),
+            r.into_transport_mode().unwrap(),
+        )
+    }
+
+    /// A sealed message that opens but is not a pairing message ends the pairing as an invalid
+    /// answer (only a copy that does not open is ignored).
+    #[tokio::test]
+    async fn a_sealed_message_that_is_not_json_is_a_bad_answer() {
+        let url = relay_url().await;
+        let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
+        let token = PairingToken::generate(ka.node_id());
+        let ra = RelayHandle::connect(relay_cfg(&url, &ka, &token));
+        let rb = RelayHandle::connect(relay_cfg(&url, &kb, &token));
+        ra.wait_online(Duration::from_secs(5)).await.unwrap();
+        rb.wait_online(Duration::from_secs(5)).await.unwrap();
+        let (mut ta, tb) = transports(&ka, &kb);
+        let mut ch = Chan::new(
+            rb,
+            tb,
+            ka.node_id(),
+            Instant::now() + Duration::from_secs(30),
+            false,
+        );
+        let mut out = vec![0u8; 64];
+        let n = ta.write_message(b"not json", &mut out).unwrap();
+        ra.send(kb.node_id(), frame(K_DATA, &out[..n]))
+            .await
+            .unwrap();
+        let e = ch
+            .recv(Instant::now() + Duration::from_secs(3))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(describe(&e), BAD_ANSWER);
     }
 }

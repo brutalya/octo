@@ -806,3 +806,198 @@ async fn ack_to_a_host_that_gave_up_fails() {
         .expect("ack must not hang");
     assert_eq!(describe(&r.unwrap_err()), pairing_mod::NOT_FINISHED);
 }
+
+// ---------------------------------------------------------------- frames lost without an error
+
+/// Waits for a pairing task, failing the test when it does not end in time.
+async fn within<T>(what: &str, h: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(15), h)
+        .await
+        .unwrap_or_else(|_| panic!("{what} must finish"))
+        .unwrap()
+}
+
+/// The host's relay socket goes half-open after the welcome: the joiner's ack goes into the
+/// stale connection without an error on either side. The host reconnects (its new connection
+/// replaces the stale one at the relay) and the joiner, which saw nothing wrong, sends the ack
+/// again: both store each other instead of the joiner keeping a network the host never stored.
+#[tokio::test]
+async fn ack_lost_silently_at_the_host_is_sent_again() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let hpx = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&hpx.url(), &url(addr), "laptop", Duration::from_secs(10)).await;
+    println!("[Step 1/4] the host accepts; the joiner gets the welcome");
+    let h = tokio::spawn(async move {
+        let mut ma = eph();
+        let r = hp.finish(true, Trust::Full, &mut ma).await;
+        (r, ma)
+    });
+    let mut mb = eph();
+    let w = jp.accept(&mut mb).await.unwrap();
+    println!("[Step 2/4] the host's socket goes half-open; the joiner acks into it");
+    hpx.half_open(Dir::ToClient);
+    let j = tokio::spawn(async move { w.ack().await.map(|()| mb) });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!h.is_finished(), "the host cannot have the ack yet");
+    println!("[Step 3/4] the host reconnects");
+    hpx.reconnect();
+    let (rh, ma) = within("host", h).await;
+    let mb = within("joiner", j).await;
+    println!("[Step 4/4] both stored each other");
+    assert_eq!(rh.unwrap().node_id, kb.node_id());
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.unwrap().get(&ka.node_id()).is_some());
+}
+
+/// The joiner's confirm goes into a half-open host socket. Nothing tells the joiner; once the
+/// host is back on the relay it asks for what it may have missed, and the pairing completes.
+#[tokio::test]
+async fn confirm_lost_silently_at_the_host_is_sent_again() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let hpx = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&hpx.url(), &url(addr), "laptop", Duration::from_secs(10)).await;
+    println!("[Step 1/3] the host's socket is half-open; the joiner confirms into it");
+    hpx.half_open(Dir::ToClient);
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        jp.finish(true, &mut mb).await.map(|_| mb)
+    });
+    let h = tokio::spawn(async move {
+        let mut ma = eph();
+        let r = hp.finish(true, Trust::Public, &mut ma).await;
+        (r, ma)
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    println!("[Step 2/3] the host reconnects");
+    hpx.reconnect();
+    let (rh, ma) = within("host", h).await;
+    let mb = within("joiner", j).await;
+    println!("[Step 3/3] both stored each other");
+    assert!(rh.is_ok(), "{:?}", rh.map_err(|e| describe(&e)));
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.unwrap().get(&ka.node_id()).is_some());
+}
+
+/// The confirm is swallowed by the joiner's own half-open socket before it reaches the relay.
+/// The joiner's link is replaced, and the confirm goes out again.
+#[tokio::test]
+async fn confirm_lost_silently_at_the_joiner_is_sent_again() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let jpx = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&url(addr), &jpx.url(), "laptop", Duration::from_secs(10)).await;
+    println!("[Step 1/3] the joiner's socket is half-open; it confirms into it");
+    jpx.half_open(Dir::ToRelay);
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        jp.finish(true, &mut mb).await.map(|_| mb)
+    });
+    let h = tokio::spawn(async move {
+        let mut ma = eph();
+        let r = hp.finish(true, Trust::Public, &mut ma).await;
+        (r, ma)
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    println!("[Step 2/3] the joiner reconnects");
+    jpx.reconnect();
+    let (rh, ma) = within("host", h).await;
+    let mb = within("joiner", j).await;
+    println!("[Step 3/3] both stored each other");
+    assert!(rh.is_ok(), "{:?}", rh.map_err(|e| describe(&e)));
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.unwrap().get(&ka.node_id()).is_some());
+}
+
+/// The joiner switches networks after its confirm: the host's welcome goes into the stale
+/// connection the relay still holds, and the joiner's reconnect replaces it. The joiner sends
+/// its confirm again, which the host already read: that copy makes the host send the welcome
+/// again.
+#[tokio::test]
+async fn welcome_lost_in_a_stale_joiner_link_is_sent_again() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let jpx = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&url(addr), &jpx.url(), "laptop", Duration::from_secs(10)).await;
+    println!("[Step 1/4] the joiner confirms");
+    let j = tokio::spawn(async move {
+        let mut mb = eph();
+        jp.finish(true, &mut mb).await.map(|_| mb)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    println!("[Step 2/4] its socket goes half-open; the host accepts into it");
+    jpx.half_open(Dir::ToClient);
+    let h = tokio::spawn(async move {
+        let mut ma = eph();
+        let r = hp.finish(true, Trust::Full, &mut ma).await;
+        (r, ma)
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    println!("[Step 3/4] the joiner reconnects");
+    jpx.reconnect();
+    let (rh, ma) = within("host", h).await;
+    let mb = within("joiner", j).await;
+    println!("[Step 4/4] both stored each other");
+    assert!(rh.is_ok(), "{:?}", rh.map_err(|e| describe(&e)));
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.unwrap().get(&ka.node_id()).is_some());
+}
+
+/// The joiner's socket goes half-open right after the welcome: its ack still reaches the host,
+/// which stores it, but the `done` is lost. The joiner's link dropped since the ack, so it keeps
+/// the network: both sides have each other.
+#[tokio::test]
+async fn joiner_link_dropping_after_the_ack_keeps_both_sides() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let jpx = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&url(addr), &jpx.url(), "laptop", Duration::from_secs(10)).await;
+    let h = tokio::spawn(async move {
+        let mut ma = eph();
+        let r = hp.finish(true, Trust::Full, &mut ma).await;
+        (r, ma)
+    });
+    println!("[Step 1/3] the joiner gets the welcome; its socket goes half-open");
+    let mut mb = eph();
+    let w = jp.accept(&mut mb).await.unwrap();
+    jpx.half_open(Dir::ToClient);
+    let j = tokio::spawn(async move { w.ack().await.map(|()| mb) });
+    let (rh, ma) = within("host", h).await;
+    assert!(rh.is_ok(), "{:?}", rh.map_err(|e| describe(&e)));
+    println!("[Step 2/3] the host stored it; the joiner reconnects");
+    jpx.reconnect();
+    let mb = within("joiner", j).await;
+    println!("[Step 3/3] both stored each other");
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.unwrap().get(&ka.node_id()).is_some());
+}
+
+/// The host's link drops while the joiner acks (the relay reports it unavailable). Once back
+/// it gets the ack again and both store each other.
+#[tokio::test]
+async fn host_link_dropping_during_the_ack_still_pairs() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let hpx = CutProxy::start(addr).await;
+    let (hp, jp, ka, kb) =
+        handshake_via(&hpx.url(), &url(addr), "laptop", Duration::from_secs(10)).await;
+    let h = tokio::spawn(async move {
+        let mut ma = eph();
+        let r = hp.finish(true, Trust::Full, &mut ma).await;
+        (r, ma)
+    });
+    println!("[Step 1/3] the joiner gets the welcome; the host is cut off");
+    let mut mb = eph();
+    let w = jp.accept(&mut mb).await.unwrap();
+    hpx.cut();
+    let j = tokio::spawn(async move { w.ack().await.map(|()| mb) });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    println!("[Step 2/3] the host is back");
+    hpx.restore();
+    let (rh, ma) = within("host", h).await;
+    let mb = within("joiner", j).await;
+    println!("[Step 3/3] both stored each other");
+    assert!(rh.is_ok(), "{:?}", rh.map_err(|e| describe(&e)));
+    assert!(ma.get(&kb.node_id()).is_some());
+    assert!(mb.unwrap().get(&ka.node_id()).is_some());
+}
