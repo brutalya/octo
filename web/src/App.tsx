@@ -30,6 +30,15 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
   const closeDrawer = () => setDrawer(false);
+  /** The remembered device being reopened on load, until its chats are in (or it is given up). */
+  const [connecting, setConnecting] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(NODE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const connectingName = useNodesStore((s) => s.nodes.find((n) => n.node_id === connecting)?.name);
 
   useEffect(() => {
     // This device's chats do not wait for the node list (unless another device opens first).
@@ -43,8 +52,34 @@ export function App() {
       void useThreadsStore.getState().load();
       void useThreadsStore.getState().loadProviders();
     }
+    /**
+     * The remembered device was reopened and its chats have not loaded yet. The device list can
+     * still call it online for a few seconds after it stopped: if its chats do not load twice (a
+     * tunnel can drop one request while the device is up), or the list then says it is offline,
+     * this device opens instead, as when it was known offline at once.
+     */
+    let restoring: string | null = null;
+    let disposed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const restore = (id: string | null) => {
+      restoring = id;
+      if (!disposed) setConnecting(id);
+    };
+    const fallBack = () => {
+      const id = restoring;
+      restore(null);
+      if (!disposed && id !== null && useNodesStore.getState().selectedId === id) useNodesStore.getState().select(null);
+    };
+    const unsubscribe = useNodesStore.subscribe((s) => {
+      if (restoring === null) return;
+      if (s.selectedId !== restoring) restore(null); // another device was chosen meanwhile
+      else if (s.nodes.some((n) => n.node_id === restoring && !n.online)) fallBack();
+    });
     void useNodesStore.getState().load().finally(() => {
-      if (useNodesStore.getState().selectedId === null) {
+      if (disposed) return;
+      const selectedId = useNodesStore.getState().selectedId;
+      if (selectedId === null) {
+        restore(null);
         // The remembered device was offline or turned this one away: this device opens instead.
         if (remoteFirst) {
           void useThreadsStore.getState().load();
@@ -54,11 +89,37 @@ export function App() {
       }
       // A stored remote device was restored: its data replaces the local list loaded above.
       useThreadsStore.setState({ threads: [], activeId: null, error: null });
-      void useThreadsStore.getState().load();
+      restore(selectedId);
+      const attempt = (retries: number) => {
+        void useThreadsStore.getState().load().then(() => {
+          if (restoring === null || disposed) return;
+          const { threads, error } = useThreadsStore.getState();
+          if (useNodesStore.getState().selectedId !== restoring || threads.length > 0 || error === null) {
+            restore(null);
+          } else if (retries === 0) {
+            fallBack();
+          } else {
+            // Ask the device list first: a device it now reports offline is left at once.
+            retry = setTimeout(() => {
+              void useNodesStore.getState().load().then(() => {
+                if (restoring === null || disposed) return;
+                void useThreadsStore.getState().loadProviders();
+                attempt(retries - 1);
+              });
+            }, 1000);
+          }
+        });
+      };
+      attempt(1);
       void useThreadsStore.getState().loadProviders();
     });
     const poll = setInterval(() => void useNodesStore.getState().load(), 5000);
-    return () => clearInterval(poll);
+    return () => {
+      disposed = true;
+      clearTimeout(retry);
+      unsubscribe();
+      clearInterval(poll);
+    };
   }, []);
 
   // Back in front (phone unlocked): check the link at once and refresh what is shown.
@@ -78,7 +139,9 @@ export function App() {
 
   const start = (
     <div className="flex flex-1 items-center justify-center">
-      {noThreads && (
+      {connecting !== null ? (
+        connectingName && <span className="text-sm text-slate-400">Connecting to {connectingName}</span>
+      ) : noThreads && (
         <button
           onClick={() => useThreadsStore.getState().openMenu(true)}
           className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600 hover:border-slate-300 hover:text-slate-800"

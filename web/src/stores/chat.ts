@@ -26,6 +26,8 @@ interface ChatState {
 }
 
 const controllers = new Map<string, AbortController>();
+/** Runs the user stopped: the stream may close before the cancel request answers (#108). */
+const stopping = new WeakSet<AbortController>();
 let localId = 0;
 
 function local(threadId: string, role: Message['role'], content: string): Message {
@@ -69,6 +71,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       const live = () => gen === nodeGeneration();
       const ctrl = new AbortController();
       controllers.set(threadId, ctrl);
+      const cancelled = () => ctrl.signal.aborted || stopping.has(ctrl);
       const mine = local(threadId, 'user', content);
       append(threadId, mine);
       // An HTTP error instead of a stream: the server stored nothing, the input gets the text back.
@@ -106,7 +109,7 @@ export const useChatStore = create<ChatState>((set, get) => {
             break;
           }
         }
-        if (live() && !ctrl.signal.aborted) {
+        if (live() && !cancelled()) {
           if (!sawDone) fail('Stream ended unexpectedly');
           else if (text) append(threadId, local(threadId, 'assistant', text));
         }
@@ -117,7 +120,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         }
         const open = currentNodeId();
         if (live() && open && isRefusal(err)) useNodesStore.getState().revoke(open);
-        else if (live() && !ctrl.signal.aborted) fail(friendlyError(err));
+        else if (live() && !cancelled()) fail(friendlyError(err));
       } finally {
         if (controllers.get(threadId) === ctrl) controllers.delete(threadId);
         if (live()) {
@@ -142,8 +145,10 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     stop: async (threadId) => {
+      const ctrl = controllers.get(threadId);
+      if (ctrl) stopping.add(ctrl);
       await api.cancel(threadId).catch(() => {});
-      controllers.get(threadId)?.abort();
+      ctrl?.abort();
     },
 
     reset: () => {
