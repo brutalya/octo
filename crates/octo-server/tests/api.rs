@@ -17,8 +17,12 @@ fn app() -> (Router, tempfile::TempDir) {
         "{}/../../tests/fixtures/fake_cli.sh",
         env!("CARGO_MANIFEST_DIR")
     ));
+    // agy's own data dir must exist for confirm mode; keep it inside the temp dir, not the real home
+    let agy_dir = dir.join("gemini").join("antigravity-cli");
+    std::fs::create_dir_all(&agy_dir).unwrap();
     let cfg = Config {
         data_dir: dir,
+        agy_dir,
         claude_bin: fake.clone(),
         agy_bin: fake,
         openrouter_base: String::new(),

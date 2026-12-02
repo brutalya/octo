@@ -2,6 +2,7 @@
 
 export type PendingApproval = { id: string, tool: string, summary: string, 
 /**
- * Full tool input as pretty JSON, at most 4000 chars.
+ * Full tool input as pretty JSON (below the agent's own title, if it gave one), at
+ * most 4000 chars.
  */
 detail: string, };

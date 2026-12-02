@@ -7,13 +7,11 @@ pub fn args(
     external_session_id: Option<&str>,
     extra: CliExtra<'_>,
 ) -> Vec<String> {
+    if approval == Approval::Confirm {
+        return acp_args(extra);
+    }
     // `-p` requires a value; the real prompt is sent as NDJSON on stdin.
-    // `request-review` makes headless agy auto-deny actions that need a prompt.
-    let tool_permission = match approval {
-        Approval::Auto => "always-proceed",
-        Approval::Confirm => "request-review",
-    };
-    let settings = serde_json::json!({"toolPermission": tool_permission});
+    let settings = serde_json::json!({"toolPermission": "always-proceed"});
     let mut a: Vec<String> = [
         "-p",
         "",
@@ -34,6 +32,26 @@ pub fn args(
     }
     if let Some(id) = external_session_id {
         a.extend(["--conversation".into(), id.into()]);
+    }
+    a
+}
+
+/// `confirm`: the ACP server (`crate::acp_run` drives it). Print mode cannot ask, so tool
+/// permissions are only enforced here, with `toolPermission: strict` read from Octo's own
+/// settings dir. Session, model and prompt go through the protocol. Every value is part of
+/// its own `--flag=value` argument, so no value can be taken for a flag or shift another.
+fn acp_args(extra: CliExtra<'_>) -> Vec<String> {
+    let mut a = vec!["acp".to_string()];
+    if let Some(d) = extra.agy_acp {
+        a.push(format!("--gemini-dir={}", d.gemini_dir.to_string_lossy()));
+        a.push(format!("--app-data-dir={}", d.app_data_dir));
+        a.push(format!(
+            "--cli_dir_name={}",
+            d.cli_dir_name.to_string_lossy()
+        ));
+    }
+    if let Some(d) = extra.add_dir {
+        a.push(format!("--add-dir={}", d.to_string_lossy()));
     }
     a
 }

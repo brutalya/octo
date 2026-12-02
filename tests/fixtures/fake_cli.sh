@@ -1,8 +1,9 @@
 #!/bin/sh
 # Fake provider CLI: replays recorded fixture lines. Prompt arrives on stdin.
 # If the prompt contains SLOW, emit one line and then hang until killed; SLOWREPLY emits the
-# rest after 20 s (a slow run that ends with a reply).
+# rest after 20 s (a slow run that ends with a reply). `acp` runs the fake ACP server.
 dir=$(dirname "$0")
+[ "$1" = acp ] && exec "$dir/fake_agy_acp.sh" "$@"
 case "$*" in *--verbose*) p=claude ;; *) p=antigravity ;; esac
 case "$*" in *--resume*|*--conversation*) k=resume ;; *) k=new ;; esac
 case "$*" in *--version*) echo "9.9.9 (fake)"; exit 0 ;; esac
