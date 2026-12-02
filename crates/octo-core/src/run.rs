@@ -61,6 +61,8 @@ pub fn cli_events(
                     }
                 }
                 ProcEvent::Exit { .. } => vec![],
+                ProcEvent::Fault(message) if !finished => vec![AgentEvent::Error { message }],
+                ProcEvent::Fault(_) => vec![],
             };
             for e in events {
                 finished |= matches!(e, AgentEvent::Done | AgentEvent::Error { .. });

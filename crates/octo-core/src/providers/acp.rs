@@ -196,6 +196,13 @@ fn normalize(p: &Path) -> Option<Vec<Component<'_>>> {
     Some(out)
 }
 
+/// The dir agy uses for `--cli_dir_name=<rel>` under `app_data_dir`: a lexical join, `..`
+/// is not resolved through symlinks (agy 1.5.22). `None` for a relative base.
+pub fn join_like_agy(app_data_dir: &Path, rel: &Path) -> Option<PathBuf> {
+    let joined = app_data_dir.join(rel);
+    Some(normalize(&joined)?.iter().map(|c| c.as_os_str()).collect())
+}
+
 /// `--cli_dir_name` value that makes agy (which joins it under its app data dir) use
 /// `target`. `None` if no such relative path exists (relative input, other drive) or
 /// `target` is the app data dir itself (that would be the user's own settings).

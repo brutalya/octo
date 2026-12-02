@@ -44,6 +44,16 @@ fn cli_dir_name_is_relative_to_the_app_data_dir() {
 
 #[cfg(unix)]
 #[test]
+fn join_like_agy_is_lexical() {
+    let j = |b: &str, r: &str| acp::join_like_agy(Path::new(b), Path::new(r));
+    assert_eq!(j("/a/b", "../../x/./y"), Some(PathBuf::from("/x/y")));
+    assert_eq!(j("/a/lnk/c", "../d"), Some(PathBuf::from("/a/lnk/d")));
+    assert_eq!(j("/a", "../../x"), Some(PathBuf::from("/x")));
+    assert_eq!(j("a", "x"), None);
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_dir_name_refuses_what_agy_cannot_join() {
     // the app data dir itself would be the user's own settings
     assert_eq!(

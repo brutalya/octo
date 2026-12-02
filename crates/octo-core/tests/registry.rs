@@ -1,6 +1,6 @@
 #![cfg(unix)] // shell-script based (sh, sleep); unix only
 use octo_core::CoreError;
-use octo_core::registry::{ProcEvent, ProcessRegistry};
+use octo_core::registry::{Limits, ProcEvent, ProcessRegistry};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -235,4 +235,64 @@ async fn interactive_is_busy_per_key_and_cancellable() {
     assert_eq!(h.events.recv().await, None);
     assert!(gone(pid).await);
     assert!(!r.is_running("j"));
+}
+
+fn limits(max_line: usize, write_timeout: Duration) -> Limits {
+    Limits {
+        max_line,
+        write_timeout,
+    }
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), f)
+        .await
+        .expect("within 5 s")
+}
+
+#[tokio::test]
+async fn interactive_line_over_the_cap_is_a_fault_and_kills_the_process() {
+    let r = ProcessRegistry::default();
+    // exactly at the cap is fine; more (even without ever ending the line) is not
+    let script = "head -c 1000 /dev/zero | tr '\\0' a; echo; \
+                  head -c 5000 /dev/zero | tr '\\0' b; exec sleep 30";
+    let (mut h, _stdin) = r
+        .spawn_interactive_with("k", sh(script), limits(1000, Duration::from_secs(5)))
+        .unwrap();
+    let pid = h.pid.unwrap();
+    assert_eq!(
+        within(h.events.recv()).await,
+        Some(ProcEvent::Line("a".repeat(1000)))
+    );
+    match within(h.events.recv()).await {
+        Some(ProcEvent::Fault(m)) => assert!(m.contains("1000 bytes"), "{m}"),
+        e => panic!("expected a fault, got {e:?}"),
+    }
+    assert_eq!(within(h.events.recv()).await, None);
+    assert!(gone(pid).await);
+    assert!(!r.is_running("k"));
+}
+
+#[tokio::test]
+async fn interactive_stuck_stdin_write_times_out_and_kills_the_process() {
+    let r = ProcessRegistry::default();
+    // the child never reads stdin: a write far bigger than a pipe buffer blocks
+    let (mut h, stdin) = r
+        .spawn_interactive_with(
+            "w",
+            sh("exec sleep 30"),
+            limits(1 << 20, Duration::from_millis(300)),
+        )
+        .unwrap();
+    let pid = h.pid.unwrap();
+    stdin.send("x".repeat(4 << 20)).await.unwrap();
+    match within(h.events.recv()).await {
+        Some(ProcEvent::Fault(m)) => assert!(m.contains("stdin"), "{m}"),
+        e => panic!("expected a fault, got {e:?}"),
+    }
+    assert_eq!(within(h.events.recv()).await, None);
+    assert!(gone(pid).await);
+    assert!(!r.is_running("w"));
+    // later writes fail at once instead of blocking
+    assert!(within(stdin.send("y\n".into())).await.is_err());
 }

@@ -38,14 +38,20 @@ pub fn args(
 
 /// `confirm`: the ACP server (`crate::acp_run` drives it). Print mode cannot ask, so tool
 /// permissions are only enforced here, with `toolPermission: strict` read from Octo's own
-/// settings dir. Session, model and prompt go through the protocol.
+/// settings dir. Session, model and prompt go through the protocol. Every value is part of
+/// its own `--flag=value` argument, so no value can be taken for a flag or shift another.
 fn acp_args(extra: CliExtra<'_>) -> Vec<String> {
     let mut a = vec!["acp".to_string()];
-    if let Some(d) = extra.agy_cli_dir {
-        a.extend(["--cli_dir_name".into(), d.to_string_lossy().into_owned()]);
+    if let Some(d) = extra.agy_acp {
+        a.push(format!("--gemini-dir={}", d.gemini_dir.to_string_lossy()));
+        a.push(format!("--app-data-dir={}", d.app_data_dir));
+        a.push(format!(
+            "--cli_dir_name={}",
+            d.cli_dir_name.to_string_lossy()
+        ));
     }
     if let Some(d) = extra.add_dir {
-        a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
+        a.push(format!("--add-dir={}", d.to_string_lossy()));
     }
     a
 }

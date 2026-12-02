@@ -207,9 +207,21 @@ pub struct CliExtra<'a> {
     /// Approval endpoint of this run (`http://<addr>/mcp/<run token>`). Claude in `confirm`
     /// mode uses it for interactive permission prompts; ignored otherwise.
     pub mcp_url: Option<&'a str>,
-    /// Antigravity in `confirm` mode: `--cli_dir_name` of Octo's strict settings dir,
-    /// relative to agy's app data dir (see `acp::cli_dir_name`).
-    pub agy_cli_dir: Option<&'a Path>,
+    /// Antigravity in `confirm` mode: where agy reads Octo's strict settings.
+    pub agy_acp: Option<&'a AgyAcpDirs>,
+}
+
+/// agy's settings dir for `confirm` mode, as agy resolves it: `gemini_dir` /
+/// `app_data_dir`, joined lexically with the relative `cli_dir_name` (agy 1.5.22). The hub
+/// builds these from canonical paths only (`Hub::agy_acp_settings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyAcpDirs {
+    /// Absolute, canonical parent of agy's app data dir (`--gemini-dir`).
+    pub gemini_dir: PathBuf,
+    /// The app data dir's name inside it (`--app-data-dir`).
+    pub app_data_dir: String,
+    /// Octo's settings dir relative to the app data dir (`--cli_dir_name`).
+    pub cli_dir_name: PathBuf,
 }
 
 /// Command line plus the bytes to write on stdin. The prompt never goes in argv.
@@ -313,6 +325,7 @@ async fn detect_cli(
                     out.push('\n');
                 }
                 ProcEvent::Exit { .. } => return Some(out),
+                ProcEvent::Fault(_) => return None,
             }
         }
         None

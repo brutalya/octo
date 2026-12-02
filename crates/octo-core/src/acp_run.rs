@@ -5,7 +5,7 @@ use crate::approvals::ApprovalBroker;
 use crate::error::CoreError;
 use crate::providers::AgentEvent;
 use crate::providers::acp::{self, Incoming};
-use crate::registry::{ProcEvent, ProcessRegistry};
+use crate::registry::{Limits, ProcEvent, ProcessRegistry};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,6 +28,13 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Upper bound on waiting for a cancelled process to be reaped (SIGTERM grace + SIGKILL).
 const REAP_WAIT: Duration = Duration::from_secs(5);
 
+/// One ACP message per line: a longer line (or an agent that stops reading its stdin)
+/// ends the run, which denies every open request.
+const LIMITS: Limits = Limits {
+    max_line: 4 * 1024 * 1024,
+    write_timeout: Duration::from_secs(30),
+};
+
 const INIT: u64 = 1;
 const SESSION: u64 = 2;
 const MODEL: u64 = 3;
@@ -41,7 +48,7 @@ pub fn start(
     cmd: Command,
     turn: AcpTurn,
 ) -> Result<mpsc::Receiver<AgentEvent>, CoreError> {
-    let (handle, stdin) = registry.spawn_interactive(key, cmd)?;
+    let (handle, stdin) = registry.spawn_interactive_with(key, cmd, LIMITS)?;
     let (tx, rx) = mpsc::channel(64);
     let mut driver = Driver {
         broker,
@@ -122,6 +129,10 @@ impl Driver {
                         let msg = if msg.is_empty() { "agy exited before the reply" } else { msg };
                         self.finish(AgentEvent::Error { message: msg.to_string() }).await
                     }
+                    Some(ProcEvent::Fault(m)) => {
+                        let message = format!("agy was stopped: {m}");
+                        self.finish(AgentEvent::Error { message }).await
+                    }
                     None => Step::Stop,
                 },
                 Some((id, allow)) = decisions.recv() => self.on_decision(&id, allow).await,
@@ -137,7 +148,8 @@ impl Driver {
 
     async fn write(&self, line: String) {
         if let Some(s) = &self.stdin {
-            // a process that is gone shows up as Exit on the event side
+            // a process that is gone shows up as Exit (or Fault) on the event side; a stuck
+            // write is bounded by `LIMITS.write_timeout`, after which the queue is dropped
             let _ = s.send(line).await;
         }
     }

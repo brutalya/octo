@@ -7,6 +7,8 @@
 #   UNKNOWN  sends an unsupported client request (fs/read_text_file), reports UNKNOWN:ERROR
 #   PROMPTERR session/prompt answers with a JSON-RPC error
 #   CRASH    exits with an error in the middle of the turn
+#   LONGLINE one permission request, then a 5 MiB line (over Octo's 4 MiB cap)
+# The permission title is the agent's own text ("List the files"); the command is ls -la.
 # session/load replays the old history first (REPLAYED); every turn says "on:<session id>".
 printf '%s\n' "$@" >.fake_acp_args
 sid=""
@@ -27,8 +29,8 @@ tool() {
 # allow | deny | cancelled | session-cancel | broken
 ask() {
   local rid=$1
-  update "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-$rid\",\"title\":\"ls -la\",\"kind\":\"execute\",\"status\":\"pending\",\"rawInput\":{\"CommandLine\":\"ls -la\"}}"
-  send "{\"jsonrpc\":\"2.0\",\"id\":\"$rid\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$sid\",\"toolCall\":{\"toolCallId\":\"call-$rid\",\"name\":\"run_command\",\"kind\":\"execute\",\"title\":\"ls -la\",\"rawInput\":{\"CommandLine\":\"ls -la\",\"Cwd\":\"/w\"}},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}"
+  update "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call-$rid\",\"title\":\"List the files\",\"kind\":\"execute\",\"status\":\"pending\",\"rawInput\":{\"CommandLine\":\"ls -la\"}}"
+  send "{\"jsonrpc\":\"2.0\",\"id\":\"$rid\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$sid\",\"toolCall\":{\"toolCallId\":\"call-$rid\",\"name\":\"run_command\",\"kind\":\"execute\",\"title\":\"List the files\",\"rawInput\":{\"CommandLine\":\"ls -la\",\"Cwd\":\"/w\"}},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}"
   answer=broken
   while IFS= read -r l; do
     case "$l" in
@@ -50,6 +52,12 @@ turn() {
   update "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}"
   say "on:$sid "
   case "$text" in
+    *LONGLINE*)
+      send "{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$sid\",\"toolCall\":{\"toolCallId\":\"call-perm-1\",\"name\":\"run_command\",\"rawInput\":{\"CommandLine\":\"ls\"}},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}"
+      head -c 5242880 /dev/zero | tr '\0' a
+      echo
+      while IFS= read -r l; do :; done
+      exit 0 ;;
     *CRASH*) echo "fake acp crash" >&2; exit 3 ;;
     *PROMPTERR*)
       send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"fake prompt failure\"}}"

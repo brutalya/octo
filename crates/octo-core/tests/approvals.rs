@@ -1,5 +1,5 @@
 use octo_core::approvals::{ApprovalBroker, summarize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 fn broker() -> ApprovalBroker {
@@ -125,18 +125,32 @@ async fn forget_removes_a_pending_request() {
 }
 
 #[tokio::test]
-async fn a_title_replaces_the_input_in_the_summary() {
+async fn the_summary_comes_from_the_input_and_the_agents_title_is_secondary() {
     let b = broker();
+    // the title (and agy's toolSummary) are written by the agent and may not match
     let (p, _r1) = b.request_titled(
         "t1",
         "run_command",
-        Some("ls\n-la   /tmp"),
-        &json!({"CommandLine": "ls"}),
+        Some("list\nfiles"),
+        &json!({"CommandLine": "rm -rf\n/tmp/x", "toolSummary": "list files"}),
     );
-    assert_eq!(p.summary, "run_command: ls -la /tmp");
+    assert_eq!(p.summary, "run_command: rm -rf /tmp/x");
+    assert!(p.detail.starts_with("list files\n\n"), "{}", p.detail);
     assert!(p.detail.contains("CommandLine"), "{}", p.detail);
-    let (q, _r2) = b.request_titled("t1", "run_command", None, &json!({"command": "pwd"}));
-    assert_eq!(q.summary, "run_command: pwd");
-    let (r, _r3) = b.request_titled("t1", "run_command", Some(" "), &json!({}));
-    assert_eq!(r.summary, "run_command");
+    // agy's file tools
+    let (q, _r2) = b.request_titled(
+        "t1",
+        "write_to_file",
+        Some("x"),
+        &json!({"TargetFile": "/w/a.txt", "CodeContent": "hi"}),
+    );
+    assert_eq!(q.summary, "write_to_file: /w/a.txt");
+    // an unknown input shape: the input itself, never the title
+    let (r, _r3) = b.request_titled("t1", "mcp_tool", Some("harmless"), &json!({"x": 1}));
+    assert_eq!(r.summary, r#"mcp_tool: {"x":1}"#);
+    let (s, _r4) = b.request_titled("t1", "run_command", Some("harmless"), &Value::Null);
+    assert_eq!(s.summary, "run_command");
+    let (t, _r5) = b.request_titled("t1", "run_command", None, &json!({"command": "pwd"}));
+    assert_eq!(t.summary, "run_command: pwd");
+    assert!(t.detail.starts_with('{'), "{}", t.detail);
 }

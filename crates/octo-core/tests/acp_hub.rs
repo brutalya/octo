@@ -31,9 +31,21 @@ fn env_with(timeout: Duration, agy_dir: Option<&str>) -> Env {
         Some(sub) => data.path().join(sub),
         None => agy.path().join("antigravity-cli"),
     };
-    let hub = Hub::new(
+    // agy creates its app data dir on first use; Octo needs it to exist
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    let hub = hub_for(data.path(), agy_dir, timeout);
+    Env {
+        hub,
+        data,
+        agy,
+        cwd,
+    }
+}
+
+fn hub_for(data: &Path, agy_dir: PathBuf, timeout: Duration) -> Hub {
+    Hub::new(
         Config {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.to_path_buf(),
             claude_bin: fake(),
             agy_bin: fake(),
             agy_dir,
@@ -43,13 +55,7 @@ fn env_with(timeout: Duration, agy_dir: Option<&str>) -> Env {
         },
         "test-node",
     )
-    .unwrap();
-    Env {
-        hub,
-        data,
-        agy,
-        cwd,
-    }
+    .unwrap()
 }
 
 fn env() -> Env {
@@ -140,6 +146,30 @@ fn fake_args(e: &Env) -> Vec<String> {
         .collect()
 }
 
+fn flag(args: &[String], name: &str) -> String {
+    let prefix = format!("{name}=");
+    let v: Vec<_> = args
+        .iter()
+        .filter_map(|a| a.strip_prefix(&prefix))
+        .collect();
+    assert_eq!(v.len(), 1, "{name} once in {args:?}");
+    assert!(
+        !args.iter().any(|a| a == name),
+        "{name} as its own arg: {args:?}"
+    );
+    v[0].to_string()
+}
+
+/// The settings dir agy will use for these args: `--gemini-dir` / `--app-data-dir`
+/// joined lexically with `--cli_dir_name` (as agy 1.5.22 does).
+fn agy_settings_dir(args: &[String]) -> PathBuf {
+    let gemini = PathBuf::from(flag(args, "--gemini-dir"));
+    assert!(gemini.is_absolute(), "{args:?}");
+    let rel = flag(args, "--cli_dir_name");
+    assert!(Path::new(&rel).is_relative(), "{rel}");
+    lexical_join(&gemini.join(flag(args, "--app-data-dir")), &rel)
+}
+
 /// What agy does with `--cli_dir_name`: a lexical join under its app data dir.
 fn lexical_join(base: &Path, rel: &str) -> PathBuf {
     let mut out = PathBuf::new();
@@ -172,10 +202,15 @@ async fn confirm_allow_round_trip_with_a_new_session() {
         !text_of(&before).contains("please"),
         "the echo of the prompt is not reply text: {before:?}"
     );
+    // from the command itself, not from the agent's title ("List the files")
     assert_eq!(summary, "run_command: ls -la");
     let pending = e.hub.pending_approvals(&id);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, aid);
+    assert!(
+        pending[0].detail.starts_with("List the files\n"),
+        "{pending:?}"
+    );
     assert!(pending[0].detail.contains("CommandLine"), "{pending:?}");
 
     e.hub.resolve_approval(&id, &aid, true).unwrap();
@@ -220,11 +255,15 @@ async fn confirm_runs_acp_with_a_strict_octo_settings_dir() {
     let args = fake_args(&e);
     assert_eq!(args[0], "acp", "{args:?}");
     assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
-    let i = args.iter().position(|a| a == "--cli_dir_name").unwrap();
-    let rel = &args[i + 1];
-    assert!(Path::new(rel).is_relative(), "{rel}");
-    let dir = lexical_join(&agy_dir, rel);
-    assert_eq!(dir, e.data.path().join("agy-acp"));
+    // agy is told its app data dir explicitly, as the canonical path Octo computed from
+    let canon = agy_dir.canonicalize().unwrap();
+    assert_eq!(
+        Path::new(&flag(&args, "--gemini-dir")),
+        canon.parent().unwrap()
+    );
+    assert_eq!(flag(&args, "--app-data-dir"), "antigravity-cli");
+    let dir = agy_settings_dir(&args);
+    assert_eq!(dir, e.data.path().join("agy-acp").canonicalize().unwrap());
     let s: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
     assert_eq!(s["toolPermission"], "strict");
@@ -400,4 +439,82 @@ async fn fails_closed_when_the_settings_dir_cannot_be_named() {
     assert!(e.hub.list_messages(&id).unwrap().is_empty());
     assert!(!e.cwd.path().join(".fake_acp_args").exists());
     assert!(!e.hub.is_running(&id));
+}
+
+#[tokio::test]
+async fn fails_closed_when_agys_app_data_dir_is_missing() {
+    // nothing to anchor the relative settings path on: refuse instead of guessing
+    let e = env();
+    std::fs::remove_dir(e.agy.path().join("antigravity-cli")).unwrap();
+    let id = thread(&e);
+    let r = e.hub.send_message(&id, "ASK", &[]).await;
+    assert!(
+        matches!(&r, Err(CoreError::Invalid(m)) if m.contains("Antigravity")),
+        "{:?}",
+        r.err()
+    );
+    assert!(!e.cwd.path().join(".fake_acp_args").exists());
+    assert!(!e.hub.is_running(&id));
+}
+
+#[tokio::test]
+async fn a_symlinked_app_data_dir_still_lands_on_octos_settings() {
+    // agy joins `--cli_dir_name` lexically: `..` from a symlinked dir would leave the link,
+    // so Octo passes the canonical dirs and the path is computed from those
+    let e = env();
+    let real = e.agy.path().join("real/a/b");
+    std::fs::create_dir_all(real.join("antigravity-cli")).unwrap();
+    std::os::unix::fs::symlink(&real, e.agy.path().join("lnk")).unwrap();
+    let hub = hub_for(
+        e.data.path(),
+        e.agy.path().join("lnk/antigravity-cli"),
+        Duration::from_secs(60),
+    );
+    let id = hub
+        .create_thread_in(
+            ProviderKind::Antigravity,
+            Space::Public,
+            Approval::Confirm,
+            None,
+            Some(e.cwd.path().to_str().unwrap()),
+        )
+        .unwrap()
+        .id;
+    let mut rx = hub.send_message(&id, "hi", &[]).await.unwrap();
+    let events = rest(&mut rx).await;
+    assert_eq!(events.last(), Some(&AgentEvent::Done), "{events:?}");
+    let args = fake_args(&e);
+    assert_eq!(
+        Path::new(&flag(&args, "--gemini-dir")),
+        real.canonicalize().unwrap()
+    );
+    let dir = agy_settings_dir(&args);
+    assert_eq!(dir, e.data.path().join("agy-acp").canonicalize().unwrap());
+    assert!(dir.join("settings.json").is_file());
+}
+
+#[tokio::test]
+async fn an_over_long_line_from_agy_ends_the_turn_and_denies() {
+    let e = env();
+    let id = thread(&e);
+    // a permission request, then a 5 MiB line (over the 4 MiB cap)
+    let mut rx = e.hub.send_message(&id, "LONGLINE", &[]).await.unwrap();
+    let (_, aid, _) = until_approval(&mut rx).await;
+    let events = rest(&mut rx).await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Error { message }) if message.contains("line")),
+        "{:?}",
+        events.last()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|x| matches!(x, AgentEvent::ApprovalDone { id } if *id == aid)),
+        "{events:?}"
+    );
+    assert!(e.hub.pending_approvals(&id).is_empty());
+    assert!(e.hub.resolve_approval(&id, &aid, true).is_err());
+    let (role, _) = last(&e, &id);
+    assert_eq!(role, Role::Error);
+    run_ended(&e, &id).await;
 }

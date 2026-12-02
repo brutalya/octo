@@ -13,23 +13,57 @@ pub struct PendingApproval {
     pub id: String,
     pub tool: String,
     pub summary: String,
-    /// Full tool input as pretty JSON, at most 4000 chars.
+    /// Full tool input as pretty JSON (below the agent's own title, if it gave one), at
+    /// most 4000 chars.
     pub detail: String,
 }
 
 const SUMMARY_MAX: usize = 200;
 
+/// Input keys that name what a tool acts on: Claude's, then agy's (`rawInput` over ACP).
+const KEYS: [&str; 12] = [
+    "command",
+    "file_path",
+    "url",
+    "pattern",
+    "path",
+    "query",
+    "CommandLine",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+    "Url",
+];
+
+fn key_input(input: &Value) -> Option<&str> {
+    KEYS.iter()
+        .find_map(|k| input[*k].as_str())
+        .filter(|s| !s.is_empty())
+}
+
 /// Tool name plus a short form of the input (command / file path / url), at most 200 chars.
 pub fn summarize(tool: &str, input: &Value) -> String {
-    let key = ["command", "file_path", "url", "pattern", "path", "query"]
-        .iter()
-        .find_map(|k| input[*k].as_str())
-        .filter(|s| !s.is_empty());
-    let full = match key {
+    let full = match key_input(input) {
         Some(k) => format!("{tool}: {k}"),
         None => tool.to_string(),
     };
     one_line(&full)
+}
+
+/// As `summarize`, but an input without a known key is shown as compact JSON instead of
+/// being dropped: the summary always comes from what the tool will actually get.
+fn summarize_input(tool: &str, input: &Value) -> String {
+    let empty = match input {
+        Value::Null => true,
+        Value::Object(m) => m.is_empty(),
+        _ => false,
+    };
+    if empty || key_input(input).is_some() {
+        return summarize(tool, input);
+    }
+    let compact = serde_json::to_string(input).unwrap_or_default();
+    one_line(&format!("{tool}: {compact}"))
 }
 
 /// One line (no markdown can be forged through newlines), at most `SUMMARY_MAX` chars.
@@ -40,8 +74,12 @@ fn one_line(s: &str) -> String {
 
 const DETAIL_MAX: usize = 4000;
 
-fn detail_of(input: &Value) -> String {
-    let full = serde_json::to_string_pretty(input).unwrap_or_default();
+fn detail_of(title: Option<&str>, input: &Value) -> String {
+    let json = serde_json::to_string_pretty(input).unwrap_or_default();
+    let full = match title.map(one_line).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{t}\n\n{json}"),
+        None => json,
+    };
     if full.chars().count() <= DETAIL_MAX {
         return full;
     }
@@ -102,11 +140,13 @@ impl ApprovalBroker {
         tool: &str,
         input: &Value,
     ) -> (PendingApproval, oneshot::Receiver<bool>) {
-        self.request_titled(thread, tool, None, input)
+        self.open_request(thread, tool, summarize(tool, input), detail_of(None, input))
     }
 
-    /// As `request`; a non-empty `title` (given by the agent, e.g. agy over ACP) replaces
-    /// the short form of the input in the summary.
+    /// As `request`, for an agent that also gives a `title` (agy over ACP). The title and
+    /// any text inside the input are the agent's own words and may not match what runs, so
+    /// the summary comes only from the input (its command / path / url, else the input as
+    /// JSON); the title is shown as the first line of the detail.
     pub fn request_titled(
         &self,
         thread: &str,
@@ -114,16 +154,23 @@ impl ApprovalBroker {
         title: Option<&str>,
         input: &Value,
     ) -> (PendingApproval, oneshot::Receiver<bool>) {
+        let summary = summarize_input(tool, input);
+        self.open_request(thread, tool, summary, detail_of(title, input))
+    }
+
+    fn open_request(
+        &self,
+        thread: &str,
+        tool: &str,
+        summary: String,
+        detail: String,
+    ) -> (PendingApproval, oneshot::Receiver<bool>) {
         let (tx, rx) = oneshot::channel();
-        let summary = match title.filter(|t| !t.trim().is_empty()) {
-            Some(t) => one_line(&format!("{tool}: {t}")),
-            None => summarize(tool, input),
-        };
         let approval = PendingApproval {
             id: uuid::Uuid::new_v4().to_string(),
             tool: tool.to_string(),
             summary,
-            detail: detail_of(input),
+            detail,
         };
         lock(&self.open)
             .entry(thread.to_string())

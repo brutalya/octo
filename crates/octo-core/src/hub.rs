@@ -10,7 +10,7 @@ use crate::import::{self, SessionData, SessionSummary};
 use crate::policy::PolicyError;
 use crate::policy::{check_attachment, check_thread};
 use crate::providers::{
-    AgentEvent, ChatMessage, CliExtra, ImageData, Invocation, ModelInfo, ProviderKind,
+    AgentEvent, AgyAcpDirs, ChatMessage, CliExtra, ImageData, Invocation, ModelInfo, ProviderKind,
     ProviderStatus, acp, build_invocation, detect, history, ollama, openrouter,
 };
 use crate::registry::ProcessRegistry;
@@ -754,7 +754,7 @@ impl Hub {
         }
         self.check_cwd(&cwd)?;
         let acp = kind == ProviderKind::Antigravity && thread.approval == Approval::Confirm;
-        let agy_cli_dir = if acp {
+        let agy_acp = if acp {
             Some(self.agy_acp_settings()?)
         } else {
             None
@@ -763,7 +763,7 @@ impl Hub {
             model: thread.model.as_deref(),
             add_dir: (thread.space == Space::Public).then(|| self.files.public_dir()),
             mcp_url,
-            agy_cli_dir: agy_cli_dir.as_deref(),
+            agy_acp: agy_acp.as_ref(),
         };
         let inv = build_invocation(
             kind,
@@ -790,15 +790,33 @@ impl Hub {
     }
 
     /// Writes Octo's own agy settings dir (`toolPermission: strict`, plus the model of the
-    /// user's agy settings, which are only read) and returns its `--cli_dir_name`.
+    /// user's agy settings, which are only read) and returns the dirs that point agy at it.
     /// Fails closed: without it agy would run on the user's own permission settings.
-    fn agy_acp_settings(&self) -> Result<PathBuf, CoreError> {
+    ///
+    /// agy joins `--cli_dir_name` lexically under its app data dir, so every path here is
+    /// canonical (no symlink a `..` could climb out of), agy is given that canonical app data
+    /// dir explicitly, and the turn is refused unless the lexical join and the physical path
+    /// both land on Octo's dir.
+    fn agy_acp_settings(&self) -> Result<AgyAcpDirs, CoreError> {
         const NO_DIR: CoreError =
             CoreError::Invalid("cannot use a separate Antigravity settings dir for confirm mode");
-        let dir =
-            std::path::absolute(self.config.data_dir.join(AGY_ACP_DIR)).map_err(|_| NO_DIR)?;
-        let base = std::path::absolute(&self.config.agy_dir).map_err(|_| NO_DIR)?;
+        // agy's own app data dir: the anchor; it exists once agy was set up (logged in)
+        let base = canonical(&self.config.agy_dir).map_err(|_| NO_DIR)?;
+        if !base.is_dir() {
+            return Err(NO_DIR);
+        }
+        let gemini_dir = base.parent().ok_or(NO_DIR)?.to_path_buf();
+        let app_data_dir = base.file_name().and_then(|n| n.to_str()).ok_or(NO_DIR)?;
+        let dir = self.config.data_dir.join(AGY_ACP_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let dir = canonical(&dir).map_err(|_| NO_DIR)?;
         let rel = acp::cli_dir_name(&base, &dir).ok_or(NO_DIR)?;
+        let agy_base = gemini_dir.join(app_data_dir);
+        let lexical = acp::join_like_agy(&agy_base, &rel);
+        let physical = canonical(&agy_base.join(&rel)).ok();
+        if lexical.as_ref() != Some(&dir) || physical.as_ref() != Some(&dir) {
+            return Err(NO_DIR);
+        }
         let mut settings = serde_json::json!({"toolPermission": "strict"});
         let user = std::fs::read_to_string(self.config.agy_dir.join("settings.json"))
             .ok()
@@ -811,7 +829,11 @@ impl Hub {
         let tmp = dir.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, settings.to_string())?;
         std::fs::rename(&tmp, dir.join("settings.json"))?;
-        Ok(rel)
+        Ok(AgyAcpDirs {
+            gemini_dir,
+            app_data_dir: app_data_dir.to_string(),
+            cli_dir_name: rel,
+        })
     }
 
     /// Spawns the provider and returns its event source.
@@ -934,6 +956,19 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Octo's agy settings dir for `confirm` mode, under the data dir.
 const AGY_ACP_DIR: &str = "agy-acp";
+
+/// `canonicalize`, without Windows' `\\?\` prefix on drive paths: agy (Go) is given these
+/// as plain paths and joins them as such.
+fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let c = p.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(s) = c.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && s.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(s));
+    }
+    Ok(c)
+}
 
 enum Plan {
     Cli(Invocation),

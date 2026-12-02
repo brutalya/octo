@@ -1,4 +1,4 @@
-use octo_core::providers::{CliExtra, ProviderKind, build_args};
+use octo_core::providers::{AgyAcpDirs, CliExtra, ProviderKind, build_args};
 use octo_core::storage::Approval;
 
 fn pair(args: &[String], flag: &str) -> Option<String> {
@@ -53,9 +53,13 @@ fn agy_auto_runs_print_mode_with_always_proceed() {
 
 #[test]
 fn agy_confirm_runs_the_acp_server_with_octos_settings_dir() {
-    let cli_dir = std::path::Path::new("../../octo/agy-acp");
+    let dirs = AgyAcpDirs {
+        gemini_dir: "/home/u/.gemini".into(),
+        app_data_dir: "antigravity-cli".into(),
+        cli_dir_name: "../../octo/agy-acp".into(),
+    };
     let extra = CliExtra {
-        agy_cli_dir: Some(cli_dir),
+        agy_acp: Some(&dirs),
         add_dir: Some(std::path::Path::new("/data/public")),
         model: Some("m1"),
         ..CliExtra::default()
@@ -67,12 +71,17 @@ fn agy_confirm_runs_the_acp_server_with_octos_settings_dir() {
         "u1",
         extra,
     );
-    assert_eq!(a[0], "acp");
+    // every value is part of its own `--flag=value` argument: nothing can shift
     assert_eq!(
-        pair(&a, "--cli_dir_name").as_deref(),
-        Some("../../octo/agy-acp")
+        a,
+        [
+            "acp",
+            "--gemini-dir=/home/u/.gemini",
+            "--app-data-dir=antigravity-cli",
+            "--cli_dir_name=../../octo/agy-acp",
+            "--add-dir=/data/public",
+        ]
     );
-    assert_eq!(pair(&a, "--add-dir").as_deref(), Some("/data/public"));
     // the session and the model go through the protocol, never argv; no auto-approval
     for f in [
         "-p",
@@ -81,8 +90,21 @@ fn agy_confirm_runs_the_acp_server_with_octos_settings_dir() {
         "--settings",
         "--dangerously-skip-permissions",
     ] {
-        assert!(!a.iter().any(|x| x == f), "{f}: {a:?}");
+        assert!(!a.iter().any(|x| x.starts_with(f)), "{f}: {a:?}");
     }
+}
+
+#[test]
+fn agy_confirm_without_octos_settings_dir_guesses_no_dir_flags() {
+    // the hub always sets the dirs (or refuses the turn); without them no flag is guessed
+    let a = build_args(
+        ProviderKind::Antigravity,
+        Approval::Confirm,
+        None,
+        "u1",
+        CliExtra::default(),
+    );
+    assert_eq!(a, ["acp"]);
 }
 
 #[test]
