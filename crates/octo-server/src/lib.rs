@@ -483,6 +483,7 @@ fn local_api(hub: Shared) -> Router {
             get(list_messages).post(send_message),
         )
         .route("/threads/{id}/cancel", post(cancel))
+        .route("/threads/{id}/run", get(run_state))
         .route("/threads/{id}/approvals", get(list_approvals))
         .route("/threads/{id}/approvals/{aid}", post(decide_approval))
         .route("/providers/{kind}/models", get(models))
@@ -636,6 +637,18 @@ where
 async fn cancel(State(h): State<Shared>, Path(id): Path<String>) -> StatusCode {
     h.cancel(&id);
     StatusCode::NO_CONTENT
+}
+
+/// Whether a run is going on in the thread; it outlives the stream that started it, so a
+/// client that lost that stream asks here until the run ends.
+async fn run_state(
+    State(h): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    if h.thread_meta(&id)?.is_none() {
+        return Err(CoreError::NotFound.into());
+    }
+    Ok(Json(serde_json::json!({ "running": h.is_running(&id) })))
 }
 
 async fn send_message(

@@ -79,6 +79,8 @@ function withTimeout(ms: number): { init: RequestInit; done: () => void } {
 }
 
 const SETTINGS_TIMEOUT_MS = 10_000;
+/** A run-state check on a link that died in the background must fail, not hang. */
+const RUN_STATE_TIMEOUT_MS = 8_000;
 
 const jsonInit = (method: string, body: unknown): RequestInit => ({
   method,
@@ -265,6 +267,15 @@ export const api = {
   messages: async (id: string): Promise<Message[]> => (await request(`/threads/${id}/messages`)).json(),
   cancel: async (id: string): Promise<void> => {
     await request(`/threads/${id}/cancel`, { method: 'POST' });
+  },
+  /** Whether a run is going on in the thread (it outlives a lost stream). */
+  runState: async (id: string): Promise<{ running: boolean }> => {
+    const t = withTimeout(RUN_STATE_TIMEOUT_MS);
+    try {
+      return await (await request(`/threads/${id}/run`, t.init)).json();
+    } finally {
+      t.done();
+    }
   },
   approvals: async (id: string): Promise<PendingApproval[]> => (await request(`/threads/${id}/approvals`)).json(),
   resolveApproval: async (id: string, aid: string, allow: boolean): Promise<void> => {

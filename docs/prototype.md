@@ -49,6 +49,7 @@ enum AgentEvent { Session{id}, TextDelta{text}, Tool{name, summary}, Done, Error
 | GET | /threads/:id/messages | `[Message]` |
 | POST | /threads/:id/messages | `{content}` -> `text/event-stream` of `AgentEvent` (JSON per `data:`), event names = variant in snake_case |
 | POST | /threads/:id/cancel | 204, kills running process |
+| GET | /threads/:id/run | `{running}`; the run outlives its stream, so a client that lost it polls here until it ends (404 for an unknown thread) |
 
 Thread: `{id, title, provider, space, created_at, updated_at}`. Message: `{id, thread_id, role, content, created_at}`. Title = first 60 chars of first user message. On Done/Error the assistant (or error) message is persisted. One run per thread at a time (409 otherwise).
 TS types generated with `ts-rs` into `web/src/api/types/`.

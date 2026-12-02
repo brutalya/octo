@@ -196,6 +196,41 @@ async fn concurrent_run_409_then_cancel() {
 }
 
 #[tokio::test]
+async fn run_state_follows_the_run() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    let run = format!("/api/threads/{id}/run");
+    eprintln!("[Step 1/4] idle thread: not running");
+    let r = call(&app, "GET", &run, None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(json_of(r).await, json!({"running": false}));
+    eprintln!("[Step 2/4] a slow run is going: running, also with no client reading");
+    let uri = format!("/api/threads/{id}/messages");
+    let mut first = call(&app, "POST", &uri, Some(json!({"content": "SLOW"}))).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    first.body_mut().frame().await.unwrap().unwrap();
+    drop(first);
+    assert_eq!(
+        json_of(call(&app, "GET", &run, None).await).await,
+        json!({"running": true})
+    );
+    eprintln!("[Step 3/4] cancelled: not running any more");
+    call(&app, "POST", &format!("/api/threads/{id}/cancel"), None).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let v = json_of(call(&app, "GET", &run, None).await).await;
+        if v == json!({"running": false}) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "still running: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("[Step 4/4] unknown thread: 404");
+    let r = call(&app, "GET", "/api/threads/nope/run", None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn delete_thread_and_unknown() {
     let (app, _d) = app();
     let id = new_thread(&app, "claude", "public").await;
