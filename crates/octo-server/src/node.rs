@@ -1589,11 +1589,24 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
             if !policy::tunnel_allows(trust, agents, &req) {
                 return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
             }
+            let mut required_units = Vec::new();
             if let Some(unit_id) = policy::share_fetch_unit(&head.uri) {
-                let ok = match sh.shares() {
-                    Ok(s) => s.is_effective_member(unit_id, &peer.to_string(), &sh.peers()),
-                    Err(_) => false,
+                required_units.push(unit_id.to_owned());
+            }
+            if head.method == "POST" && policy::is_thread_messages(&head.uri) {
+                let Some(units) = policy::message_share_units(&body) else {
+                    return reply(StatusCode::FORBIDDEN, "not a member of this share");
                 };
+                required_units.extend(units);
+            }
+            if !required_units.is_empty() {
+                let caller = peer.to_string();
+                let peers = sh.peers();
+                let ok = sh.shares().is_ok_and(|s| {
+                    required_units
+                        .iter()
+                        .all(|u| s.is_effective_member(u, &caller, &peers))
+                });
                 if !ok {
                     return reply(StatusCode::FORBIDDEN, "not a member of this share");
                 }

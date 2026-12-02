@@ -1023,3 +1023,121 @@ async fn chat_node_fetches_missing_shared_and_public_files_and_denies_non_member
         .await;
     assert_eq!(s, StatusCode::BAD_GATEWAY);
 }
+
+#[tokio::test]
+async fn non_member_full_device_cannot_read_shared_file_via_private_content_tunnel() {
+    let (a, b, c) = trio().await;
+    let (id_a, id_b) = (a.id().await, b.id().await);
+    let (unit, fid) = share_docs(&a, &b).await;
+    fetch(&b, &unit, &fid).await;
+
+    // Gamma is `full` in the network, but NOT a member of `unit`.
+    // Requesting /files/private/content?path=<shared file path> on member nodes must return 404,
+    // never decrypting and serving the shared file.
+    let (sa, ba) = c
+        .raw(
+            "GET",
+            &format!("/api/nodes/{id_a}/files/private/content?path=docs/a.txt"),
+        )
+        .await;
+    assert_eq!(sa, StatusCode::NOT_FOUND, "alpha leaked: {ba:?}");
+    let (sb, bb) = c
+        .raw(
+            "GET",
+            &format!("/api/nodes/{id_b}/files/private/content?path=docs/a.txt"),
+        )
+        .await;
+    assert_eq!(sb, StatusCode::NOT_FOUND, "beta leaked: {bb:?}");
+}
+
+#[tokio::test]
+async fn non_member_full_device_cannot_attach_unit_in_tunneled_thread_message() {
+    let (a, b, c) = trio().await;
+    let id_a = a.id().await;
+    let (unit, fid) = share_docs(&a, &b).await;
+
+    let thread = a
+        .ok(
+            "POST",
+            "/api/threads",
+            Some(json!({"provider": "ollama", "space": "private", "model": "m"})),
+        )
+        .await;
+    let tid = thread["id"].as_str().unwrap();
+
+    // Non-member Gamma posts a message with {space: private, unit, file_id} to Alpha's thread:
+    // must be refused with 403 and nothing stored.
+    let (s, v) = c
+        .json(
+            "POST",
+            &format!("/api/nodes/{id_a}/threads/{tid}/messages"),
+            Some(json!({
+                "content": "leak it",
+                "attachments": [{
+                    "space": "private",
+                    "path": "docs/a.txt",
+                    "unit": unit,
+                    "file_id": fid,
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "expected 403, got {s} {v}");
+    let msgs = a
+        .ok("GET", &format!("/api/threads/{tid}/messages"), None)
+        .await;
+    assert!(
+        msgs.as_array().unwrap().is_empty(),
+        "stored message: {msgs}"
+    );
+
+    // Unparsable JSON body through the tunnel also fails closed with 403.
+    let r = c
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/nodes/{id_a}/threads/{tid}/messages"))
+                .header("content-type", "application/json")
+                .body(Body::from("{not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let msgs = a
+        .ok("GET", &format!("/api/threads/{tid}/messages"), None)
+        .await;
+    assert!(msgs.as_array().unwrap().is_empty());
+
+    // Effective member Beta posts the same shared attachment to Alpha's thread: accepted.
+    let r = b
+        .call(
+            "POST",
+            &format!("/api/nodes/{id_a}/threads/{tid}/messages"),
+            Some(json!({
+                "content": "read unit",
+                "attachments": [{
+                    "space": "private",
+                    "path": "docs/a.txt",
+                    "unit": unit,
+                    "file_id": fid,
+                }]
+            })),
+        )
+        .await;
+    let status = r.status();
+    assert_eq!(status, StatusCode::OK);
+    let _ = r.into_body().collect().await.unwrap();
+    let msgs = a
+        .ok("GET", &format!("/api/threads/{tid}/messages"), None)
+        .await;
+    assert!(
+        msgs.as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "read unit"),
+        "expected stored message, got {msgs}"
+    );
+}
