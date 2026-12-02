@@ -57,6 +57,7 @@ pub fn parse_models(body: &str) -> Vec<ModelInfo> {
             Some(ModelInfo {
                 id: id.into(),
                 name: m["name"].as_str().unwrap_or(id).into(),
+                efforts: vec![],
             })
         })
         .collect()

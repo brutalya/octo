@@ -177,6 +177,7 @@ export function App() {
       <ChatInput
         key={`input-${activeId}`}
         space={space}
+        thread={active ?? undefined}
         title={active?.title}
         streaming={streaming}
         disabled={offline}

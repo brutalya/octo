@@ -11,7 +11,7 @@ import { friendlyError } from './lib/deviceError';
 import type { NodeInfo, Thread } from './api/types';
 
 const t = (id: string, title: string): Thread => ({
-  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
+  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
 });
 const node = (node_id: string, name: string, is_self: boolean, online = true): NodeInfo => ({
   node_id, name, is_self, online, trust: is_self ? null : 'full', agents: is_self ? null : true,

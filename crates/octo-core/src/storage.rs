@@ -1,5 +1,5 @@
 use crate::fsutil::now_ms;
-use crate::providers::ProviderKind;
+use crate::providers::{Effort, ProviderKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE threads ADD COLUMN origin TEXT NOT NULL DEFAULT 'octo'
         CHECK(origin IN('octo','imported'));
      ALTER TABLE threads ADD COLUMN sync_stamp TEXT;",
+    "ALTER TABLE threads ADD COLUMN effort TEXT;",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -141,6 +142,7 @@ pub struct Thread {
     pub space: Space,
     pub approval: Approval,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
     pub cwd: Option<String>,
     pub origin: Origin,
     #[serde(skip)]
@@ -202,12 +204,22 @@ fn column<T>(r: &Row, idx: usize, what: &str, parse: fn(&str) -> Option<T>) -> r
     parse(&v).ok_or_else(|| corrupt(idx, what, &v))
 }
 
+fn optional_column<T>(
+    r: &Row,
+    idx: usize,
+    what: &str,
+    parse: fn(&str) -> Option<T>,
+) -> rusqlite::Result<Option<T>> {
+    let v: Option<String> = r.get(idx)?;
+    v.map(|v| parse(&v).ok_or_else(|| corrupt(idx, what, &v)))
+        .transpose()
+}
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-const THREAD_COLS: &str =
-    "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin";
+const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort";
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
     Ok(Thread {
@@ -222,6 +234,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         model: r.get(8)?,
         cwd: r.get(9)?,
         origin: column(r, 10, "origin", Origin::parse)?,
+        effort: optional_column(r, 11, "effort", Effort::parse)?,
     })
 }
 
@@ -304,6 +317,7 @@ impl Storage {
             space,
             approval,
             model: model.map(str::to_string),
+            effort: None,
             cwd: cwd.map(str::to_string),
             origin: Origin::Octo,
             external_session_id: None,
@@ -410,6 +424,19 @@ impl Storage {
         Ok(self.conn().execute(
             "UPDATE threads SET approval=? WHERE id=?",
             params![approval.as_str(), id],
+        )? > 0)
+    }
+
+    /// `None` model: the CLI's own default.
+    pub fn set_model(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET model=?, effort=? WHERE id=?",
+            params![model, effort.map(Effort::as_str), id],
         )? > 0)
     }
 

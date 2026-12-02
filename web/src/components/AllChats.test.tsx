@@ -16,7 +16,7 @@ noon.setHours(12, 0, 0, 0);
 const at = noon.getTime();
 
 const t = (id: string, title: string, ago: number): Thread => ({
-  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, cwd: '/home/u/octo', origin: 'octo', created_at: 1, updated_at: at - ago,
+  id, title, provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: '/home/u/octo', origin: 'octo', created_at: 1, updated_at: at - ago,
 });
 const node = (node_id: string, name: string, is_self = false, online = true): NodeInfo => ({
   node_id, name, is_self, online, trust: is_self ? null : 'full', agents: is_self ? null : true,

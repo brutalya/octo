@@ -1,4 +1,4 @@
-use super::{AgentEvent, CliExtra, str_of};
+use super::{AgentEvent, CliExtra, Effort, ModelInfo, str_of};
 use crate::storage::Approval;
 use serde_json::Value;
 
@@ -37,6 +37,9 @@ pub fn args(
     if let Some(m) = extra.model {
         a.extend(["--model".into(), m.into()]);
     }
+    if let Some(e) = extra.effort {
+        a.extend(["--effort".into(), e.as_str().into()]);
+    }
     if let Some(d) = extra.add_dir {
         a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
     }
@@ -45,6 +48,22 @@ pub fn args(
         None => a.extend(["--session-id".into(), new_session_id.into()]),
     }
     a
+}
+
+/// The CLI cannot list its models; its aliases always point at the newest of each family.
+pub fn models() -> Vec<ModelInfo> {
+    [
+        ("opus", "Opus"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+        ("fable", "Fable"),
+    ]
+    .map(|(id, name)| ModelInfo {
+        id: id.into(),
+        name: name.into(),
+        efforts: Effort::ALL.to_vec(),
+    })
+    .to_vec()
 }
 
 pub fn parse(v: &Value) -> Vec<AgentEvent> {

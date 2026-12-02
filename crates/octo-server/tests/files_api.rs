@@ -391,8 +391,6 @@ async fn providers_include_http_kinds_and_models_errors_are_502() {
     assert_eq!(kinds, ["claude", "antigravity", "ollama", "openrouter"]);
     let r = call(&app, "GET", "/api/providers/ollama/models", None).await;
     assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
-    let r = call(&app, "GET", "/api/providers/claude/models", None).await;
-    assert_eq!(json_of(r).await, json!([]));
 }
 
 #[tokio::test]

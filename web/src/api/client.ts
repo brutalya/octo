@@ -1,6 +1,6 @@
 import { readAgentEvents } from './sse';
 import type {
-  AccessView, AgentEvent, Approval, AttachmentRef, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
+  AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, TrustLevel,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
@@ -261,6 +261,9 @@ export const api = {
     (await request(`/shares/${id}/files/${fid}/content`, undefined, true)).blob(),
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { approval }))).json(),
+  /** null model: the CLI's own default. */
+  setModel: async (id: string, model: string | null, effort: Effort | null): Promise<Thread> =>
+    (await request(`/threads/${id}`, jsonInit('PATCH', { model, effort }))).json(),
   deleteThread: async (id: string): Promise<void> => {
     await request(`/threads/${id}`, { method: 'DELETE' });
   },

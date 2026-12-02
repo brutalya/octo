@@ -10,7 +10,7 @@ import type { Message, NodeInfo, Thread } from '../api/types';
 
 const enc = new TextEncoder();
 const thread: Thread = {
-  id: 't1', title: '', provider: 'claude', space: 'public', approval: 'confirm', model: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
+  id: 't1', title: '', provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
 };
 const beta: NodeInfo = { node_id: 'b', name: 'Beta', is_self: false, online: true, trust: 'full', agents: true };
 const BASE = '/api/nodes/b/threads/t1';

@@ -514,3 +514,101 @@ async fn unknown_api_paths_are_json_404_not_the_web_ui() {
     let r = call(&app, "GET", "/some/client/route", None).await;
     assert_eq!(text(r).await, "<html>octo</html>");
 }
+
+#[tokio::test]
+async fn model_and_effort_can_be_patched_and_are_validated() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    let uri = format!("/api/threads/{id}");
+
+    let r = call(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({"model": "opus", "effort": "high"})),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let t = json_of(r).await;
+    assert_eq!(
+        (t["model"].as_str(), t["effort"].as_str()),
+        (Some("opus"), Some("high"))
+    );
+    assert_eq!(t["approval"], "confirm", "approval untouched");
+
+    // approval alone keeps the model
+    let t = json_of(call(&app, "PATCH", &uri, Some(json!({"approval": "auto"}))).await).await;
+    assert_eq!(
+        (t["model"].as_str(), t["approval"].as_str()),
+        (Some("opus"), Some("auto"))
+    );
+
+    // back to the CLI's default
+    let t = json_of(call(&app, "PATCH", &uri, Some(json!({"model": null}))).await).await;
+    assert!(t["model"].is_null() && t["effort"].is_null());
+
+    for bad in [
+        json!({"model": "--dangerously-skip-permissions"}),
+        json!({"model": "opus", "effort": "extreme"}),
+        json!({"model": "a\nb"}),
+        json!({"model": "x".repeat(201)}),
+    ] {
+        let r = call(&app, "PATCH", &uri, Some(bad.clone())).await;
+        assert!(r.status().is_client_error(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn http_threads_need_a_model_and_take_no_effort() {
+    let (app, _d) = app();
+    let r = call(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(json!({"provider": "openrouter", "space": "public", "model": "a/b"})),
+    )
+    .await;
+    let id = json_of(r).await["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/threads/{id}");
+    let r = call(&app, "PATCH", &uri, Some(json!({"model": null}))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = call(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({"model": "c/d", "effort": "high"})),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let t = json_of(call(&app, "PATCH", &uri, Some(json!({"model": "c/d"}))).await).await;
+    assert_eq!(t["model"], "c/d");
+}
+
+#[tokio::test]
+async fn cli_threads_cannot_be_created_with_a_flag_as_model() {
+    let (app, _d) = app();
+    let r = call(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(json!({"provider": "claude", "space": "public", "model": "-x"})),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn cli_model_lists() {
+    let (app, _d) = app();
+    let v = json_of(call(&app, "GET", "/api/providers/claude/models", None).await).await;
+    assert_eq!(v[0]["id"], "opus");
+    assert_eq!(
+        v[0]["efforts"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    let v = json_of(call(&app, "GET", "/api/providers/antigravity/models", None).await).await;
+    assert_eq!(
+        v,
+        json!([{"id": "fake-model", "name": "Fake Model", "efforts": ["low", "high"]}])
+    );
+}

@@ -6,6 +6,7 @@ dir=$(dirname "$0")
 [ "$1" = acp ] && exec "$dir/fake_agy_acp.sh" "$@"
 case "$*" in *--verbose*) p=claude ;; *) p=antigravity ;; esac
 case "$*" in *--resume*|*--conversation*) k=resume ;; *) k=new ;; esac
+[ "$1" = models ] && { echo "Fetching available models..."; printf 'fake-model-high\tFake Model (High)\nfake-model-low\tFake Model (Low)\n'; exit 0; }
 case "$*" in *--version*) echo "9.9.9 (fake)"; exit 0 ;; esac
 prompt=$(cat)
 case "$prompt" in

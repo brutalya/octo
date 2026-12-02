@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ProviderKind {
@@ -182,6 +182,44 @@ pub struct ProviderStatus {
 pub struct ModelInfo {
     pub id: String,
     pub name: String,
+    /// Reasoning effort levels the model offers; empty when it has none.
+    pub efforts: Vec<Effort>,
+}
+
+/// Reasoning effort of a CLI agent's model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 5] = [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
 }
 
 /// One turn of chat history sent to an HTTP provider.
@@ -202,6 +240,7 @@ pub struct ImageData {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CliExtra<'a> {
     pub model: Option<&'a str>,
+    pub effort: Option<Effort>,
     /// Public space dir, only for public threads.
     pub add_dir: Option<&'a Path>,
     /// Approval endpoint of this run (`http://<addr>/mcp/<run token>`). Claude in `confirm`
@@ -302,20 +341,53 @@ async fn detect_cli(
     cfg: &Config,
     registry: &ProcessRegistry,
 ) -> (bool, Option<String>) {
-    let Some(configured) = kind.configured_bin(cfg) else {
-        return (false, None);
-    };
+    match cli_output(kind, cfg, registry, "--version", Duration::from_secs(10)).await {
+        Some(out) => {
+            let v = out.trim().to_string();
+            (true, (!v.is_empty()).then_some(v))
+        }
+        None => (false, None),
+    }
+}
+
+/// Models a CLI agent offers. Claude cannot list them: its aliases. agy: `agy models`; empty
+/// when that fails (the UI still offers the CLI's default).
+pub async fn cli_models(
+    kind: ProviderKind,
+    cfg: &Config,
+    registry: &ProcessRegistry,
+) -> Vec<ModelInfo> {
+    match kind {
+        ProviderKind::Claude => claude::models(),
+        ProviderKind::Antigravity => {
+            cli_output(kind, cfg, registry, "models", Duration::from_secs(30))
+                .await
+                .map(|out| antigravity::parse_models(&out))
+                .unwrap_or_default()
+        }
+        ProviderKind::Ollama | ProviderKind::OpenRouter => vec![],
+    }
+}
+
+/// Stdout of `<bin> <arg>` run as a managed process (own group, killed on timeout); `None`
+/// if the CLI is missing, fails to start or does not finish in time.
+async fn cli_output(
+    kind: ProviderKind,
+    cfg: &Config,
+    registry: &ProcessRegistry,
+    arg: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let configured = kind.configured_bin(cfg)?;
     let Some(bin) = resolve_bin(configured, &user_bin_dirs()) else {
         warn_missing_bin(kind, configured);
-        return (false, None);
+        return None;
     };
     let mut cmd = Command::new(bin);
-    cmd.arg("--version");
-    // unique key: concurrent detections of the same kind must not collide
-    let key = format!("detect:{}:{}", kind.as_str(), uuid::Uuid::new_v4());
-    let Ok(mut handle) = registry.spawn(&key, cmd, String::new()) else {
-        return (false, None);
-    };
+    cmd.arg(arg);
+    // unique key: concurrent runs of the same kind must not collide
+    let key = format!("{arg}:{}:{}", kind.as_str(), uuid::Uuid::new_v4());
+    let mut handle = registry.spawn(&key, cmd, String::new()).ok()?;
     let read = async {
         let mut out = String::new();
         while let Some(ev) = handle.events.recv().await {
@@ -330,15 +402,9 @@ async fn detect_cli(
         }
         None
     };
-    let result = tokio::time::timeout(Duration::from_secs(10), read).await;
+    let result = tokio::time::timeout(timeout, read).await;
     registry.cancel(&key);
-    match result {
-        Ok(Some(out)) => {
-            let v = out.trim().to_string();
-            (true, (!v.is_empty()).then_some(v))
-        }
-        _ => (false, None),
-    }
+    result.ok().flatten()
 }
 
 /// Parse one stdout line of a CLI provider. HTTP providers have their own parsers.

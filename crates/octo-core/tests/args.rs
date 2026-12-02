@@ -1,4 +1,4 @@
-use octo_core::providers::{AgyAcpDirs, CliExtra, ProviderKind, build_args};
+use octo_core::providers::{AgyAcpDirs, CliExtra, Effort, ProviderKind, build_args};
 use octo_core::storage::Approval;
 
 fn pair(args: &[String], flag: &str) -> Option<String> {
@@ -211,4 +211,64 @@ fn agy_ignores_the_endpoint() {
     let with = claude_with(Approval::Confirm, ProviderKind::Antigravity, Some(URL));
     let without = claude_with(Approval::Confirm, ProviderKind::Antigravity, None);
     assert_eq!(with, without);
+}
+
+#[test]
+fn claude_passes_model_and_effort_as_separate_args() {
+    let a = build_args(
+        ProviderKind::Claude,
+        Approval::Confirm,
+        None,
+        "u1",
+        CliExtra {
+            model: Some("opus"),
+            effort: Some(Effort::High),
+            ..CliExtra::default()
+        },
+    );
+    assert_eq!(pair(&a, "--model").as_deref(), Some("opus"));
+    assert_eq!(pair(&a, "--effort").as_deref(), Some("high"));
+}
+
+#[test]
+fn claude_default_model_has_no_model_or_effort_flag() {
+    let a = build_args(
+        ProviderKind::Claude,
+        Approval::Confirm,
+        None,
+        "u1",
+        CliExtra::default(),
+    );
+    assert!(!a.iter().any(|x| x == "--model" || x == "--effort"));
+}
+
+#[test]
+fn agy_effort_is_part_of_the_model_id() {
+    let a = build_args(
+        ProviderKind::Antigravity,
+        Approval::Auto,
+        None,
+        "u1",
+        CliExtra {
+            model: Some("gemini-4-hydrogen"),
+            effort: Some(Effort::Xhigh),
+            ..CliExtra::default()
+        },
+    );
+    assert_eq!(
+        pair(&a, "--model").as_deref(),
+        Some("gemini-4-hydrogen-xhigh")
+    );
+    assert!(!a.iter().any(|x| x == "--effort"));
+}
+
+#[test]
+fn agy_model_id_joins_effort_only_with_a_model() {
+    use octo_core::providers::antigravity::model_id;
+    assert_eq!(
+        model_id(Some("m"), Some(Effort::Low)).as_deref(),
+        Some("m-low")
+    );
+    assert_eq!(model_id(Some("m"), None).as_deref(), Some("m"));
+    assert_eq!(model_id(None, Some(Effort::High)), None);
 }

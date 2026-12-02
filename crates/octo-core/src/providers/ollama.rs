@@ -28,6 +28,7 @@ pub fn parse_models(body: &str) -> Vec<ModelInfo> {
         .map(|n| ModelInfo {
             id: n.into(),
             name: n.into(),
+            efforts: vec![],
         })
         .collect()
 }

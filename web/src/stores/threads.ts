@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { api, currentNodeId, nodeGeneration, NODE_KEY } from '../api/client';
 import { friendlyError, isRefusal } from '../lib/deviceError';
 import { useNodesStore } from './nodes';
-import type { Approval, ProviderKind, ProviderStatus, Space, Thread } from '../api/types';
+import type { Approval, Effort, ProviderKind, ProviderStatus, Space, Thread } from '../api/types';
 
 const CACHE = 'octo.threads';
 
@@ -41,6 +41,7 @@ interface ThreadsState {
   create: (provider: ProviderKind, space: Space, approval: Approval, model?: string) => Promise<void>;
   importSession: (kind: ProviderKind, externalId: string) => Promise<void>;
   setApproval: (id: string, approval: Approval) => Promise<void>;
+  setModel: (id: string, model: string | null, effort: Effort | null) => Promise<void>;
   remove: (id: string) => Promise<void>;
   select: (id: string | null) => void;
 }
@@ -120,6 +121,13 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
     setApproval: (id, approval) =>
       run(async (live) => {
         const t = await api.setApproval(id, approval);
+        if (!live()) return;
+        set({ threads: get().threads.map((x) => (x.id === id ? t : x)), error: null });
+        save();
+      }),
+    setModel: (id, model, effort) =>
+      run(async (live) => {
+        const t = await api.setModel(id, model, effort);
         if (!live()) return;
         set({ threads: get().threads.map((x) => (x.id === id ? t : x)), error: null });
         save();
