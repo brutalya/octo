@@ -26,6 +26,8 @@ const MIGRATIONS: &[&str] = &[
         CHECK(origin IN('octo','imported'));
      ALTER TABLE threads ADD COLUMN sync_stamp TEXT;",
     "ALTER TABLE threads ADD COLUMN effort TEXT;",
+    "ALTER TABLE threads ADD COLUMN context_used INTEGER;
+     ALTER TABLE threads ADD COLUMN context_limit INTEGER;",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -148,10 +150,22 @@ pub struct Thread {
     #[serde(skip)]
     #[ts(skip)]
     pub external_session_id: Option<String>,
+    /// Context use after the last turn; `None` until a provider reported it.
+    pub context: Option<ContextUse>,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
     pub updated_at: i64,
+}
+
+/// Tokens in a thread's context and the model's window (`None`: not reported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ContextUse {
+    #[ts(type = "number")]
+    pub used: u64,
+    #[ts(type = "number | null")]
+    pub limit: Option<u64>,
 }
 
 /// One message read from a CLI's own storage.
@@ -215,13 +229,34 @@ fn optional_column<T>(
         .transpose()
 }
 
+fn sql_count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort";
+const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort,context_used,context_limit";
+
+/// A non-negative INTEGER column; a negative value is a corrupt row.
+fn count_column(r: &Row, i: usize) -> rusqlite::Result<Option<u64>> {
+    r.get::<_, Option<i64>>(i)?
+        .map(|n| {
+            u64::try_from(n).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    i,
+                    rusqlite::types::Type::Integer,
+                    Box::new(e),
+                )
+            })
+        })
+        .transpose()
+}
 
 fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
+    let used = count_column(r, 12)?;
+    let limit = count_column(r, 13)?;
     Ok(Thread {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -235,6 +270,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cwd: r.get(9)?,
         origin: column(r, 10, "origin", Origin::parse)?,
         effort: optional_column(r, 11, "effort", Effort::parse)?,
+        context: used.map(|used| ContextUse { used, limit }),
     })
 }
 
@@ -321,6 +357,7 @@ impl Storage {
             cwd: cwd.map(str::to_string),
             origin: Origin::Octo,
             external_session_id: None,
+            context: None,
             created_at: now,
             updated_at: now,
         };
@@ -434,10 +471,21 @@ impl Storage {
         model: Option<&str>,
         effort: Option<Effort>,
     ) -> rusqlite::Result<bool> {
+        // another model has another window; the tokens in context stay until the next turn
         Ok(self.conn().execute(
-            "UPDATE threads SET model=?, effort=? WHERE id=?",
+            "UPDATE threads SET context_limit=CASE WHEN model IS ?1 THEN context_limit END,
+                model=?1, effort=?2 WHERE id=?3",
             params![model, effort.map(Effort::as_str), id],
         )? > 0)
+    }
+
+    /// Context use after a turn. Without a reported limit the known one stays.
+    pub fn set_context(&self, id: &str, used: u64, limit: Option<u64>) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "UPDATE threads SET context_used=?, context_limit=COALESCE(?, context_limit) WHERE id=?",
+            params![sql_count(used), limit.map(sql_count), id],
+        )?;
+        Ok(())
     }
 
     pub fn set_title_if_empty(&self, id: &str, title: &str) -> rusqlite::Result<()> {

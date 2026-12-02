@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Known context windows per (provider, url, model).
+type ContextLimits = Arc<Mutex<HashMap<(ProviderKind, String, String), u64>>>;
+
 /// Application facade used by the HTTP server (and later embedded in Tauri).
 pub struct Hub {
     config: Config,
@@ -44,6 +47,8 @@ pub struct Hub {
     import_lock: Mutex<()>,
     /// Ollama vision capability per (url, model), for the process lifetime.
     vision: Mutex<HashMap<(String, String), bool>>,
+    /// OpenRouter context windows per (provider, url, model), for the process lifetime.
+    context_limits: ContextLimits,
     /// Model lists of the CLI agents that have to be asked (agy), with when they were read.
     cli_models: Mutex<HashMap<ProviderKind, (std::time::Instant, Vec<ModelInfo>)>>,
     /// This device's node id (stamps private-file revisions, makes the suggested name distinct).
@@ -71,6 +76,7 @@ impl Hub {
             http,
             vision: Mutex::new(HashMap::new()),
             cli_models: Mutex::new(HashMap::new()),
+            context_limits: Arc::default(),
             node_id: node_id.to_owned(),
             approvals: ApprovalBroker::new(config.approval_timeout),
             run_tokens: Arc::default(),
@@ -916,28 +922,108 @@ impl Hub {
         let ctl = ctl.clone();
         let model = model.unwrap_or_default();
         let or_base = self.config.openrouter_base.clone();
+        let base = match kind {
+            ProviderKind::OpenRouter => or_base.clone(),
+            _ => ollama_url.clone(),
+        };
+        // asked only when the turn reports usage, then cached
+        let lookup = context_limit(
+            self.context_limits.clone(),
+            http.clone(),
+            kind,
+            base,
+            key.clone(),
+            model.clone(),
+        );
         tokio::spawn(async move {
-            let run = async {
+            let (inner_tx, inner_rx) = mpsc::channel(64);
+            let run = async move {
                 match kind {
                     ProviderKind::OpenRouter => {
                         let key = key.unwrap_or_default();
                         openrouter::stream_chat(
-                            &http, &or_base, &key, &model, &history, &images, &tx,
+                            &http, &or_base, &key, &model, &history, &images, &inner_tx,
                         )
                         .await
                     }
                     _ => {
-                        ollama::stream_chat(&http, &ollama_url, &model, &history, &images, &tx)
-                            .await
+                        ollama::stream_chat(
+                            &http,
+                            &ollama_url,
+                            &model,
+                            &history,
+                            &images,
+                            &inner_tx,
+                        )
+                        .await
                     }
                 }
             };
+            let forward = with_limit(inner_rx, lookup, &tx);
             tokio::select! {
-                () = run => {}
+                _ = futures_util::future::join(run, forward) => {}
                 () = ctl.cancelled() => {}
             }
         });
         Ok(rx)
+    }
+}
+
+/// The context window of an HTTP provider's model. OpenRouter's is cached once
+/// known; Ollama's is the window the model is loaded with, which can change between loads.
+async fn context_limit(
+    cache: ContextLimits,
+    http: reqwest::Client,
+    kind: ProviderKind,
+    base: String,
+    key: Option<String>,
+    model: String,
+) -> Option<u64> {
+    if kind != ProviderKind::OpenRouter {
+        return ollama::context_length(&http, &base, &model).await;
+    }
+    let cache_key = (kind, base, model);
+    if let Some(n) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
+        return Some(*n);
+    }
+    let (_, base, model) = &cache_key;
+    let found = openrouter::models(&http, base, key.as_deref())
+        .await
+        .ok()?
+        .into_iter()
+        .find(|m| &m.id == model)
+        .and_then(|m| m.context)?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, found);
+    Some(found)
+}
+
+/// Forwards events, filling in a usage report's missing limit from `lookup`.
+async fn with_limit(
+    mut events: mpsc::Receiver<AgentEvent>,
+    lookup: impl std::future::Future<Output = Option<u64>>,
+    out: &mpsc::Sender<AgentEvent>,
+) {
+    let mut lookup = Some(lookup);
+    let mut known = None;
+    while let Some(mut e) = events.recv().await {
+        if let AgentEvent::Usage { limit, .. } = &mut e
+            && limit.is_none()
+        {
+            if let Some(f) = lookup.take() {
+                known = f.await;
+            }
+            *limit = known;
+        }
+        if out.send(e).await.is_err() {
+            break;
+        }
     }
 }
 

@@ -172,6 +172,14 @@ pub fn update_events(update: &Value) -> Vec<AgentEvent> {
             name: str_of(&update["kind"]).unwrap_or_else(|| "tool".into()),
             summary: str_of(&update["title"]).unwrap_or_default(),
         }],
+        // agy reports `used` 0 when a session starts: nothing is known yet
+        Some("usage_update") => match update["used"].as_u64().filter(|u| *u > 0) {
+            Some(used) => vec![AgentEvent::Usage {
+                used,
+                limit: update["size"].as_u64(),
+            }],
+            None => vec![],
+        },
         _ => vec![],
     }
 }

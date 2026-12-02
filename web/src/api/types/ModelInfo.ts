@@ -5,4 +5,8 @@ export type ModelInfo = { id: string, name: string,
 /**
  * Reasoning effort levels the model offers; empty when it has none.
  */
-efforts: Array<Effort>, };
+efforts: Array<Effort>, 
+/**
+ * Context window in tokens, when the provider tells.
+ */
+context?: number, };

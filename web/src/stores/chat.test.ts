@@ -19,7 +19,7 @@ const json = (v: unknown, status = 200) =>
   new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
 
 const thread: Thread = {
-  id: 't1', title: '', provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', created_at: 1, updated_at: 1,
+  id: 't1', title: '', provider: 'claude', space: 'public', approval: 'confirm', model: null, effort: null, cwd: null, origin: 'octo', context: null, created_at: 1, updated_at: 1,
 };
 
 beforeEach(() => {
@@ -315,5 +315,33 @@ describe('threads store', () => {
     ])));
     await useThreadsStore.getState().loadProviders();
     expect(useThreadsStore.getState().providers.map((p) => p.kind)).toEqual(['claude']);
+  });
+
+});
+
+describe('context use', () => {
+  const stale = { ...thread, context: { used: 100, limit: 200_000 } };
+  /** Context use of t1 in every store update during a turn. */
+  async function turn(...events: object[]) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+      // the refresh after the turn answers with what the thread had before
+      url.endsWith('/messages') ? sse(...events) : json([stale]),
+    ));
+    const seen: unknown[] = [];
+    const off = useThreadsStore.subscribe((s) => seen.push(s.threads.find((t) => t.id === 't1')?.context));
+    await useChatStore.getState().send('t1', 'hi');
+    off();
+    return seen;
+  }
+
+  it('a report without a limit keeps the known one', async () => {
+    useThreadsStore.setState({ threads: [stale] });
+    const seen = await turn({ type: 'text_delta', text: 'ok' }, { type: 'usage', used: 18_125, limit: null }, { type: 'done' });
+    expect(seen).toContainEqual({ used: 18_125, limit: 200_000 });
+  });
+
+  it('a report with a limit takes it', async () => {
+    const seen = await turn({ type: 'usage', used: 42, limit: 8192 }, { type: 'done' });
+    expect(seen).toContainEqual({ used: 42, limit: 8192 });
   });
 });

@@ -7,6 +7,7 @@ export type { ProviderStatus } from './ProviderStatus';
 export type { Role } from './Role';
 export type { Space } from './Space';
 export type { Thread } from './Thread';
+export type { ContextUse } from './ContextUse';
 export type { AttachmentRef } from './AttachmentRef';
 export type { FileEntry } from './FileEntry';
 export type { FileKind } from './FileKind';

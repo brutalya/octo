@@ -115,3 +115,66 @@ fn openrouter_http_error_message() {
     );
     assert_eq!(openrouter::error_message(502, "<html>"), "HTTP 502");
 }
+
+#[test]
+fn ollama_done_reports_prompt_and_reply_tokens() {
+    use octo_core::providers::AgentEvent::Usage;
+    assert_eq!(
+        ollama::parse_line(
+            r#"{"message":{"content":""},"done":true,"prompt_eval_count":120,"eval_count":30}"#
+        ),
+        vec![
+            Usage {
+                used: 150,
+                limit: None
+            },
+            Done
+        ]
+    );
+}
+
+#[test]
+fn openrouter_usage_chunk_reports_prompt_and_reply_tokens() {
+    use octo_core::providers::AgentEvent::Usage;
+    assert_eq!(
+        openrouter::parse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":100,"total_tokens":1000}}"#
+        ),
+        vec![Usage {
+            used: 1000,
+            limit: None
+        }]
+    );
+}
+
+#[test]
+fn openrouter_body_asks_for_usage() {
+    let b = openrouter::body("m", &[], &[]);
+    assert_eq!(b["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn openrouter_models_carry_context_length() {
+    let m = openrouter::parse_models(
+        r#"{"data":[{"id":"a/b","name":"B","context_length":131072},{"id":"c/d"}]}"#,
+    );
+    assert_eq!(m[0].context, Some(131_072));
+    assert_eq!(m[1].context, None);
+}
+
+#[test]
+fn ollama_context_length_of_the_loaded_model() {
+    let ps = r#"{"models":[
+        {"name":"qwen3:8b","model":"qwen3:8b","context_length":40960},
+        {"name":"llama3:latest","model":"llama3:latest","context_length":8192}
+    ]}"#;
+    assert_eq!(ollama::parse_loaded_context(ps, "qwen3:8b"), Some(40960));
+    // a model asked for without a tag is loaded as `:latest`
+    assert_eq!(ollama::parse_loaded_context(ps, "llama3"), Some(8192));
+    assert_eq!(ollama::parse_loaded_context(ps, "mistral"), None);
+    assert_eq!(
+        ollama::parse_loaded_context(r#"{"models":[]}"#, "qwen3:8b"),
+        None
+    );
+    assert_eq!(ollama::parse_loaded_context("nope", "qwen3:8b"), None);
+}

@@ -6,6 +6,7 @@ import { DRAG_TYPE } from './FileTree';
 import { useAttachStore } from '../stores/attach';
 import { attachDir, pastedName, uniqueName } from '../lib/files';
 import { ModelPicker } from './ModelPicker';
+import { ContextPill } from './ContextPill';
 import type { AttachmentRef, Space, Thread } from '../api/types';
 
 interface Props {
@@ -224,6 +225,7 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
             </>
           )}
           {thread && <ModelPicker thread={thread} />}
+          {thread && <ContextPill thread={thread} />}
           <span className="flex-1" />
           {streaming ? (
             <button

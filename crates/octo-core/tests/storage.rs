@@ -20,7 +20,7 @@ fn migrations_set_version_and_are_idempotent() {
     .unwrap();
     drop(s);
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 5);
+    assert_eq!(s.user_version().unwrap(), 6);
     assert_eq!(s.list_threads().unwrap().len(), 1);
 }
 
@@ -178,7 +178,7 @@ fn migration_2_keeps_old_threads_as_confirm() {
         .unwrap();
     }
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 5);
+    assert_eq!(s.user_version().unwrap(), 6);
     assert_eq!(
         s.get_thread("x").unwrap().unwrap().approval,
         Approval::Confirm
@@ -256,7 +256,7 @@ fn migrates_a_version_2_database() {
         .unwrap();
     }
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 5);
+    assert_eq!(s.user_version().unwrap(), 6);
     assert_eq!(s.get_thread("t").unwrap().unwrap().model, None);
     assert!(s.list_messages("t").unwrap()[0].attachments.is_empty());
 }
@@ -467,4 +467,50 @@ fn model_and_effort_can_be_changed() {
     let got = s.get_thread(&t.id).unwrap().unwrap();
     assert_eq!((got.model, got.effort), (None, None));
     assert!(!s.set_model("nope", None, None).unwrap());
+}
+
+#[test]
+fn context_use_roundtrip() {
+    let s = db();
+    let t = s
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Confirm,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(t.context, None);
+    s.set_context(&t.id, 18125, Some(200_000)).unwrap();
+    let c = s.get_thread(&t.id).unwrap().unwrap().context.unwrap();
+    assert_eq!((c.used, c.limit), (18125, Some(200_000)));
+    // no limit reported: the known one stays
+    s.set_context(&t.id, 20000, None).unwrap();
+    let c = s.get_thread(&t.id).unwrap().unwrap().context.unwrap();
+    assert_eq!((c.used, c.limit), (20000, Some(200_000)));
+}
+
+#[test]
+fn a_new_model_forgets_the_limit_but_not_the_use() {
+    use octo_core::providers::Effort;
+    let s = db();
+    let t = s
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Confirm,
+            Some("opus"),
+            None,
+        )
+        .unwrap();
+    s.set_context(&t.id, 500, Some(1_000_000)).unwrap();
+    // effort only: same model, same window
+    s.set_model(&t.id, Some("opus"), Some(Effort::High))
+        .unwrap();
+    let c = s.get_thread(&t.id).unwrap().unwrap().context.unwrap();
+    assert_eq!((c.used, c.limit), (500, Some(1_000_000)));
+    s.set_model(&t.id, Some("haiku"), None).unwrap();
+    let c = s.get_thread(&t.id).unwrap().unwrap().context.unwrap();
+    assert_eq!((c.used, c.limit), (500, None));
 }

@@ -11,7 +11,7 @@ describe('ChatInput', () => {
   it('shows the model of its thread under the text', () => {
     const thread = {
       id: 't1', title: 'T', provider: 'claude', space: 'public', approval: 'confirm', model: 'opus', effort: 'max',
-      cwd: null, origin: 'octo', created_at: 0, updated_at: 0,
+      cwd: null, origin: 'octo', context: null, created_at: 0, updated_at: 0,
     } as const;
     render(<ChatInput thread={thread} streaming={false} onSend={() => {}} onStop={() => {}} />);
     expect(screen.getByRole('button', { name: /^Model: opus · Max/ })).toBeInTheDocument();

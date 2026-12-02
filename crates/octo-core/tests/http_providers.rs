@@ -84,7 +84,7 @@ async fn ollama_chat(State(seen): State<Seen>, h: HeaderMap, body: Bytes) -> Res
     // chunk boundaries deliberately fall inside a JSON line and inside a multibyte char
     let l1 = "{\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"done\":false}\n";
     let l2 = "{\"message\":{\"role\":\"assistant\",\"content\":\"мир\"},\"done\":false}\n";
-    let l3 = "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+    let l3 = "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"prompt_eval_count\":40,\"eval_count\":2}\n";
     let all: &'static str = Box::leak(format!("{l1}{l2}{l3}").into_boxed_str());
     let cut1 = l1.len() - 10;
     let cut2 = l1.len() + l2.len() - 20;
@@ -128,6 +128,7 @@ async fn or_chat(State(seen): State<Seen>, h: HeaderMap, body: Bytes) -> Respons
             ": OPENROUTER PROCESSING\n\n",
             "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":70,\"completion_tokens\":5,\"total_tokens\":75}}\n\n",
             "data: [DONE]\n\n",
         ],
         false,
@@ -150,6 +151,16 @@ async fn fake_ollama() -> (String, Seen) {
                 json!({"models": [{"name": "llama3:8b"}, {"name": "qwen2"}]}).to_string()
             }),
         )
+        .route(
+            "/api/ps",
+            get(|| async {
+                json!({"models": [
+                    {"name": "qwen2:latest", "model": "qwen2:latest", "context_length": 4096},
+                    {"name": "llama3:8b", "model": "llama3:8b", "context_length": 8192}
+                ]})
+                .to_string()
+            }),
+        )
         .route("/api/chat", post(ollama_chat))
         .with_state(seen.clone());
     (serve(app).await, seen)
@@ -161,7 +172,8 @@ async fn fake_openrouter() -> (String, Seen) {
         .route(
             "/models",
             get(|| async {
-                json!({"data": [{"id": "openai/gpt-x", "name": "OpenAI: GPT X"}]}).to_string()
+                json!({"data": [{"id": "openai/gpt-x", "name": "OpenAI: GPT X", "context_length": 128000}]})
+                    .to_string()
             }),
         )
         .route("/chat/completions", post(or_chat))
@@ -954,4 +966,58 @@ async fn cli_provider_accepts_a_public_image() {
         .await
         .unwrap();
     while rx.recv().await.is_some() {}
+}
+
+fn context_of(hub: &Hub, id: &str) -> Option<(u64, Option<u64>)> {
+    hub.list_threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap()
+        .context
+        .map(|c| (c.used, c.limit))
+}
+
+#[tokio::test]
+async fn ollama_turn_keeps_context_use_with_the_model_window() {
+    let (url, _seen) = fake_ollama().await;
+    let e = env(&url, "", None);
+    let t = e
+        .hub
+        .create_thread_in(
+            ProviderKind::Ollama,
+            Space::Private,
+            Approval::Confirm,
+            Some("llama3:8b"),
+            None,
+        )
+        .unwrap();
+    let evs = collect(e.hub.send_message(&t.id, "hi", &[]).await.unwrap()).await;
+    assert!(evs.contains(&AgentEvent::Usage {
+        used: 42,
+        limit: Some(8192)
+    }));
+    wait_idle(&e.hub, &t.id).await;
+    assert_eq!(context_of(&e.hub, &t.id), Some((42, Some(8192))));
+}
+
+#[tokio::test]
+async fn openrouter_turn_keeps_context_use_with_the_model_window() {
+    let (base, seen) = fake_openrouter().await;
+    let e = env("http://127.0.0.1:1", &base, Some(KEY));
+    let t = e
+        .hub
+        .create_thread_in(
+            ProviderKind::OpenRouter,
+            Space::Public,
+            Approval::Confirm,
+            Some("openai/gpt-x"),
+            None,
+        )
+        .unwrap();
+    let evs = collect(e.hub.send_message(&t.id, "hi", &[]).await.unwrap()).await;
+    assert_eq!(evs.last(), Some(&AgentEvent::Done));
+    assert_eq!(seen.last_body()["stream_options"]["include_usage"], true);
+    wait_idle(&e.hub, &t.id).await;
+    assert_eq!(context_of(&e.hub, &t.id), Some((75, Some(128_000))));
 }

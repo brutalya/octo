@@ -99,6 +99,7 @@ pub fn parse_models(out: &str) -> Vec<ModelInfo> {
                     id: base.into(),
                     name: name.into(),
                     efforts: vec![],
+                    context: None,
                 });
                 models.len() - 1
             }
@@ -126,21 +127,9 @@ pub fn parse(v: &Value) -> Vec<AgentEvent> {
             .unwrap_or_default(),
         Some("step_update") => {
             let u = &v["step_update"];
-            match u["step_type"].as_str() {
-                Some("agent_response") => str_of(&u["text_delta"])
-                    .filter(|t| !t.is_empty())
-                    .map(|text| vec![AgentEvent::TextDelta { text }])
-                    .unwrap_or_default(),
-                Some("user_input" | "system_message") | None => vec![],
-                // Tool-like steps: report once, when finished.
-                Some(other) if u["state"] == "DONE" => {
-                    vec![AgentEvent::Tool {
-                        name: other.into(),
-                        summary: String::new(),
-                    }]
-                }
-                Some(_) => vec![],
-            }
+            let mut out = step_events(u);
+            out.extend(step_usage(&u["usage"]));
+            out
         }
         Some("result") if v["result"]["status"] == "SUCCESS" => vec![AgentEvent::Done],
         Some("result") => {
@@ -148,5 +137,31 @@ pub fn parse(v: &Value) -> Vec<AgentEvent> {
             vec![AgentEvent::Error { message }]
         }
         _ => vec![],
+    }
+}
+
+/// Context of one model call. The result's usage is summed over all steps, so only the
+/// steps tell how full the context is.
+fn step_usage(u: &Value) -> Option<AgentEvent> {
+    let input = u["input_tokens"].as_u64()?;
+    let used = input + u["cache_read_tokens"].as_u64().unwrap_or(0);
+    Some(AgentEvent::Usage { used, limit: None })
+}
+
+fn step_events(u: &Value) -> Vec<AgentEvent> {
+    match u["step_type"].as_str() {
+        Some("agent_response") => str_of(&u["text_delta"])
+            .filter(|t| !t.is_empty())
+            .map(|text| vec![AgentEvent::TextDelta { text }])
+            .unwrap_or_default(),
+        Some("user_input" | "system_message") | None => vec![],
+        // Tool-like steps: report once, when finished.
+        Some(other) if u["state"] == "DONE" => {
+            vec![AgentEvent::Tool {
+                name: other.into(),
+                summary: String::new(),
+            }]
+        }
+        Some(_) => vec![],
     }
 }

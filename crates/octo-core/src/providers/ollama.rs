@@ -29,6 +29,7 @@ pub fn parse_models(body: &str) -> Vec<ModelInfo> {
             id: n.into(),
             name: n.into(),
             efforts: vec![],
+            context: None,
         })
         .collect()
 }
@@ -66,6 +67,11 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
         out.push(AgentEvent::TextDelta { text: text.into() });
     }
     if v["done"] == true {
+        // the next turn sends this prompt plus this reply
+        if let Some(prompt) = v["prompt_eval_count"].as_u64() {
+            let used = prompt + v["eval_count"].as_u64().unwrap_or(0);
+            out.push(AgentEvent::Usage { used, limit: None });
+        }
         out.push(AgentEvent::Done);
     }
     out
@@ -82,12 +88,8 @@ pub fn body(model: &str, history: &[ChatMessage], images: &[ImageData]) -> Value
     body
 }
 
-/// Whether the model reports the `vision` capability (`POST /api/show`).
-pub async fn has_vision(
-    http: &reqwest::Client,
-    base: &str,
-    model: &str,
-) -> Result<bool, CoreError> {
+/// `POST /api/show`: the model's details.
+async fn show(http: &reqwest::Client, base: &str, model: &str) -> Result<Value, CoreError> {
     let resp = http
         .post(join_url(base, "/api/show"))
         .json(&serde_json::json!({"model": model}))
@@ -99,13 +101,52 @@ pub async fn has_vision(
         let code = resp.status().as_u16();
         return Err(CoreError::Upstream(format!("Ollama answered HTTP {code}")));
     }
-    let v: Value = resp
-        .json()
+    resp.json()
         .await
-        .map_err(|_| CoreError::Upstream("unreadable answer from Ollama".into()))?;
+        .map_err(|_| CoreError::Upstream("unreadable answer from Ollama".into()))
+}
+
+/// Whether the model reports the `vision` capability.
+pub async fn has_vision(
+    http: &reqwest::Client,
+    base: &str,
+    model: &str,
+) -> Result<bool, CoreError> {
+    let v = show(http, base, model).await?;
     Ok(v["capabilities"]
         .as_array()
         .is_some_and(|c| c.iter().any(|x| x == "vision")))
+}
+
+/// The context window Ollama loaded the model with, from a `/api/ps` body.
+pub fn parse_loaded_context(body: &str, model: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let tagged = if model.contains(':') {
+        model.to_owned()
+    } else {
+        format!("{model}:latest")
+    };
+    v["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["model"] == model || m["model"] == tagged.as_str())
+        .and_then(|m| m["context_length"].as_u64())
+}
+
+/// `GET /api/ps`: the window of the loaded model; `None` when it is not loaded or unknown.
+pub async fn context_length(http: &reqwest::Client, base: &str, model: &str) -> Option<u64> {
+    let body = http
+        .get(join_url(base, "/api/ps"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    parse_loaded_context(&body, model)
 }
 
 /// Streams a chat turn. Always ends with `Done` or `Error` unless the receiver is gone.

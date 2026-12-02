@@ -56,6 +56,14 @@ describe('toAgentEvent', () => {
     });
   });
 
+  it('decodes context use', () => {
+    expect(toAgentEvent({ event: 'message', data: '{"type":"usage","used":42,"limit":null}' })).toEqual({
+      type: 'usage',
+      used: 42,
+      limit: null,
+    });
+  });
+
   it('falls back to the event name when json has no type', () => {
     expect(toAgentEvent({ event: 'error', data: '{"message":"boom"}' })).toEqual({
       type: 'error',

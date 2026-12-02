@@ -266,6 +266,8 @@ export const useChatStore = create<ChatState>((set, get) => {
               setApprovals(threadId, (l) =>
                 l.some((a) => a.id === e.id) ? l : [...l, { id: e.id, tool: e.tool, summary: e.summary, detail: e.detail }],
               );
+            } else if (e.type === 'usage') {
+              useThreadsStore.getState().setContext(threadId, e.used, e.limit);
             } else if (e.type === 'approval_done') {
               setApprovals(threadId, (l) => l.filter((a) => a.id !== e.id));
             } else if (e.type === 'error') {
