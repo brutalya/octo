@@ -7,13 +7,11 @@ pub fn args(
     external_session_id: Option<&str>,
     extra: CliExtra<'_>,
 ) -> Vec<String> {
+    if approval == Approval::Confirm {
+        return acp_args(extra);
+    }
     // `-p` requires a value; the real prompt is sent as NDJSON on stdin.
-    // `request-review` makes headless agy auto-deny actions that need a prompt.
-    let tool_permission = match approval {
-        Approval::Auto => "always-proceed",
-        Approval::Confirm => "request-review",
-    };
-    let settings = serde_json::json!({"toolPermission": tool_permission});
+    let settings = serde_json::json!({"toolPermission": "always-proceed"});
     let mut a: Vec<String> = [
         "-p",
         "",
@@ -34,6 +32,20 @@ pub fn args(
     }
     if let Some(id) = external_session_id {
         a.extend(["--conversation".into(), id.into()]);
+    }
+    a
+}
+
+/// `confirm`: the ACP server (`crate::acp_run` drives it). Print mode cannot ask, so tool
+/// permissions are only enforced here, with `toolPermission: strict` read from Octo's own
+/// settings dir. Session, model and prompt go through the protocol.
+fn acp_args(extra: CliExtra<'_>) -> Vec<String> {
+    let mut a = vec!["acp".to_string()];
+    if let Some(d) = extra.agy_cli_dir {
+        a.extend(["--cli_dir_name".into(), d.to_string_lossy().into_owned()]);
+    }
+    if let Some(d) = extra.add_dir {
+        a.extend(["--add-dir".into(), d.to_string_lossy().into_owned()]);
     }
     a
 }

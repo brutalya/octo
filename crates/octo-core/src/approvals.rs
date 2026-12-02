@@ -1,4 +1,4 @@
-//! Open approval requests of running threads (Claude `confirm` mode).
+//! Open approval requests of running threads (`confirm` mode: Claude, Antigravity).
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -29,9 +29,13 @@ pub fn summarize(tool: &str, input: &Value) -> String {
         Some(k) => format!("{tool}: {k}"),
         None => tool.to_string(),
     };
-    // one line: no markdown can be forged through newlines
-    let one_line = full.split_whitespace().collect::<Vec<_>>().join(" ");
-    one_line.chars().take(SUMMARY_MAX).collect()
+    one_line(&full)
+}
+
+/// One line (no markdown can be forged through newlines), at most `SUMMARY_MAX` chars.
+fn one_line(s: &str) -> String {
+    let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.chars().take(SUMMARY_MAX).collect()
 }
 
 const DETAIL_MAX: usize = 4000;
@@ -98,11 +102,27 @@ impl ApprovalBroker {
         tool: &str,
         input: &Value,
     ) -> (PendingApproval, oneshot::Receiver<bool>) {
+        self.request_titled(thread, tool, None, input)
+    }
+
+    /// As `request`; a non-empty `title` (given by the agent, e.g. agy over ACP) replaces
+    /// the short form of the input in the summary.
+    pub fn request_titled(
+        &self,
+        thread: &str,
+        tool: &str,
+        title: Option<&str>,
+        input: &Value,
+    ) -> (PendingApproval, oneshot::Receiver<bool>) {
         let (tx, rx) = oneshot::channel();
+        let summary = match title.filter(|t| !t.trim().is_empty()) {
+            Some(t) => one_line(&format!("{tool}: {t}")),
+            None => summarize(tool, input),
+        };
         let approval = PendingApproval {
             id: uuid::Uuid::new_v4().to_string(),
             tool: tool.to_string(),
-            summary: summarize(tool, input),
+            summary,
             detail: detail_of(input),
         };
         lock(&self.open)

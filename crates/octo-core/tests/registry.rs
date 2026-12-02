@@ -199,3 +199,40 @@ async fn stderr_is_capped() {
     assert!(stderr.len() <= 64 * 1024, "stderr was {}", stderr.len());
     assert!(stderr.len() > 1000);
 }
+
+#[tokio::test]
+async fn interactive_stdin_is_written_line_by_line_and_closed_on_drop() {
+    let r = ProcessRegistry::default();
+    let (mut h, stdin) = r
+        .spawn_interactive("i", sh("while read l; do echo got:$l; done; echo eof"))
+        .unwrap();
+    stdin.send("a\n".into()).await.unwrap();
+    assert_eq!(h.events.recv().await, Some(ProcEvent::Line("got:a".into())));
+    stdin.send("b\n".into()).await.unwrap();
+    assert_eq!(h.events.recv().await, Some(ProcEvent::Line("got:b".into())));
+    drop(stdin);
+    assert_eq!(h.events.recv().await, Some(ProcEvent::Line("eof".into())));
+    assert_eq!(
+        h.events.recv().await,
+        Some(ProcEvent::Exit {
+            success: true,
+            stderr: String::new()
+        })
+    );
+    assert!(!r.is_running("i"));
+}
+
+#[tokio::test]
+async fn interactive_is_busy_per_key_and_cancellable() {
+    let r = ProcessRegistry::default();
+    let (mut h, _stdin) = r.spawn_interactive("j", sh("exec sleep 30")).unwrap();
+    assert!(matches!(
+        r.spawn("j", sh("true"), String::new()),
+        Err(CoreError::Busy)
+    ));
+    let pid = h.pid.unwrap();
+    assert!(r.cancel("j"));
+    assert_eq!(h.events.recv().await, None);
+    assert!(gone(pid).await);
+    assert!(!r.is_running("j"));
+}

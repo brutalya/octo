@@ -36,22 +36,52 @@ fn claude_confirm_uses_default_mode() {
 }
 
 #[test]
-fn agy_modes_set_tool_permission_via_settings() {
-    for (ap, want) in [
-        (Approval::Auto, "always-proceed"),
-        (Approval::Confirm, "request-review"),
+fn agy_auto_runs_print_mode_with_always_proceed() {
+    let a = build_args(
+        ProviderKind::Antigravity,
+        Approval::Auto,
+        Some("c1"),
+        "u1",
+        CliExtra::default(),
+    );
+    assert_eq!(a[0], "-p");
+    let s: serde_json::Value = serde_json::from_str(&pair(&a, "--settings").unwrap()).unwrap();
+    assert_eq!(s["toolPermission"], "always-proceed");
+    assert_eq!(pair(&a, "--conversation").as_deref(), Some("c1"));
+    assert!(!a.iter().any(|x| x == "--dangerously-skip-permissions"));
+}
+
+#[test]
+fn agy_confirm_runs_the_acp_server_with_octos_settings_dir() {
+    let cli_dir = std::path::Path::new("../../octo/agy-acp");
+    let extra = CliExtra {
+        agy_cli_dir: Some(cli_dir),
+        add_dir: Some(std::path::Path::new("/data/public")),
+        model: Some("m1"),
+        ..CliExtra::default()
+    };
+    let a = build_args(
+        ProviderKind::Antigravity,
+        Approval::Confirm,
+        Some("c1"),
+        "u1",
+        extra,
+    );
+    assert_eq!(a[0], "acp");
+    assert_eq!(
+        pair(&a, "--cli_dir_name").as_deref(),
+        Some("../../octo/agy-acp")
+    );
+    assert_eq!(pair(&a, "--add-dir").as_deref(), Some("/data/public"));
+    // the session and the model go through the protocol, never argv; no auto-approval
+    for f in [
+        "-p",
+        "--conversation",
+        "--model",
+        "--settings",
+        "--dangerously-skip-permissions",
     ] {
-        let a = build_args(
-            ProviderKind::Antigravity,
-            ap,
-            Some("c1"),
-            "u1",
-            CliExtra::default(),
-        );
-        let s: serde_json::Value = serde_json::from_str(&pair(&a, "--settings").unwrap()).unwrap();
-        assert_eq!(s["toolPermission"], want);
-        assert_eq!(pair(&a, "--conversation").as_deref(), Some("c1"));
-        assert!(!a.iter().any(|x| x == "--dangerously-skip-permissions"));
+        assert!(!a.iter().any(|x| x == f), "{f}: {a:?}");
     }
 }
 
@@ -68,15 +98,19 @@ fn model_and_add_dir_are_passed_to_both_clis() {
         add_dir: Some(dir),
         ..CliExtra::default()
     };
-    for kind in [ProviderKind::Claude, ProviderKind::Antigravity] {
-        let a = build_args(kind, Approval::Confirm, None, "u1", extra);
+    // agy `confirm` runs ACP: model via the protocol (see agy_confirm_runs_the_acp_server_...)
+    for (kind, approval) in [
+        (ProviderKind::Claude, Approval::Confirm),
+        (ProviderKind::Antigravity, Approval::Auto),
+    ] {
+        let a = build_args(kind, approval, None, "u1", extra);
         assert_eq!(pair(&a, "--model").as_deref(), Some("opus"), "{kind:?}");
         assert_eq!(
             pair(&a, "--add-dir").as_deref(),
             Some("/data/public"),
             "{kind:?}"
         );
-        let plain = build_args(kind, Approval::Confirm, None, "u1", CliExtra::default());
+        let plain = build_args(kind, approval, None, "u1", CliExtra::default());
         assert!(!plain.iter().any(|x| x == "--model" || x == "--add-dir"));
     }
 }

@@ -60,6 +60,27 @@ async fn kill_group(child: &mut tokio::process::Child, pg: Option<Group>) {
     let _ = child.wait().await;
 }
 
+enum Input {
+    Once(String),
+    Stream(mpsc::Receiver<String>),
+}
+
+/// Writes the input, then drops (closes) the pipe.
+async fn write_stdin(mut pipe: tokio::process::ChildStdin, input: Input) {
+    match input {
+        Input::Once(s) => {
+            let _ = pipe.write_all(s.as_bytes()).await;
+        }
+        Input::Stream(mut rx) => {
+            while let Some(s) = rx.recv().await {
+                if pipe.write_all(s.as_bytes()).await.is_err() || pipe.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 const STDERR_CAP: usize = 64 * 1024;
 
 /// Reads stderr up to `STDERR_CAP` bytes; the rest is drained and dropped so the child
@@ -105,11 +126,28 @@ impl ProcessRegistry {
         }
     }
 
-    pub fn spawn(
+    /// Writes `stdin` once, then closes it.
+    pub fn spawn(&self, key: &str, cmd: Command, stdin: String) -> Result<RunHandle, CoreError> {
+        self.spawn_with(key, cmd, Input::Once(stdin))
+    }
+
+    /// Keeps stdin open: every string sent is written as is (the caller adds newlines).
+    /// Stdin closes when every sender is dropped.
+    pub fn spawn_interactive(
+        &self,
+        key: &str,
+        cmd: Command,
+    ) -> Result<(RunHandle, mpsc::Sender<String>), CoreError> {
+        let (tx, rx) = mpsc::channel(16);
+        let handle = self.spawn_with(key, cmd, Input::Stream(rx))?;
+        Ok((handle, tx))
+    }
+
+    fn spawn_with(
         &self,
         key: &str,
         mut cmd: Command,
-        stdin: String,
+        stdin: Input,
     ) -> Result<RunHandle, CoreError> {
         let mut map = self.map();
         if map.contains_key(key) {
@@ -136,11 +174,7 @@ impl ProcessRegistry {
 
         tokio::spawn(async move {
             let _guard = GroupGuard(pgid);
-            let stdin_task = stdin_pipe.map(|mut si| {
-                tokio::spawn(async move {
-                    let _ = si.write_all(stdin.as_bytes()).await;
-                })
-            });
+            let stdin_task = stdin_pipe.map(|si| tokio::spawn(write_stdin(si, stdin)));
             let mut stderr_task = tokio::spawn(read_capped(stderr_pipe));
             let mut cancelled = false;
             if let Some(stdout) = stdout {

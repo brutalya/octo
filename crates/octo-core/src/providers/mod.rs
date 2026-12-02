@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod antigravity;
 pub mod claude;
 pub mod history;
@@ -206,6 +207,9 @@ pub struct CliExtra<'a> {
     /// Approval endpoint of this run (`http://<addr>/mcp/<run token>`). Claude in `confirm`
     /// mode uses it for interactive permission prompts; ignored otherwise.
     pub mcp_url: Option<&'a str>,
+    /// Antigravity in `confirm` mode: `--cli_dir_name` of Octo's strict settings dir,
+    /// relative to agy's app data dir (see `acp::cli_dir_name`).
+    pub agy_cli_dir: Option<&'a Path>,
 }
 
 /// Command line plus the bytes to write on stdin. The prompt never goes in argv.

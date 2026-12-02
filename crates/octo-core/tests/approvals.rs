@@ -123,3 +123,20 @@ async fn forget_removes_a_pending_request() {
     b.forget("t1", &p.id);
     assert!(b.pending("t1").is_empty());
 }
+
+#[tokio::test]
+async fn a_title_replaces_the_input_in_the_summary() {
+    let b = broker();
+    let (p, _r1) = b.request_titled(
+        "t1",
+        "run_command",
+        Some("ls\n-la   /tmp"),
+        &json!({"CommandLine": "ls"}),
+    );
+    assert_eq!(p.summary, "run_command: ls -la /tmp");
+    assert!(p.detail.contains("CommandLine"), "{}", p.detail);
+    let (q, _r2) = b.request_titled("t1", "run_command", None, &json!({"command": "pwd"}));
+    assert_eq!(q.summary, "run_command: pwd");
+    let (r, _r3) = b.request_titled("t1", "run_command", Some(" "), &json!({}));
+    assert_eq!(r.summary, "run_command");
+}
