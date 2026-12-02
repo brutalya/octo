@@ -44,7 +44,7 @@ A runs `POST /api/network/create {relay_url: $RELAY}` first.
 | P7 | Reuse a code after a completed pairing | Join fails, clear error, nothing stored |
 | P8 | Join with an expired code | Clear error, nothing stored |
 | P9 | A cancels the invite, then B joins | Join fails, nothing stored |
-| P10 | B is already in a network and joins A | Refused with "already paired"; A stores nothing |
+| P10 | B is already in a network and joins A | Refused with "this device is already in a network; leave it first" (409); A stores nothing |
 | P11 | Fault: B stops right after both confirmed, before it stores the welcome | A must not keep B as a member (no one-sided pairing) |
 | P12 | Fault: the relay stops between the two confirms | No one-sided state; both report a failure |
 | P13 | Garbage, truncated, `http://` and wrong-relay-key codes | 4xx with a readable error; no crash; state idle |

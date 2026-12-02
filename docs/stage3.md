@@ -9,12 +9,12 @@ Goal: one installable app per OS; no sidecar, no Python, no second process.
 - Shutdown: on app exit, ProcessRegistry kills all children; axum graceful shutdown.
 - Single instance (`tauri-plugin-single-instance`): second launch focuses the window.
 - Window: one window, remembers size/position; no tray for now.
-- Data dir: same `directories` path as server (`octo`), identifier `com.octo.app`.
+- Data dir: the Tauri app data dir (identifier `com.octo.app`); the server binary uses the `directories` path (`octo`).
 - CSP: strict (`default-src 'self' http://127.0.0.1:*; ...`), no remote assets.
 - Icons: the Octo icon set in `crates/octo-desktop/icons`.
 
 ## Build / release
-- `cargo tauri dev` for local dev (uses vite dev server).
+- `cargo tauri dev` for local dev (serves the built `web/dist`, no Vite dev server).
 - GitHub Actions `release.yml` on a push to `main` that changes `crates/octo-desktop/tauri.conf.json` or `Cargo.toml` (or manual dispatch): checks both versions match, creates draft release `v<version>` (skipped if the tag exists), builds desktop with tauri-action (windows-latest NSIS `.exe`, ubuntu-22.04 `.AppImage`/`.deb`) and Android (calls `android.yml`), then publishes the release as latest.
-- Updater: wired (`tauri-plugin-updater`, endpoint `https://github.com/brutalya/octo/releases/latest/download/latest.json`) but signing key is a repo secret the owner adds (`TAURI_SIGNING_PRIVATE_KEY`); document the one-time `cargo tauri signer generate` step in README. Build must not fail when the secret is absent (updater artifacts skipped).
+- Updater: `tauri-plugin-updater` is registered only when `OCTO_UPDATER_PUBKEY` is set at build time; no endpoint is configured and the app does not check for updates yet. Release builds produce signed updater artifacts and `latest.json` when the repo secret `TAURI_SIGNING_PRIVATE_KEY` and the variable `OCTO_UPDATER_PUBKEY` are set; the one-time `cargo tauri signer generate` step is in README. Build must not fail when the secret is absent (updater artifacts skipped).
 - CI (`ci.yml`) runs by changed paths: `rust-linux` (fmt, `clippy --workspace --all-targets`, tests) covers the desktop crate on Linux; `rust-windows` runs only `cargo test --workspace --exclude octo-desktop`. The desktop crate is compiled for Windows by `release.yml`.
