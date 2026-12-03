@@ -24,6 +24,11 @@ Source of truth: this file + `docs/`. The old project `tasktree` is reference on
 - Icons: lucide-react. No CDN assets (works offline).
 - New or changed UI (new elements, controls, panels, dialogs, layout changes) needs the owner's approval before implementation: make mockups first, get an explicit OK, then build. Bug fixes that restore intended behaviour without changing the UI are exempt.
 
+## Tools
+- Changes to space policy, E2EE, pairing, relay or auth: run `/security-review` before opening the PR.
+- Non-trivial changes: run `/code-review` before opening the PR.
+- UI mockups: screenshot the live app with the `visual-qa` skill first, then mock up on top of it.
+
 ## Docs
 - README and `docs/deploy.md` must be updated in the same commit as any change to build, run, deploy, ports, flags or config.
 - Docs are concise and complete.
