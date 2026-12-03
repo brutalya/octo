@@ -95,7 +95,8 @@ struct Entry {
 
 type Open = HashMap<String, Vec<Entry>>;
 
-/// Per hub. Requests are denied on timeout, on `cancel_thread` and when the run ends.
+/// Per hub. Requests are denied on timeout. On `cancel_thread` (Stop, run end) they end
+/// with no decision: the receiver sees a closed channel, which is not reported as a deny.
 pub struct ApprovalBroker {
     timeout: Duration,
     open: Arc<Mutex<Open>>,
@@ -132,7 +133,8 @@ impl ApprovalBroker {
         }
     }
 
-    /// Registers a request; the receiver yields the decision (`false` = deny). Must be
+    /// Registers a request; the receiver yields the decision (`false` = deny) or an error
+    /// when the request ended undecided (cancel, forget). Must be
     /// called inside a tokio runtime (the timeout runs as a task).
     pub fn request(
         &self,
@@ -213,11 +215,8 @@ impl ApprovalBroker {
         let _ = take(&self.open, thread, id);
     }
 
-    /// Denies every open request of the thread.
+    /// Ends every open request of the thread undecided (dropping the senders).
     pub fn cancel_thread(&self, thread: &str) {
-        let list = lock(&self.open).remove(thread).unwrap_or_default();
-        for e in list {
-            let _ = e.tx.send(false);
-        }
+        drop(lock(&self.open).remove(thread));
     }
 }

@@ -52,14 +52,15 @@ async fn timeout_denies_and_forgets() {
 }
 
 #[tokio::test]
-async fn cancel_thread_denies_only_that_thread() {
+async fn cancel_thread_ends_only_that_thread_without_a_decision() {
     let b = broker();
     let (_a, ra) = b.request("t1", "Bash", &json!({}));
     let (_b, rb) = b.request("t1", "Edit", &json!({}));
     let (c, _rc) = b.request("t2", "Bash", &json!({}));
     b.cancel_thread("t1");
-    assert_eq!(ra.await, Ok(false));
-    assert_eq!(rb.await, Ok(false));
+    // a cancel is not a deny: the waiter sees no decision at all
+    assert!(ra.await.is_err());
+    assert!(rb.await.is_err());
     assert!(b.pending("t1").is_empty());
     assert_eq!(b.pending("t2"), vec![c]);
 }
