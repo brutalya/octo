@@ -10,7 +10,7 @@ scripts/sandbox.sh stop /tmp/octo-sbx 0      # stop the relay
 scripts/sandbox.sh down /tmp/octo-sbx
 ```
 
-API calls need `Authorization: Bearer $TOKEN_i`; a call to another device goes through `/api/nodes/<id>/<path without /api>` (e.g. `/api/nodes/<B>/threads`). The web UI of node i is `$URL_i` (the token is injected as `window.__OCTO_TOKEN__` before load). Every case starts from a fresh sandbox unless it says "continues".
+API calls need `Authorization: Bearer $TOKEN_i`; a call to another device goes through `/api/nodes/<id>/<path without /api>` (e.g. `/api/nodes/<B>/threads`). The web UI of node i is `$URL_i` (the server does not put the token into the page: set `window.__OCTO_TOKEN__ = $TOKEN_i` before load, e.g. Playwright `addInitScript`). Every case starts from a fresh sandbox unless it says "continues".
 
 **Pass rule.** A case passes only if both sides agree. A pairing counts as done only when each node lists the other with the expected trust and agents, both see each other online, and the stored membership matches on both. One-sided state is a failure even if the side under test looks fine.
 
