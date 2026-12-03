@@ -103,7 +103,10 @@ pub async fn start_server(
 }
 
 /// Script injected into every page before it runs. The token is only set on the app's own
-/// origin (e.g. `http://127.0.0.1:4321`), never on a page that got in by other means.
+/// origin (e.g. `http://127.0.0.1:4321`), never on a page that got in by other means;
+/// `__OCTO_APP__` makes the UI render web links as plain navigations for the guard.
 pub fn init_script(token: &str, origin: &str) -> String {
-    format!("if (location.origin === \"{origin}\") {{ window.__OCTO_TOKEN__ = \"{token}\"; }}")
+    format!(
+        "if (location.origin === \"{origin}\") {{ window.__OCTO_TOKEN__ = \"{token}\"; window.__OCTO_APP__ = true; }}"
+    )
 }

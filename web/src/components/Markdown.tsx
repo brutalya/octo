@@ -1,5 +1,6 @@
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { ExternalLink } from './ExternalLink';
 
 export function Markdown({ children }: { children: string }) {
   return (
@@ -11,17 +12,11 @@ export function Markdown({ children }: { children: string }) {
             <pre className="my-2 overflow-x-auto rounded-lg bg-slate-100 p-3 font-mono text-xs">{c}</pre>
           ),
           code: ({ className, children: c }) => <code className={`font-mono ${className ?? ''}`}>{c}</code>,
-          a: ({ href, children: c }) => (
-            <a href={href} target="_blank" rel="noopener noreferrer">
-              {c}
-            </a>
-          ),
+          a: ({ href, children: c }) => <ExternalLink href={href}>{c}</ExternalLink>,
           // Images are never fetched (tracking pixels); show the alt text as a link instead.
           img: ({ src, alt }) =>
             src ? (
-              <a href={typeof src === 'string' ? src : undefined} target="_blank" rel="noopener noreferrer">
-                {alt || src}
-              </a>
+              <ExternalLink href={typeof src === 'string' ? src : undefined}>{alt || src}</ExternalLink>
             ) : (
               <span>{alt}</span>
             ),
