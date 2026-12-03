@@ -1,7 +1,11 @@
+#[cfg(unix)]
 use octo_core::providers::ProviderKind;
 use octo_core::providers::claude::{ContextCategory, parse_context, parse_tokens};
+#[cfg(unix)]
 use octo_core::storage::{Approval, Space};
+#[cfg(unix)]
 use octo_core::{Config, CoreError, Hub};
+#[cfg(unix)]
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> String {
@@ -56,6 +60,8 @@ fn no_category_table_is_no_breakdown() {
     assert_eq!(parse_context(""), None);
 }
 
+// The hub tests use tests/fixtures/fake_cli.sh (bash); unix only, like tests/hub.rs.
+#[cfg(unix)]
 fn fake_hub(dir: &std::path::Path) -> Hub {
     let fake = PathBuf::from(format!(
         "{}/../../tests/fixtures/fake_cli.sh",
@@ -74,6 +80,7 @@ fn fake_hub(dir: &std::path::Path) -> Hub {
     .unwrap()
 }
 
+#[cfg(unix)]
 async fn turn(hub: &Hub, id: &str) {
     let mut rx = hub.send_message(id, "hello", &[]).await.unwrap();
     while rx.recv().await.is_some() {}
@@ -86,6 +93,7 @@ async fn turn(hub: &Hub, id: &str) {
     panic!("run did not finish");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hub_asks_the_cli_for_the_breakdown_of_an_idle_claude_thread() {
     let dir = tempfile::tempdir().unwrap();
@@ -114,6 +122,7 @@ async fn hub_asks_the_cli_for_the_breakdown_of_an_idle_claude_thread() {
     turn(&hub, &t.id).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn breakdown_is_only_for_claude_threads() {
     let dir = tempfile::tempdir().unwrap();
