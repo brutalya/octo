@@ -1,5 +1,6 @@
 import { readAgentEvents } from './sse';
 import type {
+  ContextBreakdown,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, TrustLevel,
 } from './types';
@@ -288,6 +289,9 @@ export const api = {
       t.done();
     }
   },
+  /** Claude Code's `/context` for an idle Claude thread (409 while a turn runs). */
+  contextBreakdown: async (id: string): Promise<ContextBreakdown> =>
+    (await request(`/threads/${id}/context`)).json(),
   approvals: async (id: string): Promise<PendingApproval[]> => (await request(`/threads/${id}/approvals`)).json(),
   resolveApproval: async (id: string, aid: string, allow: boolean): Promise<void> => {
     await request(`/threads/${id}/approvals/${aid}`, jsonInit('POST', { allow }));

@@ -27,3 +27,5 @@ export type { RelayCheck } from './RelayCheck';
 export type { NetworkView } from './NetworkView';
 export type { AccessView } from './AccessView';
 export type { Effort } from './Effort';
+export type { ContextBreakdown } from './ContextBreakdown';
+export type { ContextCategory } from './ContextCategory';

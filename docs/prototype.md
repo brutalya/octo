@@ -50,6 +50,7 @@ enum AgentEvent { Session{id}, TextDelta{text}, Tool{name, summary}, Done, Error
 | POST | /threads/:id/messages | `{content}` -> `text/event-stream` of `AgentEvent` (JSON per `data:`), event names = variant in snake_case |
 | POST | /threads/:id/cancel | 204, kills running process |
 | GET | /threads/:id/run | `{running}`; the run outlives its stream, so a client that lost it polls here until it ends (404 for an unknown thread) |
+| GET | /threads/:id/context | Claude threads only (400 otherwise): `{model, categories: [{name, tokens, percent}]}` from Claude Code's `/context` on the thread's session, run as `claude -p --resume <session> --no-session-persistence --output-format stream-json --verbose` with `/context` on stdin (nothing is written to the transcript; deferred tools are left out). Empty before the first turn or when the CLI gives no table; 409 while a turn runs. Through the tunnel it needs the `agents` permission. The web context panel shows it as a 20 x 5 grid (one cell per percent) with a legend |
 
 Thread: `{id, title, provider, space, created_at, updated_at}`. Message: `{id, thread_id, role, content, created_at}`. Title = first 60 chars of first user message. On Done/Error the assistant (or error) message is persisted. One run per thread at a time (409 otherwise).
 TS types generated with `ts-rs` into `web/src/api/types/`.

@@ -1,8 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ContextPill, formatTokens } from './ContextPill';
-import type { ContextUse, Thread } from '../api/types';
+import type { ContextBreakdown, ContextUse, Thread } from '../api/types';
 
 const thread = (context: ContextUse | null, over: Partial<Thread> = {}): Thread => ({
   id: 't1',
@@ -87,5 +87,73 @@ describe('ContextPill', () => {
     const panel = screen.getByRole('dialog', { name: 'Context' });
     expect(within(panel).getByText('31k')).toBeInTheDocument();
     expect(within(panel).queryByRole('progressbar')).toBeNull();
+  });
+});
+
+const breakdown: ContextBreakdown = {
+  model: 'claude-opus-5-5',
+  categories: [
+    { name: 'System prompt', tokens: 3_800, percent: 0.4 },
+    { name: 'System tools', tokens: 11_000, percent: 1.1 },
+    { name: 'Messages', tokens: 47_500, percent: 23.8 },
+    { name: 'Free space', tokens: 116_400, percent: 58.2 },
+    { name: 'Autocompact buffer', tokens: 33_000, percent: 16.5 },
+  ],
+};
+
+describe('ContextPill breakdown (Claude)', () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let reply: ContextBreakdown | null;
+  beforeEach(() => {
+    reply = breakdown;
+    fetchMock = vi.fn(async () =>
+      reply ? new Response(JSON.stringify(reply)) : new Response('busy', { status: 409 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const claude = () => thread({ used: 89_000, limit: 200_000 }, { provider: 'claude', space: 'public', model: 'opus' });
+  const contextCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/threads/t1/context'));
+
+  it('asks the thread for /context when opened and shows the grid and legend', async () => {
+    render(<ContextPill thread={claude()} />);
+    expect(contextCalls()).toHaveLength(0);
+    await userEvent.click(pill());
+    const panel = screen.getByRole('dialog', { name: 'Context' });
+    expect(within(panel).getByText('89k / 200k · 45%')).toBeInTheDocument();
+    const legend = await within(panel).findByRole('list', { name: 'Context by category' });
+    const rows = within(legend).getAllByRole('listitem').map((r) => r.textContent);
+    // used categories first, then the buffer, free space last
+    expect(rows).toEqual([
+      'System prompt3.8k0.4%',
+      'System tools11k1%',
+      'Messages47.5k24%',
+      'Autocompact buffer33k17%',
+      'Free space116k58%',
+    ]);
+    const cells = panel.querySelectorAll('[data-cell]');
+    expect(cells).toHaveLength(100);
+    expect(panel.querySelectorAll('[data-cell="Messages"]')).toHaveLength(24);
+    expect(panel.querySelectorAll('[data-cell="Free space"]')).toHaveLength(58);
+    expect(within(panel).getByText('claude-opus-5-5 · updated after the last turn')).toBeInTheDocument();
+    expect(within(panel).queryByRole('progressbar')).toBeNull();
+    expect(contextCalls()).toHaveLength(1);
+  });
+
+  it('keeps the bar when the breakdown is not available (busy or empty)', async () => {
+    reply = null;
+    render(<ContextPill thread={claude()} />);
+    await userEvent.click(pill());
+    const panel = screen.getByRole('dialog', { name: 'Context' });
+    await vi.waitFor(() => expect(contextCalls()).toHaveLength(1));
+    expect(within(panel).getByRole('progressbar')).toBeInTheDocument();
+    expect(within(panel).queryByRole('list')).toBeNull();
+  });
+
+  it('does not ask other providers', async () => {
+    render(<ContextPill thread={thread({ used: 12_000, limit: 128_000 })} />);
+    await userEvent.click(pill());
+    expect(contextCalls()).toHaveLength(0);
   });
 });

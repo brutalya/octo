@@ -53,3 +53,20 @@ fn approval_paths_are_reachable_but_the_mcp_route_is_not() {
     assert!(!path_allowed("/mcp/abcd"));
     assert!(!path_allowed("/api/mcp/abcd"));
 }
+
+#[test]
+fn context_breakdown_runs_the_agent_cli_so_it_needs_the_agents_permission() {
+    let p = "/api/threads/t1/context";
+    assert!(path_allowed(p));
+    for trust in [Trust::Full, Trust::Public] {
+        assert!(
+            !tunnel_allows(trust, false, &req("GET", p, Some(ProviderKind::Claude))),
+            "{trust:?}"
+        );
+    }
+    assert!(tunnel_allows(
+        Trust::Full,
+        true,
+        &req("GET", p, Some(ProviderKind::Claude))
+    ));
+}

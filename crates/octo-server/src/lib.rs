@@ -506,6 +506,7 @@ fn local_api(hub: Shared) -> Router {
         )
         .route("/threads/{id}/cancel", post(cancel))
         .route("/threads/{id}/run", get(run_state))
+        .route("/threads/{id}/context", get(context_breakdown))
         .route("/threads/{id}/approvals", get(list_approvals))
         .route("/threads/{id}/approvals/{aid}", post(decide_approval))
         .route("/providers/{kind}/models", get(models))
@@ -680,6 +681,13 @@ async fn run_state(
         return Err(CoreError::NotFound.into());
     }
     Ok(Json(serde_json::json!({ "running": h.is_running(&id) })))
+}
+
+async fn context_breakdown(
+    State(h): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<octo_core::providers::claude::ContextBreakdown>> {
+    Ok(Json(h.context_breakdown(&id).await?))
 }
 
 async fn send_message(
