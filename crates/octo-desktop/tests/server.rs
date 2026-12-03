@@ -52,6 +52,9 @@ fn tokens_are_unique_and_injected() {
     let js = octo_desktop::init_script("abc", "http://127.0.0.1:4321");
     assert!(js.contains("__OCTO_TOKEN__ = \"abc\""));
     assert!(js.contains("location.origin === \"http://127.0.0.1:4321\""));
+    // the UI renders links without target=_blank inside the app, so a tap is a navigation
+    // the guard opens in the system browser (Android has no new-window handler)
+    assert!(js.contains("window.__OCTO_APP__ = true"));
 }
 
 #[test]

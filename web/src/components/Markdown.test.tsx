@@ -1,8 +1,22 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { Markdown } from './Markdown';
 
+afterEach(() => {
+  delete (window as { __OCTO_APP__?: boolean }).__OCTO_APP__;
+});
+
 describe('Markdown', () => {
+  it('in the app, links are plain navigations (the app opens them in the system browser)', () => {
+    (window as { __OCTO_APP__?: boolean }).__OCTO_APP__ = true;
+    render(<Markdown>{'[x](https://e.com) and https://bare.example/p'}</Markdown>);
+    for (const name of ['x', 'https://bare.example/p']) {
+      const a = screen.getByRole('link', { name });
+      expect(a).not.toHaveAttribute('target');
+      expect(a).toHaveAttribute('rel', 'noopener noreferrer');
+    }
+  });
+
   it('opens links externally', () => {
     render(<Markdown>{'[x](https://e.com)'}</Markdown>);
     const a = screen.getByRole('link', { name: 'x' });

@@ -3,6 +3,7 @@ import { useChatStore } from '../stores/chat';
 import type { Message, PendingApproval } from '../api/types';
 import { File as FileIcon, SquareTerminal } from 'lucide-react';
 import { Markdown } from './Markdown';
+import { Linkified } from './ExternalLink';
 
 const EMPTY: Message[] = [];
 const NO_APPROVALS: PendingApproval[] = [];
@@ -19,8 +20,8 @@ function Bubble({
   if (role === 'user') {
     return (
       <div className="ml-auto flex max-w-[85%] flex-col items-end gap-1">
-        <div className="whitespace-pre-wrap rounded-2xl [overflow-wrap:anywhere] bg-slate-100 px-3 py-2 text-sm text-slate-800">
-          {content}
+        <div className="whitespace-pre-wrap rounded-2xl [overflow-wrap:anywhere] bg-slate-100 px-3 py-2 text-sm text-slate-800 [&_a]:text-indigo-500 [&_a]:underline">
+          <Linkified text={content} />
         </div>
         {attachments.length > 0 && (
           <ul aria-label="Attachments" className="flex flex-wrap justify-end gap-1">

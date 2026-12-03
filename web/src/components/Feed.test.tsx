@@ -16,6 +16,28 @@ beforeEach(() => {
 });
 
 describe('Feed', () => {
+  it('turns web addresses in a user message into links, keeping the rest as text', () => {
+    useChatStore.setState({
+      messages: {
+        t1: [msg({ id: 'm1', role: 'user', content: 'see https://e.com/a?b=1, and http://x.example.\nok' })],
+      },
+    });
+    render(<Feed threadId="t1" />);
+    const links = screen.getAllByRole('link');
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(['https://e.com/a?b=1', 'http://x.example']);
+    expect(links[0]).toHaveAttribute('target', '_blank');
+    expect(links[0]).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(links[0].parentElement).toHaveTextContent('see https://e.com/a?b=1, and http://x.example. ok');
+  });
+
+  it('does not link other schemes in a user message', () => {
+    useChatStore.setState({
+      messages: { t1: [msg({ id: 'm1', role: 'user', content: 'javascript:alert(1) file:///etc/passwd' })] },
+    });
+    render(<Feed threadId="t1" />);
+    expect(screen.queryAllByRole('link')).toHaveLength(0);
+  });
+
   it('renders right-aligned file chips under a sent user message with attachments', () => {
     useChatStore.setState({
       messages: {
