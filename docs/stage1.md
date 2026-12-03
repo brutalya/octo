@@ -6,7 +6,7 @@ Add HTTP providers next to CLI ones. `ProviderKind { Claude, Antigravity, Ollama
 - **OpenRouter** (`is_local = false`): `POST https://openrouter.ai/api/v1/chat/completions` stream SSE; models from `GET /api/v1/models`. Installed = API key configured.
 - HTTP providers are stateless: core sends full thread history (user/assistant messages) each turn. Token economy: cap history by configurable char budget (default 24k chars), oldest dropped first; pure fn, tested.
 - Thread gets `model TEXT NULL` (migration). Required for HTTP providers; CLI providers use their own default unless set.
-- `GET /providers/:kind/models` -> `[{id, name}]`.
+- `GET /providers/:kind/models` -> `[{id, name, efforts}]`; `efforts` are among `low|medium|high|xhigh|max`, empty when the model has none.
 - Tests: parse functions on recorded/handwritten NDJSON & SSE samples; axum test spins a fake Ollama/OpenRouter server (wiremock-style via axum on random port).
 
 ## Settings
@@ -49,10 +49,10 @@ Path validation: relative, no `..`, no absolute, normalized — pure fn with tes
 - Public store never follows or lists symlinks; any symlink component in a requested path is rejected.
 - Downloads are served as `application/octet-stream` with `nosniff` and `CSP: sandbox` so user files cannot run script in the app origin.
 - Attachments are inlined only into the turn that carries them; earlier turns are re-sent as their plain message text (token economy). The stored message keeps `attachments` refs, the `content` stays the user's text.
-- CLI providers: `--model` is passed when the thread has a model; `--add-dir <data>/public` only for public threads (both CLIs accept it; verified via `--help`, not run against the real services). Private threads never use CLI providers.
+- CLI providers: `--model` is passed when the thread has a model. A thread may also store an effort (`threads.effort`, migration): Claude gets `--effort <level>`; agy has no effort flag, so the effort is appended to the model id (`<model>-<effort>`) and agy's default model takes no effort. `--add-dir <data>/public` is passed only for public threads (both CLIs accept it; verified via `--help`, not run against the real services). Private threads never use CLI providers.
 - OpenRouter streams that close without `[DONE]` are completed with `done` only after a `finish_reason` was seen; otherwise (and for an interrupted connection) the result is `error`. HTTP streams are cut with `error` after 120 s without data, and a line over 8 MB is an error. Ollama `done:true` lines may carry text, which is emitted first.
 - A run is released (thread no longer busy) before the SSE stream closes, so a client may send the next message right after `done`.
-- Upstream failures of `GET /providers/:kind/models` are `502`; CLI kinds return `[]`. `openrouter_base` is a `Config` field (tests point it at a fake server), not a user setting.
+- Upstream failures of `GET /providers/:kind/models` are `502`. CLI kinds: Claude returns its aliases `opus`, `sonnet`, `haiku`, `fable`, each with all efforts; agy runs `agy models` and parses `<id>\t<name>` lines, folding ids ending in `-<effort>` into one model with those efforts (empty list if the command fails). A non-empty CLI list is cached for 10 minutes. `openrouter_base` is a `Config` field (tests point it at a fake server), not a user setting.
 - Settings: keys shorter than 12 chars are masked as `...`. `PATCH` validates the whole body before applying; `openrouter_api_key: ""` clears the key.
 - File I/O in handlers (and attachment reads) runs in `tokio::task::spawn_blocking`.
 - Ollama counts as local only if `ollama_url` has a loopback host (127.0.0.0/8, `::1`, `localhost`) or a private/link-local IP literal (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10); any other host makes private threads refuse it (policy error at create and send). `ollama_url` and `relay_url` are parsed as URLs (scheme, host, no credentials).
