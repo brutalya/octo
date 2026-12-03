@@ -472,6 +472,45 @@ impl Hub {
         Some((format!("http://{addr}/mcp/{token}"), token, rx))
     }
 
+    /// `/context` of an idle Claude thread (empty before its first turn). Runs the CLI on the
+    /// thread's session without persisting anything; `Busy` while a turn runs.
+    pub async fn context_breakdown(
+        &self,
+        id: &str,
+    ) -> Result<crate::providers::claude::ContextBreakdown, CoreError> {
+        let thread = self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
+        if thread.provider != ProviderKind::Claude {
+            return Err(CoreError::Invalid(
+                "context breakdown is only for Claude threads",
+            ));
+        }
+        let Some(session) = thread.external_session_id.as_deref() else {
+            return Ok(Default::default());
+        };
+        if self.is_running(id) {
+            return Err(CoreError::Busy);
+        }
+        let cwd: PathBuf = thread
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.files.public_dir().to_path_buf());
+        if !cwd.is_dir() {
+            return Err(CoreError::Invalid("working directory does not exist"));
+        }
+        self.check_cwd(&cwd)?;
+        crate::providers::claude_context(
+            &self.config,
+            &self.registry,
+            &format!("context:{id}"),
+            session,
+            thread.model.as_deref(),
+            &cwd,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
     pub fn is_running(&self, id: &str) -> bool {
         self.runs
             .lock()

@@ -380,6 +380,47 @@ pub async fn cli_models(
     }
 }
 
+/// Claude Code's `/context` for `session`, run as a managed process under `key` in `cwd`
+/// (killed on timeout). Empty when the CLI fails, times out or prints no category table.
+pub async fn claude_context(
+    cfg: &Config,
+    registry: &ProcessRegistry,
+    key: &str,
+    session: &str,
+    model: Option<&str>,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<claude::ContextBreakdown, crate::CoreError> {
+    let bin = ProviderKind::Claude
+        .bin(cfg)
+        .ok_or(crate::CoreError::Internal("not a CLI provider"))?;
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd)
+        .args(claude::context_args(session, model));
+    let mut handle = registry.spawn(key, cmd, "/context".into())?;
+    let read = async {
+        while let Some(ev) = handle.events.recv().await {
+            let ProcEvent::Line(l) = ev else {
+                return None;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else {
+                continue;
+            };
+            if v.get("type").and_then(|t| t.as_str()) == Some("result") {
+                return v.get("result").and_then(|r| r.as_str()).map(String::from);
+            }
+        }
+        None
+    };
+    let result = tokio::time::timeout(timeout, read).await;
+    registry.cancel(key);
+    Ok(result
+        .ok()
+        .flatten()
+        .and_then(|md| claude::parse_context(&md))
+        .unwrap_or_default())
+}
+
 /// Stdout of `<bin> <arg>` run as a managed process (own group, killed on timeout); `None`
 /// if the CLI is missing, fails to start or does not finish in time.
 async fn cli_output(

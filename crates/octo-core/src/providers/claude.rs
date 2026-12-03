@@ -1,6 +1,8 @@
 use super::{AgentEvent, CliExtra, Effort, ModelInfo, str_of};
 use crate::storage::Approval;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ts_rs::TS;
 
 pub fn args(
     approval: Approval,
@@ -134,4 +136,100 @@ pub(crate) fn tool_summary(input: &Value) -> String {
         .chars()
         .take(200)
         .collect()
+}
+
+/// One row of the `/context` category table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ContextCategory {
+    pub name: String,
+    #[ts(type = "number")]
+    pub tokens: u64,
+    /// Share of the model's window, as the CLI prints it (0.4 = 0.4%).
+    pub percent: f64,
+}
+
+/// What Claude Code's `/context` reports for a session; empty when it is not known.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ContextBreakdown {
+    pub model: Option<String>,
+    pub categories: Vec<ContextCategory>,
+}
+
+/// Args for asking an existing session for `/context` (sent on stdin). With
+/// `--no-session-persistence` nothing is appended to the transcript.
+pub fn context_args(session: &str, model: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-p",
+        "--resume",
+        session,
+        "--no-session-persistence",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(m) = model {
+        a.extend(["--model".into(), m.into()]);
+    }
+    a
+}
+
+/// Token counts as the CLI prints them: `682`, `3.8k`, `1m`, `1.2M`, `~70`.
+pub fn parse_tokens(s: &str) -> Option<u64> {
+    let s = s.trim().trim_start_matches('~').trim();
+    let (num, mult) = match s.chars().last()? {
+        'k' | 'K' => (&s[..s.len() - 1], 1_000.0),
+        'm' | 'M' => (&s[..s.len() - 1], 1_000_000.0),
+        _ => (s, 1.0),
+    };
+    let v: f64 = num.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then(|| (v * mult).round() as u64)
+}
+
+/// The category table of a `/context` reply (markdown). Deferred tools are listed by the
+/// CLI but not loaded into the context, so they are left out. `None` without the table.
+pub fn parse_context(md: &str) -> Option<ContextBreakdown> {
+    let model = md.lines().find_map(|l| {
+        let rest = l.trim().strip_prefix("**Model:**")?;
+        Some(rest.trim().to_string()).filter(|m| !m.is_empty())
+    });
+    let mut lines = md
+        .lines()
+        .skip_while(|l| !l.trim().starts_with("### Estimated usage by category"));
+    lines.next()?;
+    let mut categories = vec![];
+    let mut in_table = false;
+    for l in lines {
+        let l = l.trim();
+        if !l.starts_with('|') {
+            if in_table {
+                break;
+            }
+            continue;
+        }
+        in_table = true;
+        let cells: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+        let [name, tokens, pct] = cells[..] else {
+            continue;
+        };
+        let Some(tokens) = parse_tokens(tokens) else {
+            // header and separator rows
+            continue;
+        };
+        if name.contains("(deferred)") {
+            continue;
+        }
+        let Ok(percent) = pct.trim_end_matches('%').trim().parse::<f64>() else {
+            continue;
+        };
+        categories.push(ContextCategory {
+            name: name.to_string(),
+            tokens,
+            percent,
+        });
+    }
+    (!categories.is_empty()).then_some(ContextBreakdown { model, categories })
 }

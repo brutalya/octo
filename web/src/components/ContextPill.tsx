@@ -1,7 +1,8 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useClickOutside } from '../lib/useClickOutside';
 import { useIsPhone } from '../lib/viewport';
-import type { Thread } from '../api/types';
+import { api } from '../api/client';
+import type { ContextBreakdown, ContextCategory, Thread } from '../api/types';
 
 /** Tokens as the panel reads them: 950, 2.8k, 128k, 1.5M. */
 export function formatTokens(n: number): string {
@@ -19,6 +20,77 @@ function colorOf(fraction: number): string {
   return '#d4af37';
 }
 
+const CATEGORY_COLORS: Record<string, string> = {
+  'System prompt': '#828290',
+  'System tools': '#5b7fd0',
+  'MCP tools': '#8fd0dc',
+  'MCP server instructions': '#6fa3b0',
+  'Custom agents': '#e08a4a',
+  'Memory files': '#c39bd3',
+  Skills: '#d97aa6',
+  Messages: '#d4af37',
+  'Autocompact buffer': '#44444e',
+};
+const OTHER_COLORS = ['#7fb27f', '#b8a27a', '#9a8fd6', '#c98f8f'];
+const FREE = 'Free space';
+const BUFFER = 'Autocompact buffer';
+
+/** Used categories in the CLI's order, then the buffer, free space last. */
+function ordered(cats: ContextCategory[]): ContextCategory[] {
+  const rank = (c: ContextCategory) => (c.name === FREE ? 2 : c.name === BUFFER ? 1 : 0);
+  return [...cats].sort((a, b) => rank(a) - rank(b));
+}
+
+function pctText(p: number): string {
+  return p > 0 && p < 1 ? `${p.toFixed(1)}%` : `${Math.round(p)}%`;
+}
+
+/** 100 cells, one per percent; free space takes whatever the others leave. */
+function cellsOf(cats: ContextCategory[]): string[] {
+  const out: string[] = [];
+  for (const c of cats) {
+    if (c.name === FREE) continue;
+    const n = Math.min(Math.round(c.percent), 100 - out.length);
+    for (let i = 0; i < n; i++) out.push(c.name);
+  }
+  while (out.length < 100) out.push(FREE);
+  return out;
+}
+
+function Breakdown({ data }: { data: ContextBreakdown }) {
+  const cats = ordered(data.categories);
+  const colors = new Map<string, string>();
+  let other = 0;
+  for (const c of cats) {
+    if (c.name === FREE) continue;
+    colors.set(c.name, CATEGORY_COLORS[c.name] ?? OTHER_COLORS[other++ % OTHER_COLORS.length]);
+  }
+  const swatch = (name: string, size: string) =>
+    colors.has(name)
+      ? { className: `${size} shrink-0 rounded-[2px]`, style: { background: colors.get(name) } }
+      : { className: `${size} shrink-0 rounded-[2px] border border-slate-300` };
+  return (
+    <>
+      <div className="grid grid-cols-[repeat(20,minmax(0,1fr))] gap-[3px]" aria-hidden="true">
+        {cellsOf(cats).map((name, i) => {
+          const s = swatch(name, 'aspect-square');
+          return <span key={i} data-cell={name} {...s} />;
+        })}
+      </div>
+      <ul aria-label="Context by category" className="flex flex-col gap-[7px]">
+        {cats.map((c) => (
+          <li key={c.name} className="flex items-center gap-2 text-xs">
+            <span {...swatch(c.name, 'h-2.5 w-2.5')} />
+            <span className="flex-1 truncate text-slate-700">{c.name}</span>
+            <span className="tabular-nums text-slate-500">{formatTokens(c.tokens)}</span>
+            <span className="w-9 text-right tabular-nums text-slate-400">{pctText(c.percent)}</span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 const R = 6;
 const C = 2 * Math.PI * R;
 
@@ -29,6 +101,25 @@ export function ContextPill({ thread }: { thread: Thread }) {
   const box = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useClickOutside(box, open, close);
+  const [breakdown, setBreakdown] = useState<ContextBreakdown | null>(null);
+  const claude = thread.provider === 'claude';
+
+  // fresh on every open: the CLI reports the state after the last turn
+  useEffect(() => {
+    if (!open || !claude) return;
+    let live = true;
+    api
+      .contextBreakdown(thread.id)
+      .then((b) => {
+        if (live) setBreakdown(b.categories.length ? b : null);
+      })
+      .catch(() => {
+        if (live) setBreakdown(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [open, claude, thread.id]);
 
   const ctx = thread.context;
   if (!ctx) return null;
@@ -45,7 +136,8 @@ export function ContextPill({ thread }: { thread: Thread }) {
         <span className="text-[13px] font-semibold text-slate-800">Context</span>
         <span className="text-xs tabular-nums text-slate-600">{limit ? `${label} · ${pct}%` : used}</span>
       </div>
-      {limit && (
+      {breakdown && <Breakdown data={breakdown} />}
+      {limit && !breakdown && (
         <div
           role="progressbar"
           aria-valuemin={0}
@@ -56,7 +148,13 @@ export function ContextPill({ thread }: { thread: Thread }) {
           <div className="h-full" style={{ width: `${pct}%`, background: color }} />
         </div>
       )}
-      {thread.model && <span className="truncate text-xs text-slate-500">{thread.model}</span>}
+      {breakdown ? (
+        <span className="truncate border-t border-slate-200 pt-2.5 text-xs text-slate-500">
+          {`${breakdown.model ?? thread.model ?? 'Default'} · updated after the last turn`}
+        </span>
+      ) : (
+        thread.model && <span className="truncate text-xs text-slate-500">{thread.model}</span>
+      )}
     </>
   );
 
@@ -92,7 +190,7 @@ export function ContextPill({ thread }: { thread: Thread }) {
         <section
           role="dialog"
           aria-label="Context"
-          className="absolute bottom-full left-0 z-20 mb-2 flex w-64 flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-lg"
+          className={`absolute bottom-full left-0 z-20 mb-2 flex ${breakdown ? 'w-80' : 'w-64'} flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-lg`}
         >
           {panel}
         </section>

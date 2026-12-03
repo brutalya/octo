@@ -612,3 +612,39 @@ async fn cli_model_lists() {
         json!([{"id": "fake-model", "name": "Fake Model", "efforts": ["low", "high"]}])
     );
 }
+
+#[tokio::test]
+async fn context_breakdown_of_a_claude_thread() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    let uri = format!("/api/threads/{id}/context");
+    eprintln!("[Step 1/4] before the first turn: empty");
+    let r = call(&app, "GET", &uri, None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(json_of(r).await, json!({"model": null, "categories": []}));
+    eprintln!("[Step 2/4] after a turn: the /context categories");
+    let msg = format!("/api/threads/{id}/messages");
+    text(call(&app, "POST", &msg, Some(json!({"content": "hi"}))).await).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let v = loop {
+        let r = call(&app, "GET", &uri, None).await;
+        if r.status() == StatusCode::OK {
+            break json_of(r).await;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", r.status());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let cats = v["categories"].as_array().unwrap();
+    assert_eq!(cats.len(), 10, "{v}");
+    assert_eq!(
+        cats[0],
+        json!({"name": "System prompt", "tokens": 3800, "percent": 0.4})
+    );
+    eprintln!("[Step 3/4] not a Claude thread: 400");
+    let agy = new_thread(&app, "antigravity", "public").await;
+    let r = call(&app, "GET", &format!("/api/threads/{agy}/context"), None).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    eprintln!("[Step 4/4] unknown thread: 404");
+    let r = call(&app, "GET", "/api/threads/nope/context", None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
