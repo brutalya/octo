@@ -385,7 +385,8 @@ impl Hub {
         }
     }
 
-    /// The `approve` MCP tool: blocks until the user decides (or timeout / run end = deny).
+    /// The `approve` MCP tool: blocks until the user decides (timeout = deny; Stop or run
+    /// end = not allowed, without a "Denied" line).
     /// `NotFound` for an unknown or finished run token.
     pub async fn mcp_approve(
         &self,
@@ -411,9 +412,13 @@ impl Hub {
                 detail: p.detail,
             })
             .await;
-        let allow = rx.await.unwrap_or(false);
+        let decision = rx.await.ok();
         guard.armed = false;
         let _ = events.send(AgentEvent::ApprovalDone { id: p.id }).await;
+        // ended without a decision (Stop, run end): not allowed, but not a deny either
+        let Some(allow) = decision else {
+            return Ok(false);
+        };
         let word = if allow { "Allowed" } else { "Denied" };
         let _ = events
             .send(AgentEvent::TextDelta {

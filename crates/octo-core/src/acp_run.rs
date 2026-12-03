@@ -118,7 +118,7 @@ enum Step {
 impl Driver {
     /// Returns true if the turn ended with a terminal event.
     async fn run(&mut self, events: &mut mpsc::Receiver<ProcEvent>) -> bool {
-        let (decide_tx, mut decisions) = mpsc::channel::<(String, bool)>(16);
+        let (decide_tx, mut decisions) = mpsc::channel::<(String, Option<bool>)>(16);
         self.write(acp::initialize(INIT)).await;
         loop {
             let step = tokio::select! {
@@ -135,7 +135,7 @@ impl Driver {
                     }
                     None => Step::Stop,
                 },
-                Some((id, allow)) = decisions.recv() => self.on_decision(&id, allow).await,
+                Some((id, decision)) = decisions.recv() => self.on_decision(&id, decision).await,
                 () = self.out.closed() => Step::Stop,
             };
             match step {
@@ -178,7 +178,7 @@ impl Driver {
         }
     }
 
-    async fn on_line(&mut self, line: &str, decide: &mpsc::Sender<(String, bool)>) -> Step {
+    async fn on_line(&mut self, line: &str, decide: &mpsc::Sender<(String, Option<bool>)>) -> Step {
         match acp::classify(line) {
             Incoming::Response { id, result } => self.on_response(id, result).await,
             Incoming::Update(u) if self.prompting => {
@@ -218,7 +218,7 @@ impl Driver {
         title: Option<&str>,
         input: &Value,
         options: Value,
-        decide: &mpsc::Sender<(String, bool)>,
+        decide: &mpsc::Sender<(String, Option<bool>)>,
     ) -> Step {
         let (p, rx) = self.broker.request_titled(&self.thread, tool, title, input);
         self.pending.insert(
@@ -231,10 +231,9 @@ impl Driver {
         );
         let decide = decide.clone();
         let id = p.id.clone();
-        // no answer (timeout, cancel, forgotten) is a deny
+        // None: ended without a decision (Stop, run end), answered as cancelled
         tokio::spawn(async move {
-            let allow = rx.await.unwrap_or(false);
-            let _ = decide.send((id, allow)).await;
+            let _ = decide.send((id, rx.await.ok())).await;
         });
         self.emit(AgentEvent::Approval {
             id: p.id,
@@ -245,9 +244,13 @@ impl Driver {
         .await
     }
 
-    async fn on_decision(&mut self, id: &str, allow: bool) -> Step {
+    async fn on_decision(&mut self, id: &str, decision: Option<bool>) -> Step {
         let Some(open) = self.pending.remove(id) else {
             return Step::Continue;
+        };
+        let Some(allow) = decision else {
+            self.write(acp::permission_reply(&open.rpc_id, None)).await;
+            return self.emit(AgentEvent::ApprovalDone { id: id.into() }).await;
         };
         let option = acp::pick_option(&open.options, allow);
         // an allow without a one-time option is answered as cancelled: not allowed

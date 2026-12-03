@@ -162,15 +162,22 @@ async fn confirm_without_a_bound_api_stays_non_interactive() {
 }
 
 #[tokio::test]
-async fn cancel_while_waiting_denies_and_ends_without_done() {
+async fn cancel_while_waiting_is_not_a_deny_and_ends_without_done() {
     let e = env(true).await;
     let id = thread(&e, Approval::Confirm);
     let mut rx = e.hub.send_message(&id, "go", &[]).await.unwrap();
-    until_approval(&mut rx).await;
+    let (aid, _, _) = until_approval(&mut rx).await;
     e.hub.cancel(&id);
     let events = rest(&mut rx).await;
     assert!(
         !events.iter().any(|e| matches!(e, AgentEvent::Done)),
+        "{events:?}"
+    );
+    assert!(!text_of(&events).contains("> Denied:"), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|x| matches!(x, AgentEvent::ApprovalDone { id } if *id == aid)),
         "{events:?}"
     );
     assert!(e.hub.pending_approvals(&id).is_empty());

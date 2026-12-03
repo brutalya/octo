@@ -306,11 +306,11 @@ async fn each_request_is_decided_on_its_own() {
 }
 
 #[tokio::test]
-async fn cancel_while_waiting_denies_and_ends_without_done() {
+async fn cancel_while_waiting_is_not_a_deny_and_ends_without_done() {
     let e = env();
     let id = thread(&e);
     let mut rx = e.hub.send_message(&id, "ASK", &[]).await.unwrap();
-    until_approval(&mut rx).await;
+    let (_, aid, _) = until_approval(&mut rx).await;
     e.hub.cancel(&id);
     let events = rest(&mut rx).await;
     assert!(
@@ -318,6 +318,13 @@ async fn cancel_while_waiting_denies_and_ends_without_done() {
         "{events:?}"
     );
     assert!(!text_of(&events).contains("RESULT:ALLOWED"), "{events:?}");
+    assert!(!text_of(&events).contains("> Denied:"), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|x| matches!(x, AgentEvent::ApprovalDone { id } if *id == aid)),
+        "{events:?}"
+    );
     assert!(e.hub.pending_approvals(&id).is_empty());
     run_ended(&e, &id).await;
 }
