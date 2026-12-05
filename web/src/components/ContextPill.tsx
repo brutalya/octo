@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { useClickOutside } from '../lib/useClickOutside';
 import { useIsPhone } from '../lib/viewport';
 import { api } from '../api/client';
@@ -35,10 +36,10 @@ const OTHER_COLORS = ['#7fb27f', '#b8a27a', '#9a8fd6', '#c98f8f'];
 const FREE = 'Free space';
 const BUFFER = 'Autocompact buffer';
 
-/** Used categories in the CLI's order, then the buffer, free space last. */
+/** Used categories largest first, then the buffer, free space last. */
 function ordered(cats: ContextCategory[]): ContextCategory[] {
   const rank = (c: ContextCategory) => (c.name === FREE ? 2 : c.name === BUFFER ? 1 : 0);
-  return [...cats].sort((a, b) => rank(a) - rank(b));
+  return [...cats].sort((a, b) => rank(a) - rank(b) || b.tokens - a.tokens);
 }
 
 function pctText(p: number): string {
@@ -101,25 +102,22 @@ export function ContextPill({ thread }: { thread: Thread }) {
   const box = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useClickOutside(box, open, close);
-  const [breakdown, setBreakdown] = useState<ContextBreakdown | null>(null);
   const claude = thread.provider === 'claude';
+  // the CLI reports the state after the last turn: asked again only when the thread changed
+  const stamp = `${thread.id}:${thread.updated_at}:${thread.model ?? ''}:${thread.context?.used ?? ''}`;
+  const [kept, setKept] = useState<{ stamp: string; data: ContextBreakdown } | null>(null);
+  // the stamp the last ask came back without a breakdown for (cleared on every open)
+  const [missed, setMissed] = useState<string | null>(null);
+  const breakdown = kept?.stamp === stamp ? kept.data : null;
+  const loading = open && claude && !breakdown && missed !== stamp;
 
-  // fresh on every open: the CLI reports the state after the last turn
   useEffect(() => {
-    if (!open || !claude) return;
-    let live = true;
+    if (!open || !claude || kept?.stamp === stamp) return;
     api
       .contextBreakdown(thread.id)
-      .then((b) => {
-        if (live) setBreakdown(b.categories.length ? b : null);
-      })
-      .catch(() => {
-        if (live) setBreakdown(null);
-      });
-    return () => {
-      live = false;
-    };
-  }, [open, claude, thread.id]);
+      .then((b) => (b.categories.length ? setKept({ stamp, data: b }) : setMissed(stamp)))
+      .catch(() => setMissed(stamp));
+  }, [open, claude, stamp, kept?.stamp, thread.id]);
 
   const ctx = thread.context;
   if (!ctx) return null;
@@ -133,7 +131,16 @@ export function ContextPill({ thread }: { thread: Thread }) {
   const panel = (
     <>
       <div className="flex items-baseline justify-between gap-3">
-        <span className="text-[13px] font-semibold text-slate-800">Context</span>
+        <span className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-800">
+          Context
+          {loading && (
+            <Loader2
+              role="status"
+              aria-label="Loading breakdown"
+              className="h-3.5 w-3.5 animate-spin text-slate-400"
+            />
+          )}
+        </span>
         <span className="text-xs tabular-nums text-slate-600">{limit ? `${label} · ${pct}%` : used}</span>
       </div>
       {breakdown && <Breakdown data={breakdown} />}
@@ -164,7 +171,10 @@ export function ContextPill({ thread }: { thread: Thread }) {
         aria-label={limit ? `Context: ${used} of ${limit}, ${pct}%` : `Context: ${used}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          if (!open) setMissed(null);
+          setOpen(!open);
+        }}
         className={`flex h-10 items-center gap-1.5 rounded-xl px-2.5 text-[13px] tabular-nums max-md:h-11 ${
           open ? 'bg-slate-100 text-slate-800' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
         }`}

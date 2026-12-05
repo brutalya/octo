@@ -124,17 +124,18 @@ describe('ContextPill breakdown (Claude)', () => {
     expect(within(panel).getByText('89k / 200k · 45%')).toBeInTheDocument();
     const legend = await within(panel).findByRole('list', { name: 'Context by category' });
     const rows = within(legend).getAllByRole('listitem').map((r) => r.textContent);
-    // used categories first, then the buffer, free space last
+    // used categories largest first, then the buffer, free space last
     expect(rows).toEqual([
-      'System prompt3.8k0.4%',
-      'System tools11k1%',
       'Messages47.5k24%',
+      'System tools11k1%',
+      'System prompt3.8k0.4%',
       'Autocompact buffer33k17%',
       'Free space116k58%',
     ]);
     const cells = panel.querySelectorAll('[data-cell]');
     expect(cells).toHaveLength(100);
     expect(panel.querySelectorAll('[data-cell="Messages"]')).toHaveLength(24);
+    expect(cells[0].getAttribute('data-cell')).toBe('Messages');
     expect(panel.querySelectorAll('[data-cell="Free space"]')).toHaveLength(58);
     expect(within(panel).getByText('claude-opus-5-5 · updated after the last turn')).toBeInTheDocument();
     expect(within(panel).queryByRole('progressbar')).toBeNull();
@@ -147,8 +148,43 @@ describe('ContextPill breakdown (Claude)', () => {
     await userEvent.click(pill());
     const panel = screen.getByRole('dialog', { name: 'Context' });
     await vi.waitFor(() => expect(contextCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(within(panel).queryByRole('status')).toBeNull());
     expect(within(panel).getByRole('progressbar')).toBeInTheDocument();
     expect(within(panel).queryByRole('list')).toBeNull();
+  });
+
+  it('shows the bar with a spinner until the breakdown arrives', async () => {
+    let answer: (r: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((r) => (answer = r)));
+    render(<ContextPill thread={claude()} />);
+    await userEvent.click(pill());
+    const panel = screen.getByRole('dialog', { name: 'Context' });
+    expect(within(panel).getByRole('progressbar')).toBeInTheDocument();
+    expect(within(panel).getByRole('status', { name: 'Loading breakdown' })).toBeInTheDocument();
+    answer(new Response(JSON.stringify(breakdown)));
+    await within(panel).findByRole('list', { name: 'Context by category' });
+    expect(within(panel).queryByRole('status')).toBeNull();
+    expect(within(panel).queryByRole('progressbar')).toBeNull();
+  });
+
+  it('reopens on the same grid until the thread changes', async () => {
+    const { rerender } = render(<ContextPill thread={claude()} />);
+    await userEvent.click(pill());
+    await screen.findByRole('list', { name: 'Context by category' });
+    await userEvent.click(pill());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await userEvent.click(pill());
+    expect(screen.getByRole('list', { name: 'Context by category' })).toBeInTheDocument();
+    expect(contextCalls()).toHaveLength(1);
+    await userEvent.click(pill());
+    // a new turn: the grid is asked again, the bar with a spinner shows meanwhile
+    rerender(<ContextPill thread={{ ...claude(), updated_at: 5 }} />);
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    await userEvent.click(pill());
+    const panel = screen.getByRole('dialog', { name: 'Context' });
+    expect(within(panel).getByRole('status', { name: 'Loading breakdown' })).toBeInTheDocument();
+    expect(within(panel).getByRole('progressbar')).toBeInTheDocument();
+    expect(contextCalls()).toHaveLength(2);
   });
 
   it('does not ask other providers', async () => {

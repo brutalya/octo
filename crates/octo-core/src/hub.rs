@@ -53,6 +53,14 @@ pub struct Hub {
     cli_models: Mutex<HashMap<ProviderKind, (std::time::Instant, Vec<ModelInfo>)>>,
     /// This device's node id (stamps private-file revisions, makes the suggested name distinct).
     node_id: String,
+    /// Last `/context` per thread; one CLI run at a time per thread, later askers wait for it.
+    breakdowns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CachedBreakdown>>>>>,
+}
+
+/// A breakdown and the thread state it was read for (any message or model change is new).
+struct CachedBreakdown {
+    stamp: (i64, String, Option<String>),
+    data: crate::providers::claude::ContextBreakdown,
 }
 
 impl Hub {
@@ -76,6 +84,7 @@ impl Hub {
             http,
             vision: Mutex::new(HashMap::new()),
             cli_models: Mutex::new(HashMap::new()),
+            breakdowns: Mutex::new(HashMap::new()),
             context_limits: Arc::default(),
             node_id: node_id.to_owned(),
             approvals: ApprovalBroker::new(config.approval_timeout),
@@ -473,7 +482,8 @@ impl Hub {
     }
 
     /// `/context` of an idle Claude thread (empty before its first turn). Runs the CLI on the
-    /// thread's session without persisting anything; `Busy` while a turn runs.
+    /// thread's session without persisting anything; `Busy` while a turn runs. Concurrent
+    /// asks share one run, and the answer is reused until the thread changes.
     pub async fn context_breakdown(
         &self,
         id: &str,
@@ -499,7 +509,19 @@ impl Hub {
             return Err(CoreError::Invalid("working directory does not exist"));
         }
         self.check_cwd(&cwd)?;
-        crate::providers::claude_context(
+        let slot = self
+            .breakdowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .clone();
+        let mut cached = slot.lock().await;
+        let stamp = (thread.updated_at, session.to_string(), thread.model.clone());
+        if let Some(c) = cached.as_ref().filter(|c| c.stamp == stamp) {
+            return Ok(c.data.clone());
+        }
+        let data = crate::providers::claude_context(
             &self.config,
             &self.registry,
             &format!("context:{id}"),
@@ -508,7 +530,13 @@ impl Hub {
             &cwd,
             Duration::from_secs(30),
         )
-        .await
+        .await?;
+        // an empty answer (CLI failed or timed out) is asked again next time
+        *cached = (!data.categories.is_empty()).then(|| CachedBreakdown {
+            stamp,
+            data: data.clone(),
+        });
+        Ok(data)
     }
 
     pub fn is_running(&self, id: &str) -> bool {
