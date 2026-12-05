@@ -123,6 +123,58 @@ async fn hub_asks_the_cli_for_the_breakdown_of_an_idle_claude_thread() {
 }
 
 #[cfg(unix)]
+fn context_calls(hub: &Hub) -> usize {
+    std::fs::read_to_string(hub.files().public_dir().join(".context_calls"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reopening_while_the_cli_still_answers_gets_the_same_breakdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = fake_hub(dir.path());
+    let t = hub
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+    turn(&hub, &t.id).await;
+    let (a, b) = tokio::join!(hub.context_breakdown(&t.id), hub.context_breakdown(&t.id));
+    assert_eq!(a.unwrap().categories.len(), 10);
+    assert_eq!(b.unwrap().categories.len(), 10);
+    assert_eq!(context_calls(&hub), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_breakdown_is_asked_again_only_after_a_new_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = fake_hub(dir.path());
+    let t = hub
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+    turn(&hub, &t.id).await;
+    hub.context_breakdown(&t.id).await.unwrap();
+    let again = hub.context_breakdown(&t.id).await.unwrap();
+    assert_eq!(again.categories.len(), 10);
+    assert_eq!(context_calls(&hub), 1);
+    turn(&hub, &t.id).await;
+    hub.context_breakdown(&t.id).await.unwrap();
+    assert_eq!(context_calls(&hub), 2);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn breakdown_is_only_for_claude_threads() {
     let dir = tempfile::tempdir().unwrap();
