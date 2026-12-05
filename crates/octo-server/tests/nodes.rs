@@ -2755,3 +2755,26 @@ async fn a_guest_rename_is_taken_too() {
     wait_name(&a, &id_c, "vps").await;
     drop(b);
 }
+
+#[tokio::test]
+async fn a_member_offline_while_another_device_joined_learns_it_on_reconnect() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 1/3] b is offline while a pairs c");
+    let dir_b = take_offline(b);
+    let c = start(&url, "gamma", None, None).await;
+    pair_nodes(&a, &c, Some(true)).await;
+    let id_c = c.id().await;
+    wait_member(&a, &id_c).await;
+    println!("[Step 2/3] a restarts (its queued announcement is gone), then b comes back");
+    let a = restart(take_offline(a)).await;
+    let b = restart(dir_b).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 3/3] b has c, with the trust a gave it");
+    wait_trust(&b, &id_c, json!("full")).await;
+    drop(c);
+}
