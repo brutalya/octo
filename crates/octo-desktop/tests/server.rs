@@ -77,6 +77,46 @@ fn navigation_is_limited_to_the_embedded_server() {
     }
 }
 
+#[test]
+fn only_web_links_outside_the_app_go_to_the_browser() {
+    let addr: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+    let link = |u: &str| octo_desktop::external_link(&u.parse().unwrap(), addr);
+    assert_eq!(
+        link("https://example.com/a?b=1").as_deref(),
+        Some("https://example.com/a?b=1")
+    );
+    assert_eq!(
+        link("http://example.com/").as_deref(),
+        Some("http://example.com/")
+    );
+    for none in [
+        "http://127.0.0.1:4321/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "intent://x#Intent;end",
+    ] {
+        assert_eq!(link(none), None, "{none}");
+    }
+}
+
+/// On Android the navigation guard runs on the UI thread and the opener waits for that same
+/// thread: opening inline hangs the app (ANR). The open must not need the calling thread.
+#[test]
+fn a_link_opens_without_holding_the_calling_thread() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (caller_free_tx, caller_free_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    octo_desktop::open_detached(move || {
+        // like the opener: needs the calling thread to be free again
+        let freed = caller_free_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let _ = done_tx.send(freed);
+    });
+    let _ = caller_free_tx.send(());
+    let freed = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(freed, "the open ran on the calling thread");
+}
+
 /// A failed start names the step, so a phone's logcat says what was refused.
 #[tokio::test]
 async fn start_errors_name_the_failing_step() {

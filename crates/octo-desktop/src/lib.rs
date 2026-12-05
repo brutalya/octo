@@ -57,6 +57,23 @@ pub fn is_app_url(url: &tauri::Url, addr: SocketAddr) -> bool {
         && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip == addr.ip())
 }
 
+/// The address to hand to the system browser: web links that are not pages of the app.
+pub fn external_link(url: &tauri::Url, addr: SocketAddr) -> Option<String> {
+    (matches!(url.scheme(), "http" | "https") && !is_app_url(url, addr))
+        .then(|| url.as_str().to_string())
+}
+
+/// Runs `open` on its own thread. The navigation guard is called on Android's UI thread, and
+/// the opener plugin waits for that thread to run its Kotlin side: opening inline hangs the app.
+pub fn open_detached(open: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("octo-open-link".into())
+        .spawn(open)
+    {
+        eprintln!("octo: cannot open the link: {e}");
+    }
+}
+
 /// Binds `127.0.0.1:0` and serves the API (token required, node service included) plus the
 /// built web UI.
 pub async fn start_server(
