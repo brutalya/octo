@@ -1,4 +1,4 @@
-use crate::{Server, init_script, is_app_url, start_server};
+use crate::{Server, external_link, init_script, is_app_url, open_detached, start_server};
 use anyhow::{Context, Result};
 use octo_core::Config;
 use octo_server::WebAssets;
@@ -25,8 +25,13 @@ fn open_outside(handle: &tauri::AppHandle, url: &tauri::Url, addr: std::net::Soc
     if is_app_url(url, addr) {
         return true;
     }
-    if matches!(url.scheme(), "http" | "https") {
-        let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+    if let Some(link) = external_link(url, addr) {
+        let handle = handle.clone();
+        open_detached(move || {
+            if let Err(e) = handle.opener().open_url(link, None::<&str>) {
+                eprintln!("octo: cannot open the link: {e}");
+            }
+        });
     }
     false
 }

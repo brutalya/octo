@@ -1509,6 +1509,14 @@ async fn join_flow(sh: &Arc<Shared>, gen_: u64, code: PairingCode, name: String)
 
 // ---------------------------------------------------------------- tunnel target side
 
+/// The log line for a member's request this node refused or failed (4xx/5xx), so the serving
+/// side shows why a remote panel stayed empty. The query (file paths) is left out.
+fn tunnel_failure_line(method: &str, uri: &str, status: StatusCode) -> Option<String> {
+    let path = uri.split('?').next().unwrap_or_default();
+    (status.is_client_error() || status.is_server_error())
+        .then(|| format!("octo: tunnel {method} {path}: {status}"))
+}
+
 fn reply(status: StatusCode, msg: &str) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -1704,11 +1712,15 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
             ..
         }
     );
+    let (method, uri) = (head.method.clone(), head.uri.clone());
     let resp = if shares::is_share_route(&head.uri) {
         shares::serve_share(&sh, peer, &head).await
     } else {
         dispatch(&sh, caller, head, body.into()).await
     };
+    if let Some(line) = tunnel_failure_line(&method, &uri, resp.status()) {
+        eprintln!("{line}");
+    }
     let out = RespHead {
         status: resp.status().as_u16(),
         headers: resp
@@ -2589,6 +2601,23 @@ mod tests {
 
     fn msg(t: &str, extra: &str) -> Vec<u8> {
         format!(r#"{{"t":"{t}"{extra}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn refused_tunnel_requests_are_logged_without_the_query() {
+        let ok = StatusCode::OK;
+        let forbidden = StatusCode::FORBIDDEN;
+        println!("[Step 1/2] success: nothing logged");
+        assert_eq!(
+            tunnel_failure_line("GET", "/api/threads/t1/context", ok),
+            None
+        );
+        println!("[Step 2/2] refusal: method, path and status; the query stays out");
+        assert_eq!(
+            tunnel_failure_line("GET", "/api/files/public/content?path=a/b.txt", forbidden)
+                .as_deref(),
+            Some("octo: tunnel GET /api/files/public/content: 403 Forbidden")
+        );
     }
 
     #[test]
