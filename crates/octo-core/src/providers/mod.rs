@@ -414,6 +414,11 @@ pub async fn claude_context(
     };
     let result = tokio::time::timeout(timeout, read).await;
     registry.cancel(key);
+    // the run leaves the registry only once reaped: wait, so the next ask is not `Busy`
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.events.recv().await.is_some() {}
+    })
+    .await;
     Ok(result
         .ok()
         .flatten()
