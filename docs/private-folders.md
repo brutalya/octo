@@ -33,6 +33,7 @@ Replaces 4b's "the whole Private space syncs to every full device". A device is 
 
 ## Encryption and keys
 - At rest: unchanged, each device's own key (`keys/private.key`); unit index and blobs are encrypted with it.
+- Private file blobs (v2): written chunked so any size streams with bounded memory: `octoSTv2 (8) || prefix (19)`, then 64 KiB plaintext segments, each XChaCha20-Poly1305 with nonce `prefix || counter u32 BE || last flag` and AD `header || blob id`; truncation, reordering, appending and mixing segments of two files fail to open. The index records the version per file (`v: 2`); older one-shot blobs (`nonce || ciphertext`) stay readable and are not migrated. Writes go to `<id>.part` (removed on open after a crash), are fsynced, then renamed.
 - In transit: IK sessions (E2EE) as today, plus every blob and manifest served for a unit is sealed with the **unit key** (XChaCha20-Poly1305, AD = unit id + epoch + hash), so only current members can read anything relayed, now or through a later relay mailbox.
 - Unit key `{epoch, key}` (32 random bytes), sent over IK to each new member with its record (`{"t":"share_key", unit, epoch, key}`), adopted only from a `full` effective member and only if newer (`(epoch, minter id)` breaks ties, fixing #78's equal-epoch weakness). Rotated on every leave, removal and downgrade: the device that wrote the record rotates; for a leave or a #78 change, the effective member with the smallest node id rotates when it applies it. Old copies are not re-encrypted.
 

@@ -1,8 +1,13 @@
 use super::path::{PathError, normalize};
 use super::{FileEntry, FileKind, FilesError};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+/// Name prefix of a file being written (temp next to its target, renamed into place when
+/// complete). Never listed or addressable; leftovers are removed on open.
+pub const PART_PREFIX: &str = ".octo-part-";
 
 /// Plain files under a root directory. Symlinks are never followed or listed.
 pub struct PublicFiles {
@@ -18,8 +23,10 @@ fn modified(md: &fs::Metadata) -> i64 {
 }
 
 impl PublicFiles {
+    /// Also removes the temp files of writes that were interrupted.
     pub fn open(root: &Path) -> Result<Self, FilesError> {
         fs::create_dir_all(root)?;
+        sweep_parts(root);
         Ok(Self { root: root.into() })
     }
 
@@ -48,7 +55,7 @@ impl PublicFiles {
 
     fn target(&self, path: &str) -> Result<(String, PathBuf), FilesError> {
         let norm = normalize(path)?;
-        if norm.is_empty() {
+        if norm.is_empty() || norm.split('/').any(|c| c.starts_with(PART_PREFIX)) {
             return Err(FilesError::Invalid);
         }
         let p = self.resolve(&norm)?;
@@ -63,14 +70,40 @@ impl PublicFiles {
     }
 
     pub fn write(&self, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
+        self.write_from(path, &mut &data[..])
+    }
+
+    /// Streams `src` into a temp file next to the target, syncs it and renames it into place:
+    /// a reader never sees a partial file, and a failed write leaves nothing behind.
+    pub fn write_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
         let (norm, p) = self.target(path)?;
         if p.is_dir() {
             return Err(FilesError::IsDir);
         }
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(not_dir)?;
+        let parent = p.parent().ok_or(FilesError::Invalid)?;
+        fs::create_dir_all(parent).map_err(not_dir)?;
+        let tmp = parent.join(format!(
+            "{PART_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let written = (|| -> Result<(), FilesError> {
+            let mut f = fs::File::create_new(&tmp)?;
+            let mut w = std::io::BufWriter::with_capacity(256 * 1024, &mut f);
+            std::io::copy(src, &mut w)?;
+            w.flush()?;
+            drop(w);
+            f.sync_all()?;
+            drop(f);
+            if p.is_dir() {
+                return Err(FilesError::IsDir);
+            }
+            fs::rename(&tmp, &p)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::write(&p, data).map_err(not_dir)?;
         let md = fs::metadata(&p)?;
         Ok(FileEntry {
             path: norm,
@@ -78,6 +111,20 @@ impl PublicFiles {
             size: md.len(),
             modified: modified(&md),
         })
+    }
+
+    /// The file's size and an open handle to stream it from.
+    pub fn open_read(&self, path: &str) -> Result<(u64, fs::File), FilesError> {
+        let (_, p) = self.target(path)?;
+        match fs::metadata(&p) {
+            Ok(md) if md.is_dir() => Err(FilesError::IsDir),
+            Ok(_) => {
+                let f = fs::File::open(&p).map_err(not_found)?;
+                let len = f.metadata()?.len();
+                Ok((len, f))
+            }
+            Err(e) => Err(not_found(e)),
+        }
     }
 
     /// Size in bytes from metadata, without reading the file.
@@ -171,6 +218,9 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), FilesE
         let Ok(name) = e.file_name().into_string() else {
             continue;
         };
+        if name.starts_with(PART_PREFIX) {
+            continue;
+        }
         let path = if prefix.is_empty() {
             name
         } else {
@@ -194,4 +244,17 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), FilesE
         }
     }
     Ok(())
+}
+
+/// Removes `PART_PREFIX` files left by interrupted writes, in every folder below `dir`.
+fn sweep_parts(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            sweep_parts(&e.path());
+        } else if t.is_file() && e.file_name().to_string_lossy().starts_with(PART_PREFIX) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }

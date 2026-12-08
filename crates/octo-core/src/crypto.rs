@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use zeroize::Zeroize;
 
+pub mod stream;
+
 const NONCE_LEN: usize = 24;
 
 #[derive(Debug, thiserror::Error)]

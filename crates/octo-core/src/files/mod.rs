@@ -6,7 +6,7 @@ use crate::crypto::{CryptoError, Key};
 use crate::shares::{ShareError, Shares};
 use crate::storage::Space;
 use path::PathError;
-use private::PrivateFiles;
+use private::{BlobReader, PrivateFiles};
 use public::PublicFiles;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -57,9 +57,14 @@ pub enum FilesError {
     Corrupt,
     #[error("cannot serialize the private index")]
     Serialize,
+    #[error("insufficient space: {needed} bytes needed, {free} free")]
+    NoSpace { needed: u64, free: u64 },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
+
+/// Kept free on the target disk besides what a file needs (`Files::ensure_space`).
+pub const SPACE_MARGIN: u64 = 256 * 1024 * 1024;
 
 /// Both spaces on disk: `<data>/public` (plain) and `<data>/private` (encrypted).
 pub struct Files {
@@ -116,6 +121,59 @@ impl Files {
             Space::Public => self.public.write(path, data),
             Space::Private => self.private()?.write(path, data),
         }
+    }
+
+    /// Streams `src` into `path` (temp file, then an atomic rename; nothing partial is kept).
+    pub fn write_from(
+        &self,
+        space: Space,
+        path: &str,
+        src: &mut dyn std::io::Read,
+    ) -> Result<FileEntry, FilesError> {
+        match space {
+            Space::Public => self.public.write_from(path, src),
+            Space::Private => self.private()?.write_from(path, src),
+        }
+    }
+
+    /// The size and a reader of `path`; private files are decrypted as they are read.
+    pub fn open_read(&self, space: Space, path: &str) -> Result<(u64, BlobReader), FilesError> {
+        match space {
+            Space::Public => {
+                let (n, f) = self.public.open_read(path)?;
+                Ok((n, Box::new(std::io::BufReader::with_capacity(128 * 1024, f))))
+            }
+            Space::Private => self.private()?.open_read(path),
+        }
+    }
+
+    fn space_dir(&self, space: Space) -> Result<std::path::PathBuf, FilesError> {
+        let dir = match space {
+            Space::Public => self.public.root().to_path_buf(),
+            Space::Private => self.private_root.clone(),
+        };
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Bytes available to this process on the disk that holds `space`.
+    pub fn free_space(&self, space: Space) -> Result<u64, FilesError> {
+        Ok(fs4::available_space(self.space_dir(space)?)?)
+    }
+
+    /// Refuses (`NoSpace`) unless `size` more bytes (plus encryption overhead for Private and
+    /// `SPACE_MARGIN`) fit on the disk that holds `space`.
+    pub fn ensure_space(&self, space: Space, size: u64) -> Result<(), FilesError> {
+        let stored = match space {
+            Space::Public => size,
+            Space::Private => crate::crypto::stream::encrypted_len(size),
+        };
+        let needed = stored.saturating_add(SPACE_MARGIN);
+        let free = self.free_space(space)?;
+        if needed > free {
+            return Err(FilesError::NoSpace { needed, free });
+        }
+        Ok(())
     }
 
     /// File size (plaintext for private files) without reading the content.
