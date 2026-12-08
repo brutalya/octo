@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
+import { DeviceList } from './DeviceList';
+import { Permission } from './Permission';
 import { errMsg } from '../lib/format';
 import { classifyCode, codeHost, joinRelay, relayFromCode, splitRelay } from '../lib/relay';
 import { useClickOutside } from '../lib/useClickOutside';
@@ -34,41 +36,6 @@ const choice = 'flex min-h-[76px] w-full items-center gap-3.5 rounded-xl border 
 const menuItem = 'flex h-11 w-full items-center rounded-lg px-3 text-left text-sm hover:bg-slate-100';
 
 type View = 'choose' | 'join' | 'create';
-
-/** A permission: title, one line of meaning, and a switch. The checkbox keeps its own label. */
-function Permission({
-  icon, title, detail, label, checked, onChange,
-}: {
-  icon: React.ReactNode;
-  title: string;
-  detail: string;
-  label: string;
-  checked: boolean;
-  onChange: (on: boolean) => void;
-}) {
-  return (
-    <label className="flex cursor-pointer items-start gap-3 rounded-lg bg-slate-100/50 p-3">
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex items-center gap-1.5 text-sm font-medium text-slate-800">
-          {icon}
-          {title}
-        </span>
-        <span className="text-xs text-slate-500">{detail}</span>
-      </span>
-      <input
-        type="checkbox"
-        aria-label={label}
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="peer sr-only"
-      />
-      <span
-        aria-hidden="true"
-        className="relative mt-0.5 h-5 w-9 shrink-0 rounded-full bg-slate-300 transition-colors after:absolute after:left-0.5 after:top-0.5 after:h-4 after:w-4 after:rounded-full after:bg-slate-700 after:transition-transform peer-checked:bg-indigo-500 peer-checked:after:translate-x-4 peer-checked:after:bg-slate-50 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-300"
-      />
-    </label>
-  );
-}
 
 const privateIcon = <Lock size={13} className="text-violet-300" />;
 const agentsIcon = <SquareTerminal size={13} className="text-indigo-500" />;
@@ -817,58 +784,7 @@ export function Network() {
 
         {deviceCard}
 
-        {members.length > 0 && (
-          <ul className={`${card} divide-y divide-slate-200`}>
-            {members.map((n) => (
-              <li key={n.node_id} className="flex flex-col gap-3 p-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
-                    <Monitor size={18} />
-                  </span>
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="flex items-center gap-1.5 font-semibold text-slate-800">
-                      <span className="truncate">{n.name}</span>
-                      {n.trust === 'full' && <Lock data-testid="trust-lock" size={12} className="shrink-0 text-violet-300" />}
-                    </span>
-                    <span className="flex items-center gap-1.5 text-xs text-slate-500">
-                      <span
-                        role="img"
-                        aria-label={n.online ? 'online' : 'offline'}
-                        className={`h-1.5 w-1.5 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-slate-300'}`}
-                      />
-                      {n.online ? 'Online' : 'Offline'}
-                    </span>
-                  </span>
-                  <button
-                    aria-label={`Remove ${n.name}`}
-                    onClick={() => void act(() => api.removeNode(n.node_id))}
-                    className="h-9 rounded-lg px-3 text-sm text-red-400 hover:bg-red-50 max-md:h-11"
-                  >
-                    Remove
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-2 max-md:grid-cols-1">
-                  <Permission
-                    icon={privateIcon}
-                    title="Mine"
-                    detail={`Private folders can be shared with ${n.name}, on every device`}
-                    label={`Trust private ${n.name}`}
-                    checked={n.trust === 'full'}
-                    onChange={(on) => void act(() => api.setNodeTrust(n.node_id, on ? 'full' : 'public'))}
-                  />
-                  <Permission
-                    icon={agentsIcon}
-                    title="Run agents here"
-                    detail={`${n.name} can start Claude and Antigravity on ${selfName}`}
-                    label={`Allow agents ${n.name}`}
-                    checked={n.agents === true}
-                    onChange={(on) => void act(() => api.setNodeAgents(n.node_id, on))}
-                  />
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
+        {members.length > 0 && <DeviceList members={members} selfName={selfName} act={act} />}
 
         {pairingCard ?? (
           <button
