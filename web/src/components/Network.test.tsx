@@ -246,6 +246,23 @@ describe('Network: in a network', () => {
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
   });
 
+  it('escape cancels a confirm without closing Settings', async () => {
+    const onDocKey = vi.fn();
+    document.addEventListener('keydown', onDocKey);
+    try {
+      render(<Network />);
+      await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Vps' }));
+      expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+      await userEvent.keyboard('{Escape}');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(calls('PATCH', '/api/nodes/vps/trust')).toHaveLength(0);
+      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
+    } finally {
+      document.removeEventListener('keydown', onDocKey);
+    }
+  });
+
   it('turning Private off is one tap', async () => {
     render(<Network />);
     await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));

@@ -29,7 +29,18 @@ function Confirm({
 }) {
   const id = useId();
   return (
-    <div role="alertdialog" aria-labelledby={id} className={`flex flex-col gap-2.5 rounded-lg border p-3.5 ${tones[tone].box}`}>
+    <div
+      role="alertdialog"
+      aria-labelledby={id}
+      onKeyDown={(e) => {
+        // Escape cancels this confirm only, not the whole Settings page.
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          onNo();
+        }
+      }}
+      className={`flex flex-col gap-2.5 rounded-lg border p-3.5 ${tones[tone].box}`}
+    >
       <span id={id} className="flex items-center gap-2 text-sm font-semibold text-slate-800">
         {icon}
         {title}
