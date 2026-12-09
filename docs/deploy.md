@@ -48,7 +48,7 @@ Update: `docker compose pull && docker compose up -d`.
 
 Volumes: `/data` (database, keys, token, Public files), `/home/octo/.claude` (CLI login). Back up `/data`.
 
-Public files live in `/data/public` unless Settings > Files (in a browser: an absolute path on the node) moves them to `<folder>/octo/public`. To keep them on another volume, mount it (e.g. `/files`) and choose that path; back it up as well. The choice is `files_root` in `/data/settings.json`; if the folder is missing at start the node falls back to `/data/public` and logs `octo: files folder ... is missing`. While a move runs, Public changes and Public auto-sync on that node answer 409 "Public folder is moving". The Files endpoints (`/api/settings/files*`) are local only, never reachable through the network tunnel.
+Public files live in `/data/public` unless Settings > Files (in a browser: an absolute path on the node) moves them to `<folder>/octo/public`. To keep them on another volume, mount it (e.g. `/files`) and choose that path; back it up as well. The choice is `files_root` in `/data/settings.json`; if the folder is missing at start the node falls back to `/data/public` and logs `octo: files folder ... is missing`. While a move runs, Public changes, new turns in Public threads and Public auto-sync on that node answer 409 "Public folder is moving". If the chosen folder disappears while the node runs, Public files answer 409 "Public folder is not available" and nothing is recreated. The Files endpoints (`/api/settings/files*`) are local only, never reachable through the network tunnel.
 
 Update: `docker compose pull && docker compose up -d`.
 
