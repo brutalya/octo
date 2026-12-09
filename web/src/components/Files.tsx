@@ -34,6 +34,17 @@ function MoveDialog({
   // Move is the default answer
   const moveBtn = useRef<HTMLButtonElement>(null);
   useEffect(() => moveBtn.current?.focus(), []);
+  // Escape cancels this dialog only; capture on window runs before the Settings window's listener
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCancel();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onCancel]);
   const body =
     `The current folder has ${files(check.current.files)}, ${formatSize(check.current.bytes)}.` +
     (check.target.files > 0 ? ` The new folder already has ${files(check.target.files)}; they become Public.` : '');

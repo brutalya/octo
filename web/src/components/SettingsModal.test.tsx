@@ -85,6 +85,31 @@ describe('SettingsModal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('Escape in the Files move dialog closes only that dialog', async () => {
+    const base = f.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/settings/files') {
+        return json({ public_dir: '/data/public', can_pick: true, can_open: false, status: { state: 'idle', done: 0, total: 0, error: null } });
+      }
+      if (url === '/api/settings/files/pick') return json({ path: '/home/u/Sync' });
+      if (url === '/api/settings/files/check') {
+        return json({ display: '~/Sync', public_dir: '/home/u/Sync/octo/public', current: { files: 1, bytes: 1 }, target: { files: 0, bytes: 0 } });
+      }
+      return base(url, init);
+    });
+    const onClose = vi.fn();
+    render(<SettingsModal onClose={onClose} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+    expect(await screen.findByRole('dialog', { name: 'Use ~/Sync?' })).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Use ~/Sync?' })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(f.mock.calls.some((x) => x[0] === '/api/settings/files/root')).toBe(false);
+    // with the move dialog gone, Escape closes Settings as before
+    await userEvent.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('renders no inputs until settings loaded', async () => {
     render(<SettingsModal onClose={() => {}} />);
     expect(screen.queryByLabelText('Ollama URL')).toBeNull();
