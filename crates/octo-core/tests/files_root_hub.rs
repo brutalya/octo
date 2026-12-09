@@ -242,6 +242,33 @@ async fn an_unplugged_files_root_fails_instead_of_filling_the_system_disk() {
 }
 
 #[tokio::test]
+async fn public_threads_do_not_start_runs_while_the_public_folder_moves() {
+    use octo_core::files::FilesError;
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    let t = cli_thread(&hub, None);
+    octo_core::storage::Storage::open(&tmp.path().join("data").join("octo.db"))
+        .unwrap()
+        .set_external_session(&t.id, "sess-1")
+        .unwrap();
+    hub.files().set_public_moving(true);
+    let moving = |e: CoreError| {
+        assert!(matches!(e, CoreError::Files(FilesError::Moving)), "{e:?}");
+        assert_eq!(e.to_string(), "Public folder is moving");
+    };
+    moving(hub.send_message(&t.id, "hi", &[]).await.unwrap_err());
+    moving(hub.context_breakdown(&t.id).await.unwrap_err());
+    assert!(!hub.is_running(&t.id));
+    hub.files().set_public_moving(false);
+    // afterwards the run starts (and fails here only because there is no CLI)
+    let e = hub.send_message(&t.id, "hi", &[]).await.err();
+    assert!(
+        !matches!(e, Some(CoreError::Files(FilesError::Moving))),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
 async fn refusals_reach_the_caller_as_files_root_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let hub = hub_at(tmp.path());

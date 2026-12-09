@@ -190,7 +190,13 @@ impl Hub {
             return Err(RootError::Moving.into());
         }
         let check = self.check_files_root(picked)?;
-        if move_files
+        // Nothing may land in the old folder while it is moved away. Frozen before runs are
+        // counted: a run starting meanwhile sees the freeze (see `send_message`).
+        let thaw = move_files.then(|| {
+            self.files.set_public_moving(true);
+            Thaw(self.files.clone())
+        });
+        if thaw.is_some()
             && !self
                 .runs
                 .lock()
@@ -200,16 +206,13 @@ impl Hub {
             return Err(RootError::Running.into());
         }
         let new_public = root::prepare(&check.root)?;
-        if !move_files {
+        let Some(thaw) = thaw else {
             self.switch_files_root(&check.root, &new_public, None)?;
             return Ok(self.set_move_status(MoveStatus {
                 state: MoveState::Done,
                 ..MoveStatus::default()
             }));
-        }
-        // nothing may land in the old folder while it is moved away
-        self.files.set_public_moving(true);
-        let thaw = Thaw(self.files.clone());
+        };
         let started = self.set_move_status(MoveStatus {
             state: MoveState::Moving,
             total: check.current.files,
@@ -683,6 +686,7 @@ impl Hub {
                 "context breakdown is only for Claude threads",
             ));
         }
+        self.public_still(&thread)?;
         let Some(session) = thread.external_session_id.as_deref() else {
             return Ok(Default::default());
         };
@@ -726,6 +730,14 @@ impl Hub {
             data: data.clone(),
         });
         Ok(data)
+    }
+
+    /// A Public thread works in the Public folder: no new run while that folder moves.
+    fn public_still(&self, thread: &Thread) -> Result<(), CoreError> {
+        if thread.space == Space::Public && self.files.public_moving() {
+            return Err(crate::files::FilesError::Moving.into());
+        }
+        Ok(())
     }
 
     pub fn is_running(&self, id: &str) -> bool {
@@ -957,6 +969,7 @@ impl Hub {
             .prompt_with_attachments(&thread, &settings, content, attachments)
             .await?;
 
+        self.public_still(&thread)?;
         let ctl = Arc::new(RunCtl::default());
         {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
@@ -964,6 +977,14 @@ impl Hub {
                 return Err(CoreError::Busy);
             }
             runs.insert(id.to_string(), ctl.clone());
+        }
+        // a move frozen the folder just now: it counted runs before this one was added
+        if let Err(e) = self.public_still(&thread) {
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            return Err(e);
         }
         let approval = self.mint_approval(&thread);
         let started = self.begin(
