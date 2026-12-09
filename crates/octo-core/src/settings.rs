@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use ts_rs::TS;
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
@@ -18,6 +18,9 @@ pub struct Settings {
     pub network_name: Option<String>,
     /// Copy Public files that other devices have and this one does not (never overwrites).
     pub public_sync: bool,
+    /// Octo's files folder (`<picked>/octo`) holding the Public folder; `None`: `<data>/public`.
+    /// Changed only through [`crate::Hub::set_files_root`].
+    pub files_root: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
             node_name: None,
             network_name: None,
             public_sync: false,
+            files_root: None,
         }
     }
 }
@@ -48,6 +52,7 @@ impl std::fmt::Debug for Settings {
             .field("node_name", &self.node_name)
             .field("network_name", &self.network_name)
             .field("public_sync", &self.public_sync)
+            .field("files_root", &self.files_root)
             .finish()
     }
 }
@@ -64,6 +69,8 @@ pub struct SettingsView {
     pub node_name: Option<String>,
     pub network_name: Option<String>,
     pub public_sync: bool,
+    /// The Public folder in use (absolute).
+    pub public_dir: String,
     /// What the UI prefills when `node_name` is not chosen yet: host name, or platform and
     /// short id.
     pub suggested_name: String,
@@ -182,8 +189,28 @@ impl Settings {
         self.view_for("")
     }
 
-    /// The view on the device with id `node_id` (its suggested name is distinct).
+    /// The view on the device with id `node_id` (its suggested name is distinct); the Public
+    /// folder is the configured one (the hub reports the one in use, see [`Self::view_with`]).
     pub fn view_for(&self, node_id: &str) -> SettingsView {
+        let public = self
+            .files_root
+            .as_deref()
+            .map(crate::files::root::public_of)
+            .unwrap_or_default();
+        self.view_with(node_id, &public)
+    }
+
+    /// The Public folder to use: inside `files_root` while that folder exists, else
+    /// `<data>/public` (a missing root, e.g. an unplugged drive, is never created).
+    pub fn public_dir(&self, data_dir: &Path) -> PathBuf {
+        match self.files_root.as_deref() {
+            Some(r) if r.is_dir() => crate::files::root::public_of(r),
+            _ => data_dir.join("public"),
+        }
+    }
+
+    /// [`Self::view_for`] with the Public folder actually in use.
+    pub fn view_with(&self, node_id: &str, public_dir: &Path) -> SettingsView {
         SettingsView {
             ollama_url: self.ollama_url.clone(),
             openrouter_api_key: self.openrouter_api_key.as_deref().map(mask_key),
@@ -192,6 +219,7 @@ impl Settings {
             node_name: self.node_name.clone(),
             network_name: self.network_name.clone(),
             public_sync: self.public_sync,
+            public_dir: public_dir.to_string_lossy().into_owned(),
             suggested_name: suggested_name_for(host_name(), node_id),
         }
     }

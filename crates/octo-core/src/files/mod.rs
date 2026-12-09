@@ -1,6 +1,7 @@
 pub mod path;
 pub mod private;
 pub mod public;
+pub mod root;
 
 use crate::crypto::{CryptoError, Key};
 use crate::shares::{ShareError, Shares};
@@ -10,7 +11,7 @@ use private::PrivateFiles;
 use public::PublicFiles;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, TS)]
@@ -61,9 +62,11 @@ pub enum FilesError {
     Io(#[from] std::io::Error),
 }
 
-/// Both spaces on disk: `<data>/public` (plain) and `<data>/private` (encrypted).
+/// Both spaces on disk: the Public folder (plain; `<data>/public` unless the files root
+/// setting moves it) and `<data>/private` (encrypted).
 pub struct Files {
-    public: PublicFiles,
+    /// Swapped at runtime when the files root changes; callers take a snapshot per operation.
+    public: RwLock<Arc<PublicFiles>>,
     private_root: PathBuf,
     key_path: PathBuf,
     /// Opened (and the key created) on first use.
@@ -74,8 +77,17 @@ pub struct Files {
 
 impl Files {
     pub fn open(data_dir: &std::path::Path, node_id: &str) -> Result<Self, FilesError> {
+        Self::open_with_public(data_dir, &data_dir.join("public"), node_id)
+    }
+
+    /// Like [`Self::open`] with the Public folder at `public_dir`.
+    pub fn open_with_public(
+        data_dir: &std::path::Path,
+        public_dir: &std::path::Path,
+        node_id: &str,
+    ) -> Result<Self, FilesError> {
         Ok(Self {
-            public: PublicFiles::open(&data_dir.join("public"))?,
+            public: RwLock::new(Arc::new(PublicFiles::open(public_dir)?)),
             private_root: data_dir.join("private"),
             key_path: data_dir.join("keys").join("private.key"),
             private: Mutex::new(None),
@@ -84,8 +96,23 @@ impl Files {
         })
     }
 
-    pub fn public_dir(&self) -> &std::path::Path {
-        self.public.root()
+    fn public(&self) -> Arc<PublicFiles> {
+        self.public
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The Public folder in use now.
+    pub fn public_dir(&self) -> PathBuf {
+        self.public().root().to_path_buf()
+    }
+
+    /// Points the Public space at `dir` (created if missing) from the next operation on.
+    pub fn set_public_dir(&self, dir: &std::path::Path) -> Result<(), FilesError> {
+        let next = Arc::new(PublicFiles::open(dir)?);
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
     }
 
     /// The node id given at open (stamps share records; must be the network node id).
@@ -106,14 +133,14 @@ impl Files {
 
     pub fn list(&self, space: Space) -> Result<Vec<FileEntry>, FilesError> {
         match space {
-            Space::Public => self.public.list(),
+            Space::Public => self.public().list(),
             Space::Private => self.private()?.list(),
         }
     }
 
     pub fn write(&self, space: Space, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => self.public.write(path, data),
+            Space::Public => self.public().write(path, data),
             Space::Private => self.private()?.write(path, data),
         }
     }
@@ -121,7 +148,7 @@ impl Files {
     /// File size (plaintext for private files) without reading the content.
     pub fn size(&self, space: Space, path: &str) -> Result<u64, FilesError> {
         match space {
-            Space::Public => self.public.size(path),
+            Space::Public => self.public().size(path),
             Space::Private => self.private()?.size(path),
         }
     }
@@ -129,7 +156,7 @@ impl Files {
     /// Private files are decrypted in memory only.
     pub fn read(&self, space: Space, path: &str) -> Result<Vec<u8>, FilesError> {
         match space {
-            Space::Public => self.public.read(path),
+            Space::Public => self.public().read(path),
             Space::Private => self.private()?.read(path),
         }
     }
@@ -159,21 +186,21 @@ impl Files {
 
     pub fn mkdir(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public.mkdir(path),
+            Space::Public => self.public().mkdir(path),
             Space::Private => self.private()?.mkdir(path),
         }
     }
 
     pub fn rename(&self, space: Space, from: &str, to: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public.rename(from, to),
+            Space::Public => self.public().rename(from, to),
             Space::Private => self.private()?.rename(from, to),
         }
     }
 
     pub fn delete(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public.delete(path),
+            Space::Public => self.public().delete(path),
             Space::Private => self.private()?.delete(path),
         }
     }

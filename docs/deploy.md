@@ -46,7 +46,9 @@ Update: `docker compose pull && docker compose up -d`.
 4. Log in to Claude Code once; the login persists in the `/home/octo/.claude` volume: `docker compose exec -it octo-node claude`.
 5. Antigravity CLI is not bundled. To add it, build a derived image (`FROM` the node image, install `agy` as user `octo`, mount its state dir as a volume) and pass `--agy-bin` / `--agy-dir` if the paths differ from the defaults.
 
-Volumes: `/data` (database, keys, token), `/home/octo/.claude` (CLI login). Back up `/data`.
+Volumes: `/data` (database, keys, token, Public files), `/home/octo/.claude` (CLI login). Back up `/data`.
+
+Public files live in `/data/public` unless Settings > Files (in a browser: an absolute path on the node) moves them to `<folder>/octo/public`. To keep them on another volume, mount it (e.g. `/files`) and choose that path; back it up as well. The choice is `files_root` in `/data/settings.json`; if the folder is missing at start the node falls back to `/data/public` and logs `octo: files folder ... is missing`. The Files endpoints (`/api/settings/files*`) are local only, never reachable through the network tunnel.
 
 Update: `docker compose pull && docker compose up -d`.
 

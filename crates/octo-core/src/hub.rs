@@ -6,6 +6,7 @@ use crate::attachments::{
 use crate::config::Config;
 use crate::error::CoreError;
 use crate::files::Files;
+use crate::files::root::{self, MoveState, MoveStatus, RootCheck, RootError};
 use crate::import::{self, SessionData, SessionSummary};
 use crate::policy::PolicyError;
 use crate::policy::{check_attachment, check_thread};
@@ -45,6 +46,8 @@ pub struct Hub {
     run_tokens: Arc<Mutex<HashMap<String, RunApproval>>>,
     /// Serializes imports so the same session is never imported twice.
     import_lock: Mutex<()>,
+    /// The last or running change of the files root (one at a time).
+    files_move: Mutex<MoveStatus>,
     /// Ollama vision capability per (url, model), for the process lifetime.
     vision: Mutex<HashMap<(String, String), bool>>,
     /// OpenRouter context windows per (provider, url, model), for the process lifetime.
@@ -69,7 +72,15 @@ impl Hub {
         std::fs::create_dir_all(&config.data_dir)?;
         let storage = Arc::new(Storage::open(&config.data_dir.join("octo.db"))?);
         let settings = Settings::load(&config.settings_path())?;
-        let files = Files::open(&config.data_dir, node_id)?;
+        let public = settings.public_dir(&config.data_dir);
+        if let Some(r) = settings.files_root.as_deref().filter(|r| !r.is_dir()) {
+            eprintln!(
+                "octo: files folder {} is missing; Public files are in {} until it is back",
+                r.display(),
+                public.display()
+            );
+        }
+        let files = Files::open_with_public(&config.data_dir, &public, node_id)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -91,6 +102,7 @@ impl Hub {
             run_tokens: Arc::default(),
             runs: Arc::default(),
             import_lock: Mutex::new(()),
+            files_move: Mutex::new(MoveStatus::default()),
         })
     }
 
@@ -111,7 +123,131 @@ impl Hub {
     }
 
     pub fn settings(&self) -> SettingsView {
-        self.settings_snapshot().view_for(&self.node_id)
+        self.settings_snapshot()
+            .view_with(&self.node_id, &self.files.public_dir())
+    }
+
+    /// Validates `picked` as the folder for Octo's files (`<picked>/octo`) and counts what the
+    /// current and the new Public folder hold. Creates nothing.
+    pub fn check_files_root(&self, picked: &Path) -> Result<RootCheck, CoreError> {
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        Ok(root::check(
+            picked,
+            &self.config.data_dir,
+            &self.files.public_dir(),
+            home.as_deref(),
+        )?)
+    }
+
+    pub fn files_move_status(&self) -> MoveStatus {
+        self.files_move
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Makes `<picked>/octo` Octo's files folder, its `public` folder the Public space.
+    /// `move_files: false` switches at once and leaves the old files where they are. `true`
+    /// starts a background move (needs a tokio runtime; see [`Self::files_move_status`]):
+    /// the setting switches only after every file is moved, and threads working inside the
+    /// old Public folder then work in the same place inside the new one.
+    pub fn set_files_root(
+        self: &Arc<Self>,
+        picked: &Path,
+        move_files: bool,
+    ) -> Result<MoveStatus, CoreError> {
+        let mut status = self.files_move.lock().unwrap_or_else(|e| e.into_inner());
+        if status.state == MoveState::Moving {
+            return Err(RootError::Moving.into());
+        }
+        let check = self.check_files_root(picked)?;
+        if move_files
+            && !self
+                .runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            return Err(RootError::Running.into());
+        }
+        let new_public = root::prepare(&check.root)?;
+        if !move_files {
+            self.switch_files_root(&check.root, &new_public, None)?;
+            *status = MoveStatus {
+                state: MoveState::Done,
+                ..MoveStatus::default()
+            };
+            return Ok(status.clone());
+        }
+        *status = MoveStatus {
+            state: MoveState::Moving,
+            total: check.current.files,
+            ..MoveStatus::default()
+        };
+        let started = status.clone();
+        drop(status);
+        let hub = self.clone();
+        let old_public = self.files.public_dir();
+        tokio::task::spawn_blocking(move || {
+            let r = root::move_tree(&old_public, &new_public, &mut |done, total| {
+                let mut s = hub.files_move.lock().unwrap_or_else(|e| e.into_inner());
+                s.done = done;
+                s.total = total;
+            })
+            .map_err(CoreError::from)
+            .and_then(|()| hub.switch_files_root(&check.root, &new_public, Some(&old_public)));
+            let mut s = hub.files_move.lock().unwrap_or_else(|e| e.into_inner());
+            match r {
+                Ok(()) => s.state = MoveState::Done,
+                Err(e) => {
+                    eprintln!("octo: moving Public files failed: {e}");
+                    s.state = MoveState::Failed;
+                    s.error = Some(e.to_string());
+                }
+            }
+        });
+        Ok(started)
+    }
+
+    /// Saves the setting, then points the Public space at `new_public`; with `moved_from`,
+    /// thread folders inside the old Public folder are rewritten to the same place.
+    fn switch_files_root(
+        &self,
+        root_dir: &Path,
+        new_public: &Path,
+        moved_from: Option<&Path>,
+    ) -> Result<(), CoreError> {
+        {
+            let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = s.clone();
+            next.files_root = Some(root_dir.to_path_buf());
+            next.save(&self.config.settings_path())?;
+            *s = next;
+        }
+        self.files.set_public_dir(new_public)?;
+        let Some(old) = moved_from else {
+            return Ok(());
+        };
+        let old_real = old.canonicalize().ok();
+        for t in self.storage.list_threads()? {
+            let Some(cwd) = t.cwd.as_deref() else {
+                continue;
+            };
+            let cwd = Path::new(cwd);
+            let rel = cwd
+                .strip_prefix(old)
+                .ok()
+                .or_else(|| old_real.as_deref().and_then(|o| cwd.strip_prefix(o).ok()));
+            if let Some(rel) = rel {
+                let next = if rel.as_os_str().is_empty() {
+                    new_public.to_path_buf()
+                } else {
+                    new_public.join(rel)
+                };
+                self.storage.set_cwd(&t.id, &next.to_string_lossy())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<SettingsView, CoreError> {
@@ -215,7 +351,13 @@ impl Hub {
         };
         let data = self.config.data_dir.canonicalize()?;
         let public = self.files.public_dir().canonicalize()?;
-        if cwd.starts_with(&data) && !cwd.starts_with(&public) {
+        // the default Public folder holds only Public files, also after the files root moved
+        let default_public = self.config.data_dir.join("public").canonicalize().ok();
+        let in_public = cwd.starts_with(&public)
+            || default_public
+                .as_deref()
+                .is_some_and(|d| cwd.starts_with(d));
+        if cwd.starts_with(&data) && !in_public {
             return Err(PolicyError::CwdInDataDir.into());
         }
         Ok(())
@@ -504,7 +646,7 @@ impl Hub {
             .cwd
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.files.public_dir().to_path_buf());
+            .unwrap_or_else(|| self.files.public_dir());
         if !cwd.is_dir() {
             return Err(CoreError::Invalid("working directory does not exist"));
         }
@@ -898,11 +1040,12 @@ impl Hub {
             .cwd
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.files.public_dir().to_path_buf());
+            .unwrap_or_else(|| self.files.public_dir());
         if !cwd.is_dir() {
             return Err(CoreError::Invalid("working directory does not exist"));
         }
         self.check_cwd(&cwd)?;
+        let public_dir = self.files.public_dir();
         let acp = kind == ProviderKind::Antigravity && thread.approval == Approval::Confirm;
         let agy_acp = if acp {
             Some(self.agy_acp_settings()?)
@@ -912,7 +1055,7 @@ impl Hub {
         let extra = CliExtra {
             model: thread.model.as_deref(),
             effort: thread.effort,
-            add_dir: (thread.space == Space::Public).then(|| self.files.public_dir()),
+            add_dir: (thread.space == Space::Public).then_some(public_dir.as_path()),
             mcp_url,
             agy_acp: agy_acp.as_ref(),
         };
