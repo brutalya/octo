@@ -40,7 +40,8 @@ export function TransferStatus({ t, onRetry }: { t: TransferView; onRetry: () =>
     const text = `Failed at ${fmtPair(t.bytes_done, total)}: ${t.reason ?? 'unknown error'}`;
     return (
       <>
-        <span className="min-w-0 max-w-[60%] shrink truncate text-xs text-red-500" title={text}>
+        {/* Grows from zero like the name beside it: the two share the free width, so the name stays readable. */}
+        <span className="min-w-0 flex-1 basis-0 truncate text-xs text-red-500" title={text}>
           {text}
         </span>
         <button onClick={onRetry} className="shrink-0 rounded px-1 text-xs font-medium text-indigo-500 hover:text-indigo-600 max-md:min-h-11 max-md:px-2">

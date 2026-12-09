@@ -43,6 +43,16 @@ describe('TransferStatus (a file row)', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(onRetry).toHaveBeenCalled();
   });
+
+  it('a failed row shares the free width with the name instead of taking it', () => {
+    // The name button next to it grows from zero width (flex-1). A reason sized by its text
+    // (or by a share of the whole row) left the name 0 px wide on a phone; the reason grows
+    // from zero too, so both get half the free width and the reason is the one cut short.
+    render(<TransferStatus t={view({ state: 'failed', bytes_done: 9 * MB, total: 200 * MB, reason: 'Alpha went offline' })} onRetry={() => {}} />);
+    const reason = screen.getByText('Failed at 9 / 200 MB: Alpha went offline');
+    expect(reason).toHaveClass('min-w-0', 'flex-1', 'basis-0', 'truncate');
+    expect(reason.className).not.toMatch(/max-w-/);
+  });
 });
 
 describe('TransferStrip', () => {
