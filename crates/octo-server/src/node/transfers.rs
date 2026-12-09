@@ -1,7 +1,7 @@
 //! Node-side file transfers ("Get here", "Move to Private"): this device pulls a file straight
 //! from the holder, one transfer at a time, with progress the UI polls and a cancel. Done and
 //! cancelled transfers are dropped from the list a little after they end; a failed one stays
-//! (with its reason) until it is dismissed or tried again.
+//! (with its reason) until it is dismissed or tried again, for at most a day or until restart.
 use super::pull::{self, Progress, PullError};
 use super::{NodeError, Shared};
 use octo_core::files::FilesError;
@@ -16,6 +16,9 @@ use tokio::sync::{Semaphore, watch};
 
 /// How long a done or cancelled transfer stays in the list (so the UI sees how it ended).
 const KEEP_ENDED: Duration = Duration::from_secs(10);
+/// How long a failed transfer stays (with its reason) unless retried or dismissed first.
+/// The list lives in memory only, so a restart clears it too.
+const KEEP_FAILED: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Deserialize)]
 pub struct FetchRequest {
@@ -110,10 +113,19 @@ impl Registry {
     }
 
     pub(super) fn views(&self) -> Vec<TransferView> {
+        self.views_at(Instant::now())
+    }
+
+    fn views_at(&self, now: Instant) -> Vec<TransferView> {
         let mut g = self.lock();
         g.retain(|e| {
-            e.view.state == TransferState::Failed
-                || e.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED)
+            let keep = if e.view.state == TransferState::Failed {
+                KEEP_FAILED
+            } else {
+                KEEP_ENDED
+            };
+            e.ended
+                .is_none_or(|t| now.saturating_duration_since(t) < keep)
         });
         g.iter()
             .map(|e| {
@@ -319,5 +331,63 @@ async fn run(
         Some((PullError::Cancelled, _)) => reg.end(id, TransferState::Cancelled, None),
         Some((e, name)) => reg.end(id, TransferState::Failed, Some(e.reason(&name))),
         None => reg.end(id, TransferState::Failed, Some("no holder".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, state: TransferState, ended: Option<Instant>) -> Entry {
+        Entry {
+            view: TransferView {
+                id: id.into(),
+                space: Space::Public,
+                path: "a.txt".into(),
+                to_space: Space::Public,
+                to_path: "a.txt".into(),
+                from: "peer".into(),
+                from_name: "peer".into(),
+                bytes_done: 0,
+                total: 0,
+                state,
+                reason: None,
+            },
+            progress: Arc::new(Progress::default()),
+            cancel: watch::channel(false).0,
+            ended,
+        }
+    }
+
+    fn ids(views: Vec<TransferView>) -> Vec<String> {
+        views.into_iter().map(|v| v.id).collect()
+    }
+
+    #[test]
+    fn a_failed_transfer_stays_a_day_and_an_ended_one_a_moment() {
+        let reg = Registry::default();
+        let t0 = Instant::now();
+        reg.lock().extend([
+            entry("failed", TransferState::Failed, Some(t0)),
+            entry("done", TransferState::Done, Some(t0)),
+            entry("cancelled", TransferState::Cancelled, Some(t0)),
+            entry("running", TransferState::Running, None),
+        ]);
+        assert_eq!(
+            ids(reg.views_at(t0 + Duration::from_secs(1))),
+            ["failed", "done", "cancelled", "running"]
+        );
+        assert_eq!(
+            ids(reg.views_at(t0 + Duration::from_secs(60))),
+            ["failed", "running"]
+        );
+        assert_eq!(
+            ids(reg.views_at(t0 + Duration::from_secs(23 * 3600))),
+            ["failed", "running"]
+        );
+        assert_eq!(
+            ids(reg.views_at(t0 + Duration::from_secs(24 * 3600 + 1))),
+            ["running"]
+        );
     }
 }
