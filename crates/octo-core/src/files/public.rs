@@ -160,10 +160,25 @@ fn not_dir(e: std::io::Error) -> FilesError {
     }
 }
 
+/// `Ok(None)` when the entry vanished meanwhile (a move empties and removes folders while the
+/// UI lists them): it is simply not listed.
+fn gone<T>(r: std::io::Result<T>) -> Result<Option<T>, FilesError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), FilesError> {
-    for e in fs::read_dir(dir)? {
-        let e = e?;
-        let md = e.metadata()?;
+    let Some(entries) = gone(fs::read_dir(dir))? else {
+        return Ok(());
+    };
+    for e in entries {
+        let Some(e) = gone(e)? else { continue };
+        let Some(md) = gone(e.metadata())? else {
+            continue;
+        };
         if md.file_type().is_symlink() {
             continue;
         }

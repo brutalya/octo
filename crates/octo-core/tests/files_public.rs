@@ -62,3 +62,52 @@ fn size_comes_from_metadata() {
     assert!(s.size("dir").is_err());
     assert!(s.size("missing").is_err());
 }
+
+#[test]
+fn a_folder_that_is_gone_lists_as_empty() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("public");
+    let s = PublicFiles::open(&root).unwrap();
+    s.write("a/b.txt", b"x").unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(s.list().unwrap(), vec![]);
+}
+
+/// A move empties and removes folders while the UI lists them: a listing never fails.
+#[test]
+fn listing_while_folders_vanish_never_fails() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = tempfile::tempdir().unwrap();
+    let s = Arc::new(PublicFiles::open(d.path()).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let (root, stop) = (d.path().to_path_buf(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                for i in 0..20 {
+                    let dir = root.join(format!("d{i}/e/f"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("x"), b"x").unwrap();
+                }
+                for i in 0..20 {
+                    std::fs::remove_dir_all(root.join(format!("d{i}"))).unwrap();
+                }
+            }
+        })
+    };
+    let mut failures = vec![];
+    for _ in 0..2000 {
+        if let Err(e) = s.list() {
+            failures.push(e.to_string());
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    churn.join().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} failed, e.g. {}",
+        failures.len(),
+        failures[0]
+    );
+}
