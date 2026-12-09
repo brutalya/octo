@@ -64,6 +64,9 @@ pub enum FilesError {
     /// The Public folder is being moved to a new files root: changes would be left behind.
     #[error("Public folder is moving")]
     Moving,
+    /// The chosen files folder is missing (an unplugged drive): nothing is created instead.
+    #[error("Public folder is not available")]
+    Unavailable,
 }
 
 /// Both spaces on disk: the Public folder (plain; `<data>/public` unless the files root
@@ -86,17 +89,18 @@ pub struct Files {
 
 impl Files {
     pub fn open(data_dir: &std::path::Path, node_id: &str) -> Result<Self, FilesError> {
-        Self::open_with_public(data_dir, &data_dir.join("public"), node_id)
+        let public = PublicFiles::open(&data_dir.join("public"))?;
+        Ok(Self::open_with_public(data_dir, public, node_id))
     }
 
-    /// Like [`Self::open`] with the Public folder at `public_dir`.
+    /// Like [`Self::open`] with the given Public folder.
     pub fn open_with_public(
         data_dir: &std::path::Path,
-        public_dir: &std::path::Path,
+        public: PublicFiles,
         node_id: &str,
-    ) -> Result<Self, FilesError> {
-        Ok(Self {
-            public: RwLock::new(Arc::new(PublicFiles::open(public_dir)?)),
+    ) -> Self {
+        Self {
+            public: RwLock::new(Arc::new(public)),
             public_moving: AtomicBool::new(false),
             public_gate: RwLock::new(()),
             private_root: data_dir.join("private"),
@@ -104,7 +108,7 @@ impl Files {
             private: Mutex::new(None),
             shares: Mutex::new(None),
             node_id: node_id.into(),
-        })
+        }
     }
 
     fn public(&self) -> Arc<PublicFiles> {

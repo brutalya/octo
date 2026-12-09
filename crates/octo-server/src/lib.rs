@@ -838,7 +838,7 @@ impl IntoResponse for NodeError {
                 eprintln!("octo: node error: {e}");
                 "network error".to_string()
             }
-            NodeError::Files(FilesError::Moving) => FilesError::Moving.to_string(),
+            NodeError::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
             // 502: the text says which device or file could not be reached
             _ if status == StatusCode::BAD_GATEWAY => self.to_string(),
             _ if status.is_server_error() => {

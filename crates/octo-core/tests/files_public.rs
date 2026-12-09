@@ -75,6 +75,38 @@ fn temp_files_of_a_move_are_never_listed() {
     assert_eq!(paths, vec!["a.txt", "d"]);
 }
 
+/// A chosen files folder on a drive that is unplugged: nothing is created in its place.
+#[test]
+fn a_chosen_folder_that_is_gone_fails_and_is_never_recreated() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("drive").join("public");
+    assert!(matches!(
+        PublicFiles::open_existing(&root),
+        Err(FilesError::Unavailable)
+    ));
+    assert!(!root.exists());
+    std::fs::create_dir_all(&root).unwrap();
+    let s = PublicFiles::open_existing(&root).unwrap();
+    s.write("a/b.txt", b"x").unwrap();
+    s.write("c.txt", b"c").unwrap();
+    std::fs::remove_dir_all(d.path().join("drive")).unwrap();
+    let gone = |r: Result<(), FilesError>| matches!(r, Err(FilesError::Unavailable));
+    assert!(matches!(s.list(), Err(FilesError::Unavailable)));
+    assert!(gone(s.write("a/b.txt", b"y").map(|_| ())));
+    assert!(gone(s.write("top.txt", b"y").map(|_| ())));
+    assert!(gone(s.mkdir("new")));
+    assert!(gone(s.rename("c.txt", "d/e.txt")));
+    assert!(gone(s.delete("c.txt")));
+    assert!(matches!(s.read("c.txt"), Err(FilesError::Unavailable)));
+    assert!(matches!(s.size("c.txt"), Err(FilesError::Unavailable)));
+    assert!(!d.path().join("drive").exists());
+    // back again: works as before
+    std::fs::create_dir_all(&root).unwrap();
+    s.write("a/b.txt", b"z").unwrap();
+    assert_eq!(s.list().unwrap().len(), 2);
+}
+
+/// The default folder (`<data>/public`) may be created again.
 #[test]
 fn a_folder_that_is_gone_lists_as_empty() {
     let d = tempfile::tempdir().unwrap();

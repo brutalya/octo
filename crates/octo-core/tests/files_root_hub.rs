@@ -213,6 +213,35 @@ async fn a_failed_move_keeps_the_setting_on_the_old_folder() {
 }
 
 #[tokio::test]
+async fn an_unplugged_files_root_fails_instead_of_filling_the_system_disk() {
+    use octo_core::files::FilesError;
+    let tmp = tempfile::tempdir().unwrap();
+    let x = picked(tmp.path());
+    let gone = || x.join("octo");
+    {
+        let hub = hub_at(tmp.path());
+        hub.set_files_root(&x, false).unwrap();
+        hub.files().write(Space::Public, "a.txt", b"a").unwrap();
+        fs::remove_dir_all(gone()).unwrap();
+        let e = hub.files().list(Space::Public).unwrap_err();
+        assert!(matches!(e, FilesError::Unavailable), "{e:?}");
+        let e = hub
+            .files()
+            .write(Space::Public, "d/b.txt", b"b")
+            .unwrap_err();
+        assert!(matches!(e, FilesError::Unavailable), "{e:?}");
+        assert!(!gone().exists());
+    }
+    // plugged back in before a restart: used again
+    fs::create_dir_all(gone().join("public")).unwrap();
+    let hub = hub_at(tmp.path());
+    assert_eq!(hub.files().public_dir(), gone().join("public"));
+    fs::remove_dir_all(gone()).unwrap();
+    assert!(hub.files().write(Space::Public, "c.txt", b"c").is_err());
+    assert!(!gone().exists());
+}
+
+#[tokio::test]
 async fn refusals_reach_the_caller_as_files_root_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let hub = hub_at(tmp.path());

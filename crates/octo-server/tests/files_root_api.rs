@@ -237,6 +237,30 @@ async fn check_counts_both_folders() {
 }
 
 #[tokio::test]
+async fn an_unplugged_files_root_is_reported_and_not_recreated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_with(tmp.path(), NativeFolders::default());
+    let x = picked(tmp.path());
+    ok_json(
+        &app,
+        "POST",
+        "/api/settings/files/root",
+        Some(json!({ "path": x, "move": false })),
+    )
+    .await;
+    write_public(&app, "a.txt", "a").await;
+    fs::remove_dir_all(x.join("octo")).unwrap();
+    for r in [
+        call(&app, "GET", "/api/files/public", None).await,
+        upload_public(&app, "d/b.txt", "b").await,
+    ] {
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(json_of(r).await["error"], "Public folder is not available");
+    }
+    assert!(!x.join("octo").exists());
+}
+
+#[tokio::test]
 async fn leave_files_switches_live_and_keeps_the_old_files() {
     let tmp = tempfile::tempdir().unwrap();
     let app = app_with(tmp.path(), NativeFolders::default());

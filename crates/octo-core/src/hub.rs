@@ -84,7 +84,23 @@ impl Hub {
                 public.display()
             );
         }
-        let files = Files::open_with_public(&config.data_dir, &public, node_id)?;
+        // the chosen folder is there: `public` inside it may be made, nothing above it
+        let chosen = settings.files_root.as_deref().filter(|r| r.is_dir()).map(
+            |r| -> Result<PublicFiles, CoreError> {
+                Ok(PublicFiles::open_existing(&root::prepare(r)?)?)
+            },
+        );
+        let public = match chosen {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                eprintln!(
+                    "octo: files folder cannot be used ({e}); Public files are in Octo's data folder"
+                );
+                PublicFiles::open(&config.data_dir.join("public"))?
+            }
+            None => PublicFiles::open(&public)?,
+        };
+        let files = Files::open_with_public(&config.data_dir, public, node_id);
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -234,7 +250,7 @@ impl Hub {
         new_public: &Path,
         moved_from: Option<(&Path, &root::Renamed)>,
     ) -> Result<(), CoreError> {
-        let opened = PublicFiles::open(new_public)?;
+        let opened = PublicFiles::open_existing(new_public)?;
         {
             let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
             let mut next = s.clone();

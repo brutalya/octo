@@ -7,6 +7,9 @@ use std::time::UNIX_EPOCH;
 /// Plain files under a root directory. Symlinks are never followed or listed.
 pub struct PublicFiles {
     root: PathBuf,
+    /// A chosen folder (maybe on a drive that gets unplugged): never created by Octo, and
+    /// every operation fails while it is missing.
+    fixed: bool,
 }
 
 fn modified(md: &fs::Metadata) -> i64 {
@@ -18,9 +21,71 @@ fn modified(md: &fs::Metadata) -> i64 {
 }
 
 impl PublicFiles {
+    /// `e`, or [`FilesError::Unavailable`] when the root vanished meanwhile.
+    fn gone_root(&self, e: FilesError) -> FilesError {
+        match self.present() {
+            Err(FilesError::Unavailable) => FilesError::Unavailable,
+            _ => e,
+        }
+    }
+
+    /// Octo's own folder (`<data>/public`): created when missing.
     pub fn open(root: &Path) -> Result<Self, FilesError> {
         fs::create_dir_all(root)?;
-        Ok(Self { root: root.into() })
+        Ok(Self {
+            root: root.into(),
+            fixed: false,
+        })
+    }
+
+    /// A chosen folder: it must exist and is never created again (see `fixed`).
+    pub fn open_existing(root: &Path) -> Result<Self, FilesError> {
+        let s = Self {
+            root: root.into(),
+            fixed: true,
+        };
+        s.present()?;
+        Ok(s)
+    }
+
+    /// The root is there (a fixed one), or made again (Octo's own one).
+    fn present(&self) -> Result<(), FilesError> {
+        if !self.fixed {
+            fs::create_dir_all(&self.root)?;
+            return Ok(());
+        }
+        match fs::symlink_metadata(&self.root) {
+            Ok(md) if md.is_dir() => Ok(()),
+            Ok(_) => Err(FilesError::Unavailable),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FilesError::Unavailable),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Creates `dir` and its missing parents below the root, never the root itself.
+    fn make_dirs(&self, dir: &Path) -> Result<(), FilesError> {
+        self.present()?;
+        let rel = dir
+            .strip_prefix(&self.root)
+            .map_err(|_| FilesError::Invalid)?;
+        let mut p = self.root.clone();
+        for c in rel.components() {
+            p.push(c);
+            match fs::create_dir(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                        return Err(FilesError::NotDir);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.present()?;
+                    return Err(e.into());
+                }
+                Err(e) => return Err(not_dir(e)),
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -47,6 +112,7 @@ impl PublicFiles {
     }
 
     fn target(&self, path: &str) -> Result<(String, PathBuf), FilesError> {
+        self.present()?;
         let norm = normalize(path)?;
         if norm.is_empty() {
             return Err(FilesError::Invalid);
@@ -56,8 +122,19 @@ impl PublicFiles {
     }
 
     pub fn list(&self) -> Result<Vec<FileEntry>, FilesError> {
+        self.present()?;
         let mut out = vec![];
-        walk(&self.root, "", &mut out)?;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            // gone since `present`: below the root a vanished folder is skipped, the root
+            // itself is not
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.fixed => {
+                return Err(FilesError::Unavailable);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        walk_entries(entries, "", &mut out)?;
         super::sort_entries(&mut out);
         Ok(out)
     }
@@ -68,9 +145,9 @@ impl PublicFiles {
             return Err(FilesError::IsDir);
         }
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(not_dir)?;
+            self.make_dirs(parent)?;
         }
-        fs::write(&p, data).map_err(not_dir)?;
+        fs::write(&p, data).map_err(|e| self.gone_root(not_dir(e)))?;
         let md = fs::metadata(&p)?;
         Ok(FileEntry {
             path: norm,
@@ -104,8 +181,7 @@ impl PublicFiles {
         if p.is_file() {
             return Err(FilesError::Exists);
         }
-        fs::create_dir_all(&p).map_err(not_dir)?;
-        Ok(())
+        self.make_dirs(&p)
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), FilesError> {
@@ -121,9 +197,9 @@ impl PublicFiles {
             return Err(FilesError::Exists);
         }
         if let Some(parent) = pt.parent() {
-            fs::create_dir_all(parent).map_err(not_dir)?;
+            self.make_dirs(parent)?;
         }
-        fs::rename(&pf, &pt)?;
+        fs::rename(&pf, &pt).map_err(|e| self.gone_root(e.into()))?;
         Ok(())
     }
 
@@ -174,6 +250,14 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), FilesE
     let Some(entries) = gone(fs::read_dir(dir))? else {
         return Ok(());
     };
+    walk_entries(entries, prefix, out)
+}
+
+fn walk_entries(
+    entries: fs::ReadDir,
+    prefix: &str,
+    out: &mut Vec<FileEntry>,
+) -> Result<(), FilesError> {
     for e in entries {
         let Some(e) = gone(e)? else { continue };
         let Some(md) = gone(e.metadata())? else {

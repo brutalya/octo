@@ -2543,8 +2543,8 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
             files.write(Space::Public, &path, &data).map(|_| ())
         })
         .await;
-        if matches!(wrote, Ok(Err(FilesError::Moving))) {
-            return; // a move started meanwhile
+        if matches!(wrote, Ok(Err(FilesError::Moving | FilesError::Unavailable))) {
+            return; // a move started meanwhile, or the folder is gone (an unplugged drive)
         }
         // A folder or file of that name here is a lasting conflict: not worth a log line a minute.
         if let Ok(Err(err)) = wrote
