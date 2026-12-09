@@ -327,7 +327,9 @@ async fn refusals_reach_the_caller_as_files_root_errors() {
     let hub = hub_at(tmp.path());
     let e = hub.check_files_root(Path::new("relative")).unwrap_err();
     assert!(matches!(e, CoreError::FilesRoot(_)), "{e:?}");
-    let e = hub.set_files_root(Path::new("/"), true).unwrap_err();
+    // `/`, or the drive root on Windows
+    let root = tmp.path().ancestors().last().unwrap();
+    let e = hub.set_files_root(root, true).unwrap_err();
     assert!(e.to_string().contains("system folder"));
 }
 

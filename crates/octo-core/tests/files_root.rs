@@ -71,14 +71,45 @@ fn check_refuses_relative_missing_and_file_paths() {
 #[test]
 fn check_refuses_the_file_system_root_and_system_folders() {
     let e = env();
-    assert!(err(check(Path::new("/"), &e.data, &e.public, None)).contains("system folder"));
+    // `/`, or the drive root (`C:\`) on Windows
+    let root = e.base.ancestors().last().unwrap();
+    assert!(err(check(root, &e.data, &e.public, None)).contains("system folder"));
     #[cfg(unix)]
-    {
-        assert!(err(check(Path::new("/etc"), &e.data, &e.public, None)).contains("system folder"));
+    let system = [PathBuf::from("/etc"), PathBuf::from("/usr/share")];
+    #[cfg(windows)]
+    let system = [
+        PathBuf::from(std::env::var("SystemRoot").unwrap()),
+        PathBuf::from(std::env::var("ProgramFiles").unwrap()),
+        PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32"),
+    ];
+    for p in system {
         assert!(
-            err(check(Path::new("/usr/share"), &e.data, &e.public, None)).contains("system folder")
+            err(check(&p, &e.data, &e.public, None)).contains("system folder"),
+            "{}",
+            p.display()
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_drive_roots_and_system_folders_are_system() {
+    use octo_core::files::root::is_system;
+    for p in [
+        r"C:\",
+        r"D:\",
+        r"C:\Windows",
+        r"c:\windows\system32",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)\App",
+        r"C:\ProgramData",
+        r"\\?\C:\",
+        r"\\?\C:\Windows",
+    ] {
+        assert!(is_system(Path::new(p)), "{p}");
+    }
+    assert!(!is_system(Path::new(r"C:\Users\u\Sync")));
+    assert!(!is_system(Path::new(r"D:\Windows stuff")));
 }
 
 #[cfg(unix)]

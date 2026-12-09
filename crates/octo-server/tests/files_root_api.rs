@@ -182,10 +182,16 @@ async fn check_refuses_bad_folders_with_clear_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let app = app_with(tmp.path(), NativeFolders::default());
     let data = tmp.path().join("data");
+    // `/`, or the drive root on Windows
+    let root = tmp.path().ancestors().last().unwrap();
+    #[cfg(unix)]
+    let system = PathBuf::from("/etc");
+    #[cfg(windows)]
+    let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
     for (path, msg) in [
         ("relative/dir".to_string(), "absolute"),
-        ("/".to_string(), "system folder"),
-        ("/etc".to_string(), "system folder"),
+        (root.to_string_lossy().into_owned(), "system folder"),
+        (system.to_string_lossy().into_owned(), "system folder"),
         (data.to_string_lossy().into_owned(), "Octo's data"),
         (
             tmp.path().join("missing").to_string_lossy().into_owned(),
@@ -218,8 +224,9 @@ async fn check_counts_both_folders() {
     let app = app_with(tmp.path(), NativeFolders::default());
     let x = picked(tmp.path());
     write_public(&app, "a.txt", "alpha").await;
-    fs::create_dir_all(x.join("octo/public")).unwrap();
-    fs::write(x.join("octo/public/b.txt"), b"bb").unwrap();
+    let public = x.join("octo").join("public");
+    fs::create_dir_all(&public).unwrap();
+    fs::write(public.join("b.txt"), b"bb").unwrap();
     let v = ok_json(
         &app,
         "POST",
@@ -229,10 +236,7 @@ async fn check_counts_both_folders() {
     .await;
     assert_eq!(v["current"], json!({"files": 1, "bytes": 5}));
     assert_eq!(v["target"], json!({"files": 1, "bytes": 2}));
-    assert_eq!(
-        v["public_dir"],
-        x.join("octo/public").to_string_lossy().as_ref()
-    );
+    assert_eq!(v["public_dir"], public.to_string_lossy().as_ref());
     assert!(v["display"].as_str().unwrap().ends_with("picked"));
 }
 
