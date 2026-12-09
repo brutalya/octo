@@ -402,6 +402,33 @@ describe('FileTree', () => {
       expect(retry).toHaveBeenCalledWith('t1');
     });
 
+    it('deleting a file clears its failed transfer', async () => {
+      const forget = vi.fn(async () => {});
+      useTransfersStore.setState({
+        forget,
+        list: [pull({ path: 'top.txt', to_path: 'top.txt', state: 'failed', reason: 'x' })],
+      });
+      render(<FileTree space="public" device="pc" />);
+      fireEvent.contextMenu(screen.getByText('top.txt'));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      expect(removeEverywhere).toHaveBeenCalled();
+      await vi.waitFor(() => expect(forget).toHaveBeenCalledWith('public', 'top.txt'));
+    });
+
+    it('a retried file shows the new pull, not the old failure', () => {
+      linux([{ path: 'big.bin', size: 61 * MB }]);
+      useTransfersStore.setState({
+        list: [
+          pull({ state: 'failed', reason: 'linux went offline', total: 61 * MB }),
+          pull({ id: 't2', bytes_done: 12.4 * MB, total: 61 * MB }),
+        ],
+      });
+      render(<FileTree space="public" device="pc" />);
+      const row = screen.getByText('big.bin').closest('li') as HTMLElement;
+      expect(row).toHaveTextContent('12.4 / 61.0 MB · 20%');
+      expect(row).not.toHaveTextContent('Failed');
+    });
+
     it('a Get of several files asks first, with their size and the free space here', async () => {
       linux([{ path: 'a.bin', size: 1.2 * GB }, { path: 'b.bin', size: 1.2 * GB }]);
       useTransfersStore.setState({ free: { public: 9.8 * GB, private: null } });

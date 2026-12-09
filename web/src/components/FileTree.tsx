@@ -177,14 +177,21 @@ export function FileTree({
   const transfers = useTransfersStore((s) => s.list);
   const free = useTransfersStore((s) => s.free[space]);
   /** The pull of a file to or from this row that is waiting, running, or failed. */
-  const transferOf = (e: SharedEntry) =>
-    e.kind === 'file'
-      ? transfers.find(
-          (t) =>
-            (t.state === 'queued' || t.state === 'running' || t.state === 'failed') &&
-            ((t.to_space === space && t.to_path === e.path) || (t.space === space && t.path === e.path)),
-        )
-      : undefined;
+  const transferOf = (e: SharedEntry) => {
+    if (e.kind !== 'file') return undefined;
+    const mine = transfers.filter(
+      (t) =>
+        (t.state === 'queued' || t.state === 'running' || t.state === 'failed') &&
+        ((t.to_space === space && t.to_path === e.path) || (t.space === space && t.path === e.path)),
+    );
+    // A pull on its way (a retry) stands before an earlier failure.
+    return mine.find((t) => t.state !== 'failed') ?? mine[0];
+  };
+  /** Deletes on every device; a failed transfer to or from it goes with it. */
+  const deleteEverywhere = async (e: SharedEntry) => {
+    await useFilesStore.getState().removeEverywhere(space, e);
+    await useTransfersStore.getState().forget(space, e.path);
+  };
   const units = useSharesStore((s) => s.units);
   const unitFiles = useSharesStore((s) => s.files);
   const nodes = useNodesStore((s) => s.nodes);
@@ -757,7 +764,7 @@ export function FileTree({
                 Rename
               </button>
               {moveItem}
-              <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void st.removeEverywhere(space, e)))}>
+              <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void deleteEverywhere(e)))}>
                 {e.on.length ? 'Delete on all devices' : 'Delete'}
               </button>
             </>
@@ -792,7 +799,7 @@ export function FileTree({
             Move to Private
           </button>
         )}
-        <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void st.removeEverywhere(space, e)))}>
+        <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void deleteEverywhere(e)))}>
           {e.on.length ? 'Delete on all devices' : 'Delete'}
         </button>
       </>
