@@ -279,8 +279,6 @@ struct RenameBody {
 /// Largest buffered request body (JSON and the like). File uploads are streamed and have no
 /// size limit besides the free disk space.
 pub(crate) const MAX_JSON: usize = 16 * 1024 * 1024;
-/// Largest file in a Private share: share files are sealed and moved whole in memory.
-pub(crate) const MAX_SHARE_FILE: usize = 50 * 1024 * 1024;
 
 /// Everything that varies between the server binary, the desktop app and the tests.
 #[derive(Default)]

@@ -5,6 +5,7 @@ use super::{CHUNK_TIMEOUT, Cmd, HEAD_TIMEOUT, Shared};
 use crate::bridge;
 use crate::tunnel::{Framed, ReqHead, RespHead};
 use octo_core::files::{FileEntry, FilesError};
+use octo_core::shares::ShareError;
 use octo_core::storage::Space;
 use octo_net::identity::NodeId;
 use std::sync::Arc;
@@ -36,6 +37,8 @@ pub(crate) enum PullError {
     Cut,
     Cancelled,
     Files(FilesError),
+    /// A share blob that did not unseal or verify, or could not be stored.
+    Share(ShareError),
     Internal,
 }
 
@@ -55,6 +58,7 @@ impl PullError {
                 format!("not enough space here: {needed} bytes needed, {free} free")
             }
             Self::Files(e) => format!("saving failed: {e}"),
+            Self::Share(e) => format!("the file from {name} was refused: {e}"),
             Self::Internal => "internal error".into(),
         }
     }
@@ -78,8 +82,32 @@ pub(crate) async fn pull_file(
     space: Space,
     path: &str,
     progress: &Progress,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<FileEntry, PullError> {
+    let files = sh.hub.files().clone();
+    let dest = path.to_string();
+    pull_stream(sh, peer, uri, progress, cancel, move |total, mut reader| {
+        if let Some(t) = total {
+            files.ensure_space(space, t).map_err(PullError::Files)?;
+        }
+        files
+            .write_from(space, &dest, &mut reader)
+            .map_err(PullError::Files)
+    })
+    .await
+}
+
+/// GETs `uri` from `peer` and hands the body to `sink` on a blocking thread, with the
+/// announced length. The reader fails when the transfer stops early (cut, cancelled,
+/// offline), so `sink` never takes a short body for a whole one.
+pub(crate) async fn pull_stream<T: Send + 'static>(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    uri: &str,
+    progress: &Progress,
+    mut cancel: watch::Receiver<bool>,
+    sink: impl FnOnce(Option<u64>, bridge::ChannelReader) -> Result<T, PullError> + Send + 'static,
+) -> Result<T, PullError> {
     let (stream, link) = sh
         .open(peer)
         .await
@@ -117,18 +145,11 @@ pub(crate) async fn pull_file(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<u64>().ok());
-    let files = sh.hub.files().clone();
     if let Some(t) = total {
         progress.total.store(t, Ordering::Relaxed);
-        let fs = files.clone();
-        tokio::task::spawn_blocking(move || fs.ensure_space(space, t))
-            .await
-            .map_err(|_| PullError::Internal)?
-            .map_err(PullError::Files)?;
     }
-    let (feed, mut reader) = bridge::channel();
-    let dest = path.to_string();
-    let writer = tokio::task::spawn_blocking(move || files.write_from(space, &dest, &mut reader));
+    let (feed, reader) = bridge::channel();
+    let writer = tokio::task::spawn_blocking(move || sink(total, reader));
     let cancelled = async {
         // A dropped sender never cancels.
         if cancel.wait_for(|c| *c).await.is_err() {
@@ -164,10 +185,7 @@ pub(crate) async fn pull_file(
     match outcome {
         Ok(()) => {
             drop(feed);
-            writer
-                .await
-                .map_err(|_| PullError::Internal)?
-                .map_err(PullError::Files)
+            writer.await.map_err(|_| PullError::Internal)?
         }
         Err(e) => {
             f.reset().await;

@@ -1141,3 +1141,113 @@ async fn non_member_full_device_cannot_attach_unit_in_tunneled_thread_message() 
         "expected stored message, got {msgs}"
     );
 }
+
+// ---------------------------------------------------------------- large files (#151)
+
+fn sample(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 13 % 251) as u8).collect()
+}
+
+/// Bigger than the old 50 MB cap on share files.
+const BIG: usize = 60 * 1024 * 1024 + 11;
+
+/// Files under `root` that a stopped transfer may leave behind.
+fn leftovers(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for e in rd {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(leftovers(&p));
+        } else if p.to_string_lossy().contains(".octo-part-")
+            || p.extension().is_some_and(|x| x == "part")
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The blob file named `hash` somewhere under `root`.
+fn blob_file(root: &std::path::Path, hash: &str) -> Option<PathBuf> {
+    for e in std::fs::read_dir(root).ok()? {
+        let p = e.ok()?.path();
+        if p.is_dir() {
+            if let Some(f) = blob_file(&p, hash) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n == hash)
+            && p.parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|d| d == "blobs")
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_file_over_50_mb_in_a_shared_folder_reaches_the_other_member() {
+    let (a, b) = pair_two().await;
+    let (unit, _) = share_docs(&a, &b).await;
+    let data = sample(BIG);
+    let hash = content_hash(&data);
+    println!("[Step 1/3] a uploads {BIG} bytes into the shared folder");
+    a.upload(&format!("/api/shares/{unit}/files"), "big.bin", &data)
+        .await;
+    let e = wait_file(&b, &unit, "big.bin", |_| true).await;
+    assert_eq!(e["size"], BIG as u64);
+    let fid = e["file_id"].as_str().unwrap().to_string();
+    println!("[Step 2/3] b gets it from a in sealed segments");
+    fetch(&b, &unit, &fid).await;
+    let got = b.content(&unit, &fid).await.expect("content on b");
+    assert_eq!(got.len(), BIG);
+    assert_eq!(content_hash(&got), hash);
+    println!("[Step 3/3] stored as a chunked blob; nothing left over");
+    let blob = blob_file(b.dir.path(), &hash).expect("blob on b");
+    let mut head = [0u8; 8];
+    std::io::Read::read_exact(&mut std::fs::File::open(&blob).unwrap(), &mut head).unwrap();
+    assert_eq!(&head, b"octoSTv2");
+    assert!(leftovers(a.dir.path()).is_empty());
+    assert!(leftovers(b.dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_tampered_or_cut_share_blob_never_arrives() {
+    let (a, b) = pair_two().await;
+    let (unit, _) = share_docs(&a, &b).await;
+    let data = sample(3 * 1024 * 1024 + 5);
+    let hash = content_hash(&data);
+    a.upload(&format!("/api/shares/{unit}/files"), "mid.bin", &data)
+        .await;
+    let e = wait_file(&b, &unit, "mid.bin", |_| true).await;
+    let fid = e["file_id"].as_str().unwrap().to_string();
+    let blob = blob_file(a.dir.path(), &hash).expect("blob on a");
+    let good = std::fs::read(&blob).unwrap();
+    let uri = format!("/api/shares/{unit}/files/{fid}/fetch");
+
+    println!("[Step 1/3] a byte flipped in a's blob: b's Get fails");
+    let mut bad = good.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0x40;
+    std::fs::write(&blob, &bad).unwrap();
+    let (s, _) = b.json("POST", &uri, None).await;
+    assert!(!s.is_success(), "tampered blob accepted: {s}");
+    assert_eq!(b.content(&unit, &fid).await, None);
+
+    println!("[Step 2/3] a's blob cut short: b's Get fails");
+    std::fs::write(&blob, &good[..good.len() - 1000]).unwrap();
+    let (s, _) = b.json("POST", &uri, None).await;
+    assert!(!s.is_success(), "cut blob accepted: {s}");
+    assert_eq!(b.content(&unit, &fid).await, None);
+    assert!(blob_file(b.dir.path(), &hash).is_none());
+    assert!(leftovers(b.dir.path()).is_empty());
+
+    println!("[Step 3/3] the intact blob arrives");
+    std::fs::write(&blob, &good).unwrap();
+    fetch(&b, &unit, &fid).await;
+    assert_eq!(b.content(&unit, &fid).await.unwrap(), data);
+}

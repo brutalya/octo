@@ -147,7 +147,7 @@ pub fn copy_hashed(src: &mut dyn Read, dst: &mut dyn Write) -> std::io::Result<(
 
 /// A failed stream open (tampered, truncated, wrong key) is a crypto error, as for one-shot
 /// blobs; other I/O errors stay I/O errors.
-pub(crate) fn stream_err(e: std::io::Error) -> FilesError {
+pub fn stream_err(e: std::io::Error) -> FilesError {
     if e.kind() == std::io::ErrorKind::InvalidData {
         FilesError::Crypto(CryptoError::Decrypt)
     } else {

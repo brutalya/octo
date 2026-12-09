@@ -85,6 +85,49 @@ pub fn reader_body(mut r: impl Read + Send + 'static) -> Body {
     Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
+/// A blocking writer whose bytes become a response body (use it inside `spawn_blocking`).
+/// [`BodyWriter::close`] ends the body; dropping it unclosed cuts the body off with an error.
+pub struct BodyWriter {
+    tx: mpsc::Sender<io::Result<Bytes>>,
+    closed: bool,
+}
+
+impl BodyWriter {
+    /// Ends the body normally.
+    pub fn close(mut self) {
+        self.closed = true;
+    }
+}
+
+impl io::Write for BodyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tx
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the client went away"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BodyWriter {
+    fn drop(&mut self) {
+        if !self.closed {
+            // Best effort (never blocks): a body cut off without it still ends early.
+            let _ = self.tx.try_send(Err(io::Error::other("response cut off")));
+        }
+    }
+}
+
+/// A writer and the response body it fills.
+pub fn writer_body() -> (BodyWriter, Body) {
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(DEPTH);
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    (BodyWriter { tx, closed: false }, body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +155,24 @@ mod tests {
         let body = reader_body(std::io::Cursor::new(data.clone()));
         let got = body.collect().await.unwrap().to_bytes();
         assert_eq!(got.to_vec(), data);
+    }
+
+    #[tokio::test]
+    async fn a_writer_fills_a_body_and_an_unclosed_one_cuts_it_off() {
+        use std::io::Write;
+        let (mut w, body) = writer_body();
+        tokio::task::spawn_blocking(move || {
+            w.write_all(b"abc").unwrap();
+            w.write_all(b"def").unwrap();
+            w.close();
+        });
+        assert_eq!(body.collect().await.unwrap().to_bytes().as_ref(), b"abcdef");
+
+        let (mut w, body) = writer_body();
+        tokio::task::spawn_blocking(move || {
+            w.write_all(b"abc").unwrap();
+            drop(w);
+        });
+        assert!(body.collect().await.is_err());
     }
 }
