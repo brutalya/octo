@@ -64,6 +64,11 @@ const B: &str = "XBOUNDARYX";
 
 /// Uploads `text` as the Public file `path` (`dir/name` or `name`).
 async fn write_public(app: &Router, path: &str, text: &str) {
+    let r = upload_public(app, path, text).await;
+    assert!(r.status().is_success(), "{}", r.status());
+}
+
+async fn upload_public(app: &Router, path: &str, text: &str) -> Response<Body> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let body = format!(
         "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n{text}\r\n--{B}--\r\n"
@@ -74,8 +79,7 @@ async fn write_public(app: &Router, path: &str, text: &str) {
         .header("content-type", format!("multipart/form-data; boundary={B}"))
         .body(Body::from(body))
         .unwrap();
-    let r = app.clone().oneshot(req).await.unwrap();
-    assert!(r.status().is_success(), "{}", r.status());
+    app.clone().oneshot(req).await.unwrap()
 }
 
 async fn public_names(app: &Router) -> Vec<String> {
@@ -314,4 +318,45 @@ async fn the_same_folder_twice_is_refused() {
             .unwrap()
             .contains("already the Public folder")
     );
+}
+
+#[tokio::test]
+async fn public_changes_during_a_move_are_refused_and_nothing_is_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_with(tmp.path(), NativeFolders::default());
+    let x = picked(tmp.path());
+    let old_public = tmp.path().join("data").join("public");
+    // enough files that the move is still running when the next requests arrive
+    const N: usize = 4000;
+    for i in 0..N {
+        fs::write(old_public.join(format!("f{i:04}.txt")), b"x").unwrap();
+    }
+    let v = ok_json(
+        &app,
+        "POST",
+        "/api/settings/files/root",
+        Some(json!({ "path": x, "move": true })),
+    )
+    .await;
+    assert_eq!(v["state"], "moving");
+
+    let r = upload_public(&app, "late.txt", "late").await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(json_of(r).await["error"], "Public folder is moving");
+    let r = call(&app, "POST", "/api/files/public/dir?path=late-dir", None).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(json_of(r).await["error"], "Public folder is moving");
+    // the refusals came while the move was still running
+    let v = ok_json(&app, "GET", "/api/settings/files", None).await;
+    assert_eq!(v["status"]["state"], "moving", "{v}");
+
+    let v = finished(&app).await;
+    assert_eq!(v["status"]["state"], "done", "{v}");
+    let names = public_names(&app).await;
+    assert_eq!(names.len(), N);
+    assert!(!names.iter().any(|n| n.starts_with("late")));
+    assert_eq!(fs::read_dir(&old_public).unwrap().count(), 0);
+    // writable again
+    write_public(&app, "late.txt", "late").await;
+    assert_eq!(public_names(&app).await.len(), N + 1);
 }

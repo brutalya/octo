@@ -194,3 +194,54 @@ async fn threads_left_in_the_old_default_folder_still_run_there() {
     // `<data>/public` holds only Public files: a thread may still name it
     cli_thread(&hub, Some(&old.to_string_lossy()));
 }
+
+#[test]
+fn a_moving_public_folder_refuses_changes_but_still_reads() {
+    use octo_core::files::{Files, FilesError};
+    let tmp = tempfile::tempdir().unwrap();
+    let files = Files::open(tmp.path(), "test-node").unwrap();
+    files.write(Space::Public, "a.txt", b"alpha").unwrap();
+    files.set_public_moving(true);
+    assert!(files.public_moving());
+    let moving = |r: Result<(), FilesError>| {
+        let e = r.unwrap_err();
+        assert!(matches!(e, FilesError::Moving), "{e:?}");
+        assert_eq!(e.to_string(), "Public folder is moving");
+    };
+    moving(files.write(Space::Public, "b.txt", b"beta").map(|_| ()));
+    moving(files.mkdir(Space::Public, "dir"));
+    moving(files.rename(Space::Public, "a.txt", "c.txt"));
+    moving(files.delete(Space::Public, "a.txt"));
+    assert_eq!(files.read(Space::Public, "a.txt").unwrap(), b"alpha");
+    assert_eq!(files.list(Space::Public).unwrap().len(), 1);
+    // the Private space is not part of the move
+    files.write(Space::Private, "p.txt", b"secret").unwrap();
+    files.set_public_moving(false);
+    files.write(Space::Public, "b.txt", b"beta").unwrap();
+}
+
+#[tokio::test]
+async fn public_changes_work_again_after_a_move_ends() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    let files = hub.files().clone();
+    files.write(Space::Public, "a.txt", b"alpha").unwrap();
+    hub.set_files_root(&picked(tmp.path()), true).unwrap();
+    assert_eq!(finished(&hub).await.state, MoveState::Done);
+    assert!(!files.public_moving());
+    files.write(Space::Public, "b.txt", b"beta").unwrap();
+
+    // a move that fails half way unfreezes the folder too
+    let old = files.public_dir();
+    files.write(Space::Public, "locked/x", b"x").unwrap();
+    fs::set_permissions(old.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+    let other = tmp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    hub.set_files_root(&other, true).unwrap();
+    let s = finished(&hub).await;
+    fs::set_permissions(old.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(s.state, MoveState::Failed, "{s:?}");
+    assert!(!files.public_moving());
+    files.write(Space::Public, "c.txt", b"gamma").unwrap();
+}

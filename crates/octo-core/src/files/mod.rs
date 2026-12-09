@@ -11,7 +11,8 @@ use private::PrivateFiles;
 use public::PublicFiles;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, TS)]
@@ -60,6 +61,9 @@ pub enum FilesError {
     Serialize,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// The Public folder is being moved to a new files root: changes would be left behind.
+    #[error("Public folder is moving")]
+    Moving,
 }
 
 /// Both spaces on disk: the Public folder (plain; `<data>/public` unless the files root
@@ -67,6 +71,11 @@ pub enum FilesError {
 pub struct Files {
     /// Swapped at runtime when the files root changes; callers take a snapshot per operation.
     public: RwLock<Arc<PublicFiles>>,
+    /// Set while a move job runs: Public changes are refused.
+    public_moving: AtomicBool,
+    /// Held (shared) by every Public change; taken once exclusively to wait out changes that
+    /// started before a move.
+    public_gate: RwLock<()>,
     private_root: PathBuf,
     key_path: PathBuf,
     /// Opened (and the key created) on first use.
@@ -88,6 +97,8 @@ impl Files {
     ) -> Result<Self, FilesError> {
         Ok(Self {
             public: RwLock::new(Arc::new(PublicFiles::open(public_dir)?)),
+            public_moving: AtomicBool::new(false),
+            public_gate: RwLock::new(()),
             private_root: data_dir.join("private"),
             key_path: data_dir.join("keys").join("private.key"),
             private: Mutex::new(None),
@@ -101,6 +112,29 @@ impl Files {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The Public folder for a change, with the gate held for its duration; refused while a
+    /// move runs.
+    fn public_change(&self) -> Result<(RwLockReadGuard<'_, ()>, Arc<PublicFiles>), FilesError> {
+        let gate = self.public_gate.read().unwrap_or_else(|e| e.into_inner());
+        if self.public_moving.load(Ordering::SeqCst) {
+            return Err(FilesError::Moving);
+        }
+        Ok((gate, self.public()))
+    }
+
+    /// Freezes (or thaws) Public changes; freezing returns once changes already running ended.
+    pub fn set_public_moving(&self, moving: bool) {
+        self.public_moving.store(moving, Ordering::SeqCst);
+        if moving {
+            drop(self.public_gate.write().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    /// Whether a move of the Public folder is running.
+    pub fn public_moving(&self) -> bool {
+        self.public_moving.load(Ordering::SeqCst)
     }
 
     /// The Public folder in use now.
@@ -140,7 +174,10 @@ impl Files {
 
     pub fn write(&self, space: Space, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => self.public().write(path, data),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.write(path, data)
+            }
             Space::Private => self.private()?.write(path, data),
         }
     }
@@ -186,21 +223,30 @@ impl Files {
 
     pub fn mkdir(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public().mkdir(path),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.mkdir(path)
+            }
             Space::Private => self.private()?.mkdir(path),
         }
     }
 
     pub fn rename(&self, space: Space, from: &str, to: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public().rename(from, to),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.rename(from, to)
+            }
             Space::Private => self.private()?.rename(from, to),
         }
     }
 
     pub fn delete(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public().delete(path),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.delete(path)
+            }
             Space::Private => self.private()?.delete(path),
         }
     }

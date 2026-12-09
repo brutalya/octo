@@ -190,6 +190,9 @@ impl Hub {
                 ..MoveStatus::default()
             }));
         }
+        // nothing may land in the old folder while it is moved away
+        self.files.set_public_moving(true);
+        let thaw = Thaw(self.files.clone());
         let started = self.set_move_status(MoveStatus {
             state: MoveState::Moving,
             total: check.current.files,
@@ -205,6 +208,7 @@ impl Hub {
             })
             .map_err(CoreError::from)
             .and_then(|()| hub.switch_files_root(&check.root, &new_public, Some(&old_public)));
+            drop(thaw);
             let mut s = hub.files_move.lock().unwrap_or_else(|e| e.into_inner());
             match r {
                 Ok(()) => s.state = MoveState::Done,
@@ -1307,6 +1311,15 @@ fn merge(
         }
     });
     rx
+}
+
+/// Thaws Public changes when a move job ends, even one that panicked.
+struct Thaw(Arc<Files>);
+
+impl Drop for Thaw {
+    fn drop(&mut self) {
+        self.0.set_public_moving(false);
+    }
 }
 
 struct DropGuard {

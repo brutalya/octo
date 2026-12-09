@@ -51,7 +51,7 @@ pub(crate) fn routes(node: Arc<Node>) -> Router {
 pub(crate) fn files_status(f: &FilesError) -> StatusCode {
     match f {
         FilesError::NotFound => StatusCode::NOT_FOUND,
-        FilesError::Exists | FilesError::NotEmpty => StatusCode::CONFLICT,
+        FilesError::Exists | FilesError::NotEmpty | FilesError::Moving => StatusCode::CONFLICT,
         FilesError::Path(_)
         | FilesError::IsDir
         | FilesError::NotDir

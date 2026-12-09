@@ -541,6 +541,9 @@ impl Node {
             return Err(NodeError::BadPath);
         }
         let files = self.sh.hub.files().clone();
+        if files.public_moving() {
+            return Err(NodeError::Files(FilesError::Moving));
+        }
         let p = norm.clone();
         let have = tokio::task::spawn_blocking(move || files.size(Space::Public, &p))
             .await
@@ -2493,6 +2496,9 @@ fn trigger_public(sh: &Arc<Shared>, peer: NodeId) {
 async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
     use octo_core::files::FileKind;
     use octo_core::storage::Space;
+    if sh.hub.files().public_moving() {
+        return; // paused: the next round after the move fetches into the new folder
+    }
     let Some(list) = peer_get(sh, peer, "/api/files/public", MAX_MANIFEST).await else {
         return;
     };
@@ -2508,8 +2514,8 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
         if e.kind != FileKind::File || have.contains(&e.path) || e.size > MAX_BLOB as u64 {
             continue;
         }
-        if !sh.net().public_sync {
-            return; // turned off meanwhile
+        if !sh.net().public_sync || sh.hub.files().public_moving() {
+            return; // turned off or moving meanwhile
         }
         let q: String = url::form_urlencoded::byte_serialize(e.path.as_bytes()).collect();
         let Some(data) = peer_get(
@@ -2532,6 +2538,9 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
             files.write(Space::Public, &path, &data).map(|_| ())
         })
         .await;
+        if matches!(wrote, Ok(Err(FilesError::Moving))) {
+            return; // a move started meanwhile
+        }
         // A folder or file of that name here is a lasting conflict: not worth a log line a minute.
         if let Ok(Err(err)) = wrote
             && !matches!(
