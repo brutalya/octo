@@ -7,7 +7,7 @@ import { useTransfersStore } from '../stores/transfers';
 import type { TransferView } from '../api/transfers';
 
 const renameEverywhere = vi.fn(async () => {});
-const removeEverywhere = vi.fn(async () => {});
+const removeEverywhere = vi.fn(async () => true);
 const getHere = vi.fn(async () => 1);
 const mkdir = vi.fn(async () => {});
 const open = vi.fn(async () => {});
@@ -413,6 +413,22 @@ describe('FileTree', () => {
       await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
       expect(removeEverywhere).toHaveBeenCalled();
       await vi.waitFor(() => expect(forget).toHaveBeenCalledWith('public', 'top.txt'));
+    });
+
+    it('a delete that failed keeps its failed transfer', async () => {
+      // The holder was offline: nothing was deleted, so the failure and its Retry stay.
+      removeEverywhere.mockResolvedValueOnce(false);
+      const forget = vi.fn(async () => {});
+      useTransfersStore.setState({
+        forget,
+        list: [pull({ path: 'top.txt', to_path: 'top.txt', state: 'failed', reason: 'x' })],
+      });
+      render(<FileTree space="public" device="pc" />);
+      fireEvent.contextMenu(screen.getByText('top.txt'));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      await vi.waitFor(() => expect(removeEverywhere).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(forget).not.toHaveBeenCalled();
     });
 
     it('a retried file shows the new pull, not the old failure', () => {

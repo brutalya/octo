@@ -255,6 +255,18 @@ describe('files store', () => {
       expect(deletes).toEqual(['/api/files/public?path=r.pdf', '/api/nodes/lin/files/public?path=r.pdf']);
     });
 
+    it('removeEverywhere says whether the delete went through', async () => {
+      const ok = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
+      vi.stubGlobal('fetch', ok);
+      const e = { path: 'r.pdf', kind: 'file' as const, size: 1, modified: 1, here: false, on: [lin] };
+      expect(await useFilesStore.getState().removeEverywhere('public', e)).toBe(true);
+      // the holder is offline: its node answers 502
+      const down = vi.fn(async (url: string) => (url.includes('?') ? new Response('offline', { status: 502 }) : json([])));
+      vi.stubGlobal('fetch', down);
+      expect(await useFilesStore.getState().removeEverywhere('public', e)).toBe(false);
+      expect(useFilesStore.getState().error).not.toBeNull();
+    });
+
     it('renameEverywhere renames on every device that has it', async () => {
       const f = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
       vi.stubGlobal('fetch', f);

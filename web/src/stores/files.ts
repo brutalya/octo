@@ -57,7 +57,8 @@ interface FilesState {
   loadOthers: (space: Space, devices: { id: string; name: string; online?: boolean }[]) => Promise<void>;
   /** Has this device pull files that are only on other devices into the same folders; returns how many started. */
   getHere: (space: Space, items: SharedEntry[]) => Promise<number>;
-  removeEverywhere: (space: Space, e: SharedEntry) => Promise<void>;
+  /** False when any device could not delete it; the failure is in `error`. */
+  removeEverywhere: (space: Space, e: SharedEntry) => Promise<boolean>;
   renameEverywhere: (space: Space, e: SharedEntry, newPath: string) => Promise<void>;
   /** Has this device copy a Public file into Private (same folder); once it landed, removes every Public copy. */
   moveToPrivate: (e: SharedEntry) => Promise<void>;
@@ -96,14 +97,21 @@ export const useFilesStore = create<FilesState>((set, get) => {
 
   const fail = (e: unknown) => set({ error: unreachable(e) ? UNREACHABLE : errMsg(e) });
 
-  /** Runs `f`; failures land in `error`. */
-  const run = async (f: () => Promise<void>) => {
+  /** Runs `f`; failures land in `error`. True when it went through. */
+  const attempt = async (f: () => Promise<void>) => {
     set({ error: null });
     try {
       await f();
+      return true;
     } catch (e) {
       fail(e);
+      return false;
     }
+  };
+
+  /** Runs `f`; failures land in `error`. */
+  const run = async (f: () => Promise<void>) => {
+    await attempt(f);
   };
 
   const load = async (space: Space) => {
@@ -288,7 +296,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
       return started;
     },
     removeEverywhere: async (space, e) => {
-      await run(async () => {
+      const ok = await attempt(async () => {
         if (e.here) await api.deleteFileOn(null, space, e.path);
         for (const h of e.on) await api.deleteFileOn(h.id, space, e.path);
         const p = get().preview;
@@ -296,6 +304,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
       });
       dropOthers(space, e.path);
       await load(space);
+      return ok;
     },
     renameEverywhere: async (space, e, newPath) => {
       await run(async () => {

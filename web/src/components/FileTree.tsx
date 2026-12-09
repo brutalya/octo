@@ -189,8 +189,8 @@ export function FileTree({
   };
   /** Deletes on every device; a failed transfer to or from it goes with it. */
   const deleteEverywhere = async (e: SharedEntry) => {
-    await useFilesStore.getState().removeEverywhere(space, e);
-    await useTransfersStore.getState().forget(space, e.path);
+    // A holder that was away still has it: keep the failed transfer and its Retry.
+    if (await useFilesStore.getState().removeEverywhere(space, e)) await useTransfersStore.getState().forget(space, e.path);
   };
   const units = useSharesStore((s) => s.units);
   const unitFiles = useSharesStore((s) => s.files);
