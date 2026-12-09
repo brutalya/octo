@@ -130,12 +130,23 @@ describe('FilesPanel', () => {
       ]);
     });
 
-    it('picked files go to the chat; ones only elsewhere are fetched on this node first', async () => {
+    it('picked files go to the chat; ones only elsewhere are pulled to this node first as a transfer with progress', async () => {
       console.log('[Step 1/3] this device runs the chat; b.md is only on pc');
       useNodesStore.setState({ selectedId: null });
+      useTransfersStore.setState({ list: [], uploads: [], batch: [] });
       const fetchMock = vi.fn(async (url: string) => {
         if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
-        if (url === '/api/files/public/fetch') return new Response(null, { status: 204 });
+        if (url === '/api/files/fetch') return new Response(JSON.stringify({ id: 'tx1' }), { status: 202 });
+        if (url === '/api/transfers') {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 'tx1', space: 'public', path: 'b.md', to_space: 'public', to_path: 'b.md',
+                from: 'pc', from_name: 'pc', bytes_done: 1, total: 1, state: 'done',
+              },
+            ]),
+          );
+        }
         return new Response('[]');
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -151,7 +162,7 @@ describe('FilesPanel', () => {
       const clearBtn = screen.getByRole('button', { name: 'Clear' });
       expect(clearBtn.textContent).toBe('');
       await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
-      console.log('[Step 3/3] b.md was fetched on this node, both are attached, the bar is gone');
+      console.log('[Step 3/3] b.md was pulled here node-side (transfers API), both are attached, the bar is gone');
       await vi.waitFor(() =>
         expect(useAttachStore.getState().fromFiles).toEqual([
           { space: 'public', path: 'a.md' },
@@ -159,12 +170,13 @@ describe('FilesPanel', () => {
         ]),
       );
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/files/public/fetch',
+        '/api/files/fetch',
         expect.objectContaining({
           method: 'POST',
-          body: JSON.stringify({ path: 'b.md', from: ['pc'] }),
+          body: JSON.stringify({ space: 'public', path: 'b.md', from: ['pc'] }),
         }),
       );
+      expect(fetchMock).not.toHaveBeenCalledWith('/api/files/public/fetch', expect.anything());
       expect(screen.queryByText(/selected/)).toBeNull();
       vi.unstubAllGlobals();
     });

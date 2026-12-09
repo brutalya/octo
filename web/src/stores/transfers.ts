@@ -33,7 +33,16 @@ interface TransfersState {
   /** Bytes free for new files here, per space (null = not known). */
   free: Record<Space, number | null>;
   /** Starts a pull; `size` is what the tree knows until the holder announces it; `onDone` runs once it landed. */
-  start: (req: FetchRequest, size: number, onDone?: () => Promise<void> | void) => Promise<string>;
+  start: (
+    req: FetchRequest,
+    size: number,
+    onDone?: () => Promise<void> | void,
+    onEnd?: (t: TransferView) => void,
+  ) => Promise<string>;
+  /** A pull shown like any other that resolves once the file landed here; rejects with the reason otherwise. */
+  fetchNow: (req: FetchRequest, size: number) => Promise<void>;
+  /** Clears the failed transfers to or from `path` (or below it) in `space`: it was deleted. */
+  forget: (space: Space, path: string) => Promise<void>;
   refresh: () => Promise<void>;
   loadFree: (space: Space) => Promise<void>;
   cancel: (id: string) => Promise<void>;
@@ -53,6 +62,16 @@ const sizes = new Map<string, number>();
 export const useTransfersStore = create<TransfersState>((set, get) => {
   const requests = new Map<string, { req: FetchRequest; size: number; onDone?: () => Promise<void> | void }>();
   const aborts = new Map<string, AbortController>();
+  /** Called once with how a transfer ended. */
+  const waiters = new Map<string, (t: TransferView) => void>();
+  /** Drops ended transfers from the server's list and from this one. */
+  const dismiss = async (ids: string[]) => {
+    for (const id of ids) {
+      requests.delete(id);
+      await api.cancelTransfer(id).catch(() => {});
+    }
+    set((s) => ({ list: s.list.filter((t) => !ids.includes(t.id)), batch: s.batch.filter((b) => !ids.includes(b)) }));
+  };
   /** Transfers whose end was already handled. */
   const ended = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -90,7 +109,12 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
     for (const t of list) {
       if (active(t) || ended.has(t.id)) continue;
       ended.add(t.id);
-      if (t.state === 'failed') continue; // its request stays for a retry
+      const w = waiters.get(t.id);
+      waiters.delete(t.id);
+      if (t.state === 'failed') {
+        w?.(t);
+        continue; // its request stays for a retry
+      }
       const r = requests.get(t.id);
       requests.delete(t.id);
       if (t.state === 'done') {
@@ -98,6 +122,7 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
         await r?.onDone?.();
         void get().loadFree(t.to_space);
       }
+      w?.(t);
     }
     settleBatch();
     if (list.some(active)) schedule();
@@ -108,14 +133,30 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
     uploads: [],
     batch: [],
     free: { public: null, private: null },
-    start: async (req, size, onDone) => {
+    start: async (req, size, onDone, onEnd) => {
       const id = await api.fetchFile(req);
       requests.set(id, { req, size, onDone });
+      if (onEnd) waiters.set(id, onEnd);
       sizes.set(id, size);
       ended.delete(id);
       set((s) => ({ batch: s.batch.includes(id) ? s.batch : [...s.batch, id] }));
       await refresh();
       return id;
+    },
+    fetchNow: (req, size) =>
+      new Promise<void>((resolve, reject) => {
+        get()
+          .start(req, size, undefined, (t) =>
+            t.state === 'done' ? resolve() : reject(new Error(t.reason ?? (t.state === 'cancelled' ? 'cancelled' : 'failed'))),
+          )
+          .catch(reject);
+      }),
+    forget: async (space, path) => {
+      const at = (s: Space, p: string) => s === space && (p === path || p.startsWith(path + '/'));
+      const gone = get()
+        .list.filter((t) => t.state === 'failed' && (at(t.to_space, t.to_path) || at(t.space, t.path)))
+        .map((t) => t.id);
+      if (gone.length > 0) await dismiss(gone);
     },
     refresh,
     loadFree: async (space) => {
@@ -145,6 +186,8 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
       if (!r) return;
       requests.delete(id);
       await get().start(r.req, r.size, r.onDone);
+      // The new pull stands for the file now: the old failure goes.
+      await dismiss([id]);
     },
     beginUpload: (space, path, total) => {
       const id = `u${++uploadSeq}`;

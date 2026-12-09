@@ -84,6 +84,56 @@ describe('transfers store', () => {
     expect(onDone).toHaveBeenCalledTimes(1);
   });
 
+  it('fetchNow resolves once the file landed here, and fails with the reason when the pull fails', async () => {
+    const s = server();
+    const load = vi.fn(async () => {});
+    useFilesStore.setState({ load });
+    s.list = [view({ state: 'running', bytes_done: 10, total: 100 })];
+    let landed = false;
+    const p = state().fetchNow({ space: 'public', path: 'big.bin', from: ['lin'] }, 100).then(() => (landed = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(landed).toBe(false);
+    expect(state().batch).toEqual(['t1']);
+    s.list = [view({ state: 'done', bytes_done: 100, total: 100 })];
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await p;
+    expect(landed).toBe(true);
+    expect(load).toHaveBeenCalledWith('public');
+
+    s.list = [view({ id: 't2', state: 'failed', bytes_done: 5, total: 100, reason: 'linux went offline' })];
+    await expect(state().fetchNow({ space: 'public', path: 'big.bin', from: ['lin'] }, 100)).rejects.toThrow('linux went offline');
+  });
+
+  it('a failed row is cleared once its Retry is under way: the old transfer is dismissed on the server', async () => {
+    const s = server();
+    useFilesStore.setState({ load: vi.fn(async () => {}) });
+    s.list = [view({ state: 'failed', bytes_done: 40, total: 100, reason: 'linux went offline' })];
+    await state().start({ space: 'public', path: 'big.bin', from: ['lin'] }, 100);
+    s.list = [
+      view({ state: 'failed', bytes_done: 40, total: 100, reason: 'linux went offline' }),
+      view({ id: 't2', state: 'running', bytes_done: 1, total: 100 }),
+    ];
+    await state().retry('t1');
+    const deletes = s.calls.filter(([, i]) => i?.method === 'DELETE').map(([u]) => u);
+    expect(deletes).toEqual(['/api/transfers/t1']);
+    expect(state().list.map((t) => t.id)).toEqual(['t2']);
+  });
+
+  it('deleting a file clears the failed transfers to or from it (also below a deleted folder)', async () => {
+    const s = server();
+    s.list = [
+      view({ id: 't1', path: 'docs/a.bin', to_path: 'docs/a.bin', state: 'failed', reason: 'x' }),
+      view({ id: 't2', path: 'other.bin', to_path: 'other.bin', state: 'failed', reason: 'x' }),
+      view({ id: 't3', path: 'docs/b.bin', to_path: 'docs/b.bin', state: 'running' }),
+      view({ id: 't4', space: 'private', path: 'docs/a.bin', to_space: 'private', to_path: 'docs/a.bin', state: 'failed', reason: 'x' }),
+    ];
+    await state().refresh();
+    await state().forget('public', 'docs');
+    const deletes = s.calls.filter(([, i]) => i?.method === 'DELETE').map(([u]) => u);
+    expect(deletes).toEqual(['/api/transfers/t1']);
+    expect(state().list.map((t) => t.id)).toEqual(['t2', 't3', 't4']);
+  });
+
   it('cancelAll cancels every waiting or running transfer and stops uploads', async () => {
     const s = server();
     s.list = [
