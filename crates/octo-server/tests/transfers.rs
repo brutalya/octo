@@ -38,6 +38,14 @@ fn fake() -> PathBuf {
 }
 
 async fn start(relay_url: &str, name: &str) -> N {
+    let opts = NodeOpts {
+        connect_timeout: Duration::from_millis(1500),
+        ..Default::default()
+    };
+    start_with(relay_url, name, opts).await
+}
+
+async fn start_with(relay_url: &str, name: &str, opts: NodeOpts) -> N {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config {
         data_dir: dir.path().to_path_buf(),
@@ -48,15 +56,7 @@ async fn start(relay_url: &str, name: &str) -> N {
     };
     let node_id = octo_server::node::node_id(dir.path()).unwrap();
     let hub = Arc::new(Hub::new(cfg, &node_id).unwrap());
-    let node = Node::start(
-        hub.clone(),
-        dir.path(),
-        NodeOpts {
-            connect_timeout: Duration::from_millis(1500),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let node = Node::start(hub.clone(), dir.path(), opts).unwrap();
     let app = octo_server::app(
         hub,
         octo_server::AppConfig {
@@ -543,4 +543,31 @@ async fn a_holder_without_the_file_is_skipped_for_the_next_one() {
     assert_eq!(last["from"], id_a.as_str());
     let (_, got) = a.raw("/api/files/private/content?path=doc.txt").await;
     assert_eq!(got, b"here");
+}
+
+#[tokio::test]
+async fn an_upload_through_the_tunnel_waits_for_a_slow_answer() {
+    // The answer comes only once the target has stored the file (fsync of a large file can
+    // take long); that wait is not bounded by the short answer timeout of other requests.
+    let url = relay().await;
+    let opts = NodeOpts {
+        connect_timeout: Duration::from_millis(1500),
+        answer_timeout: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let a = start_with(&url, "alpha", opts).await;
+    let b = start(&url, "beta").await;
+    pair(&a, &b, true).await;
+    let id_b = b.id().await;
+    let data = sample(8 * 1024 * 1024);
+    for name in ["one.bin", "two.bin"] {
+        let s = a
+            .upload_to(&format!("/api/nodes/{id_b}/files/private"), name, &data)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{name}");
+        let (_, got) = b
+            .raw(&format!("/api/files/private/content?path={name}"))
+            .await;
+        assert!(got == data, "{name}");
+    }
 }

@@ -51,6 +51,9 @@ const RESP_HEADERS: [&str; 6] = [
 /// Largest buffered request body through the tunnel; file uploads are streamed instead.
 const MAX_BODY: usize = crate::MAX_JSON;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a streamed upload waits for its answer after the last byte: the target answers
+/// once the file is stored (synced to disk), which can take long for a large file.
+const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// A mobile link can take a few seconds; one slow answer is not a dead session.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// While a tunneled request or stream to a peer is open, its liveness is checked this often
@@ -80,6 +83,9 @@ pub struct NodeOpts {
     /// How long a pairing waits for the other device while it is away (an app in the
     /// background) or for this device's own pairing link.
     pub pair_grace: Duration,
+    /// How long a forwarded request waits for the answer's head once it is sent (a streamed
+    /// upload waits [`UPLOAD_ANSWER_TIMEOUT`] instead: the target answers after storing it).
+    pub answer_timeout: Duration,
 }
 
 impl Default for NodeOpts {
@@ -88,6 +94,7 @@ impl Default for NodeOpts {
             connect_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(20),
             pair_grace: pairing::PEER_GRACE,
+            answer_timeout: HEAD_TIMEOUT,
         }
     }
 }
@@ -680,9 +687,13 @@ impl Node {
             let (f, link) = self.send_request(peer, &head, &body).await?;
             (f, link, None)
         };
+        let wait = match upload {
+            true => UPLOAD_ANSWER_TIMEOUT,
+            false => self.sh.opts.answer_timeout,
+        };
         let answer = match early {
             Some(h) => Ok(Ok(h)),
-            None => tokio::time::timeout(HEAD_TIMEOUT, f.read_head()).await,
+            None => tokio::time::timeout(wait, f.read_head()).await,
         };
         let resp: RespHead = match answer {
             Ok(Ok(h)) => h,
@@ -695,7 +706,11 @@ impl Node {
                     "octo: tunnel to {peer}: {} {}: {why}",
                     head.method, head.uri
                 );
-                let _ = self.sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
+                // A slow upload answer is that request's problem, not the session's (the ping
+                // verdict resets a dead session anyway); dropping `f` resets just this stream.
+                if !upload {
+                    let _ = self.sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
+                }
                 return Err(NodeError::Unreachable);
             }
         };
