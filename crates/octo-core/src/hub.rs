@@ -294,6 +294,17 @@ impl Hub {
                 } else {
                     new.join(rel)
                 };
+                // Claude Code finds a session by its working folder; agy by id alone
+                if t.provider == ProviderKind::Claude
+                    && let Some(session) = t.external_session_id.as_deref()
+                    && let Err(e) = import::claude::copy_session(
+                        &self.config.claude_projects_dir,
+                        session,
+                        &next,
+                    )
+                {
+                    eprintln!("octo: thread {} cannot resume after the move: {e}", t.id);
+                }
                 self.storage.set_cwd(&t.id, &next.to_string_lossy())?;
             }
         }

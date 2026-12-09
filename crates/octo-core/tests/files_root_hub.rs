@@ -193,6 +193,59 @@ async fn a_thread_in_a_folder_kept_under_a_new_name_follows_it() {
     );
 }
 
+#[test]
+fn claude_project_folders_are_named_after_the_working_folder() {
+    use octo_core::import::claude::project_dir_name;
+    assert_eq!(
+        project_dir_name(Path::new("/home/u/.local/share/octo/public/proj (2)")),
+        "-home-u--local-share-octo-public-proj--2-"
+    );
+    // like Claude Code (JavaScript strings): one dash per UTF-16 unit
+    assert_eq!(project_dir_name(Path::new("/a/é/😀")), "-a-----");
+}
+
+/// `claude --resume` looks the session up under the working folder: a moved thread's
+/// session is there under its new folder too.
+#[tokio::test]
+async fn a_moved_claude_thread_can_resume_its_session() {
+    use octo_core::import::claude::project_dir_name;
+    let tmp = tempfile::tempdir().unwrap();
+    let projects = tmp.path().join("projects");
+    let hub = {
+        let mut cfg = Config::new(Some(tmp.path().join("data")));
+        cfg.claude_bin = tmp.path().join("no-such-claude");
+        cfg.agy_bin = tmp.path().join("no-such-agy");
+        cfg.claude_projects_dir = projects.clone();
+        cfg.agy_dir = tmp.path().join("none");
+        Arc::new(Hub::new(cfg, "test-node").unwrap())
+    };
+    let x = picked(tmp.path());
+    hub.files().write(Space::Public, "proj/f", b"f").unwrap();
+    let old_cwd = hub.files().public_dir().join("proj");
+    let t = cli_thread(&hub, Some(&old_cwd.to_string_lossy()));
+    let quiet = cli_thread(&hub, Some(&old_cwd.to_string_lossy()));
+    octo_core::storage::Storage::open(&tmp.path().join("data").join("octo.db"))
+        .unwrap()
+        .set_external_session(&t.id, "sess-1")
+        .unwrap();
+    let old_dir = projects.join(project_dir_name(&old_cwd));
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join("sess-1.jsonl"), b"{\"type\":\"user\"}\n").unwrap();
+
+    hub.set_files_root(&x, true).unwrap();
+    assert_eq!(finished(&hub).await.state, MoveState::Done);
+    let new_cwd = x.join("octo").join("public").join("proj");
+    let new_dir = projects.join(project_dir_name(&new_cwd));
+    assert_eq!(
+        fs::read(new_dir.join("sess-1.jsonl")).unwrap(),
+        b"{\"type\":\"user\"}\n"
+    );
+    // the old copy stays; a thread without a session adds nothing
+    assert!(old_dir.join("sess-1.jsonl").is_file());
+    assert_eq!(fs::read_dir(&new_dir).unwrap().count(), 1);
+    assert!(quiet.external_session_id.is_none());
+}
+
 #[tokio::test]
 async fn a_failed_move_keeps_the_setting_on_the_old_folder() {
     let tmp = tempfile::tempdir().unwrap();
