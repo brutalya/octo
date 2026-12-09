@@ -70,11 +70,25 @@ pub struct Stored {
     _lease: Lease,
 }
 
-/// Checks the plaintext hash once the reader reaches the end.
+/// Checks the plaintext hash once the reader reaches the end. The last byte is held back
+/// until then: a reader of exactly the announced length never sees content that does not
+/// match as complete.
 struct Verified<R> {
     inner: R,
     h: Option<Hasher>,
     want: String,
+    held: Option<u8>,
+}
+
+impl<R> Verified<R> {
+    fn new(inner: R, want: &str) -> Self {
+        Self {
+            inner,
+            h: Some(Hasher::default()),
+            want: want.to_string(),
+            held: None,
+        }
+    }
 }
 
 impl<R: Read> Read for Verified<R> {
@@ -82,20 +96,53 @@ impl<R: Read> Read for Verified<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            if let Some(h) = self.h.as_mut() {
-                h.update(&buf[..n]);
+        loop {
+            let Some(h) = self.h.as_mut() else {
+                // checked: only the held byte is left
+                return Ok(self.held.take().map_or(0, |b| {
+                    buf[0] = b;
+                    1
+                }));
+            };
+            let mut one = [0u8; 1];
+            // with one byte held and room for one, read into a side buffer
+            let (off, dst): (usize, &mut [u8]) = match self.held {
+                Some(_) if buf.len() == 1 => (0, &mut one),
+                Some(b) => {
+                    buf[0] = b;
+                    self.held = None;
+                    (1, &mut buf[1..])
+                }
+                None => (0, &mut buf[..]),
+            };
+            let n = self.inner.read(dst)?;
+            if n == 0 {
+                if off == 1 {
+                    self.held = Some(buf[0]);
+                }
+                if let Some(h) = self.h.take()
+                    && h.finish() != self.want
+                {
+                    self.held = None;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "blob does not match its hash",
+                    ));
+                }
+                continue;
             }
-        } else if let Some(h) = self.h.take()
-            && h.finish() != self.want
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "blob does not match its hash",
-            ));
+            h.update(&dst[..n]);
+            if dst.len() == 1 && off == 0 && self.held.is_some() {
+                // the side buffer: hand out the held byte, hold the new one
+                buf[0] = self.held.replace(one[0]).unwrap_or(one[0]);
+                return Ok(1);
+            }
+            let total = off + n;
+            self.held = Some(buf[total - 1]);
+            if total > 1 {
+                return Ok(total - 1);
+            }
         }
-        Ok(n)
     }
 }
 
@@ -277,11 +324,7 @@ impl Shares {
         if is_stream(&head) {
             let aad = format!("{BLOB_V2_AAD}{id}");
             let d = Decryptor::new(&self.key, aad.as_bytes(), r).map_err(stream_err)?;
-            return Ok(Box::new(Verified {
-                inner: d,
-                h: Some(Hasher::default()),
-                want: hash.to_string(),
-            }));
+            return Ok(Box::new(Verified::new(d, hash)));
         }
         let mut ct = Vec::new();
         let mut r = r;
@@ -1991,4 +2034,45 @@ fn write_new(path: &Path, data: &[u8]) -> Res<()> {
     f.write_all(data).map_err(FilesError::from)?;
     f.sync_all().map_err(FilesError::from)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verified(data: &[u8], want: String) -> Verified<std::io::Cursor<Vec<u8>>> {
+        Verified::new(std::io::Cursor::new(data.to_vec()), &want)
+    }
+
+    /// Reads `r` in `step`-byte reads; returns the bytes delivered and whether it failed.
+    fn drain(r: &mut impl Read, step: usize) -> (Vec<u8>, bool) {
+        let mut out = vec![];
+        let mut buf = vec![0u8; step];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => return (out, false),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => return (out, true),
+            }
+        }
+    }
+
+    #[test]
+    fn a_blob_that_does_not_match_its_hash_never_delivers_all_its_bytes() {
+        // A response announcing the length must not look complete before the hash is checked.
+        let data: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        for step in [1, 2, 7, 4096, 8192] {
+            let (got, failed) = drain(&mut verified(&data, content_hash(&data)), step);
+            assert!(!failed, "step {step}");
+            assert_eq!(got, data, "step {step}");
+
+            let (got, failed) = drain(&mut verified(&data, content_hash(b"other")), step);
+            assert!(failed, "step {step}");
+            assert!(got.len() < data.len(), "step {step}: {} bytes", got.len());
+        }
+        let (got, failed) = drain(&mut verified(b"", content_hash(b"")), 4);
+        assert!(got.is_empty() && !failed);
+        let (got, failed) = drain(&mut verified(b"", content_hash(b"x")), 4);
+        assert!(got.is_empty() && failed);
+    }
 }
