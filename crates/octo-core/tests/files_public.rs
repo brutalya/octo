@@ -64,6 +64,18 @@ fn size_comes_from_metadata() {
 }
 
 #[test]
+fn temp_files_of_a_move_are_never_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let s = PublicFiles::open(d.path()).unwrap();
+    s.write("a.txt", b"a").unwrap();
+    std::fs::write(d.path().join(".octo-part-move-1"), b"half").unwrap();
+    std::fs::create_dir_all(d.path().join("d")).unwrap();
+    std::fs::write(d.path().join("d/.octo-part-move-2"), b"half").unwrap();
+    let paths: Vec<_> = s.list().unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(paths, vec!["a.txt", "d"]);
+}
+
+#[test]
 fn a_folder_that_is_gone_lists_as_empty() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("public");

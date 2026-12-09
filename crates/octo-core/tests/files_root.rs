@@ -292,6 +292,21 @@ fn copy_verified_keeps_content_and_modified_time() {
     assert_eq!(names, vec![std::ffi::OsString::from("f.bin")]);
 }
 
+#[test]
+fn a_move_clears_temp_files_an_interrupted_move_left_in_the_target() {
+    let e = env();
+    let to = e.base.join("octo/public");
+    write(&e.public.join("a"), b"a");
+    write(&to.join(".octo-part-move-old"), b"half");
+    write(&to.join("d/.octo-part-move-old2"), b"half");
+    write(&to.join("d/keep"), b"k");
+    move_tree_copying(&e.public, &to, &mut |_, _| {}).unwrap();
+    assert!(!to.join(".octo-part-move-old").exists());
+    assert!(!to.join("d/.octo-part-move-old2").exists());
+    assert_eq!(fs::read(to.join("d/keep")).unwrap(), b"k");
+    assert_eq!(fs::read(to.join("a")).unwrap(), b"a");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_copying_move_keeps_file_permissions() {

@@ -186,6 +186,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), FilesE
         let Ok(name) = e.file_name().into_string() else {
             continue;
         };
+        // temp files of a move are not files yet
+        if name.starts_with(super::root::PART_PREFIX) {
+            continue;
+        }
         let path = if prefix.is_empty() {
             name
         } else {

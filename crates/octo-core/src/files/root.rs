@@ -355,6 +355,7 @@ fn move_with(
     let total = tally(from)?.files;
     progress(0, total);
     fs::create_dir_all(to)?;
+    clear_move_temps(to)?;
     let mut m = Mover {
         copy,
         done: 0,
@@ -362,6 +363,25 @@ fn move_with(
         progress,
     };
     m.dir(from, to)
+}
+
+/// Removes the temp files an interrupted move left below `dir` (links are not followed).
+fn clear_move_temps(dir: &Path) -> Result<(), RootError> {
+    let move_temp = format!("{PART_PREFIX}move-");
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let md = fs::symlink_metadata(e.path())?;
+        if md.is_dir() {
+            clear_move_temps(&e.path())?;
+        } else if md.is_file()
+            && e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&move_temp))
+        {
+            fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
 }
 
 impl Mover<'_> {

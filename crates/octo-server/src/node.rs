@@ -2511,7 +2511,12 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
     };
     let have: std::collections::HashSet<String> = local.into_iter().map(|e| e.path).collect();
     for e in remote {
-        if e.kind != FileKind::File || have.contains(&e.path) || e.size > MAX_BLOB as u64 {
+        // a peer on an older version may list the temp files of its own move
+        let temp = e
+            .path
+            .split('/')
+            .any(|c| c.starts_with(octo_core::files::root::PART_PREFIX));
+        if temp || e.kind != FileKind::File || have.contains(&e.path) || e.size > MAX_BLOB as u64 {
             continue;
         }
         if !sh.net().public_sync || sh.hub.files().public_moving() {
