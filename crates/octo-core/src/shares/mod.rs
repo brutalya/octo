@@ -5,7 +5,7 @@
 //! changed by another device: remote edits only add versions; the holder decides.
 mod store;
 
-pub use store::Shares;
+pub use store::{Shares, Stored};
 
 use crate::crypto::CryptoError;
 use crate::files::{FileKind, FilesError};

@@ -1,21 +1,35 @@
 //! On-disk store of the units this device is in: `<root>/<id>/index.bin` (encrypted with the
 //! device's at-rest key) and `<root>/<id>/blobs/<hash>` (content of the versions held here,
-//! encrypted with the same key). Every blob write and index change happens under one lock, so
-//! collecting unused blobs never races a write.
+//! encrypted with the same key). Index changes happen under one lock; a blob is streamed in
+//! (to `<random>.part`, then renamed to its hash) outside it under a lease that keeps the
+//! collection of unused blobs away from it until it is held or dropped.
+//!
+//! Blobs are written in segments (`crypto::stream`, AD `octo-share-blob-v2|<unit>`) and read
+//! back with their content hash checked at the end, so a blob swapped for another one fails.
+//! One-shot blobs (`nonce || ciphertext`, AD `octo-share-blob-v1|<hash>`) written before stay
+//! readable; they are told apart by the stream magic at the start.
 use super::*;
+use crate::crypto::stream::{Decryptor, Encryptor, is_stream};
 use crate::crypto::{Key, decrypt, encrypt};
 use crate::files::path::normalize;
-use crate::files::private::{PrivateFiles, content_hash};
+use crate::files::private::{
+    BlobReader, Hasher, PrivateFiles, content_hash, copy_hashed, stream_err,
+};
 use crate::fsutil::now_ms;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const INDEX_AAD: &str = "octo-share-index-v1|";
 const BLOB_AAD: &str = "octo-share-blob-v1|";
+const BLOB_V2_AAD: &str = "octo-share-blob-v2|";
 const SEAL_AAD: &str = "octo-share-seal-v1|";
 /// How far above the highest epoch seen a received key may be.
 const MAX_EPOCH_JUMP: u64 = 1_000_000;
+/// Largest one-shot sealed blob taken from an older member (they sent at most 50 MB).
+const ONE_SHOT_MAX: u64 = 64 * 1024 * 1024;
+
+type Leases = Arc<Mutex<HashMap<String, usize>>>;
 
 pub struct Shares {
     root: PathBuf,
@@ -23,6 +37,63 @@ pub struct Shares {
     me: String,
     private: Arc<PrivateFiles>,
     units: Mutex<BTreeMap<String, Index>>,
+    /// Blob file names being written or waiting to be held: never collected.
+    leases: Leases,
+}
+
+/// Keeps one blob file name out of collection while alive.
+struct Lease {
+    leases: Leases,
+    name: String,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut g = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.get_mut(&self.name) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&self.name);
+            }
+        }
+    }
+}
+
+/// A blob stored by [`Shares::put`]: kept on disk while this lives, so `hold`, `update` or
+/// `save_copy` can take it (with no data passed).
+pub struct Stored {
+    pub hash: String,
+    pub size: u64,
+    _lease: Lease,
+}
+
+/// Checks the plaintext hash once the reader reaches the end.
+struct Verified<R> {
+    inner: R,
+    h: Option<Hasher>,
+    want: String,
+}
+
+impl<R: Read> Read for Verified<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(h) = self.h.as_mut() {
+                h.update(&buf[..n]);
+            }
+        } else if let Some(h) = self.h.take()
+            && h.finish() != self.want
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "blob does not match its hash",
+            ));
+        }
+        Ok(n)
+    }
 }
 
 type Res<T> = Result<T, ShareError>;
@@ -58,6 +129,7 @@ impl Shares {
             me: me.into(),
             private,
             units: Mutex::new(units),
+            leases: Arc::default(),
         };
         for idx in s.lock().values() {
             s.gc(idx);
@@ -118,36 +190,132 @@ impl Shares {
         self.dir(id).join("blobs").join(hash)
     }
 
-    /// Call with the lock held (inside `mutate`, or while holding the guard).
-    fn store_blob(&self, id: &str, data: &[u8]) -> Res<String> {
-        let hash = content_hash(data);
-        let path = self.blob_path(id, &hash);
-        if path.exists() {
-            return Ok(hash);
+    fn lease(&self, name: &str) -> Lease {
+        let mut g = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(name.to_string()).or_default() += 1;
+        Lease {
+            leases: self.leases.clone(),
+            name: name.to_string(),
         }
-        let dir = self.dir(id).join("blobs");
-        std::fs::create_dir_all(&dir).map_err(FilesError::from)?;
-        let ct = encrypt(&self.key, data, format!("{BLOB_AAD}{hash}").as_bytes())?;
-        let tmp = dir.join(format!("{hash}.tmp"));
-        let _ = std::fs::remove_file(&tmp);
-        write_new(&tmp, &ct)?;
-        std::fs::rename(&tmp, &path).map_err(FilesError::from)?;
-        Ok(hash)
     }
 
-    fn read_blob(&self, id: &str, hash: &str) -> Res<Vec<u8>> {
+    fn leased(&self, name: &str) -> bool {
+        let g = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        g.contains_key(name)
+    }
+
+    /// Streams `src` into a chunked blob of unit `id` (refused unless its hash is `expect`).
+    /// Written to `<random>.part`, synced and renamed to its hash: nothing partial is kept.
+    /// Safe with or without the lock held.
+    fn store_blob_from(&self, id: &str, src: &mut dyn Read, expect: Option<&str>) -> Res<Stored> {
+        let dir = self.dir(id).join("blobs");
+        std::fs::create_dir_all(&dir).map_err(FilesError::from)?;
+        let part = format!("{}.part", uuid::Uuid::new_v4().simple());
+        let _writing = self.lease(&part);
+        let tmp = dir.join(&part);
+        let written = (|| -> Result<(String, u64), FilesError> {
+            let mut f = crate::fsutil::create_new_private(&tmp)?;
+            let w = std::io::BufWriter::with_capacity(256 * 1024, &mut f);
+            let aad = format!("{BLOB_V2_AAD}{id}");
+            let mut enc = Encryptor::new(&self.key, aad.as_bytes(), w)?;
+            let (hash, len) = copy_hashed(src, &mut enc).map_err(stream_err)?;
+            drop(enc.finish()?);
+            f.sync_all()?;
+            Ok((hash, len))
+        })();
+        let (hash, size) = match written {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        };
+        if expect.is_some_and(|h| h != hash) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FilesError::HashMismatch.into());
+        }
+        let lease = self.lease(&hash);
+        let path = dir.join(&hash);
+        if path.exists() {
+            let _ = std::fs::remove_file(&tmp);
+        } else if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FilesError::from(e).into());
+        }
+        Ok(Stored {
+            hash,
+            size,
+            _lease: lease,
+        })
+    }
+
+    /// Stores `data` as a blob; returns its hash. Call with the lock held (inside `mutate`, or
+    /// while holding the guard), so the blob is referenced before the next collection.
+    fn store_blob(&self, id: &str, data: &[u8]) -> Res<String> {
+        Ok(self.store_blob_from(id, &mut &data[..], None)?.hash)
+    }
+
+    /// A reader of blob `hash` of unit `id`: chunked blobs are decrypted as they are read and
+    /// fail at the end unless the content matches `hash`; one-shot blobs are decrypted whole.
+    fn open_blob(&self, id: &str, hash: &str) -> Res<BlobReader> {
         if !is_hash(hash) {
             return Err(ShareError::NotFound);
         }
-        let ct = std::fs::read(self.blob_path(id, hash)).map_err(|e| match e.kind() {
+        let f = std::fs::File::open(self.blob_path(id, hash)).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => ShareError::NotFound,
             _ => ShareError::Files(e.into()),
         })?;
-        Ok(decrypt(
-            &self.key,
-            &ct,
-            format!("{BLOB_AAD}{hash}").as_bytes(),
-        )?)
+        let mut r = std::io::BufReader::with_capacity(128 * 1024, f);
+        let mut head = [0u8; 8];
+        r.read_exact(&mut head).map_err(|_| FilesError::Corrupt)?;
+        let r = std::io::Cursor::new(head).chain(r);
+        if is_stream(&head) {
+            let aad = format!("{BLOB_V2_AAD}{id}");
+            let d = Decryptor::new(&self.key, aad.as_bytes(), r).map_err(stream_err)?;
+            return Ok(Box::new(Verified {
+                inner: d,
+                h: Some(Hasher::default()),
+                want: hash.to_string(),
+            }));
+        }
+        let mut ct = Vec::new();
+        let mut r = r;
+        r.read_to_end(&mut ct).map_err(FilesError::from)?;
+        let plain = decrypt(&self.key, &ct, format!("{BLOB_AAD}{hash}").as_bytes())?;
+        Ok(Box::new(std::io::Cursor::new(plain)))
+    }
+
+    fn read_blob(&self, id: &str, hash: &str) -> Res<Vec<u8>> {
+        let mut out = Vec::new();
+        self.open_blob(id, hash)?
+            .read_to_end(&mut out)
+            .map_err(stream_err)?;
+        Ok(out)
+    }
+
+    /// Makes sure blob `hash` is here: from `data` (verified and stored), else it must be
+    /// stored already (by `put`). Called with the lock held.
+    fn ensure_content(&self, id: &str, hash: &str, data: Option<&[u8]>) -> Res<()> {
+        if hash.is_empty() {
+            return Ok(());
+        }
+        match data {
+            Some(d) if content_hash(d) == hash => {
+                self.store_blob(id, d)?;
+                Ok(())
+            }
+            Some(_) => Err(FilesError::HashMismatch.into()),
+            None if is_hash(hash) && self.blob_path(id, hash).exists() => Ok(()),
+            None => Err(ShareError::NotFound),
+        }
+    }
+
+    /// Streams `src` into a blob of active unit `id` (refused unless its hash is `expect`).
+    /// The blob stays on disk while the returned [`Stored`] lives; `hold`, `update` and
+    /// `save_copy` with no data take it.
+    pub fn put(&self, id: &str, src: &mut dyn Read, expect: Option<&str>) -> Res<Stored> {
+        self.read(id, |_| Ok(()))?;
+        self.store_blob_from(id, src, expect)
     }
 
     /// Removes blob files no version held here refers to (and leftovers of interrupted writes).
@@ -165,7 +333,7 @@ impl Shares {
         };
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if !used.contains(name.as_str()) {
+            if !used.contains(name.as_str()) && !self.leased(&name) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -320,7 +488,10 @@ impl Shares {
                     by: self.me.clone(),
                 };
                 let hash = match e.kind {
-                    FileKind::File => self.store_blob(&id, &self.private.read(&e.path)?)?,
+                    FileKind::File => {
+                        let (_, mut r) = self.private.open_read(&e.path)?;
+                        self.store_blob_from(&id, &mut r, None)?.hash
+                    }
                     FileKind::Dir => String::new(),
                 };
                 hashes.insert(e.path.clone(), hash.clone());
@@ -357,9 +528,9 @@ impl Shares {
                 // Undo: write back what was removed (parents first), drop the unit.
                 for back in removed.iter().rev() {
                     let restored = match hashes.get(*back) {
-                        Some(h) if !h.is_empty() => self
-                            .read_blob(&id, h)
-                            .and_then(|d| Ok(self.private.write(back, &d).map(|_| ())?)),
+                        Some(h) if !h.is_empty() => self.open_blob(&id, h).and_then(|mut r| {
+                            Ok(self.private.write_from(back, &mut r).map(|_| ())?)
+                        }),
                         _ => Ok(self.private.mkdir(back)?),
                     };
                     if let Err(e) = restored {
@@ -531,9 +702,9 @@ impl Shares {
             let want = join(&mount, &v.path);
             let kept = match kind {
                 FileKind::Dir => self.private.mkdir(&want).map_err(ShareError::from),
-                FileKind::File => self.read_blob(&idx.unit.id, &v.hash).and_then(|data| {
+                FileKind::File => self.open_blob(&idx.unit.id, &v.hash).and_then(|mut r| {
                     let path = free_name(&want, &|c| taken.contains(c));
-                    self.private.write(&path, &data)?;
+                    self.private.write_from(&path, &mut r)?;
                     taken.insert(path);
                     Ok(())
                 }),
@@ -934,20 +1105,94 @@ impl Shares {
 
     /// Content with `hash` of a version held here, for `peer` (an effective member).
     pub fn blob_for(&self, id: &str, peer: &str, hash: &str, p: &Peers) -> Res<Vec<u8>> {
-        let held = self.read(id, |i| {
+        let (_, mut r) = self.blob_reader_for(id, peer, hash, p)?;
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).map_err(stream_err)?;
+        Ok(out)
+    }
+
+    /// The size and a reader of the content with `hash` of a version held here, for `peer`
+    /// (an effective member).
+    pub fn blob_reader_for(
+        &self,
+        id: &str,
+        peer: &str,
+        hash: &str,
+        p: &Peers,
+    ) -> Res<(u64, BlobReader)> {
+        let size = self.read(id, |i| {
             if !i.is_effective(peer, p) || peer == self.me {
                 return Err(ShareError::NotMember);
             }
-            Ok(i.mine(&self.me).into_iter().flatten().any(|(fid, ver)| {
-                i.entry(fid)
-                    .and_then(|e| version(e, ver))
-                    .is_some_and(|v| v.hash == hash)
-            }))
+            i.mine(&self.me)
+                .into_iter()
+                .flatten()
+                .filter_map(|(fid, ver)| version(i.entry(fid)?, ver))
+                .find(|v| v.hash == hash && !hash.is_empty())
+                .map(|v| v.size)
+                .ok_or(ShareError::NotFound)
         })?;
-        if !held {
-            return Err(ShareError::NotFound);
+        Ok((size, self.open_blob(id, hash)?))
+    }
+
+    /// The sealed-stream prefix for unit `id`: `epoch u64 BE || minter len u8 || minter`.
+    fn seal_prefix(k: &UnitKey) -> Res<Vec<u8>> {
+        let minter = k.minter.as_bytes();
+        let len = u8::try_from(minter.len()).map_err(|_| ShareError::Key)?;
+        let mut out = Vec::with_capacity(9 + minter.len());
+        out.extend_from_slice(&k.epoch.to_be_bytes());
+        out.push(len);
+        out.extend_from_slice(minter);
+        Ok(out)
+    }
+
+    /// Seals what is written to the returned writer for unit `id` in segments
+    /// (`crypto::stream`) after the same prefix as [`Shares::seal`]; AD = unit, epoch, minter
+    /// and `label`. `finish` it to write the last segment.
+    pub fn seal_writer<W: Write>(&self, id: &str, label: &str, mut w: W) -> Res<Encryptor<W>> {
+        let k = self.key(id).ok_or(ShareError::Key)?;
+        let bytes = k.bytes().ok_or(ShareError::Key)?;
+        w.write_all(&Self::seal_prefix(&k)?)
+            .map_err(FilesError::from)?;
+        let ad = seal_ad(id, &k, label);
+        Ok(Encryptor::new(&Key::from_bytes(bytes), ad.as_bytes(), w).map_err(FilesError::from)?)
+    }
+
+    /// Opens data sealed by another member for `label`, read from `r`: segments (as
+    /// `seal_writer` writes them) are opened as they are read, and a read fails on any
+    /// tampering, truncation or extra data; a one-shot seal from an older member (at most
+    /// `ONE_SHOT_MAX`) is opened whole. Fails unless sealed with the current unit key.
+    pub fn unseal_reader<R: Read + Send + 'static>(
+        &self,
+        id: &str,
+        label: &str,
+        mut r: R,
+    ) -> Res<BlobReader> {
+        let k = self.key(id).ok_or(ShareError::Key)?;
+        let want = Self::seal_prefix(&k)?;
+        let mut got = vec![0u8; want.len()];
+        r.read_exact(&mut got).map_err(|_| ShareError::Key)?;
+        if got != want {
+            return Err(ShareError::Key);
         }
-        self.read_blob(id, hash)
+        let key = Key::from_bytes(k.bytes().ok_or(ShareError::Key)?);
+        let ad = seal_ad(id, &k, label);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).map_err(|_| ShareError::Key)?;
+        let r = std::io::Cursor::new(magic).chain(r);
+        if is_stream(&magic) {
+            let d = Decryptor::new(&key, ad.as_bytes(), r).map_err(|_| ShareError::Key)?;
+            return Ok(Box::new(d));
+        }
+        let mut ct = Vec::new();
+        r.take(ONE_SHOT_MAX + 1)
+            .read_to_end(&mut ct)
+            .map_err(FilesError::from)?;
+        if ct.len() as u64 > ONE_SHOT_MAX {
+            return Err(ShareError::Invalid("sealed data too large"));
+        }
+        let plain = decrypt(&key, &ct, ad.as_bytes()).map_err(|_| ShareError::Key)?;
+        Ok(Box::new(std::io::Cursor::new(plain)))
     }
 
     /// Seals data served for a unit with its key: `epoch u64 BE || minter len u8 || minter ||
@@ -1084,6 +1329,14 @@ impl Shares {
 
     /// Content of the version held here.
     pub fn content(&self, id: &str, fid: &str) -> Res<Vec<u8>> {
+        let (_, mut r) = self.content_reader(id, fid)?;
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).map_err(stream_err)?;
+        Ok(out)
+    }
+
+    /// The size and a reader of the version held here (decrypted as it is read).
+    pub fn content_reader(&self, id: &str, fid: &str) -> Res<(u64, BlobReader)> {
         let g = self.lock();
         let i = g
             .get(id)
@@ -1096,7 +1349,7 @@ impl Shares {
         if v.hash.is_empty() {
             return Err(FilesError::IsDir.into());
         }
-        self.read_blob(id, &v.hash)
+        Ok((v.size, self.open_blob(id, &v.hash)?))
     }
 
     /// Next version stamp for an entry: later than every version it has.
@@ -1161,36 +1414,37 @@ impl Shares {
         });
     }
 
-    /// A new file, or a new version when `path` is a listed file and `new_only` is false.
-    /// Runs under the lock (inside `mutate`).
+    /// The listed file `path` replaces (`None`: a new file), or why it cannot be written.
+    fn target(i: &Index, path: &str, new_only: bool, p: &Peers) -> Res<Option<String>> {
+        match i.listed(p).iter().find(|l| l.path == path) {
+            Some(l) if l.kind == FileKind::Dir => Err(FilesError::IsDir.into()),
+            Some(_) if new_only => Err(FilesError::Exists.into()),
+            Some(l) => Ok(Some(l.file_id.clone())),
+            None if i.unit.kind == UnitKind::File => Err(ShareError::Invalid(
+                "a shared file only takes new versions of itself",
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// A new file, or a new version when `path` is a listed file and `new_only` is false, with
+    /// the content of blob `hash` (stored already). Runs under the lock (inside `mutate`).
     fn add_file(
         &self,
         i: &mut Index,
         path: &str,
-        data: &[u8],
+        (hash, size): (&str, u64),
         new_only: bool,
         p: &Peers,
     ) -> Res<String> {
-        let listed = i.listed(p);
-        let existing = match listed.iter().find(|l| l.path == path) {
-            Some(l) if l.kind == FileKind::Dir => return Err(FilesError::IsDir.into()),
-            Some(_) if new_only => return Err(FilesError::Exists.into()),
-            Some(l) => Some(l.file_id.clone()),
-            None if i.unit.kind == UnitKind::File => {
-                return Err(ShareError::Invalid(
-                    "a shared file only takes new versions of itself",
-                ));
-            }
-            None => None,
-        };
-        let hash = self.store_blob(&i.unit.id, data)?;
+        let existing = Self::target(i, path, new_only, p)?;
         let version_of = |parent: Option<Ver>, ver: Ver| Version {
             ver,
             parent,
             path: path.to_string(),
-            size: data.len() as u64,
+            size,
             modified: now_ms(),
-            hash: hash.clone(),
+            hash: hash.to_string(),
         };
         let fid = match existing {
             Some(fid) => {
@@ -1231,11 +1485,20 @@ impl Shares {
     /// A new file, or a new version when `path` is a listed file (its parent is the version
     /// held here, else the newest held one).
     pub fn upload(&self, id: &str, path: &str, data: &[u8], p: &Peers) -> Res<Listed> {
+        self.upload_from(id, path, &mut &data[..], p)
+    }
+
+    /// `upload` streamed from `src`: checked first, then written to a blob outside the lock,
+    /// then added. A cut stream leaves nothing.
+    pub fn upload_from(&self, id: &str, path: &str, src: &mut dyn Read, p: &Peers) -> Res<Listed> {
         let path = normalize(path)?;
         if path.is_empty() {
             return Err(ShareError::Invalid("invalid path"));
         }
-        let fid = self.mutate(id, |i| self.add_file(i, &path, data, false, p))?;
+        self.read(id, |i| Self::target(i, &path, false, p).map(|_| ()))?;
+        let s = self.put(id, src, None)?;
+        let fid = self.mutate(id, |i| self.add_file(i, &path, (&s.hash, s.size), false, p))?;
+        drop(s);
         self.listed_one(id, &fid, p)
     }
 
@@ -1458,7 +1721,8 @@ impl Shares {
 
     /// Takes a fetched version as this device's copy, unless it already holds one (a held file
     /// is never replaced here). `explicit` (Get) clears the skip set; autosync respects it.
-    /// `data` may be left out when the content is already here. Returns whether it was taken.
+    /// `data` may be left out when the content is already here (held, or stored by `put`).
+    /// Returns whether it was taken.
     pub fn hold(
         &self,
         id: &str,
@@ -1483,7 +1747,7 @@ impl Shares {
             {
                 return Ok(false);
             }
-            self.content_for(id, &v.hash, data)?;
+            self.ensure_content(id, &v.hash, data)?;
             i.hold_mut(&self.me, |h| {
                 h.insert(f.file_id.clone(), f.ver.clone());
             });
@@ -1521,7 +1785,7 @@ impl Shares {
                 .ok_or(ShareError::Conflict("not on this device"))?;
             let e = i.entry(fid).ok_or(ShareError::NotFound)?;
             let v = version(e, ver).ok_or(ShareError::NotFound)?.clone();
-            self.content_for(id, &v.hash, data)?;
+            self.ensure_content(id, &v.hash, data)?;
             if v.path.contains('/') {
                 self.ensure_parents(i, &v.path, p)?;
             }
@@ -1530,22 +1794,6 @@ impl Shares {
             });
             Ok(())
         })
-    }
-
-    /// Makes sure the content with `hash` is stored here (from `data`, verified) and returns it.
-    /// Called with the lock held.
-    fn content_for(&self, id: &str, hash: &str, data: Option<&[u8]>) -> Res<Vec<u8>> {
-        if hash.is_empty() {
-            return Ok(vec![]);
-        }
-        match data {
-            Some(d) if content_hash(d) == hash => {
-                self.store_blob(id, d)?;
-                Ok(d.to_vec())
-            }
-            Some(_) => Err(FilesError::HashMismatch.into()),
-            None => self.read_blob(id, hash),
-        }
     }
 
     /// Save as copy: `ver` next to the local file as `<name> (<device>).<ext>`; a new entry
@@ -1566,9 +1814,9 @@ impl Shares {
                 return Err(FilesError::IsDir.into());
             }
             let v = version(e, ver).ok_or(ShareError::NotFound)?;
-            let hash = v.hash.clone();
+            let (hash, size) = (v.hash.clone(), v.size);
             let base = i.held_here(fid, &self.me).unwrap_or(v).path.clone();
-            let bytes = self.content_for(id, &hash, data)?;
+            self.ensure_content(id, &hash, data)?;
             let (dir, name) = match base.rsplit_once('/') {
                 Some((d, n)) => (format!("{d}/"), n.to_string()),
                 None => (String::new(), base.clone()),
@@ -1580,13 +1828,18 @@ impl Shares {
                     let taken: HashSet<String> =
                         self.private.list()?.into_iter().map(|e| e.path).collect();
                     let path = free_name(&join(&mount, &copy), &|c| taken.contains(c));
-                    self.private.write(&path, &bytes)?;
+                    self.private
+                        .write_from(&path, &mut self.open_blob(id, &hash)?)
+                        .map_err(|e| match e {
+                            FilesError::Io(e) => stream_err(e),
+                            e => e,
+                        })?;
                     out = path;
                 }
                 UnitKind::Folder => {
                     let taken: HashSet<String> = i.listed(p).into_iter().map(|l| l.path).collect();
                     let path = free_name(&copy, &|c| taken.contains(c));
-                    self.add_file(i, &path, &bytes, true, p)?;
+                    self.add_file(i, &path, (&hash, size), true, p)?;
                     out = path;
                 }
             }
