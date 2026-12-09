@@ -36,6 +36,8 @@ For an open relay (any Octo node may use it) remove `command` and the volume fro
 
 **Updates.** The relay image `:latest` is the newest release (`:main` follows every merge, `:X.Y.Z` pins one). The compose file's `updater` service keeps the relay on it: every `CHECK_EVERY` (6 h) it runs `docker compose pull octo-relay` and `up -d octo-relay` in this folder's compose project, so the relay is recreated only when a new release is out; the secret stays in the volume. Set `AUTO_UPDATE: "false"` to update by hand (`docker compose pull && docker compose up -d`). It uses the official `docker:27-cli` image and the Docker socket (root-equivalent on the host, like any Docker updater), and mounts this folder read-only so `.env` settings apply. While the GHCR package is private it needs your registry login: uncomment the `~/.docker/config.json` line (only if that file exists; otherwise Docker creates a folder there), or make the package public. `docker compose logs updater` shows each check. Old images are not removed automatically: `docker image ls`, `docker image rm`.
 
+Relays older than the release with streaming file transfers close a connection that streams for about 30 s, so long transfers fail with "frames from a peer were lost on the way". Update the relay (or wait for the updater) before relying on large transfers.
+
 Update: `docker compose pull && docker compose up -d`.
 
 ## Node (web UI + API + Claude Code)
@@ -71,4 +73,5 @@ Files have no size cap: uploads, downloads and transfers between devices stream 
 - Provider (Claude Code, Antigravity) missing on a node: the node looks up `claude` / `agy` in its PATH, then in `$HOME/.local/bin`. A service or non-login shell often lacks the installer's directory in PATH. The node log prints `octo: <name> not found in PATH or <dirs>` once. Install the CLI in one of those places or pass `--claude-bin <path>` / `--agy-bin <path>` (a path with a directory part is used as is).
 - 502 from NPM: NPM cannot reach the container. Check both are on the same Docker network (`docker network inspect <network>`), the forward host is the container name, and the container is healthy (`docker compose ps`, `docker compose logs`).
 - `pull access denied`: GHCR login missing or the token lacks `read:packages`.
+- Large transfers fail after about 30 s with "frames from a peer were lost on the way": the relay is outdated; update it (`docker compose pull && docker compose up -d`).
 - Client cannot connect: the relay URL must be `wss://.../relay` (plus `?key=<secret>` for a private relay) and Websockets Support must be ON in NPM. A wrong or missing key shows as 401 in the relay's proxy log.
