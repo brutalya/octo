@@ -110,8 +110,8 @@ export function Files() {
     const t = setInterval(() => void load(), POLL_MS);
     return () => {
       clearInterval(t);
-      // the move ended, or Settings closed while it runs
-      reloadPublic();
+      // the move ended, or Settings closed while it runs: the store reloads Public once it ended
+      useFilesStore.getState().watchMove();
     };
   }, [moving, load]);
 

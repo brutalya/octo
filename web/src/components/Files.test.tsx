@@ -132,6 +132,20 @@ describe('Files settings', () => {
       unmount();
       await vi.waitFor(() => expect(listed()).toBe(1));
     });
+
+    it('when a move ends after Settings closed', async () => {
+      view.can_pick = true;
+      const { unmount } = render(<Files />);
+      await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+      await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Move files' }));
+      // the move is still running on the server when Settings closes
+      view = { ...view, status: { state: 'moving', done: 5, total: 128, error: null } };
+      unmount();
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(listed()).toBe(0);
+      view = { ...view, status: { ...idle, state: 'done' } };
+      await vi.waitFor(() => expect(listed()).toBe(1), { timeout: 3000 });
+    });
   });
 
   it('a cancelled pick does nothing', async () => {
