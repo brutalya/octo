@@ -525,3 +525,22 @@ async fn an_upload_over_50_mb_streams_through_the_tunnel() {
     let got = r.into_body().collect().await.unwrap().to_bytes();
     assert!(got == data);
 }
+
+#[tokio::test]
+async fn a_holder_without_the_file_is_skipped_for_the_next_one() {
+    // beta answers 404; this device has it, so the transfer goes on and lands.
+    let (a, _b, id_b) = two(false).await;
+    let id_a = a.id().await;
+    a.upload_to("/api/files/public", "doc.txt", b"here").await;
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "doc.txt", "from": [id_b, id_a],
+               "to_space": "private", "to_path": "doc.txt"}),
+    )
+    .await;
+    let last = a.settle(&id).await.pop().unwrap();
+    assert_eq!(last["state"], "done", "{last}");
+    assert_eq!(last["from"], id_a.as_str());
+    let (_, got) = a.raw("/api/files/private/content?path=doc.txt").await;
+    assert_eq!(got, b"here");
+}
