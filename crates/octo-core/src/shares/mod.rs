@@ -976,6 +976,7 @@ mod tests {
             vouched: vec![],
             presented: vec![],
             refused: BTreeMap::new(),
+            keep: vec![],
         }
     }
 
