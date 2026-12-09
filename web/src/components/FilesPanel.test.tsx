@@ -181,6 +181,32 @@ describe('FilesPanel', () => {
       vi.unstubAllGlobals();
     });
 
+    it('a file that landed here meanwhile (the pull answers 409) is attached without an error', async () => {
+      useNodesStore.setState({ selectedId: null });
+      useTransfersStore.setState({ list: [], uploads: [], batch: [] });
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/files/fetch') {
+          return new Response(JSON.stringify({ error: 'already exists' }), { status: 409 });
+        }
+        return new Response('[]');
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      useFilesStore.setState({
+        loadOthers,
+        entries: { private: [], public: [] },
+        others: { private: [], public: [{ id: 'pc', name: 'pc', entries: [f('b.md')] }] },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      await vi.waitFor(() =>
+        expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'public', path: 'b.md' }]),
+      );
+      expect(screen.queryByText(/already exists/)).toBeNull();
+      vi.unstubAllGlobals();
+    });
+
     it('when chat runs on another device, missing Public files are fetched on the chat node and attached with spinner', async () => {
       let release: () => void = () => {};
       const gate = new Promise<void>((r) => (release = r));

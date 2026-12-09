@@ -232,10 +232,14 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
             if (item.entry.share?.file) {
               await api.shareFetchOn(chatNode, item.entry.share.unit.id, item.entry.share.file.file_id);
             } else if (chatNode === null) {
-              // Pulled here node-side, with its progress in the row and the strip.
+              // Pulled here node-side, with its progress in the row and the strip. 409: it
+              // landed here meanwhile, which is all attaching needs.
               await useTransfersStore
                 .getState()
-                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds }, item.entry.size ?? 0);
+                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds }, item.entry.size ?? 0)
+                .catch((err: unknown) => {
+                  if (!(err instanceof ApiError && err.status === 409)) throw err;
+                });
             } else {
               // The chat's device pulls it from a holder itself; the browser relays nothing.
               await api.publicFetchOn(chatNode, item.entry.path, item.fromIds);
