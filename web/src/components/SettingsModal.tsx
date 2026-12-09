@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft } from 'lucide-react';
 import { api } from '../api/client';
 import { Network } from './Network';
+import { Files } from './Files';
 import { errMsg } from '../lib/format';
 import type { UIEvent } from 'react';
 import type { ProviderKind, SettingsView, SettingsPatch } from '../api/types';
@@ -60,6 +61,7 @@ function Section({
 const SECTIONS = [
   { id: 'settings-models', label: 'Models' },
   { id: 'settings-network', label: 'Network' },
+  { id: 'settings-files', label: 'Files' },
 ];
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
@@ -211,6 +213,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             )}
           </section>
           <Network />
+          <Files />
         </div>
       </div>
     </div>

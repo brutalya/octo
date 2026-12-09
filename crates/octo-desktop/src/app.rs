@@ -1,4 +1,6 @@
-use crate::{Server, external_link, init_script, is_app_url, open_detached, start_server};
+use crate::{
+    Server, external_link, folders, init_script, is_app_url, open_detached, start_server_with,
+};
 use anyhow::{Context, Result};
 use octo_core::Config;
 use octo_server::WebAssets;
@@ -41,7 +43,11 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     let web = Some(embedded_web(&handle));
     let data_dir = app.path().app_data_dir().context("app data dir")?;
     std::fs::create_dir_all(&data_dir).context("create app data dir")?;
-    let server = tauri::async_runtime::block_on(start_server(Config::new(Some(data_dir)), web))?;
+    let server = tauri::async_runtime::block_on(start_server_with(
+        Config::new(Some(data_dir)),
+        web,
+        folders::native(&handle),
+    ))?;
     let url: tauri::Url = server.url().parse().context("server url")?;
     let addr = server.addr;
     let nav_handle = handle.clone();
@@ -77,7 +83,8 @@ fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<t
                 let _ = w.set_focus();
             }
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build());
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init());
     // The updater needs the owner's public key at build time; without it the plugin is skipped.
     if let Some(pubkey) = option_env!("OCTO_UPDATER_PUBKEY").filter(|k| !k.is_empty()) {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(pubkey).build());
@@ -85,7 +92,12 @@ fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<t
     builder
 }
 
-#[cfg(mobile)]
+#[cfg(target_os = "android")]
+fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder.plugin(folders::plugin())
+}
+
+#[cfg(all(mobile, not(target_os = "android")))]
 fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder
 }

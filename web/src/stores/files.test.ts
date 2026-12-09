@@ -84,6 +84,16 @@ describe('files store', () => {
     expect(useFilesStore.getState().preview).toBeNull();
   });
 
+  it('a change while the Public folder moves shows the server reason', async () => {
+    const moving = () => new Response('{"error":"Public folder is moving"}', { status: 409 });
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => (init?.method ? moving() : json(entries))));
+    await useFilesStore.getState().upload('public', '', [new File(['x'], 'a')]);
+    expect(useFilesStore.getState().error).toBe('Public folder is moving');
+    useFilesStore.setState({ error: null });
+    await useFilesStore.getState().mkdir('public', 'new');
+    expect(useFilesStore.getState().error).toBe('Public folder is moving');
+  });
+
   it('upload reloads even when a file fails', async () => {
     const f = vi.fn(async (_url: string, init?: RequestInit) =>
       init?.method === 'POST' ? new Response('no', { status: 500 }) : json(entries),

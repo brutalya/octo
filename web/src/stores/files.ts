@@ -60,7 +60,12 @@ interface FilesState {
   renameEverywhere: (space: Space, e: SharedEntry, newPath: string) => Promise<void>;
   /** Copies a Public file into Private (same folder), then removes every Public copy. */
   moveToPrivate: (e: SharedEntry) => Promise<void>;
+  /** Follows a Public folder move on the server and reloads Public once it ended (whether Settings is open or not). */
+  watchMove: () => void;
 }
+
+/** How often a running Public folder move is asked about. */
+export const MOVE_POLL_MS = 1000;
 
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -139,6 +144,28 @@ export const useFilesStore = create<FilesState>((set, get) => {
   const renameOthers = (space: Space, from: string, to: string) =>
     editOthers(space, (e) => (under(e.path, from) ? { ...e, path: to + e.path.slice(from.length) } : e));
 
+  let watching = false;
+  const watchMove = async () => {
+    if (watching) return;
+    watching = true;
+    try {
+      for (let missed = 0; missed < RETRIES; ) {
+        let state: string | null = null;
+        try {
+          state = (await api.filesView()).status.state;
+          missed = 0;
+        } catch {
+          missed++; // not answered: ask again, a few times
+        }
+        if (state !== null && state !== 'moving') break;
+        await new Promise((r) => setTimeout(r, MOVE_POLL_MS));
+      }
+    } finally {
+      watching = false;
+    }
+    await load('public');
+  };
+
   return {
     entries: { private: [], public: [] },
     preview: null,
@@ -146,6 +173,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
     links: {},
     prune: pruneCache,
     load,
+    watchMove: () => void watchMove(),
     upload: async (space, dir, files, nodeId = null) => {
       const stored: FileEntry[] = [];
       await run(async () => {

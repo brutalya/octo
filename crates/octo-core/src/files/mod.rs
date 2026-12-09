@@ -1,6 +1,7 @@
 pub mod path;
 pub mod private;
 pub mod public;
+pub mod root;
 
 use crate::crypto::{CryptoError, Key};
 use crate::shares::{ShareError, Shares};
@@ -10,7 +11,8 @@ use private::PrivateFiles;
 use public::PublicFiles;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, TS)]
@@ -59,11 +61,24 @@ pub enum FilesError {
     Serialize,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// The Public folder is being moved to a new files root: changes would be left behind.
+    #[error("Public folder is moving")]
+    Moving,
+    /// The chosen files folder is missing (an unplugged drive): nothing is created instead.
+    #[error("Public folder is not available")]
+    Unavailable,
 }
 
-/// Both spaces on disk: `<data>/public` (plain) and `<data>/private` (encrypted).
+/// Both spaces on disk: the Public folder (plain; `<data>/public` unless the files root
+/// setting moves it) and `<data>/private` (encrypted).
 pub struct Files {
-    public: PublicFiles,
+    /// Swapped at runtime when the files root changes; callers take a snapshot per operation.
+    public: RwLock<Arc<PublicFiles>>,
+    /// Set while a move job runs: Public changes are refused.
+    public_moving: AtomicBool,
+    /// Held (shared) by every Public change; taken once exclusively to wait out changes that
+    /// started before a move.
+    public_gate: RwLock<()>,
     private_root: PathBuf,
     key_path: PathBuf,
     /// Opened (and the key created) on first use.
@@ -74,18 +89,66 @@ pub struct Files {
 
 impl Files {
     pub fn open(data_dir: &std::path::Path, node_id: &str) -> Result<Self, FilesError> {
-        Ok(Self {
-            public: PublicFiles::open(&data_dir.join("public"))?,
+        let public = PublicFiles::open(&data_dir.join("public"))?;
+        Ok(Self::open_with_public(data_dir, public, node_id))
+    }
+
+    /// Like [`Self::open`] with the given Public folder.
+    pub fn open_with_public(
+        data_dir: &std::path::Path,
+        public: PublicFiles,
+        node_id: &str,
+    ) -> Self {
+        Self {
+            public: RwLock::new(Arc::new(public)),
+            public_moving: AtomicBool::new(false),
+            public_gate: RwLock::new(()),
             private_root: data_dir.join("private"),
             key_path: data_dir.join("keys").join("private.key"),
             private: Mutex::new(None),
             shares: Mutex::new(None),
             node_id: node_id.into(),
-        })
+        }
     }
 
-    pub fn public_dir(&self) -> &std::path::Path {
-        self.public.root()
+    fn public(&self) -> Arc<PublicFiles> {
+        self.public
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The Public folder for a change, with the gate held for its duration; refused while a
+    /// move runs.
+    fn public_change(&self) -> Result<(RwLockReadGuard<'_, ()>, Arc<PublicFiles>), FilesError> {
+        let gate = self.public_gate.read().unwrap_or_else(|e| e.into_inner());
+        if self.public_moving.load(Ordering::SeqCst) {
+            return Err(FilesError::Moving);
+        }
+        Ok((gate, self.public()))
+    }
+
+    /// Freezes (or thaws) Public changes; freezing returns once changes already running ended.
+    pub fn set_public_moving(&self, moving: bool) {
+        self.public_moving.store(moving, Ordering::SeqCst);
+        if moving {
+            drop(self.public_gate.write().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    /// Whether a move of the Public folder is running.
+    pub fn public_moving(&self) -> bool {
+        self.public_moving.load(Ordering::SeqCst)
+    }
+
+    /// The Public folder in use now.
+    pub fn public_dir(&self) -> PathBuf {
+        self.public().root().to_path_buf()
+    }
+
+    /// Points the Public space at `next` from the next operation on.
+    pub fn set_public(&self, next: PublicFiles) {
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
     /// The node id given at open (stamps share records; must be the network node id).
@@ -106,14 +169,17 @@ impl Files {
 
     pub fn list(&self, space: Space) -> Result<Vec<FileEntry>, FilesError> {
         match space {
-            Space::Public => self.public.list(),
+            Space::Public => self.public().list(),
             Space::Private => self.private()?.list(),
         }
     }
 
     pub fn write(&self, space: Space, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => self.public.write(path, data),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.write(path, data)
+            }
             Space::Private => self.private()?.write(path, data),
         }
     }
@@ -121,7 +187,7 @@ impl Files {
     /// File size (plaintext for private files) without reading the content.
     pub fn size(&self, space: Space, path: &str) -> Result<u64, FilesError> {
         match space {
-            Space::Public => self.public.size(path),
+            Space::Public => self.public().size(path),
             Space::Private => self.private()?.size(path),
         }
     }
@@ -129,7 +195,7 @@ impl Files {
     /// Private files are decrypted in memory only.
     pub fn read(&self, space: Space, path: &str) -> Result<Vec<u8>, FilesError> {
         match space {
-            Space::Public => self.public.read(path),
+            Space::Public => self.public().read(path),
             Space::Private => self.private()?.read(path),
         }
     }
@@ -159,21 +225,30 @@ impl Files {
 
     pub fn mkdir(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public.mkdir(path),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.mkdir(path)
+            }
             Space::Private => self.private()?.mkdir(path),
         }
     }
 
     pub fn rename(&self, space: Space, from: &str, to: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public.rename(from, to),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.rename(from, to)
+            }
             Space::Private => self.private()?.rename(from, to),
         }
     }
 
     pub fn delete(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => self.public.delete(path),
+            Space::Public => {
+                let (_gate, public) = self.public_change()?;
+                public.delete(path)
+            }
             Space::Private => self.private()?.delete(path),
         }
     }

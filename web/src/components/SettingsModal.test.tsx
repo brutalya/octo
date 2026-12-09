@@ -85,16 +85,42 @@ describe('SettingsModal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('Escape in the Files move dialog closes only that dialog', async () => {
+    const base = f.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/settings/files') {
+        return json({ public_dir: '/data/public', can_pick: true, can_open: false, status: { state: 'idle', done: 0, total: 0, error: null } });
+      }
+      if (url === '/api/settings/files/pick') return json({ path: '/home/u/Sync' });
+      if (url === '/api/settings/files/check') {
+        return json({ display: '~/Sync', public_dir: '/home/u/Sync/octo/public', current: { files: 1, bytes: 1 }, target: { files: 0, bytes: 0 } });
+      }
+      return base(url, init);
+    });
+    const onClose = vi.fn();
+    render(<SettingsModal onClose={onClose} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+    expect(await screen.findByRole('dialog', { name: 'Use ~/Sync?' })).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Use ~/Sync?' })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(f.mock.calls.some((x) => x[0] === '/api/settings/files/root')).toBe(false);
+    // with the move dialog gone, Escape closes Settings as before
+    await userEvent.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('renders no inputs until settings loaded', async () => {
     render(<SettingsModal onClose={() => {}} />);
     expect(screen.queryByLabelText('Ollama URL')).toBeNull();
     expect(await screen.findByLabelText('Ollama URL')).toBeInTheDocument();
   });
 
-  it('is a page with sections for models and the network', async () => {
+  it('is a page with sections for models, the network and files', async () => {
     render(<SettingsModal onClose={() => {}} />);
     const nav = await screen.findByRole('navigation', { name: 'Settings sections' });
-    expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual(['Models', 'Network']);
+    expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual(['Models', 'Network', 'Files']);
+    expect(screen.getByRole('heading', { name: 'Files' })).toHaveAttribute('id', 'settings-files');
     expect(screen.getByRole('heading', { name: 'Models' })).toHaveAttribute('id', 'settings-models');
     // The network section's heading follows its state; the link target is always there.
     expect(await screen.findByRole('heading', { name: 'This device is not in a network' })).toHaveAttribute('id', 'settings-network');
@@ -178,6 +204,7 @@ describe('SettingsModal load states', () => {
     body.getBoundingClientRect = top(0);
     (document.getElementById('settings-models') as HTMLElement).getBoundingClientRect = top(-50);
     (document.getElementById('settings-network') as HTMLElement).getBoundingClientRect = top(400);
+    (document.getElementById('settings-files') as HTMLElement).getBoundingClientRect = top(900);
     fireEvent.scroll(body);
     expect(models).toHaveAttribute('aria-current', 'true');
     expect(network).not.toHaveAttribute('aria-current');

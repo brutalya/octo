@@ -1,6 +1,6 @@
 import { readAgentEvents } from './sse';
 import type {
-  ContextBreakdown,
+  ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, TrustLevel,
 } from './types';
@@ -122,6 +122,17 @@ export const api = {
   },
   patchSettings: async (patch: SettingsPatch): Promise<SettingsView> =>
     (await request('/settings', jsonInit('PATCH', patch), true)).json(),
+  /** Where this device keeps Public files (local only, like settings). */
+  filesView: async (): Promise<FilesView> => (await request('/settings/files', undefined, true)).json(),
+  pickFolder: async (): Promise<PickedFolder> =>
+    (await request('/settings/files/pick', { method: 'POST' }, true)).json(),
+  openPublicFolder: async (): Promise<void> => {
+    await request('/settings/files/open', { method: 'POST' }, true);
+  },
+  checkFilesRoot: async (path: string): Promise<FilesRootCheck> =>
+    (await request('/settings/files/check', jsonInit('POST', { path }), true)).json(),
+  setFilesRoot: async (path: string, move: boolean): Promise<MoveStatus> =>
+    (await request('/settings/files/root', jsonInit('POST', { path, move }), true)).json(),
   nodes: async (): Promise<NodeInfo[]> => {
     const n: unknown = await (await request('/nodes', undefined, true)).json();
     return Array.isArray(n) ? (n as NodeInfo[]) : [];
