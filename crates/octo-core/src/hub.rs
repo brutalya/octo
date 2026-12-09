@@ -270,7 +270,7 @@ impl Hub {
         next.save(&self.config.settings_path())?;
         *s = next;
         self.net.send_replace(s.net());
-        Ok(s.view_for(&self.node_id))
+        Ok(s.view_with(&self.node_id, &self.files.public_dir()))
     }
 
     pub async fn providers(&self) -> Vec<ProviderStatus> {

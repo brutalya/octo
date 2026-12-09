@@ -185,21 +185,6 @@ pub fn mask_key(key: &str) -> String {
 }
 
 impl Settings {
-    pub fn view(&self) -> SettingsView {
-        self.view_for("")
-    }
-
-    /// The view on the device with id `node_id` (its suggested name is distinct); the Public
-    /// folder is the configured one (the hub reports the one in use, see [`Self::view_with`]).
-    pub fn view_for(&self, node_id: &str) -> SettingsView {
-        let public = self
-            .files_root
-            .as_deref()
-            .map(crate::files::root::public_of)
-            .unwrap_or_default();
-        self.view_with(node_id, &public)
-    }
-
     /// The Public folder to use: inside `files_root` while that folder exists, else
     /// `<data>/public` (a missing root, e.g. an unplugged drive, is never created).
     pub fn public_dir(&self, data_dir: &Path) -> PathBuf {
@@ -209,7 +194,8 @@ impl Settings {
         }
     }
 
-    /// [`Self::view_for`] with the Public folder actually in use.
+    /// The view on the device with id `node_id` (its suggested name is distinct), reporting
+    /// the Public folder in use (the hub knows it, see `Files::public_dir`).
     pub fn view_with(&self, node_id: &str, public_dir: &Path) -> SettingsView {
         SettingsView {
             ollama_url: self.ollama_url.clone(),

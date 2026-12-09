@@ -245,3 +245,13 @@ async fn public_changes_work_again_after_a_move_ends() {
     assert!(!files.public_moving());
     files.write(Space::Public, "c.txt", b"gamma").unwrap();
 }
+
+#[test]
+fn saving_other_settings_reports_the_public_folder_in_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    let v = hub
+        .update_settings(octo_core::settings::SettingsPatch::default())
+        .unwrap();
+    assert_eq!(v.public_dir, hub.files().public_dir().to_string_lossy());
+}
