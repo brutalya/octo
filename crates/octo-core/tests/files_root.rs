@@ -1,6 +1,6 @@
 use octo_core::files::root::{
-    RootError, Tally, check, copy_verified, display_path, move_tree, move_tree_copying, prepare,
-    tally,
+    Renamed, RootError, Tally, check, copy_verified, display_path, move_tree, move_tree_copying,
+    prepare, tally,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,7 +185,7 @@ fn tally_skips_partial_uploads_and_counts_nothing_for_a_missing_folder() {
     assert_eq!(tally(&e.base.join("missing")).unwrap(), Tally::default());
 }
 
-type Mover = fn(&Path, &Path, &mut dyn FnMut(u64, u64)) -> Result<(), RootError>;
+type Mover = fn(&Path, &Path, &mut dyn FnMut(u64, u64)) -> Result<Renamed, RootError>;
 
 fn moved_layout(mover: Mover) {
     let e = env();
@@ -250,6 +250,35 @@ fn a_folder_clashing_with_a_file_is_kept_under_a_new_name() {
     move_tree(&e.public, &to, &mut |_, _| {}).unwrap();
     assert_eq!(fs::read(to.join("x")).unwrap(), b"a file");
     assert_eq!(fs::read(to.join("x (2)/inner")).unwrap(), b"in");
+}
+
+#[test]
+fn a_move_reports_folders_kept_under_a_new_name() {
+    let e = env();
+    let to = e.base.join("octo/public");
+    write(&e.public.join("a/b/f"), b"f");
+    write(&e.public.join("c/g"), b"g");
+    write(&e.public.join("x/y/h"), b"h");
+    // `a` merges into an existing folder, whose file `b` pushes the folder `b` aside;
+    // `x` clashes with a file and `x (2)` is taken
+    write(&to.join("a/b"), b"file b");
+    write(&to.join("x"), b"file x");
+    fs::create_dir_all(to.join("x (2)")).unwrap();
+    let r = move_tree(&e.public, &to, &mut |_, _| {}).unwrap();
+    assert_eq!(fs::read(to.join("a/b (2)/f")).unwrap(), b"f");
+    assert_eq!(fs::read(to.join("x (3)/y/h")).unwrap(), b"h");
+    let p = |s: &str| PathBuf::from(s);
+    assert_eq!(
+        r,
+        Renamed(vec![(p("a/b"), p("a/b (2)")), (p("x"), p("x (3)"))])
+    );
+    assert_eq!(r.place(Path::new("a")), p("a"));
+    assert_eq!(r.place(Path::new("a/b")), p("a/b (2)"));
+    assert_eq!(r.place(Path::new("a/b/deep")), p("a/b (2)/deep"));
+    assert_eq!(r.place(Path::new("x/y")), p("x (3)/y"));
+    assert_eq!(r.place(Path::new("xy")), p("xy"));
+    assert_eq!(r.place(Path::new("c")), p("c"));
+    assert_eq!(r.place(Path::new("")), p(""));
 }
 
 #[cfg(unix)]

@@ -320,13 +320,36 @@ pub fn tally(dir: &Path) -> Result<Tally, RootError> {
     Ok(t)
 }
 
+/// Folders a move kept under a new name (`name (2)`), as paths relative to the old and the
+/// new Public folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Renamed(pub Vec<(PathBuf, PathBuf)>);
+
+impl Renamed {
+    /// Where `rel` (relative to the old folder) is now, relative to the new one.
+    pub fn place(&self, rel: &Path) -> PathBuf {
+        let best = self
+            .0
+            .iter()
+            .filter(|(from, _)| rel.starts_with(from))
+            .max_by_key(|(from, _)| from.components().count());
+        match best {
+            Some((from, to)) => match rel.strip_prefix(from) {
+                Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+                _ => to.clone(),
+            },
+            None => rel.to_path_buf(),
+        }
+    }
+}
+
 /// Moves everything below `from` into `to` (created if missing). `progress(done, total)` is
 /// called before the first file and after each one.
 pub fn move_tree(
     from: &Path,
     to: &Path,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<(), RootError> {
+) -> Result<Renamed, RootError> {
     move_with(from, to, false, progress)
 }
 
@@ -335,7 +358,7 @@ pub fn move_tree_copying(
     from: &Path,
     to: &Path,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<(), RootError> {
+) -> Result<Renamed, RootError> {
     move_with(from, to, true, progress)
 }
 
@@ -344,6 +367,7 @@ struct Mover<'a> {
     done: u64,
     total: u64,
     progress: &'a mut dyn FnMut(u64, u64),
+    renamed: Renamed,
 }
 
 fn move_with(
@@ -351,7 +375,7 @@ fn move_with(
     to: &Path,
     copy: bool,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<(), RootError> {
+) -> Result<Renamed, RootError> {
     let total = tally(from)?.files;
     progress(0, total);
     fs::create_dir_all(to)?;
@@ -361,8 +385,10 @@ fn move_with(
         done: 0,
         total,
         progress,
+        renamed: Renamed::default(),
     };
-    m.dir(from, to)
+    m.dir(from, to, Path::new(""), Path::new(""))?;
+    Ok(m.renamed)
 }
 
 /// Removes the temp files an interrupted move left below `dir` (links are not followed).
@@ -385,7 +411,14 @@ fn clear_move_temps(dir: &Path) -> Result<(), RootError> {
 }
 
 impl Mover<'_> {
-    fn dir(&mut self, src: &Path, dst: &Path) -> Result<(), RootError> {
+    /// `rel_src`/`rel_dst`: where `src`/`dst` are below the old/new Public folder.
+    fn dir(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        rel_src: &Path,
+        rel_dst: &Path,
+    ) -> Result<(), RootError> {
         let mut entries = fs::read_dir(src)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
@@ -398,13 +431,18 @@ impl Mover<'_> {
             let wanted = dst.join(&name);
             if md.is_dir() {
                 let target = match fs::symlink_metadata(&wanted) {
-                    Ok(m) if m.is_dir() => wanted,
+                    Ok(m) if m.is_dir() => wanted.clone(),
                     Ok(_) => free_name(dst, &name, false),
-                    Err(e) if e.kind() == ErrorKind::NotFound => wanted,
+                    Err(e) if e.kind() == ErrorKind::NotFound => wanted.clone(),
                     Err(e) => return Err(e.into()),
                 };
                 fs::create_dir_all(&target)?;
-                self.dir(&from, &target)?;
+                let sub_src = rel_src.join(&name);
+                let sub_dst = rel_dst.join(target.file_name().unwrap_or(&name));
+                if target != wanted {
+                    self.renamed.0.push((sub_src.clone(), sub_dst.clone()));
+                }
+                self.dir(&from, &target, &sub_src, &sub_dst)?;
                 // only succeeds when nothing stayed behind (links, partial files)
                 let _ = fs::remove_dir(&from);
             } else if md.is_file() {

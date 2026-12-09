@@ -156,6 +156,44 @@ async fn move_files_moves_everything_and_rewrites_thread_folders() {
 }
 
 #[tokio::test]
+async fn a_thread_in_a_folder_kept_under_a_new_name_follows_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    let x = picked(tmp.path());
+    hub.files()
+        .write(Space::Public, "proj/sub/main.rs", b"m")
+        .unwrap();
+    hub.files().write(Space::Public, "other/o", b"o").unwrap();
+    let old_public = hub.files().public_dir();
+    let new_public = x.join("octo").join("public");
+    fs::create_dir_all(&new_public).unwrap();
+    // a file where the folder would go: the folder becomes `proj (2)`
+    fs::write(new_public.join("proj"), b"a file").unwrap();
+    let in_proj = cli_thread(&hub, Some(&old_public.join("proj").to_string_lossy()));
+    let in_sub = cli_thread(&hub, Some(&old_public.join("proj/sub").to_string_lossy()));
+    let in_other = cli_thread(&hub, Some(&old_public.join("other").to_string_lossy()));
+    hub.set_files_root(&x, true).unwrap();
+    assert_eq!(finished(&hub).await.state, MoveState::Done);
+    let cwd = |id: &str| {
+        hub.list_threads()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .cwd
+            .unwrap()
+    };
+    let proj2 = new_public.join("proj (2)");
+    assert!(proj2.join("sub/main.rs").is_file());
+    assert_eq!(cwd(&in_proj.id), proj2.to_string_lossy());
+    assert_eq!(cwd(&in_sub.id), proj2.join("sub").to_string_lossy());
+    assert_eq!(
+        cwd(&in_other.id),
+        new_public.join("other").to_string_lossy()
+    );
+}
+
+#[tokio::test]
 async fn a_failed_move_keeps_the_setting_on_the_old_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let hub = hub_at(tmp.path());

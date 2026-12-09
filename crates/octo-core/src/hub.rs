@@ -207,7 +207,9 @@ impl Hub {
                 s.total = total;
             })
             .map_err(CoreError::from)
-            .and_then(|()| hub.switch_files_root(&check.root, &new_public, Some(&old_public)));
+            .and_then(|renamed| {
+                hub.switch_files_root(&check.root, &new_public, Some((&old_public, &renamed)))
+            });
             drop(thaw);
             let mut s = hub.files_move.lock().unwrap_or_else(|e| e.into_inner());
             match r {
@@ -228,7 +230,7 @@ impl Hub {
         &self,
         root_dir: &Path,
         new_public: &Path,
-        moved_from: Option<&Path>,
+        moved_from: Option<(&Path, &root::Renamed)>,
     ) -> Result<(), CoreError> {
         {
             let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
@@ -238,7 +240,7 @@ impl Hub {
             *s = next;
         }
         self.files.set_public_dir(new_public)?;
-        let Some(old) = moved_from else {
+        let Some((old, renamed)) = moved_from else {
             return Ok(());
         };
         let old_real = old.canonicalize().ok();
@@ -252,6 +254,7 @@ impl Hub {
                 .ok()
                 .or_else(|| old_real.as_deref().and_then(|o| cwd.strip_prefix(o).ok()));
             if let Some(rel) = rel {
+                let rel = renamed.place(rel);
                 let next = if rel.as_os_str().is_empty() {
                     new_public.to_path_buf()
                 } else {
