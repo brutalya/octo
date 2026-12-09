@@ -142,11 +142,9 @@ impl Files {
         self.public().root().to_path_buf()
     }
 
-    /// Points the Public space at `dir` (created if missing) from the next operation on.
-    pub fn set_public_dir(&self, dir: &std::path::Path) -> Result<(), FilesError> {
-        let next = Arc::new(PublicFiles::open(dir)?);
-        *self.public.write().unwrap_or_else(|e| e.into_inner()) = next;
-        Ok(())
+    /// Points the Public space at `next` from the next operation on.
+    pub fn set_public(&self, next: PublicFiles) {
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
     /// The node id given at open (stamps share records; must be the network node id).

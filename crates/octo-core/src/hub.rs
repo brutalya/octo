@@ -6,6 +6,7 @@ use crate::attachments::{
 use crate::config::Config;
 use crate::error::CoreError;
 use crate::files::Files;
+use crate::files::public::PublicFiles;
 use crate::files::root::{self, MoveState, MoveStatus, RootCheck, RootError};
 use crate::import::{self, SessionData, SessionSummary};
 use crate::policy::PolicyError;
@@ -224,14 +225,16 @@ impl Hub {
         Ok(started)
     }
 
-    /// Saves the setting, then points the Public space at `new_public`; with `moved_from`,
-    /// thread folders inside the old Public folder are rewritten to the same place.
+    /// Opens `new_public`, saves the setting, then points the Public space there; with
+    /// `moved_from`, thread folders inside the old Public folder are rewritten to the same
+    /// place. Once switched, a failed rewrite is only logged: the files are already moved.
     fn switch_files_root(
         &self,
         root_dir: &Path,
         new_public: &Path,
         moved_from: Option<(&Path, &root::Renamed)>,
     ) -> Result<(), CoreError> {
+        let opened = PublicFiles::open(new_public)?;
         {
             let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
             let mut next = s.clone();
@@ -239,10 +242,22 @@ impl Hub {
             next.save(&self.config.settings_path())?;
             *s = next;
         }
-        self.files.set_public_dir(new_public)?;
-        let Some((old, renamed)) = moved_from else {
-            return Ok(());
-        };
+        self.files.set_public(opened);
+        if let Some((old, renamed)) = moved_from
+            && let Err(e) = self.follow_moved_threads(old, new_public, renamed)
+        {
+            eprintln!("octo: Public files moved, but thread folders were not all updated: {e}");
+        }
+        Ok(())
+    }
+
+    /// Threads working inside `old` now work in the same place inside `new`.
+    fn follow_moved_threads(
+        &self,
+        old: &Path,
+        new: &Path,
+        renamed: &root::Renamed,
+    ) -> Result<(), CoreError> {
         let old_real = old.canonicalize().ok();
         for t in self.storage.list_threads()? {
             let Some(cwd) = t.cwd.as_deref() else {
@@ -256,9 +271,9 @@ impl Hub {
             if let Some(rel) = rel {
                 let rel = renamed.place(rel);
                 let next = if rel.as_os_str().is_empty() {
-                    new_public.to_path_buf()
+                    new.to_path_buf()
                 } else {
-                    new_public.join(rel)
+                    new.join(rel)
                 };
                 self.storage.set_cwd(&t.id, &next.to_string_lossy())?;
             }
