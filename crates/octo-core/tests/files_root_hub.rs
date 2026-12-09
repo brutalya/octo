@@ -367,6 +367,7 @@ fn a_moving_public_folder_refuses_changes_but_still_reads() {
     files.write(Space::Public, "b.txt", b"beta").unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn public_changes_work_again_after_a_move_ends() {
     use std::os::unix::fs::PermissionsExt;
