@@ -161,6 +161,11 @@ const SYSTEM_TREES: &[&str] = &[
     "/Library",
     "/Applications",
     "/private/etc",
+    "/private/var/log",
+    "/private/var/lib",
+    "/private/var/db",
+    "/private/var/cache",
+    "/root",
 ];
 /// Windows: top-level folders of a drive.
 const WINDOWS_TREES: &[&str] = &[
@@ -170,7 +175,8 @@ const WINDOWS_TREES: &[&str] = &[
     "programdata",
 ];
 
-fn is_system(p: &Path) -> bool {
+/// `/`, a drive root, or a folder that belongs to the system.
+pub fn is_system(p: &Path) -> bool {
     if p.parent().is_none() {
         return true;
     }

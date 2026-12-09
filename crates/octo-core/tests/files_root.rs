@@ -291,3 +291,20 @@ fn copy_verified_keeps_content_and_modified_time() {
         .collect();
     assert_eq!(names, vec![std::ffi::OsString::from("f.bin")]);
 }
+
+#[test]
+fn system_trees_cover_macos_var_and_the_root_home() {
+    use octo_core::files::root::is_system;
+    for p in [
+        "/private/var/log/x",
+        "/private/var/lib",
+        "/private/var/db/y",
+        "/private/var/cache",
+        "/root",
+        "/root/work",
+    ] {
+        assert!(is_system(Path::new(p)), "{p}");
+    }
+    assert!(!is_system(Path::new("/private/var/folders-of-mine")));
+    assert!(!is_system(Path::new("/rooted")));
+}
