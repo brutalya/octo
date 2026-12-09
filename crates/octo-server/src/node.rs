@@ -2275,7 +2275,7 @@ impl Actor {
                 self.open_peer(from).await;
             }
             Ok(Handled::Established) => self.open_peer(from).await,
-            // Frames lost on the way (a relay drops when a queue is full) leave holes in the
+            // Frames lost on the way (a relay that refused one as busy) leave holes in the
             // streams: their data would arrive cut or they would wait forever. Start over, so
             // requests fail cleanly and are sent again on a fresh session.
             Ok(Handled::Data(_)) if self.sessions.take_gap(&from) => {
@@ -2284,16 +2284,12 @@ impl Actor {
             }
             Ok(Handled::Data(d)) => match d.split_first() {
                 Some((&PLAIN_MUX, rest)) => {
-                    let lost = self
-                        .peers
-                        .get(&from)
-                        .is_some_and(|p| p.in_tx.try_send(rest.to_vec()).is_err());
-                    if lost {
-                        // A dropped mux frame stalls its streams for good: start over.
-                        eprintln!(
-                            "octo: inbound queue for a peer overflowed, resetting its session"
-                        );
-                        self.drop_peer(&from);
+                    // Waits for room (the mux reader never blocks): a frame is never dropped.
+                    let in_tx = self.peers.get(&from).map(|p| p.in_tx.clone());
+                    if let Some(in_tx) = in_tx
+                        && in_tx.send(rest.to_vec()).await.is_err()
+                    {
+                        self.drop_peer(&from); // its mux is gone
                     }
                 }
                 Some((&PLAIN_CTL, rest)) => self.on_ctl(from, rest).await,

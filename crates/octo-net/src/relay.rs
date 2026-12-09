@@ -402,10 +402,13 @@ async fn read_loop(
                 m.push(T_DELIVER);
                 m.extend_from_slice(me.as_bytes());
                 m.extend_from_slice(payload);
-                match tx.try_send(m) {
-                    Ok(()) => None,
-                    Err(mpsc::error::TrySendError::Full(_)) => Some(ERR_BUSY),
-                    Err(mpsc::error::TrySendError::Closed(_)) => Some(ERR_PEER_UNAVAILABLE),
+                // Backpressure again: a full queue stops reading this connection until the
+                // receiver takes frames, never drops one. A receiver stuck longer than a write
+                // may take is closed by its own writer; the frame is then refused as busy.
+                match tokio::time::timeout(l.write_timeout, tx.send(m)).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(_)) => Some(ERR_PEER_UNAVAILABLE),
+                    Err(_) => Some(ERR_BUSY),
                 }
             }
         };

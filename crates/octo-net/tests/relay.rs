@@ -352,6 +352,53 @@ impl Raw {
 }
 
 #[tokio::test]
+async fn a_full_queue_slows_the_sender_and_loses_nothing() {
+    let limits = RelayLimits {
+        msgs_per_sec: 1e9,
+        msg_burst: 1e9,
+        bytes_per_sec: 1e12,
+        byte_burst: 1e12,
+        queue: 4,
+        ..RelayLimits::default()
+    };
+    let (addr, _s) = spawn_relay(limits).await;
+    let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
+    let a = online(addr, &ka, NET1).await;
+    let mut b = online(addr, &kb, NET1).await;
+    // far more than b's event queue, the relay queue and the socket buffers hold
+    const N: u32 = 4000;
+    let tx = tokio::spawn(async move {
+        for i in 0..N {
+            let mut m = i.to_be_bytes().to_vec();
+            m.resize(16_384, 7);
+            a.send(kb.node_id(), m).await.unwrap();
+        }
+        a
+    });
+    // b reads nothing for a while: everything backs up to the relay
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for i in 0..N {
+        match next(&mut b).await {
+            Event::Frame { payload, .. } => assert_eq!(payload[..4], i.to_be_bytes(), "frame {i}"),
+            e => panic!("frame {i}: {e:?}"),
+        }
+    }
+    let mut a = tokio::time::timeout(Duration::from_secs(30), tx)
+        .await
+        .expect("sender done")
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            if let Some(Event::RelayError(c)) = a.recv().await {
+                return c;
+            }
+        }
+    })
+    .await;
+    assert!(r.is_err(), "unexpected relay error {r:?}");
+}
+
+#[tokio::test]
 async fn bidirectional_bulk_does_not_deadlock() {
     let limits = RelayLimits {
         msgs_per_sec: 1e9,
