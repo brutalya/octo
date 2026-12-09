@@ -91,7 +91,7 @@ pub(crate) async fn pull_file(
             files.ensure_space(space, t).map_err(PullError::Files)?;
         }
         files
-            .write_from(space, &dest, &mut reader)
+            .write_new_from(space, &dest, &mut reader)
             .map_err(PullError::Files)
     })
     .await
@@ -226,7 +226,7 @@ pub(crate) async fn copy_local(
             cancel: &cancel,
         };
         files
-            .write_from(to_space, &dest, &mut reader)
+            .write_new_from(to_space, &dest, &mut reader)
             .map_err(|e| match *cancel.borrow() {
                 true => PullError::Cancelled,
                 false => PullError::Files(e),

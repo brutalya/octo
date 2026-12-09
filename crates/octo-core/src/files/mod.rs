@@ -136,6 +136,20 @@ impl Files {
         }
     }
 
+    /// As [`Self::write_from`], but fails with `Exists` when `path` exists by the time the
+    /// file would land (create-only): pulls and sync never replace a file put here meanwhile.
+    pub fn write_new_from(
+        &self,
+        space: Space,
+        path: &str,
+        src: &mut dyn std::io::Read,
+    ) -> Result<FileEntry, FilesError> {
+        match space {
+            Space::Public => self.public.write_new_from(path, src),
+            Space::Private => self.private()?.write_new_from(path, src),
+        }
+    }
+
     /// The size and a reader of `path`; private files are decrypted as they are read.
     pub fn open_read(&self, space: Space, path: &str) -> Result<(u64, BlobReader), FilesError> {
         match space {

@@ -76,9 +76,27 @@ impl PublicFiles {
     /// Streams `src` into a temp file next to the target, syncs it and renames it into place:
     /// a reader never sees a partial file, and a failed write leaves nothing behind.
     pub fn write_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, false)
+    }
+
+    /// As [`Self::write_from`], but fails with `Exists` (and keeps nothing) when `path`
+    /// exists at rename time: the temp file is linked into place, which never replaces a file.
+    pub fn write_new_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, true)
+    }
+
+    fn write_from_mode(
+        &self,
+        path: &str,
+        src: &mut dyn Read,
+        create_only: bool,
+    ) -> Result<FileEntry, FilesError> {
         let (norm, p) = self.target(path)?;
         if p.is_dir() {
             return Err(FilesError::IsDir);
+        }
+        if create_only && p.exists() {
+            return Err(FilesError::Exists);
         }
         let parent = p.parent().ok_or(FilesError::Invalid)?;
         fs::create_dir_all(parent).map_err(not_dir)?;
@@ -94,7 +112,16 @@ impl PublicFiles {
             if p.is_dir() {
                 return Err(FilesError::IsDir);
             }
-            fs::rename(&tmp, &p)?;
+            if create_only {
+                // Atomic and never replacing: fails if anything is at `p` by now.
+                fs::hard_link(&tmp, &p).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => FilesError::Exists,
+                    _ => e.into(),
+                })?;
+                let _ = fs::remove_file(&tmp);
+            } else {
+                fs::rename(&tmp, &p)?;
+            }
             Ok(())
         })();
         if let Err(e) = written {

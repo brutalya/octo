@@ -609,7 +609,8 @@ impl Node {
             )
             .await
             {
-                Ok(_) => return Ok(()),
+                // Put here by something else meanwhile (the pull never replaces it): it is here.
+                Ok(_) | Err(pull::PullError::Files(FilesError::Exists)) => return Ok(()),
                 Err(pull::PullError::Files(e)) => return Err(NodeError::Files(e)),
                 Err(_) => continue,
             }
@@ -2652,7 +2653,8 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
         if !sh.net().public_sync {
             return; // turned off meanwhile
         }
-        // Re-checked right before pulling: a file put here meanwhile is kept.
+        // Re-checked right before pulling, and the pull only creates (never replaces): a
+        // file put here meanwhile is kept.
         let files = sh.hub.files().clone();
         let path = e.path.clone();
         if let Ok(Ok(_)) =

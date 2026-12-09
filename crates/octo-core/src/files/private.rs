@@ -300,10 +300,27 @@ impl PrivateFiles {
 
     /// Streams `src` into a new blob, then points `path` at it (replacing an older version).
     pub fn write_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, false)
+    }
+
+    /// As [`Self::write_from`], but fails with `Exists` (and keeps nothing) when `path`
+    /// exists by the time the blob is written: a pull never replaces a file put here meanwhile.
+    pub fn write_new_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, true)
+    }
+
+    fn write_from_mode(
+        &self,
+        path: &str,
+        src: &mut dyn Read,
+        create_only: bool,
+    ) -> Result<FileEntry, FilesError> {
         let path = non_root(path)?;
         let check = |index: &Index| -> Result<(), FilesError> {
-            if matches!(index.find(&path), Some(e) if e.kind == FileKind::Dir) {
-                return Err(FilesError::IsDir);
+            match index.find(&path) {
+                Some(e) if e.kind == FileKind::Dir => return Err(FilesError::IsDir),
+                Some(_) if create_only => return Err(FilesError::Exists),
+                _ => {}
             }
             let mut probe = Index {
                 entries: index.entries.clone(),

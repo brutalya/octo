@@ -258,3 +258,78 @@ fn free_space_is_checked_with_a_margin() {
         assert!(msg.contains("insufficient space"), "{msg}");
     }
 }
+
+/// Hands out `data`, but once halfway puts another file at `path` (a file that appears at the
+/// destination while a pull runs).
+struct Racing<'a> {
+    files: &'a Files,
+    space: Space,
+    path: &'static str,
+    data: &'a [u8],
+    raced: bool,
+}
+
+impl Read for Racing<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.raced {
+            self.raced = true;
+            self.files
+                .write(self.space, self.path, b"theirs")
+                .map_err(std::io::Error::other)?;
+        }
+        let n = buf.len().min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_create_only_write_never_replaces_a_file_that_appeared_meanwhile() {
+    for space in [Space::Public, Space::Private] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::open(dir.path(), "n1").unwrap();
+        let data = sample(300_000);
+        let mut src = Racing {
+            files: &files,
+            space,
+            path: "a/doc.bin",
+            data: &data,
+            raced: false,
+        };
+        let r = files.write_new_from(space, "a/doc.bin", &mut src);
+        assert!(matches!(r, Err(FilesError::Exists)), "{space:?}: {r:?}");
+        let (_, got) = files.open_read(space, "a/doc.bin").unwrap();
+        assert_eq!(
+            read_all(got),
+            b"theirs",
+            "{space:?}: the other file is kept"
+        );
+        let names: Vec<String> = all_files(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains(".octo-part-") || n.ends_with(".part")),
+            "{space:?}: no temp left: {names:?}"
+        );
+        // With nothing in the way it lands as usual.
+        let e = files
+            .write_new_from(space, "b.bin", &mut &data[..])
+            .unwrap();
+        assert_eq!(e.size, data.len() as u64);
+    }
+}
+
+#[test]
+fn private_create_only_leaves_no_orphan_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::open(dir.path(), "n1").unwrap();
+    files.write(Space::Private, "x.bin", b"one").unwrap();
+    let before = blob_files(&dir.path().join("private"));
+    let r = files.write_new_from(Space::Private, "x.bin", &mut &b"two"[..]);
+    assert!(matches!(r, Err(FilesError::Exists)), "{r:?}");
+    assert_eq!(blob_files(&dir.path().join("private")), before);
+}
