@@ -330,7 +330,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
         const p = get().preview;
         if (p && p.space === space && (p.path === e.path || p.path.startsWith(e.path + '/'))) setPreview(null);
       });
-      dropOthers(space, e.path);
+      if (ok) dropOthers(space, e.path);
       await load(space);
       return ok;
     },

@@ -280,6 +280,16 @@ describe('files store', () => {
       expect(useFilesStore.getState().error).not.toBeNull();
     });
 
+    it('a failed removeEverywhere leaves the file listed on the device that still has it', async () => {
+      const file = { path: 'r.pdf', kind: 'file' as const, size: 1, modified: 1 };
+      useFilesStore.setState((s) => ({ others: { ...s.others, public: [{ ...lin, entries: [file] }] } }));
+      // the holder is offline: its node answers 502, so the file was not deleted there
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.includes('?') ? new Response('offline', { status: 502 }) : json([]))));
+      const e = { ...file, here: false, on: [lin] };
+      expect(await useFilesStore.getState().removeEverywhere('public', e)).toBe(false);
+      expect(useFilesStore.getState().others.public[0].entries).toEqual([file]);
+    });
+
     it('renameEverywhere renames on every device that has it', async () => {
       const f = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
       vi.stubGlobal('fetch', f);
