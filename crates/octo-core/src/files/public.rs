@@ -124,7 +124,7 @@ impl PublicFiles {
     pub fn list(&self) -> Result<Vec<FileEntry>, FilesError> {
         self.present()?;
         let mut out = vec![];
-        let entries = match fs::read_dir(&self.root) {
+        let entries = match read_listing(&self.root) {
             Ok(entries) => entries,
             // gone since `present`: below the root a vanished folder is skipped, the root
             // itself is not
@@ -246,20 +246,35 @@ fn gone<T>(r: std::io::Result<T>) -> Result<Option<T>, FilesError> {
     }
 }
 
+/// The entries of `dir`. A folder being removed can refuse to be read for a moment before it
+/// is gone (Windows: "Access is denied" while its delete is pending), so a failure other than
+/// NotFound is retried briefly; one that lasts is a real error.
+fn read_listing(dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
+    let mut wait_ms = 1;
+    loop {
+        match fs::read_dir(dir).and_then(|r| r.collect::<std::io::Result<Vec<_>>>()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && wait_ms <= 32 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                wait_ms *= 2;
+            }
+            r => return r,
+        }
+    }
+}
+
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), FilesError> {
-    let Some(entries) = gone(fs::read_dir(dir))? else {
+    let Some(entries) = gone(read_listing(dir))? else {
         return Ok(());
     };
     walk_entries(entries, prefix, out)
 }
 
 fn walk_entries(
-    entries: fs::ReadDir,
+    entries: Vec<fs::DirEntry>,
     prefix: &str,
     out: &mut Vec<FileEntry>,
 ) -> Result<(), FilesError> {
     for e in entries {
-        let Some(e) = gone(e)? else { continue };
         let Some(md) = gone(e.metadata())? else {
             continue;
         };
