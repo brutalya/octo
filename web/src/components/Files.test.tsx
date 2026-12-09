@@ -123,6 +123,17 @@ describe('Files settings', () => {
     expect(screen.queryByText(/^Moving/)).not.toBeInTheDocument();
   });
 
+  it('dims the page behind the dialog with a literal dark scrim', async () => {
+    // palette colours (slate-900, black) are inverted for the dark theme and would wash white
+    view.can_pick = true;
+    render(<Files />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+    await screen.findByRole('dialog');
+    const scrim = screen.getByTestId('files-move-scrim');
+    expect(scrim.className).toContain('bg-[rgba(0,0,0,0.4)]');
+    expect(scrim.className).not.toMatch(/bg-(slate|black)/);
+  });
+
   it('Cancel closes the dialog without changing anything', async () => {
     view.can_pick = true;
     render(<Files />);

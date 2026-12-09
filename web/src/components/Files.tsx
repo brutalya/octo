@@ -50,7 +50,7 @@ function MoveDialog({
     (check.target.files > 0 ? ` The new folder already has ${files(check.target.files)}; they become Public.` : '');
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/30" onClick={onCancel} />
+      <div data-testid="files-move-scrim" className="absolute inset-0 bg-[rgba(0,0,0,0.4)]" onClick={onCancel} />
       <div
         role="dialog"
         aria-modal="true"
