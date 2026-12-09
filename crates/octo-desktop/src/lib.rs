@@ -1,7 +1,9 @@
 //! Octo desktop: embeds the axum server on a random loopback port and loads it in a webview.
 
 mod app;
+mod folders;
 pub use app::run;
+pub use folders::saf_tree_path;
 
 use anyhow::{Context, Result};
 use octo_core::{Config, Hub};
@@ -76,9 +78,15 @@ pub fn open_detached(open: impl FnOnce() + Send + 'static) {
 
 /// Binds `127.0.0.1:0` and serves the API (token required, node service included) plus the
 /// built web UI.
-pub async fn start_server(
+pub async fn start_server(config: Config, web: Option<octo_server::WebAssets>) -> Result<Server> {
+    start_server_with(config, web, Default::default()).await
+}
+
+/// [`start_server`] with the device's native folder picker and file manager.
+pub async fn start_server_with(
     mut config: Config,
     web: Option<octo_server::WebAssets>,
+    folders: octo_server::NativeFolders,
 ) -> Result<Server> {
     let token = new_token();
     // Bind first: Claude's approval prompts call back to the address actually bound.
@@ -103,6 +111,7 @@ pub async fn start_server(
             token: Some(token.clone()),
             node: Some(node.clone()),
             allowed_host: None,
+            folders,
         },
     );
     let (stop, rx) = oneshot::channel::<()>();
