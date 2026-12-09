@@ -3,6 +3,8 @@ import { Check, ChevronDown, ChevronRight, Cloud, CloudOff, File as FileIcon, Fo
 import { useFilesStore } from '../stores/files';
 import { useSharesStore } from '../stores/shares';
 import { useNodesStore } from '../stores/nodes';
+import { useTransfersStore } from '../stores/transfers';
+import { GB, GetConfirm, TransferStatus } from './Transfers';
 import { api } from '../api/client';
 import { ShareDialog, type ShareTarget } from './ShareDialog';
 import { attachDisableReason, folderDisableReason, mergedSpaceEntries, nodeName, otherMembers } from '../lib/shareTree';
@@ -143,12 +145,15 @@ export function FileTree({
   /** The entry whose new folder the open menu asks for. */
   const [moving, setMoving] = useState<SharedEntry | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  /** Files a Get asks about first (several, large, or more than fits here). */
+  const [getting, setGetting] = useState<SharedEntry[] | null>(null);
   const [versions, setVersions] = useState<ShareDetails | null>(null);
   const [dialog, setDialog] = useState<ShareTarget | null>(null);
   const setMenu = (m: Menu | null) => {
     setMenuRaw(m);
     setMoving(null);
     setConfirm(null);
+    setGetting(null);
     setVersions(null);
     setNotice(null);
   };
@@ -164,10 +169,22 @@ export function FileTree({
     setMenuRaw(null);
     setMoving(null);
     setConfirm(null);
+    setGetting(null);
     setVersions(null);
   }, []);
   useClickOutside(menuRef, menu !== null, closeMenu);
 
+  const transfers = useTransfersStore((s) => s.list);
+  const free = useTransfersStore((s) => s.free[space]);
+  /** The pull of a file to or from this row that is waiting, running, or failed. */
+  const transferOf = (e: SharedEntry) =>
+    e.kind === 'file'
+      ? transfers.find(
+          (t) =>
+            (t.state === 'queued' || t.state === 'running' || t.state === 'failed') &&
+            ((t.to_space === space && t.to_path === e.path) || (t.space === space && t.path === e.path)),
+        )
+      : undefined;
   const units = useSharesStore((s) => s.units);
   const unitFiles = useSharesStore((s) => s.files);
   const nodes = useNodesStore((s) => s.nodes);
@@ -302,6 +319,7 @@ export function FileTree({
     const outdated = shareFile?.outdated;
     // The shared folder itself, or a shared single file: marked, members on hover.
     const unitRow = entry.share && (!shareFile || entry.share.unit.kind === 'file') ? entry.share.unit : null;
+    const transfer = transferOf(entry);
     return (
       <li key={entry.path}>
         {/* The name is the button; the checkbox and actions sit beside it, never inside. */}
@@ -322,7 +340,7 @@ export function FileTree({
             setMenu({ x: e.clientX, y: e.clientY, entry });
           }}
           style={{ paddingLeft: depth * 14 + 4 }}
-          className={`group flex items-center gap-1.5 rounded py-0.5 pr-1 text-sm hover:bg-slate-100 max-md:min-h-11 ${
+          className={`group relative flex items-center gap-1.5 rounded py-0.5 pr-1 text-sm hover:bg-slate-100 max-md:min-h-11 ${
             entry.here ? 'text-slate-600' : 'text-slate-400'
           } ${cachedOnly(entry) ? 'opacity-60' : ''} ${!isDir && selected?.has(entry.path) ? 'bg-indigo-50' : ''}`}
         >
@@ -373,11 +391,12 @@ export function FileTree({
                 >
                   {outdated.renamed ? `renamed on ${nodeName(outdated.by, nodes)}` : `newer on ${nodeName(outdated.by, nodes)}`}
                 </span>
-              ) : (
+              ) : transfer ? null : (
                 elsewhere(entry)
               )}
             </button>
           )}
+          {transfer && <TransferStatus t={transfer} onRetry={() => void useTransfersStore.getState().retry(transfer.id)} />}
           {actions(entry, n.name)}
         </div>
         {isDir && open && (
@@ -428,6 +447,18 @@ export function FileTree({
         </div>
       </>
     );
+  };
+
+  /** Gets `items` here, asking first when they are several, large, or more than fits. */
+  const askGet = (items: SharedEntry[]) => () => {
+    const files = items.filter((e) => !e.here && e.kind === 'file' && fetchable(e));
+    const bytes = files.reduce((n, e) => n + e.size, 0);
+    if (files.length > 1 || bytes > GB || (free !== null && bytes > free)) {
+      setGetting(files);
+      return;
+    }
+    void useFilesStore.getState().getHere(space, items);
+    setMenu(null);
   };
 
   const confirmBody = (c: Confirm) => (
@@ -644,6 +675,18 @@ export function FileTree({
     const st = useFilesStore.getState();
     if (moving) return moveBody(moving);
     if (confirm) return confirmBody(confirm);
+    if (getting) {
+      return (
+        <GetConfirm
+          count={getting.length}
+          bytes={getting.reduce((n, x) => n + x.size, 0)}
+          device={device}
+          free={free}
+          onCancel={() => setMenu(null)}
+          onGet={act(() => void st.getHere(space, getting))}
+        />
+      );
+    }
     if (e.share) return sharedBody(e, e.share);
     // Sharing in place (never a folder that already holds a shared one: no nested shares).
     const shareItem = space === 'private' && !isRoot && !merged.some((x) => x.share && x.path.startsWith(e.path + '/')) && (
@@ -689,7 +732,7 @@ export function FileTree({
             <button
               role="menuitem"
               className={item}
-              onClick={unless(missing.some(fetchable) ? [] : missing.flatMap((m) => m.on), act(() => void st.getHere(space, missing)))}
+              onClick={unless(missing.some(fetchable) ? [] : missing.flatMap((m) => m.on), askGet(missing))}
             >
               Get all on {device}
             </button>
@@ -730,7 +773,7 @@ export function FileTree({
           {fmtSize(e.size)} · {where}
         </div>
         {!e.here && (
-          <button role="menuitem" className={item} onClick={unless(fetchable(e) ? [] : e.on, act(() => void st.getHere(space, [e])))}>
+          <button role="menuitem" className={item} onClick={unless(fetchable(e) ? [] : e.on, askGet([e]))}>
             Get on {device}
           </button>
         )}

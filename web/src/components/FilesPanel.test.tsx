@@ -7,6 +7,7 @@ import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
+import { useTransfersStore } from '../stores/transfers';
 import type { FileEntry, Thread } from '../api/types';
 
 const th = (id: string, space: Thread['space']): Thread => ({
@@ -23,6 +24,20 @@ beforeEach(() => {
 });
 
 describe('FilesPanel', () => {
+  it('shows the transfers strip above the drop area while files move', () => {
+    useTransfersStore.setState({
+      batch: ['u1'],
+      list: [],
+      uploads: [{ id: 'u1', space: 'public', path: 'n.bin', done: 1024 * 1024, total: 2 * 1024 * 1024, state: 'running' }],
+    });
+    render(<FilesPanel />);
+    const strip = screen.getByText('Uploading 1 of 1 · 1.0 MB / 2.0 MB');
+    const drop = screen.getByText('Drop files here');
+    expect(strip.compareDocumentPosition(drop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => useTransfersStore.setState({ batch: [], uploads: [] }));
+    expect(screen.queryByText(/Uploading/)).toBeNull();
+  });
+
   it('tab follows the active thread space', () => {
     render(<FilesPanel />);
     expect(screen.getByRole('tab', { name: 'Public' })).toHaveAttribute('aria-selected', 'true');

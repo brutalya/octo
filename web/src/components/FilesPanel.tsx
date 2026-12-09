@@ -6,6 +6,8 @@ import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
 import { FileTree } from './FileTree';
+import { TransferStrip } from './Transfers';
+import { useTransfersStore } from '../stores/transfers';
 import type { Reach, SharedEntry } from '../lib/shared';
 import { attachDisableReason, baseName, mergedSpaceEntries, nodeName } from '../lib/shareTree';
 import { api, ApiError } from '../api/client';
@@ -96,6 +98,13 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
       live = false;
     };
   }, [shown]);
+  // Transfers started before (another tab, a reload) and the free space a Get is weighed against.
+  useEffect(() => {
+    if (!shown) return;
+    const t = useTransfersStore.getState();
+    void t.refresh();
+    void t.loadFree(space);
+  }, [shown, space]);
   const toggleSync = () => {
     const next = !publicSync;
     setPublicSync(next);
@@ -446,6 +455,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
           )}
         </div>
       )}
+      <TransferStrip />
       {!sheet && selected.size === 0 && (
         <div className="m-3 rounded-lg border border-dashed border-slate-300 p-3 text-center text-xs text-slate-400">
           Drop files here

@@ -237,7 +237,10 @@ export const api = {
   /** Starts pulling a file here, node-side; returns the transfer id. */
   fetchFile: async (req: FetchRequest): Promise<string> =>
     ((await (await request('/files/fetch', jsonInit('POST', req), true)).json()) as { id: string }).id,
-  transfers: async (): Promise<TransferView[]> => (await request('/transfers', undefined, true)).json(),
+  transfers: async (): Promise<TransferView[]> => {
+    const t: unknown = await (await request('/transfers', undefined, true)).json();
+    return Array.isArray(t) ? (t as TransferView[]) : [];
+  },
   /** Cancels a waiting or running transfer, or dismisses one that ended. */
   cancelTransfer: async (id: string): Promise<void> => {
     await request(`/transfers/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);
