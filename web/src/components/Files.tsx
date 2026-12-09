@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { errMsg } from '../lib/format';
+import { useFilesStore } from '../stores/files';
 import type { FilesRootCheck, FilesView } from '../api/types';
 
 const card = 'flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-4';
@@ -9,6 +10,9 @@ const btn =
 const primary =
   'h-10 shrink-0 rounded-lg bg-indigo-500 px-3.5 text-sm font-semibold text-slate-50 hover:bg-indigo-400 disabled:opacity-40';
 const POLL_MS = 1000;
+
+/** The Files panel shows the Public folder: reload it once the folder changed. */
+const reloadPublic = () => void useFilesStore.getState().load('public');
 
 export function formatSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -104,7 +108,11 @@ export function Files() {
   useEffect(() => {
     if (!moving) return;
     const t = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      // the move ended, or Settings closed while it runs
+      reloadPublic();
+    };
   }, [moving, load]);
 
   const ask = async (picked: string) => {
@@ -148,7 +156,10 @@ export function Files() {
     try {
       const status = await api.setFilesRoot(target, move);
       if (status.state === 'moving') setView({ ...view, status });
-      else await load();
+      else {
+        await load();
+        reloadPublic();
+      }
     } catch (e) {
       setError(errMsg(e));
     }

@@ -100,6 +100,40 @@ describe('Files settings', () => {
     expect(await screen.findByDisplayValue('/home/u/Sync/octo/public')).toBeInTheDocument();
   });
 
+  describe('the Public file list follows the new folder', () => {
+    const listed = () => f.mock.calls.filter((x) => x[0] === '/api/files/public').length;
+
+    it('right after Leave files', async () => {
+      view.can_pick = true;
+      render(<Files />);
+      await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+      expect(listed()).toBe(0);
+      await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Leave files' }));
+      await vi.waitFor(() => expect(listed()).toBe(1));
+    });
+
+    it('when a move ends, not while it runs', async () => {
+      view.can_pick = true;
+      render(<Files />);
+      await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+      await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Move files' }));
+      expect(screen.getByText('Moving 0 of 128 files')).toBeInTheDocument();
+      expect(listed()).toBe(0);
+      await screen.findByDisplayValue('/home/u/Sync/octo/public', {}, { timeout: 3000 });
+      await vi.waitFor(() => expect(listed()).toBe(1));
+    });
+
+    it('when Settings closes during a move', async () => {
+      view.can_pick = true;
+      const { unmount } = render(<Files />);
+      await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
+      await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Move files' }));
+      expect(listed()).toBe(0);
+      unmount();
+      await vi.waitFor(() => expect(listed()).toBe(1));
+    });
+  });
+
   it('a cancelled pick does nothing', async () => {
     view.can_pick = true;
     f.mockImplementationOnce(async () => json(view)).mockImplementationOnce(async () => json({ path: null }));
