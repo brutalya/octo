@@ -60,10 +60,11 @@ export const sizeOf = (t: TransferView) => t.total || sizes.get(t.id) || 0;
 const sizes = new Map<string, number>();
 
 export const useTransfersStore = create<TransfersState>((set, get) => {
-  const requests = new Map<string, { req: FetchRequest; size: number; onDone?: () => Promise<void> | void }>();
+  type Request = { req: FetchRequest; size: number; onDone: (() => Promise<void> | void)[] };
+  const requests = new Map<string, Request>();
   const aborts = new Map<string, AbortController>();
-  /** Called once with how a transfer ended. */
-  const waiters = new Map<string, (t: TransferView) => void>();
+  /** Called once with how a transfer ended (every caller that asked for it). */
+  const waiters = new Map<string, ((t: TransferView) => void)[]>();
   /** Drops ended transfers from the server's list and from this one. */
   const dismiss = async (ids: string[]) => {
     for (const id of ids) {
@@ -109,20 +110,20 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
     for (const t of list) {
       if (active(t) || ended.has(t.id)) continue;
       ended.add(t.id);
-      const w = waiters.get(t.id);
+      const w = waiters.get(t.id) ?? [];
       waiters.delete(t.id);
       if (t.state === 'failed') {
-        w?.(t);
+        for (const f of w) f(t);
         continue; // its request stays for a retry
       }
       const r = requests.get(t.id);
       requests.delete(t.id);
       if (t.state === 'done') {
         await useFilesStore.getState().load(t.to_space);
-        await r?.onDone?.();
+        for (const f of r?.onDone ?? []) await f();
         void get().loadFree(t.to_space);
       }
-      w?.(t);
+      for (const f of w) f(t);
     }
     settleBatch();
     if (list.some(active)) schedule();
@@ -135,9 +136,11 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
     free: { public: null, private: null },
     start: async (req, size, onDone, onEnd) => {
       const id = await api.fetchFile(req);
-      requests.set(id, { req, size, onDone });
-      if (onEnd) waiters.set(id, onEnd);
-      sizes.set(id, size);
+      // The same id again: the pull was already on its way; its first callers keep theirs.
+      const known = requests.get(id);
+      requests.set(id, { req, size, onDone: [...(known?.onDone ?? []), ...(onDone ? [onDone] : [])] });
+      if (onEnd) waiters.set(id, [...(waiters.get(id) ?? []), onEnd]);
+      if (!known) sizes.set(id, size);
       ended.delete(id);
       set((s) => ({ batch: s.batch.includes(id) ? s.batch : [...s.batch, id] }));
       await refresh();
@@ -182,10 +185,12 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
     },
     retry: async (id) => {
       const t = get().list.find((x) => x.id === id);
-      const r = requests.get(id) ?? (t && { req: { space: t.space, path: t.path, from: [], to_space: t.to_space, to_path: t.to_path }, size: t.total });
+      const r: Request | undefined =
+        requests.get(id) ?? (t && { req: { space: t.space, path: t.path, from: [], to_space: t.to_space, to_path: t.to_path }, size: t.total, onDone: [] });
       if (!r) return;
       requests.delete(id);
-      await get().start(r.req, r.size, r.onDone);
+      const onDone = r.onDone.length > 0 ? async () => { for (const f of r.onDone) await f(); } : undefined;
+      await get().start(r.req, r.size, onDone);
       // The new pull stands for the file now: the old failure goes.
       await dismiss([id]);
     },

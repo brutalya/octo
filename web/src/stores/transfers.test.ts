@@ -104,6 +104,25 @@ describe('transfers store', () => {
     await expect(state().fetchNow({ space: 'public', path: 'big.bin', from: ['lin'] }, 100)).rejects.toThrow('linux went offline');
   });
 
+  it('two callers of a pull already on its way both hear how it ended', async () => {
+    const s = server();
+    useFilesStore.setState({ load: vi.fn(async () => {}) });
+    s.list = [view({ state: 'running', bytes_done: 10, total: 100 })];
+    const onDone = vi.fn();
+    const first = state().fetchNow({ space: 'public', path: 'big.bin', from: ['lin'] }, 100);
+    await vi.advanceTimersByTimeAsync(0);
+    s.nextId = 1; // the server answers with the transfer already running
+    const second = state().fetchNow({ space: 'public', path: 'big.bin', from: ['lin'] }, 100);
+    await vi.advanceTimersByTimeAsync(0);
+    s.nextId = 1;
+    await state().start({ space: 'public', path: 'big.bin', from: ['lin'] }, 100, onDone);
+    s.list = [view({ state: 'done', bytes_done: 100, total: 100 })];
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).resolves.toBeUndefined();
+    expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
   it('a failed row is cleared once its Retry is under way: the old transfer is dismissed on the server', async () => {
     const s = server();
     useFilesStore.setState({ load: vi.fn(async () => {}) });
