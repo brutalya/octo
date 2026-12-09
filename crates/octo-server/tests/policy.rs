@@ -101,6 +101,13 @@ fn body_inspection() {
     assert!(!body_touches_private(
         br#"{"content":"x","attachments":[]}"#
     ));
+    // a transfer from Public into Private names it only as its destination
+    assert!(body_touches_private(
+        br#"{"space":"public","path":"a","to_space":"private"}"#
+    ));
+    assert!(!body_touches_private(
+        br#"{"space":"public","path":"a","to_space":"public"}"#
+    ));
     assert!(!body_touches_private(b""));
     // Garbage that contains the word is not JSON the router would accept anyway.
     assert!(!body_touches_private(b"not json private"));

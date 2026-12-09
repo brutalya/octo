@@ -210,7 +210,8 @@ fn member_name(sh: &Shared, peer: &NodeId) -> String {
 }
 
 /// Queues a pull of `req.path` and returns its id at once. Refused up front: a bad path, a
-/// file already at the destination, an unknown holder, Private data from outside Private.
+/// file already at the destination, an unknown holder, Private data from outside Private or
+/// bound for Public.
 pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String, NodeError> {
     let norm = |p: &str| match octo_core::files::path::normalize(p) {
         Ok(n) if !n.is_empty() => Ok(n),
@@ -222,6 +223,9 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
         None => path.clone(),
     };
     let to_space = req.to_space.unwrap_or(req.space);
+    if req.space == Space::Private && to_space == Space::Public {
+        return Err(NodeError::NotInPrivate);
+    }
     let peers = holders(sh, req.space, &req.from)?;
     let files = sh.hub.files().clone();
     let dest = to_path.clone();

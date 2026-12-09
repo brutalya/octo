@@ -389,6 +389,31 @@ async fn private_files_are_pulled_only_from_a_full_trust_device() {
 }
 
 #[tokio::test]
+async fn private_files_never_land_in_public() {
+    let (a, b, id_b) = two(true).await;
+    let id_a = a.id().await;
+    b.upload_to("/api/files/private", "secret.txt", b"secret")
+        .await;
+    a.upload_to("/api/files/private", "mine.txt", b"mine").await;
+    for (path, from) in [("secret.txt", &id_b), ("mine.txt", &id_a)] {
+        let (s, v) = a
+            .json(
+                "POST",
+                "/api/files/fetch",
+                Some(json!({"space": "private", "path": path, "from": [from],
+                            "to_space": "public", "to_path": path})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}: {v}");
+        let (s, _) = a
+            .raw(&format!("/api/files/public/content?path={path}"))
+            .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert!(a.transfers().await.is_empty());
+}
+
+#[tokio::test]
 async fn an_interrupted_transfer_ends_failed_with_a_reason_and_leaves_nothing() {
     let (a, b, id_b) = two(false).await;
     b.upload_to("/api/files/public", "big.bin", &sample(BIG))
