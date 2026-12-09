@@ -184,7 +184,7 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
     };
     match outcome {
         Ok(()) => {
-            drop(feed);
+            feed.finish().await;
             writer.await.map_err(|_| PullError::Internal)?
         }
         Err(e) => {

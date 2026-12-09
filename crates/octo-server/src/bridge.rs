@@ -8,14 +8,24 @@ use tokio::sync::mpsc;
 const DEPTH: usize = 8;
 const CHUNK: usize = 64 * 1024;
 
-/// The sending half: chunks go in, an `Err` (or dropping it early with [`Feed::fail`]) makes
-/// the reader fail, so a cut transfer never ends as a complete short file.
-pub struct Feed(mpsc::Sender<io::Result<Bytes>>);
+/// One message: a chunk, the end marker (`Ok(None)`) or an error.
+type Msg = io::Result<Option<Bytes>>;
+
+/// The sending half: chunks go in and [`Feed::finish`] marks the end. An error
+/// ([`Feed::fail`]) or a feed dropped without `finish` (e.g. a handler cancelled when the
+/// client went away) makes the reader fail, so a cut transfer never ends as a complete short
+/// file.
+pub struct Feed(mpsc::Sender<Msg>);
 
 impl Feed {
     /// `false` once the reader is gone (it failed or finished early).
     pub async fn send(&self, b: Bytes) -> bool {
-        self.0.send(Ok(b)).await.is_ok()
+        self.0.send(Ok(Some(b))).await.is_ok()
+    }
+
+    /// Marks the end: the reader returns EOF once it has read everything.
+    pub async fn finish(self) {
+        let _ = self.0.send(Ok(None)).await;
     }
 
     /// Makes the reader fail with `why`.
@@ -26,17 +36,27 @@ impl Feed {
 
 /// A blocking reader over chunks sent from async code; use it inside `spawn_blocking`.
 pub struct ChannelReader {
-    rx: mpsc::Receiver<io::Result<Bytes>>,
+    rx: mpsc::Receiver<Msg>,
     cur: Bytes,
+    ended: bool,
 }
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.cur.is_empty() {
+            if self.ended {
+                return Ok(0);
+            }
             match self.rx.blocking_recv() {
-                Some(Ok(b)) => self.cur = b,
+                Some(Ok(Some(b))) => self.cur = b,
+                Some(Ok(None)) => self.ended = true,
                 Some(Err(e)) => return Err(e),
-                None => return Ok(0),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "transfer cut off",
+                    ));
+                }
             }
         }
         let n = buf.len().min(self.cur.len());
@@ -54,6 +74,7 @@ pub fn channel() -> (Feed, ChannelReader) {
         ChannelReader {
             rx,
             cur: Bytes::new(),
+            ended: false,
         },
     )
 }
@@ -147,6 +168,28 @@ mod tests {
         let (out, failed) = reader.await.unwrap();
         assert_eq!(out, b"abcdef");
         assert!(failed);
+    }
+
+    #[tokio::test]
+    async fn only_a_finished_feed_ends_cleanly_a_dropped_one_fails() {
+        let (feed, mut r) = channel();
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).map(|_| out)
+        });
+        assert!(feed.send(Bytes::from_static(b"abc")).await);
+        feed.finish().await;
+        assert_eq!(reader.await.unwrap().unwrap(), b"abc");
+
+        // A handler cancelled mid-upload drops its feed: that is a cut, not the end.
+        let (feed, mut r) = channel();
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).map(|_| out)
+        });
+        assert!(feed.send(Bytes::from_static(b"abc")).await);
+        drop(feed);
+        assert!(reader.await.unwrap().is_err());
     }
 
     #[tokio::test]

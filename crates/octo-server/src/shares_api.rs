@@ -221,7 +221,7 @@ async fn upload(
         };
         match cut {
             Some(_) => feed.fail("upload cut off").await,
-            None => drop(feed),
+            None => feed.finish().await,
         }
         let stored = store.await;
         if let Some(e) = cut {

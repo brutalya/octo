@@ -806,7 +806,7 @@ async fn store_field(
             }
         }
     }
-    drop(feed);
+    feed.finish().await;
     let entry = writer.await.map_err(|e| {
         eprintln!("octo: upload task failed: {e}");
         ApiError::Core(CoreError::Internal("task failed"))
