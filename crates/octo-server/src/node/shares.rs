@@ -308,29 +308,35 @@ pub(super) async fn shares_once(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
         if out.departed {
             continue;
         }
-        if autosync(sh, &shares, &unit).await {
+        let (took, all) = autosync(sh, &shares, &unit).await;
+        if took {
             sh.share_changed(&unit);
         }
+        // a file that could not be taken (holder away, session reset) is tried again
+        complete &= all;
     }
     complete.then_some(())
 }
 
 /// Downloads what autosync wants (files not held here, not deleted here). Returns whether
-/// anything was taken.
-async fn autosync(sh: &Arc<Shared>, shares: &Arc<Shares>, unit: &str) -> bool {
+/// anything was taken and whether every file wanted was.
+async fn autosync(sh: &Arc<Shared>, shares: &Arc<Shares>, unit: &str) -> (bool, bool) {
     let (s, u, p) = (shares.clone(), unit.to_string(), sh.peers());
     let Ok(plans) = blocking(move || s.autosync_plans(&u, &p)).await else {
-        return false;
+        return (false, false);
     };
-    let mut any = false;
+    let (mut any, mut all) = (false, true);
     for f in plans {
         match get_version(sh, shares, unit, &f, false).await {
             Ok(true) => any = true,
             Ok(false) => {}
-            Err(e) => eprintln!("octo: autosync of share {unit}: {e}"),
+            Err(e) => {
+                eprintln!("octo: autosync of share {unit}: {e}");
+                all = false;
+            }
         }
     }
-    any
+    (any, all)
 }
 
 /// Content of `f` from one of its holders, streamed: sealed with the unit key in segments

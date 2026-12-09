@@ -705,6 +705,42 @@ async fn autosync_only_brings_files_not_held() {
 }
 
 #[tokio::test]
+async fn autosync_tries_a_failed_file_again_by_itself() {
+    let (a, b) = pair_two().await;
+    let (unit, _) = share_docs(&a, &b).await;
+    let data = sample(3 * 1024 * 1024 + 5);
+    a.upload(&format!("/api/shares/{unit}/files"), "mid.bin", &data)
+        .await;
+    wait_file(&b, &unit, "mid.bin", |_| true).await;
+    println!("[Step 1/3] a cannot serve the file: b's first autosync of it fails");
+    let blob = blob_file(a.dir.path(), &content_hash(&data)).expect("blob on a");
+    let aside = a.dir.path().join("aside.bin");
+    std::fs::rename(&blob, &aside).unwrap();
+    b.ok(
+        "PATCH",
+        &format!("/api/shares/{unit}"),
+        Some(json!({"autosync": true})),
+    )
+    .await;
+    wait_file(&b, &unit, "sub/b.txt", |e| e["here"] == true).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        find(&b.files(&unit).await, "mid.bin").unwrap()["here"],
+        false
+    );
+    println!("[Step 2/3] a can serve it again; nothing else happens");
+    std::fs::rename(&aside, &blob).unwrap();
+    println!("[Step 3/3] b gets it well before the next periodic run (60 s)");
+    let e = wait_file(&b, &unit, "mid.bin", |e| e["here"] == true).await;
+    assert!(
+        b.content(&unit, e["file_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            == data
+    );
+}
+
+#[tokio::test]
 async fn an_offline_holder_is_listed_dimmed() {
     let (a, b) = pair_two().await;
     let (unit, _) = share_docs(&a, &b).await;
