@@ -39,6 +39,9 @@ pub struct Shares {
     units: Mutex<BTreeMap<String, Index>>,
     /// Blob file names being written or waiting to be held: never collected.
     leases: Leases,
+    /// Held through a whole `share_path` or the keeping of a departed unit's files (they
+    /// stream outside `units`), so two never overlap.
+    moving: Mutex<()>,
 }
 
 /// Keeps one blob file name out of collection while alive.
@@ -130,10 +133,12 @@ impl Shares {
             private,
             units: Mutex::new(units),
             leases: Arc::default(),
+            moving: Mutex::new(()),
         };
         for idx in s.lock().values() {
             s.gc(idx);
         }
+        s.finish_keeping();
         Ok(s)
     }
 
@@ -327,6 +332,7 @@ impl Shares {
             .flatten()
             .filter_map(|(fid, ver)| version(idx.entry(fid)?, ver))
             .map(|v| v.hash.as_str())
+            .chain(idx.keep.iter().map(|k| k.hash.as_str()))
             .collect();
         let Ok(dir) = std::fs::read_dir(self.dir(&idx.unit.id).join("blobs")) else {
             return;
@@ -420,6 +426,7 @@ impl Shares {
             vouched: vec![],
             presented: vec![],
             refused: BTreeMap::new(),
+            keep: vec![],
         }
     }
 
@@ -431,32 +438,10 @@ impl Shares {
         if path.is_empty() {
             return Err(ShareError::Invalid("cannot share the whole Private space"));
         }
-        let mut g = self.lock();
-        // no nested shares: nothing inside a unit, no folder holding one
-        for i in g.values().filter(|i| !i.departed) {
-            let at = match i.unit.kind {
-                UnitKind::Folder => i.local.mount.clone(),
-                UnitKind::File => {
-                    let shown = i.listed(p).into_iter().next().map(|l| l.path);
-                    let first = || Some(i.entries.first()?.versions.first()?.path.clone());
-                    match shown.or_else(first) {
-                        Some(f) => join(&i.local.mount, &f),
-                        None => continue,
-                    }
-                }
-            };
-            if at.is_empty() {
-                continue;
-            }
-            if under(&path, &at) {
-                return Err(ShareError::Conflict("already shared"));
-            }
-            if under(&at, &path) {
-                return Err(ShareError::Conflict(
-                    "a shared folder or file is inside this folder",
-                ));
-            }
-        }
+        // The files stream into the new unit outside the units lock, which stays free for
+        // everything else; the unit is added once they are in and the originals are gone.
+        let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        Self::nested(&self.lock(), &path, p)?;
         let list = self.private.list()?;
         let target = list
             .iter()
@@ -523,28 +508,68 @@ impl Shares {
             moved.insert(0, &path);
         }
         let mut removed: Vec<&str> = vec![];
+        let mut failed = None;
         for path in moved.into_iter().rev() {
             if let Err(err) = self.private.delete(path) {
-                // Undo: write back what was removed (parents first), drop the unit.
-                for back in removed.iter().rev() {
-                    let restored = match hashes.get(*back) {
-                        Some(h) if !h.is_empty() => self.open_blob(&id, h).and_then(|mut r| {
-                            Ok(self.private.write_from(back, &mut r).map(|_| ())?)
-                        }),
-                        _ => Ok(self.private.mkdir(back)?),
-                    };
-                    if let Err(e) = restored {
-                        eprintln!("octo: undoing a share: cannot restore a file: {e}");
-                    }
-                }
-                let _ = std::fs::remove_dir_all(self.dir(&id));
-                return Err(err.into());
+                failed = Some(ShareError::from(err));
+                break;
             }
             removed.push(path);
+        }
+        let mut g = self.lock();
+        let failed = match failed {
+            Some(e) => Some(e),
+            None => Self::nested(&g, &path, p).err(),
+        };
+        if let Some(err) = failed {
+            drop(g);
+            // Undo: write back what was removed (parents first), drop the unit.
+            for back in removed.iter().rev() {
+                let restored = match hashes.get(*back) {
+                    Some(h) if !h.is_empty() => self
+                        .open_blob(&id, h)
+                        .and_then(|mut r| Ok(self.private.write_from(back, &mut r).map(|_| ())?)),
+                    _ => Ok(self.private.mkdir(back)?),
+                };
+                if let Err(e) = restored {
+                    eprintln!("octo: undoing a share: cannot restore a file: {e}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(self.dir(&id));
+            return Err(err);
         }
         let view = idx.view(p);
         g.insert(id, idx);
         Ok(view)
+    }
+
+    /// Refuses sharing `path` when it is inside a unit or holds one (no nested shares).
+    fn nested(g: &BTreeMap<String, Index>, path: &str, p: &Peers) -> Res<()> {
+        for i in g.values().filter(|i| !i.departed) {
+            let at = match i.unit.kind {
+                UnitKind::Folder => i.local.mount.clone(),
+                UnitKind::File => {
+                    let shown = i.listed(p).into_iter().next().map(|l| l.path);
+                    let first = || Some(i.entries.first()?.versions.first()?.path.clone());
+                    match shown.or_else(first) {
+                        Some(f) => join(&i.local.mount, &f),
+                        None => continue,
+                    }
+                }
+            };
+            if at.is_empty() {
+                continue;
+            }
+            if under(path, &at) {
+                return Err(ShareError::Conflict("already shared"));
+            }
+            if under(&at, path) {
+                return Err(ShareError::Conflict(
+                    "a shared folder or file is inside this folder",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A new empty folder unit at the top level.
@@ -670,6 +695,8 @@ impl Shares {
         let log = next.log();
         self.depart(&mut next)?;
         g.insert(id.to_string(), next);
+        drop(g);
+        self.finish_keeping();
         Ok(Broadcast {
             log,
             to,
@@ -679,12 +706,11 @@ impl Shares {
         })
     }
 
-    /// Moves the files held here to the Private tree at the mount (the top level when the mount
-    /// is not a valid path) and keeps only the unit and member records. A blob missing on disk
-    /// is skipped (logged): the rest is kept.
+    /// Keeps only the unit and member records. The folders held here are made in the Private
+    /// tree at the mount (the top level when the mount is not a valid path) and the files are
+    /// listed in `keep`: `finish_keeping` writes them there once the units lock is released.
     fn depart(&self, idx: &mut Index) -> Res<()> {
         let mount = normalize(&idx.local.mount).unwrap_or_default();
-        let mut taken: HashSet<String> = self.private.list()?.into_iter().map(|e| e.path).collect();
         let mut held: Vec<(FileKind, Version)> = idx
             .mine(&self.me)
             .into_iter()
@@ -698,28 +724,73 @@ impl Shares {
         held.sort_by(|a, b| {
             (a.0 == FileKind::File, &a.1.path).cmp(&(b.0 == FileKind::File, &b.1.path))
         });
+        let mut keep = idx.keep.clone();
         for (kind, v) in held {
-            let want = join(&mount, &v.path);
-            let kept = match kind {
-                FileKind::Dir => self.private.mkdir(&want).map_err(ShareError::from),
-                FileKind::File => self.open_blob(&idx.unit.id, &v.hash).and_then(|mut r| {
-                    let path = free_name(&want, &|c| taken.contains(c));
-                    self.private.write_from(&path, &mut r)?;
-                    taken.insert(path);
-                    Ok(())
-                }),
-            };
-            if let Err(e) = kept {
-                eprintln!("octo: leaving a share: cannot keep a file: {e}");
+            let path = join(&mount, &v.path);
+            match kind {
+                FileKind::Dir => {
+                    if let Err(e) = self.private.mkdir(&path) {
+                        eprintln!("octo: leaving a share: cannot keep a folder: {e}");
+                    }
+                }
+                FileKind::File => keep.push(Keep { path, hash: v.hash }),
             }
         }
-        let _ = std::fs::remove_dir_all(self.dir(&idx.unit.id).join("blobs"));
+        if keep.is_empty() {
+            let _ = std::fs::remove_dir_all(self.dir(&idx.unit.id).join("blobs"));
+        }
+        idx.keep = keep;
         idx.entries.clear();
         idx.holdings.clear();
         idx.key = None;
         idx.local = Local::default();
         idx.departed = true;
         self.save(idx)
+    }
+
+    /// Writes the files of left units to the Private tree, streamed outside the units lock,
+    /// each under a free name (never replacing a file). A blob missing on disk is skipped
+    /// (logged): the rest is kept. Afterwards a still departed unit's blobs are removed.
+    fn finish_keeping(&self) {
+        let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        let pending: Vec<(String, Vec<Keep>)> = self
+            .lock()
+            .iter()
+            .filter(|(_, i)| !i.keep.is_empty())
+            .map(|(id, i)| (id.clone(), i.keep.clone()))
+            .collect();
+        for (id, keep) in pending {
+            for k in &keep {
+                if let Err(e) = self.keep_one(&id, k) {
+                    eprintln!("octo: leaving a share: cannot keep a file: {e}");
+                }
+            }
+            let mut g = self.lock();
+            // a unit joined and left again meanwhile has a new list: left for the next call
+            let Some(cur) = g.get(&id).filter(|i| i.keep == keep) else {
+                continue;
+            };
+            let mut next = cur.clone();
+            next.keep.clear();
+            if let Err(e) = self.save(&next) {
+                eprintln!("octo: leaving share {id}: cannot save its index: {e}");
+                continue;
+            }
+            if next.departed {
+                let _ = std::fs::remove_dir_all(self.dir(&id).join("blobs"));
+            } else {
+                self.gc(&next);
+            }
+            g.insert(id, next);
+        }
+    }
+
+    fn keep_one(&self, id: &str, k: &Keep) -> Res<()> {
+        let mut r = self.open_blob(id, &k.hash)?;
+        let taken: HashSet<String> = self.private.list()?.into_iter().map(|e| e.path).collect();
+        let path = free_name(&k.path, &|c| taken.contains(c));
+        self.private.write_new_from(&path, &mut r)?;
+        Ok(())
     }
 
     /// Leaves every unit (this device left or was removed from the network).
@@ -738,6 +809,8 @@ impl Shares {
                 Err(e) => eprintln!("octo: leaving share {id} failed: {e}"),
             }
         }
+        drop(g);
+        self.finish_keeping();
     }
 
     // ------------------------------------------------------------ membership messages
@@ -809,6 +882,14 @@ impl Shares {
     /// A unit log from `from`. Only records `from` wrote are taken, and only while it is an
     /// effective member here; joining a unit needs a log from a member that added this device.
     pub fn apply_log(&self, log: UnitLog, from: &str, p: &Peers) -> Res<LogOutcome> {
+        let out = self.take_log(log, from, p)?;
+        if out.departed {
+            self.finish_keeping();
+        }
+        Ok(out)
+    }
+
+    fn take_log(&self, log: UnitLog, from: &str, p: &Peers) -> Res<LogOutcome> {
         let id = log.unit.id.clone();
         if !valid_id(&id) || from == self.me || !p.is_full(from) || !valid_node(from) {
             return Ok(LogOutcome::default());
@@ -849,6 +930,7 @@ impl Shares {
                     vouched: vec![],
                     presented: vec![],
                     refused: BTreeMap::new(),
+                    keep: vec![],
                 };
                 if !idx.put_rec(sender) {
                     return Ok(LogOutcome::default());
@@ -1797,8 +1879,8 @@ impl Shares {
     }
 
     /// Save as copy: `ver` next to the local file as `<name> (<device>).<ext>`; a new entry
-    /// held here in a folder unit, an unshared Private file for a file unit. The free name is
-    /// chosen and taken under one lock.
+    /// held here in a folder unit (its free name chosen and taken under one lock), an unshared
+    /// Private file for a file unit (streamed outside the lock, created only: never replacing).
     pub fn save_copy(
         &self,
         id: &str,
@@ -1807,6 +1889,46 @@ impl Shares {
         data: Option<&[u8]>,
         p: &Peers,
     ) -> Res<String> {
+        let file_unit = self.read(id, |i| {
+            if i.unit.kind != UnitKind::File {
+                return Ok(None);
+            }
+            let e = i.entry(fid).ok_or(ShareError::NotFound)?;
+            if e.kind == FileKind::Dir {
+                return Err(FilesError::IsDir.into());
+            }
+            let v = version(e, ver).ok_or(ShareError::NotFound)?;
+            let base = i.held_here(fid, &self.me).unwrap_or(v).path.clone();
+            let mount = normalize(&i.local.mount).unwrap_or_default();
+            Ok(Some((v.hash.clone(), base, mount)))
+        })?;
+        if let Some((hash, base, mount)) = file_unit {
+            let (dir, name) = match base.rsplit_once('/') {
+                Some((d, n)) => (format!("{d}/"), n),
+                None => (String::new(), base.as_str()),
+            };
+            let copy = format!("{dir}{}", copy_name(name, &p.name(&ver.by)));
+            let taken: HashSet<String> = self.private.list()?.into_iter().map(|e| e.path).collect();
+            let path = free_name(&join(&mount, &copy), &|c| taken.contains(c));
+            let mut slice: &[u8];
+            let mut blob: Option<BlobReader> = None;
+            let src: &mut dyn Read = match data {
+                Some(d) if content_hash(d) != hash => return Err(FilesError::HashMismatch.into()),
+                Some(d) => {
+                    slice = d;
+                    &mut slice
+                }
+                // stored by `put` (its lease held by the caller) or a version held here
+                None => blob.insert(self.open_blob(id, &hash)?),
+            };
+            self.private
+                .write_new_from(&path, src)
+                .map_err(|e| match e {
+                    FilesError::Io(e) => stream_err(e),
+                    e => e,
+                })?;
+            return Ok(path);
+        }
         let mut out = String::new();
         self.mutate(id, |i| {
             let e = i.entry(fid).ok_or(ShareError::NotFound)?;
@@ -1822,27 +1944,13 @@ impl Shares {
                 None => (String::new(), base.clone()),
             };
             let copy = format!("{dir}{}", copy_name(&name, &p.name(&ver.by)));
-            match i.unit.kind {
-                UnitKind::File => {
-                    let mount = normalize(&i.local.mount).unwrap_or_default();
-                    let taken: HashSet<String> =
-                        self.private.list()?.into_iter().map(|e| e.path).collect();
-                    let path = free_name(&join(&mount, &copy), &|c| taken.contains(c));
-                    self.private
-                        .write_from(&path, &mut self.open_blob(id, &hash)?)
-                        .map_err(|e| match e {
-                            FilesError::Io(e) => stream_err(e),
-                            e => e,
-                        })?;
-                    out = path;
-                }
-                UnitKind::Folder => {
-                    let taken: HashSet<String> = i.listed(p).into_iter().map(|l| l.path).collect();
-                    let path = free_name(&copy, &|c| taken.contains(c));
-                    self.add_file(i, &path, (&hash, size), true, p)?;
-                    out = path;
-                }
+            if i.unit.kind == UnitKind::File {
+                return Err(ShareError::Conflict("a shared file changed kind"));
             }
+            let taken: HashSet<String> = i.listed(p).into_iter().map(|l| l.path).collect();
+            let path = free_name(&copy, &|c| taken.contains(c));
+            self.add_file(i, &path, (&hash, size), true, p)?;
+            out = path;
             Ok(())
         })?;
         Ok(out)

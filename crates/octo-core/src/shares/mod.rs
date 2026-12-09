@@ -317,6 +317,13 @@ struct Local {
     kept: BTreeSet<(String, Ver)>,
 }
 
+/// A held file kept as a Private file after leaving: where it goes and its blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Keep {
+    path: String,
+    hash: String,
+}
+
 /// Everything a device stores about one unit (encrypted at rest).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Index {
@@ -344,6 +351,10 @@ struct Index {
     /// A device's own `member` record as that device presented it (one per device, newest).
     #[serde(default)]
     presented: Vec<MemberRec>,
+    /// Files this device keeps from a unit it left, still to be written to the Private tree
+    /// (their blobs stay until then; `Shares::finish_keeping`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keep: Vec<Keep>,
     /// Failed pulls from members only vouched for, by device (memory only; reset when a
     /// record about it changes).
     #[serde(skip)]

@@ -370,3 +370,79 @@ fn putting_into_an_unknown_unit_is_not_found() {
     let r = a.shares.put("0123456789abcdef", &mut &b"x"[..], None);
     assert!(matches!(r, Err(ShareError::NotFound)));
 }
+
+/// Big enough that streaming it takes a while in a test build.
+const SLOW: usize = 24 * 1024 * 1024 + 3;
+
+/// Runs `op` on another thread while this one keeps listing units: the shares lock must stay
+/// free for most of the run (a file is streamed outside it), so listings finish mid-run.
+fn stays_responsive(d: &Dev, op: impl FnOnce() + Send) {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (span, seen) = std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let t0 = std::time::Instant::now();
+            op();
+            let t1 = std::time::Instant::now();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            (t0, t1)
+        });
+        let mut seen = vec![];
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            d.shares.units(&p(d));
+            seen.push(std::time::Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        (worker.join().unwrap(), seen)
+    });
+    let (t0, t1) = span;
+    let q = (t1 - t0) / 4;
+    let mid = seen.iter().filter(|t| **t > t0 + q && **t < t1 - q).count();
+    assert!(
+        mid > 0,
+        "the shares lock was held for the whole {:?}",
+        t1 - t0
+    );
+}
+
+#[test]
+fn sharing_a_large_folder_streams_it_outside_the_shares_lock() {
+    let a = dev("a");
+    let data = sample(SLOW);
+    a.private.write("big/f.bin", &data).unwrap();
+    let mut unit = String::new();
+    stays_responsive(&a, || unit = a.shares.share_path("big", &p(&a)).unwrap().id);
+    assert!(a.private.size("big/f.bin").is_err(), "moved into the unit");
+    let fid = a.shares.files(&unit, &p(&a)).unwrap()[0].file_id.clone();
+    assert!(a.shares.content(&unit, &fid).unwrap() == data);
+}
+
+#[test]
+fn save_as_copy_of_a_large_file_streams_outside_the_shares_lock() {
+    let a = dev("a");
+    let data = sample(SLOW);
+    a.private.write("big.bin", &data).unwrap();
+    let u = a.shares.share_path("big.bin", &p(&a)).unwrap();
+    let fid = a.shares.files(&u.id, &p(&a)).unwrap()[0].file_id.clone();
+    let ver = a.shares.details(&u.id, &fid, &p(&a)).unwrap().here.unwrap();
+    let mut path = String::new();
+    stays_responsive(&a, || {
+        path = a.shares.save_copy(&u.id, &fid, &ver, None, &p(&a)).unwrap()
+    });
+    assert!(a.private.read(&path).unwrap() == data);
+}
+
+#[test]
+fn leaving_with_a_large_file_keeps_it_streaming_outside_the_shares_lock() {
+    let a = dev("a");
+    let data = sample(SLOW);
+    a.private.write("big/f.bin", &data).unwrap();
+    let u = a.shares.share_path("big", &p(&a)).unwrap();
+    stays_responsive(&a, || {
+        a.shares.leave(&u.id, &p(&a)).unwrap();
+    });
+    assert!(
+        a.private.read("big/f.bin").unwrap() == data,
+        "kept as a Private file"
+    );
+    assert!(!blobs(&a, &u.id).exists(), "the unit's blobs are gone");
+}
