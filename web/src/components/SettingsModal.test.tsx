@@ -91,10 +91,11 @@ describe('SettingsModal', () => {
     expect(await screen.findByLabelText('Ollama URL')).toBeInTheDocument();
   });
 
-  it('is a page with sections for models and the network', async () => {
+  it('is a page with sections for models, the network and files', async () => {
     render(<SettingsModal onClose={() => {}} />);
     const nav = await screen.findByRole('navigation', { name: 'Settings sections' });
-    expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual(['Models', 'Network']);
+    expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual(['Models', 'Network', 'Files']);
+    expect(screen.getByRole('heading', { name: 'Files' })).toHaveAttribute('id', 'settings-files');
     expect(screen.getByRole('heading', { name: 'Models' })).toHaveAttribute('id', 'settings-models');
     // The network section's heading follows its state; the link target is always there.
     expect(await screen.findByRole('heading', { name: 'This device is not in a network' })).toHaveAttribute('id', 'settings-network');
@@ -178,6 +179,7 @@ describe('SettingsModal load states', () => {
     body.getBoundingClientRect = top(0);
     (document.getElementById('settings-models') as HTMLElement).getBoundingClientRect = top(-50);
     (document.getElementById('settings-network') as HTMLElement).getBoundingClientRect = top(400);
+    (document.getElementById('settings-files') as HTMLElement).getBoundingClientRect = top(900);
     fireEvent.scroll(body);
     expect(models).toHaveAttribute('aria-current', 'true');
     expect(network).not.toHaveAttribute('aria-current');

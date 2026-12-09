@@ -1,0 +1,213 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api } from '../api/client';
+import { errMsg } from '../lib/format';
+import type { FilesRootCheck, FilesView } from '../api/types';
+
+const card = 'flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-4';
+const btn =
+  'h-10 shrink-0 rounded-lg border border-slate-300 px-3.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-40';
+const primary =
+  'h-10 shrink-0 rounded-lg bg-indigo-500 px-3.5 text-sm font-semibold text-slate-50 hover:bg-indigo-400 disabled:opacity-40';
+const POLL_MS = 1000;
+
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${i === 0 ? v.toFixed(0) : String(Number(v.toFixed(1)))} ${units[i]}`;
+}
+
+const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
+
+function MoveDialog({
+  check, onCancel, onChoose,
+}: {
+  check: FilesRootCheck;
+  onCancel: () => void;
+  onChoose: (move: boolean) => void;
+}) {
+  // Move is the default answer
+  const moveBtn = useRef<HTMLButtonElement>(null);
+  useEffect(() => moveBtn.current?.focus(), []);
+  const body =
+    `The current folder has ${files(check.current.files)}, ${formatSize(check.current.bytes)}.` +
+    (check.target.files > 0 ? ` The new folder already has ${files(check.target.files)}; they become Public.` : '');
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-slate-900/30" onClick={onCancel} />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="files-move-title"
+        className="relative flex w-full max-w-md flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
+      >
+        <h2 id="files-move-title" className="break-all text-base font-semibold text-slate-800">
+          {`Use ${check.display}?`}
+        </h2>
+        <p className="text-sm text-slate-600">{body}</p>
+        <p className="text-xs text-slate-500">Name clashes are kept as "name (2)".</p>
+        <div className="mt-2 flex flex-wrap justify-end gap-2">
+          <button onClick={onCancel} className={btn}>Cancel</button>
+          <button onClick={() => onChoose(false)} className={btn}>Leave files</button>
+          <button ref={moveBtn} onClick={() => onChoose(true)} className={primary}>Move files</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Settings > Files: where the Public folder lives. */
+export function Files() {
+  const [view, setView] = useState<FilesView | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [path, setPath] = useState('');
+  const [pending, setPending] = useState<{ path: string; check: FilesRootCheck } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+
+  const load = useCallback(
+    () =>
+      api.filesView().then(
+        (v) => {
+          // older servers have no Files settings: the section stays empty
+          if (typeof v?.public_dir !== 'string' || !v.status) return;
+          setView(v);
+          setPath(v.public_dir);
+        },
+        () => {},
+      ),
+    [],
+  );
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const moving = view?.status.state === 'moving';
+  useEffect(() => {
+    if (!moving) return;
+    const t = setInterval(() => void load(), POLL_MS);
+    return () => clearInterval(t);
+  }, [moving, load]);
+
+  const ask = async (picked: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      setPending({ path: picked, check: await api.checkFilesRoot(picked) });
+      setEditing(false);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const change = async () => {
+    if (!view) return;
+    if (editing) {
+      await ask(path.trim());
+      return;
+    }
+    if (!view.can_pick) {
+      setEditing(true);
+      setError(null);
+      input.current?.focus();
+      return;
+    }
+    setError(null);
+    try {
+      const picked = await api.pickFolder();
+      if (picked.path) await ask(picked.path);
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  };
+
+  const choose = async (move: boolean) => {
+    if (!pending || !view) return;
+    const target = pending.path;
+    setPending(null);
+    try {
+      const status = await api.setFilesRoot(target, move);
+      if (status.state === 'moving') setView({ ...view, status });
+      else await load();
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  };
+
+  const status = view?.status;
+  const failed = status?.state === 'failed' ? status.error : null;
+
+  return (
+    <section aria-labelledby="settings-files" className="flex flex-col gap-4">
+      <h2 id="settings-files" className="text-xl font-semibold text-slate-800">
+        Files
+      </h2>
+      {view && (
+        <>
+          <section className={card}>
+            <h3 className="text-sm font-semibold text-slate-800">Public folder</h3>
+            <div className="flex items-center gap-2">
+              <input
+                ref={input}
+                aria-label="Public folder"
+                value={path}
+                readOnly={!editing}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => setPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (!editing) return;
+                  if (e.key === 'Enter') void ask(path.trim());
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setEditing(false);
+                    setPath(view.public_dir);
+                  }
+                }}
+                className="h-10 min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-500"
+              />
+              <button disabled={busy || moving} onClick={() => void change()} className={btn}>
+                Change
+              </button>
+              {view.can_open && (
+                <button
+                  onClick={() => api.openPublicFolder().catch((e: unknown) => setError(errMsg(e)))}
+                  className={btn}
+                >
+                  Open
+                </button>
+              )}
+            </div>
+            {moving && status && (
+              <span role="status" className="text-xs text-slate-500">
+                {`Moving ${status.done} of ${files(status.total)}`}
+              </span>
+            )}
+            {(error ?? failed) && <span className="text-xs text-red-500">{error ?? failed}</span>}
+            <span className="text-xs text-slate-500">
+              Seen by every device in the network and by agents in Public chats.
+            </span>
+          </section>
+          <section className={card}>
+            <h3 className="text-sm font-semibold text-slate-800">Private files</h3>
+            <span className="text-xs text-slate-500">
+              Encrypted inside Octo. Use Save a copy in a file's menu to get a plain copy.
+            </span>
+          </section>
+        </>
+      )}
+      {pending && (
+        <MoveDialog check={pending.check} onCancel={() => setPending(null)} onChoose={(m) => void choose(m)} />
+      )}
+    </section>
+  );
+}
