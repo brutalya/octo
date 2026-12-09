@@ -185,7 +185,9 @@ fn tally_skips_partial_uploads_and_counts_nothing_for_a_missing_folder() {
     assert_eq!(tally(&e.base.join("missing")).unwrap(), Tally::default());
 }
 
-fn moved_layout(mover: fn(&Path, &Path, &mut dyn FnMut(u64, u64)) -> Result<(), RootError>) {
+type Mover = fn(&Path, &Path, &mut dyn FnMut(u64, u64)) -> Result<(), RootError>;
+
+fn moved_layout(mover: Mover) {
     let e = env();
     let to = e.base.join("octo/public");
     write(&e.public.join("a.txt"), b"alpha");

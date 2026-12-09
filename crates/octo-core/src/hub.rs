@@ -48,6 +48,9 @@ pub struct Hub {
     import_lock: Mutex<()>,
     /// The last or running change of the files root (one at a time).
     files_move: Mutex<MoveStatus>,
+    /// Serializes changes of the files root; the status lock is only held briefly so polling
+    /// never waits for a folder check.
+    files_root_lock: Mutex<()>,
     /// Ollama vision capability per (url, model), for the process lifetime.
     vision: Mutex<HashMap<(String, String), bool>>,
     /// OpenRouter context windows per (provider, url, model), for the process lifetime.
@@ -103,6 +106,7 @@ impl Hub {
             runs: Arc::default(),
             import_lock: Mutex::new(()),
             files_move: Mutex::new(MoveStatus::default()),
+            files_root_lock: Mutex::new(()),
         })
     }
 
@@ -139,6 +143,11 @@ impl Hub {
         )?)
     }
 
+    fn set_move_status(&self, s: MoveStatus) -> MoveStatus {
+        *self.files_move.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        s
+    }
+
     pub fn files_move_status(&self) -> MoveStatus {
         self.files_move
             .lock()
@@ -156,8 +165,11 @@ impl Hub {
         picked: &Path,
         move_files: bool,
     ) -> Result<MoveStatus, CoreError> {
-        let mut status = self.files_move.lock().unwrap_or_else(|e| e.into_inner());
-        if status.state == MoveState::Moving {
+        let _one = self
+            .files_root_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.files_move_status().state == MoveState::Moving {
             return Err(RootError::Moving.into());
         }
         let check = self.check_files_root(picked)?;
@@ -173,19 +185,16 @@ impl Hub {
         let new_public = root::prepare(&check.root)?;
         if !move_files {
             self.switch_files_root(&check.root, &new_public, None)?;
-            *status = MoveStatus {
+            return Ok(self.set_move_status(MoveStatus {
                 state: MoveState::Done,
                 ..MoveStatus::default()
-            };
-            return Ok(status.clone());
+            }));
         }
-        *status = MoveStatus {
+        let started = self.set_move_status(MoveStatus {
             state: MoveState::Moving,
             total: check.current.files,
             ..MoveStatus::default()
-        };
-        let started = status.clone();
-        drop(status);
+        });
         let hub = self.clone();
         let old_public = self.files.public_dir();
         tokio::task::spawn_blocking(move || {

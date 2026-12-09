@@ -116,13 +116,17 @@ type Response = axum::response::Response;
 /// Runs a native hook off the runtime; its error is a message for the user.
 async fn native<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, Response> {
+) -> Result<T, Box<Response>> {
     match tokio::task::spawn_blocking(f).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(msg)) => Err((StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()),
+        Ok(Err(msg)) => Err(Box::new(
+            (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+        )),
         Err(e) => {
             eprintln!("octo: folder dialog failed: {e}");
-            Err(ApiError::Core(CoreError::Internal("task failed")).into_response())
+            Err(Box::new(
+                ApiError::Core(CoreError::Internal("task failed")).into_response(),
+            ))
         }
     }
 }
@@ -136,7 +140,7 @@ async fn pick(State(c): State<Ctx>) -> Response {
             path: p.map(|p| p.to_string_lossy().into_owned()),
         })
         .into_response(),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -147,7 +151,7 @@ async fn open(State(c): State<Ctx>) -> Response {
     let dir = c.hub.files().public_dir();
     match native(move || open(&dir)).await {
         Ok(()) => Json(json!({})).into_response(),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
