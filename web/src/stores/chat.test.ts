@@ -123,6 +123,21 @@ describe('chat store', () => {
     expect(useChatStore.getState().streaming['t1']).toBeUndefined();
   });
 
+  it('a send refused while the Public folder moves shows why', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === 'POST' ? json({ error: 'Public folder is moving' }, 409) : json([thread]),
+      ),
+    );
+    const ok = await useChatStore.getState().send('t1', 'hi');
+    expect(ok).toBe(false);
+    expect(useChatStore.getState().messages['t1'].at(-1)).toMatchObject({
+      role: 'error',
+      content: 'Public folder is moving',
+    });
+  });
+
   it('a send the server rejects keeps nothing but the error and resolves false', async () => {
     // [1/3] the server refuses before storing anything (e.g. unsupported attachment)
     const stored: Message[] = [];

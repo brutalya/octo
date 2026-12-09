@@ -23,7 +23,7 @@ fn view_never_contains_full_key() {
         openrouter_api_key: Some("sk-or-v1-SECRETSECRET1234".into()),
         ..Settings::default()
     };
-    let json = serde_json::to_string(&s.view()).unwrap();
+    let json = serde_json::to_string(&s.view_with("", std::path::Path::new("/p"))).unwrap();
     assert!(json.contains("sk-...1234"));
     assert!(!json.contains("SECRET"));
     assert!(!format!("{s:?}").contains("SECRET"));
@@ -31,7 +31,8 @@ fn view_never_contains_full_key() {
 
 #[test]
 fn view_without_key_is_null() {
-    let v = serde_json::to_value(Settings::default().view()).unwrap();
+    let v = serde_json::to_value(Settings::default().view_with("", std::path::Path::new("/p")))
+        .unwrap();
     assert!(v["openrouter_api_key"].is_null());
 }
 
@@ -150,7 +151,10 @@ fn network_name_patch_trims_caps_and_clears() {
     })
     .unwrap();
     assert_eq!(s.network_name.as_deref(), Some("n".repeat(64).as_str()));
-    assert_eq!(s.view().network_name, s.network_name);
+    assert_eq!(
+        s.view_with("", std::path::Path::new("/p")).network_name,
+        s.network_name
+    );
     s.apply(SettingsPatch {
         network_name: Some(" ".into()),
         ..Default::default()
@@ -182,7 +186,7 @@ fn node_name_with_control_characters_is_refused_and_changes_nothing() {
 
 #[test]
 fn view_offers_a_usable_suggested_name() {
-    let v = Settings::default().view();
+    let v = Settings::default().view_with("", std::path::Path::new("/p"));
     let n = &v.suggested_name;
     assert!(!n.is_empty() && n.chars().count() <= 64, "{n:?}");
     assert!(!n.chars().any(char::is_control), "{n:?}");
@@ -201,7 +205,7 @@ fn a_generic_suggestion_carries_a_short_id_so_two_devices_differ() {
     assert_ne!(x, y);
     assert!(x.ends_with(" abcd"), "{x}");
     assert!(x.chars().count() <= 64);
-    let v = Settings::default().view_for("abcdefgh");
+    let v = Settings::default().view_with("abcdefgh", std::path::Path::new("/p"));
     assert!(v.suggested_name.chars().count() <= 64);
 }
 

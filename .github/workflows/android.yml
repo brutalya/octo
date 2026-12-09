@@ -55,6 +55,19 @@ jobs:
           test -f "$dst" || { echo "generated $dst not found"; find gen/android -name 'MainActivity*'; exit 1; }
           echo "--- generated:"; cat "$dst"
           cp android/MainActivity.kt "$dst"
+      # Settings > Files: the folder picker plugin (called from Rust, src/folders.rs) and the
+      # storage permissions a Public folder outside the app needs.
+      - name: Use our folder plugin
+        working-directory: crates/octo-desktop
+        run: |
+          cp android/FolderPlugin.kt gen/android/app/src/main/java/com/octo/app/FolderPlugin.kt
+          manifest=gen/android/app/src/main/AndroidManifest.xml
+          grep -q '<uses-permission android:name="android.permission.INTERNET" />' "$manifest" ||
+            { echo "INTERNET permission line not found in $manifest"; cat "$manifest"; exit 1; }
+          sed -i 's#<uses-permission android:name="android.permission.INTERNET" />#&\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />#' "$manifest"
+          grep -q '<application' "$manifest" || { echo "<application> not found in $manifest"; exit 1; }
+          sed -i '0,/<application/s##<application android:requestLegacyExternalStorage="true"#' "$manifest"
+          echo "--- manifest:"; cat "$manifest"
       # Our launcher icon (adaptive, with a themed monochrome layer). The generated launcher icons
       # are removed first so no ic_launcher resource is defined twice (.png next to .webp).
       - name: Use our launcher icon

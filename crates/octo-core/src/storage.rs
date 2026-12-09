@@ -463,6 +463,13 @@ impl Storage {
             > 0)
     }
 
+    pub fn set_cwd(&self, id: &str, cwd: &str) -> rusqlite::Result<bool> {
+        Ok(self
+            .conn()
+            .execute("UPDATE threads SET cwd=? WHERE id=?", params![cwd, id])?
+            > 0)
+    }
+
     pub fn set_approval(&self, id: &str, approval: Approval) -> rusqlite::Result<bool> {
         Ok(self.conn().execute(
             "UPDATE threads SET approval=? WHERE id=?",

@@ -57,6 +57,7 @@ impl PullError {
             Self::Files(FilesError::NoSpace { needed, free }) => {
                 format!("not enough space here: {needed} bytes needed, {free} free")
             }
+            Self::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
             Self::Files(e) => format!("saving failed: {e}"),
             Self::Share(e) => format!("the file from {name} was refused: {e}"),
             Self::Internal => "internal error".into(),

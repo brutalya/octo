@@ -1,4 +1,5 @@
 mod bridge;
+mod files_root_api;
 mod mcp;
 pub mod node;
 pub mod policy;
@@ -30,6 +31,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
+
+pub use files_root_api::{NativeFolders, OpenFolder, PickFolder};
 
 type Shared = Arc<Hub>;
 
@@ -201,6 +204,7 @@ impl IntoResponse for ApiError {
                 StatusCode::BAD_REQUEST
             }
             CoreError::Files(e) => shares_api::files_status(e),
+            CoreError::FilesRoot(e) => files_root_api::status(e),
             CoreError::Share(e) => shares_api::status(e),
             CoreError::Settings(_)
             | CoreError::Storage(_)
@@ -295,6 +299,8 @@ pub struct AppConfig {
     /// Host name (no port) of the configured listen address, accepted in the `Host` header
     /// besides the loopback names when no token is set.
     pub allowed_host: Option<String>,
+    /// Native folder picker and file manager of the device (desktop app only).
+    pub folders: NativeFolders,
 }
 
 /// The one router builder used by the binary, the desktop app and the tests.
@@ -304,10 +310,12 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         token,
         node,
         allowed_host,
+        folders,
     } = cfg;
     let mcp = Router::new()
         .route("/mcp/{token}", post(mcp::handle))
         .with_state(hub.clone());
+    let files_root = files_root_api::routes(hub.clone(), folders);
     let local = local_api(hub);
     let api = match node {
         Some(n) => {
@@ -338,6 +346,8 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         }
         None => local,
     };
+    // not in `local`: member nodes never reach these through the tunnel
+    let api = api.merge(files_root);
     // an unknown /api path is an API error, never the web UI
     let api = api.fallback(api_not_found);
     let guard_host = token.is_none();
@@ -918,6 +928,7 @@ impl IntoResponse for NodeError {
                 eprintln!("octo: node error: {e}");
                 "network error".to_string()
             }
+            NodeError::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
             // 502: the text says which device or file could not be reached
             _ if status == StatusCode::BAD_GATEWAY => self.to_string(),
             _ if status.is_server_error() => {

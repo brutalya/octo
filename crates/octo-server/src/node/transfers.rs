@@ -228,6 +228,9 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
     }
     let peers = holders(sh, req.space, &req.from)?;
     let files = sh.hub.files().clone();
+    if to_space == Space::Public && files.public_moving() {
+        return Err(NodeError::Files(FilesError::Moving));
+    }
     let dest = to_path.clone();
     let here = tokio::task::spawn_blocking(move || files.size(to_space, &dest))
         .await

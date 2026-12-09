@@ -16,6 +16,7 @@ use tower::ServiceExt;
 
 struct N {
     app: Router,
+    hub: Arc<Hub>,
     _node: Arc<Node>,
     dir: tempfile::TempDir,
 }
@@ -58,7 +59,7 @@ async fn start_with(relay_url: &str, name: &str, opts: NodeOpts) -> N {
     let hub = Arc::new(Hub::new(cfg, &node_id).unwrap());
     let node = Node::start(hub.clone(), dir.path(), opts).unwrap();
     let app = octo_server::app(
-        hub,
+        hub.clone(),
         octo_server::AppConfig {
             node: Some(node.clone()),
             ..Default::default()
@@ -66,6 +67,7 @@ async fn start_with(relay_url: &str, name: &str, opts: NodeOpts) -> N {
     );
     let n = N {
         app,
+        hub,
         _node: node,
         dir,
     };
@@ -595,4 +597,50 @@ async fn an_upload_through_the_tunnel_waits_for_a_slow_answer() {
             .await;
         assert!(got == data, "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_transfer_into_public_during_a_move_fails_with_the_move_as_reason() {
+    eprintln!("[Step 1/3] alpha's Public folder is moving: a new pull into Public is refused");
+    let (a, b, id_b) = two(false).await;
+    b.upload_to("/api/files/public", "big.bin", &sample(BIG))
+        .await;
+    a.hub.files().set_public_moving(true);
+    let (s, v) = a
+        .json(
+            "POST",
+            "/api/files/fetch",
+            Some(json!({"space": "public", "path": "big.bin", "from": [id_b]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "Public folder is moving");
+    assert!(a.transfers().await.is_empty());
+    a.hub.files().set_public_moving(false);
+
+    eprintln!("[Step 2/3] a pull already running when a move starts ends failed, saying why");
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    for _ in 0..400 {
+        if a.transfer(&id).await["bytes_done"].as_u64().unwrap_or(0) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let files = a.hub.files().clone();
+    tokio::task::spawn_blocking(move || files.set_public_moving(true))
+        .await
+        .unwrap();
+    let last = a.settle(&id).await.pop().unwrap();
+    assert_eq!(last["state"], "failed", "{last}");
+    assert_eq!(last["reason"], "Public folder is moving", "{last}");
+
+    eprintln!("[Step 3/3] nothing of it is left in the folder being moved");
+    a.hub.files().set_public_moving(false);
+    let (s, _) = a.raw("/api/files/public/content?path=big.bin").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(leftovers(a.dir.path()).is_empty());
 }

@@ -19,6 +19,11 @@ pub fn list(projects: &Path) -> Vec<Session> {
 }
 
 pub fn read(projects: &Path, id: &str) -> Option<SessionData> {
+    session_file(projects, id).and_then(|f| parse_file(&f))
+}
+
+/// The file of session `id`, in whichever project folder it is.
+pub fn session_file(projects: &Path, id: &str) -> Option<PathBuf> {
     if !valid_id(id) {
         return None;
     }
@@ -27,7 +32,37 @@ pub fn read(projects: &Path, id: &str) -> Option<SessionData> {
         .into_iter()
         .map(|d| d.join(&name))
         .find(|f| f.is_file())
-        .and_then(|f| parse_file(&f))
+}
+
+/// The project folder Claude Code keeps the sessions of working folder `cwd` in: every
+/// character but ASCII letters and digits becomes `-` (one per UTF-16 unit, as in its
+/// JavaScript).
+pub fn project_dir_name(cwd: &Path) -> String {
+    let mut out = String::new();
+    for c in cwd.to_string_lossy().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    out
+}
+
+/// Copies session `id` into the project folder of `cwd` (where `claude --resume` looks once
+/// the thread works there). The original stays; an existing copy is kept.
+pub fn copy_session(projects: &Path, id: &str, cwd: &Path) -> std::io::Result<()> {
+    let Some(src) = session_file(projects, id) else {
+        return Ok(());
+    };
+    let dir = projects.join(project_dir_name(cwd));
+    let dst = dir.join(format!("{id}.jsonl"));
+    if dst == src || std::fs::symlink_metadata(&dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::copy(&src, &dst)?;
+    Ok(())
 }
 
 fn subdirs(projects: &Path) -> Vec<PathBuf> {

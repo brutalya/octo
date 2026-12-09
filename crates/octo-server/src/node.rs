@@ -560,6 +560,9 @@ impl Node {
             return Err(NodeError::BadPath);
         }
         let files = self.sh.hub.files().clone();
+        if files.public_moving() {
+            return Err(NodeError::Files(FilesError::Moving));
+        }
         let p = norm.clone();
         let have = tokio::task::spawn_blocking(move || files.size(Space::Public, &p))
             .await
@@ -2645,6 +2648,9 @@ fn trigger_public(sh: &Arc<Shared>, peer: NodeId) {
 async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
     use octo_core::files::FileKind;
     use octo_core::storage::Space;
+    if sh.hub.files().public_moving() {
+        return; // paused: the next round after the move fetches into the new folder
+    }
     let Some(list) = peer_get(sh, peer, "/api/files/public", MAX_MANIFEST).await else {
         return;
     };
@@ -2658,11 +2664,16 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
     let have: std::collections::HashSet<String> = local.into_iter().map(|e| e.path).collect();
     let (_keep, cancel) = pull::no_cancel();
     for e in remote {
-        if e.kind != FileKind::File || have.contains(&e.path) {
+        // a peer on an older version may list the temp files of its own move
+        let temp = e
+            .path
+            .split('/')
+            .any(|c| c.starts_with(octo_core::files::root::PART_PREFIX));
+        if temp || e.kind != FileKind::File || have.contains(&e.path) {
             continue;
         }
-        if !sh.net().public_sync {
-            return; // turned off meanwhile
+        if !sh.net().public_sync || sh.hub.files().public_moving() {
+            return; // turned off or moving meanwhile
         }
         // Re-checked right before pulling, and the pull only creates (never replaces): a
         // file put here meanwhile is kept.
@@ -2688,6 +2699,8 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
         match res {
             Ok(_) => {}
             Err(pull::PullError::Offline { .. }) => return,
+            // a move started meanwhile, or the folder is gone (an unplugged drive)
+            Err(pull::PullError::Files(FilesError::Moving | FilesError::Unavailable)) => return,
             // A folder or file of that name here is a lasting conflict, and a full disk
             // is reported by the UI: not worth a log line a minute.
             Err(pull::PullError::Files(

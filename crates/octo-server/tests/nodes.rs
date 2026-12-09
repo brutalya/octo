@@ -14,6 +14,7 @@ use tower::ServiceExt;
 
 struct N {
     app: Router,
+    hub: Arc<Hub>,
     _node: Arc<Node>,
     dir: tempfile::TempDir,
     token: Option<String>,
@@ -77,7 +78,7 @@ async fn start_opts(
     )
     .unwrap();
     let app = octo_server::app(
-        hub,
+        hub.clone(),
         octo_server::AppConfig {
             node: Some(node.clone()),
             token: token.map(str::to_string),
@@ -86,6 +87,7 @@ async fn start_opts(
     );
     let n = N {
         app,
+        hub,
         _node: node,
         dir,
         token: token.map(str::to_string),
@@ -1072,7 +1074,7 @@ async fn restart_opts(dir: tempfile::TempDir, opts: NodeOpts) -> N {
     let hub = Arc::new(Hub::new(cfg, &node_id).unwrap());
     let node = Node::start(hub.clone(), dir.path(), opts).unwrap();
     let app = octo_server::app(
-        hub,
+        hub.clone(),
         octo_server::AppConfig {
             node: Some(node.clone()),
             ..Default::default()
@@ -1080,6 +1082,7 @@ async fn restart_opts(dir: tempfile::TempDir, opts: NodeOpts) -> N {
     );
     N {
         app,
+        hub,
         _node: node,
         dir,
         token: None,
@@ -1904,6 +1907,50 @@ async fn public_autosync_brings_missing_files_and_keeps_local_ones() {
     put(&b, "public", "only-beta.txt", b"b").await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(read_public(&a, "only-beta.txt").await, None);
+}
+
+#[tokio::test]
+async fn public_autosync_pauses_while_the_public_folder_moves() {
+    eprintln!("[Step 1/3] alpha has a public file; beta's Public folder is moving");
+    let (a, b, _) = paired_trust(None, None, Some(false)).await;
+    put(&a, "public", "new.txt", b"from alpha").await;
+    b.hub.files().set_public_moving(true);
+
+    eprintln!("[Step 2/3] beta turns auto-sync on: nothing lands while the move runs");
+    let (s, v) = b
+        .json("PATCH", "/api/settings", Some(json!({"public_sync": true})))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(read_public(&b, "new.txt").await, None);
+    let (s, v) = b
+        .json(
+            "POST",
+            "/api/files/public/fetch",
+            Some(json!({"path": "new.txt"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "Public folder is moving");
+
+    eprintln!("[Step 3/3] the move ends: the next pull brings the file");
+    b.hub.files().set_public_moving(false);
+    for sync in [false, true] {
+        let (s, _) = b
+            .json("PATCH", "/api/settings", Some(json!({"public_sync": sync})))
+            .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    for _ in 0..150 {
+        if read_public(&b, "new.txt").await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        read_public(&b, "new.txt").await.as_deref(),
+        Some(&b"from alpha"[..])
+    );
 }
 
 #[tokio::test]
