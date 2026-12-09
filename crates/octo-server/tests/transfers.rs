@@ -332,6 +332,33 @@ async fn move_to_private_pulls_a_public_file_into_the_private_space() {
 }
 
 #[tokio::test]
+async fn a_public_file_here_moves_into_private_with_progress() {
+    // Move to Private of a file this device holds: copied here, never through the browser.
+    let (a, _b, _) = two(false).await;
+    let id_a = a.id().await;
+    let data = sample(BIG);
+    a.upload_to("/api/files/public?path=media", "big.bin", &data)
+        .await;
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "media/big.bin", "from": [id_a],
+               "to_space": "private", "to_path": "media/big.bin"}),
+    )
+    .await;
+    let last = a.settle(&id).await.pop().unwrap();
+    assert_eq!(last["state"], "done", "{last}");
+    assert_eq!(last["total"], BIG as u64);
+    assert_eq!(last["bytes_done"], BIG as u64);
+    assert_eq!(last["from"], id_a.as_str());
+    let (s, got) = a.raw("/api/files/private/content?path=media/big.bin").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(got == data, "the content arrives intact");
+    let (s, _) = a.raw("/api/files/public/content?path=media/big.bin").await;
+    assert_eq!(s, StatusCode::OK, "the caller removes the Public copy");
+    assert!(leftovers(a.dir.path()).is_empty());
+}
+
+#[tokio::test]
 async fn private_files_are_pulled_only_from_a_full_trust_device() {
     // b trusts a fully (it may read b's Private), but a holds b as a public device: a
     // never pulls Private data from it.

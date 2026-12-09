@@ -141,8 +141,8 @@ impl Registry {
     }
 }
 
-/// Holders for a file of `space`: the given members (or all members, online ones first);
-/// Private data is only taken from devices in Private.
+/// Holders for a file of `space`: the given members (this device too, for a local copy) or
+/// all other members, online ones first; Private data is only taken from devices in Private.
 fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, NodeError> {
     let me = sh.key.node_id();
     let mut out: Vec<NodeId> = Vec::new();
@@ -163,7 +163,11 @@ fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, No
     } else {
         for id in from {
             let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
-            if peer == me || out.contains(&peer) {
+            if out.contains(&peer) {
+                continue;
+            }
+            if peer == me {
+                out.push(peer); // a copy within this device
                 continue;
             }
             match sh.trust_of(&peer) {
@@ -182,6 +186,9 @@ fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, No
 }
 
 fn member_name(sh: &Shared, peer: &NodeId) -> String {
+    if *peer == sh.key.node_id() {
+        return sh.name();
+    }
     sh.members
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -289,8 +296,12 @@ async fn run(
             e.view.from_name = name.clone();
         });
         progress.done.store(0, Ordering::Relaxed);
-        let res =
-            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, cancel.clone()).await;
+        let res = if peer == sh.key.node_id() {
+            let (src, dest) = ((space, path), (to_space, to_path));
+            pull::copy_local(sh, src, dest, &progress, cancel.clone()).await
+        } else {
+            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, cancel.clone()).await
+        };
         match res {
             Ok(_) => {
                 reg.end(id, TransferState::Done, None);

@@ -178,6 +178,64 @@ pub(crate) async fn pull_file(
     }
 }
 
+/// Copies a file this device holds into `to_space`/`to_path` (Move to Private of a file
+/// that is here), streamed with progress and cancellation like a pull.
+pub(crate) async fn copy_local(
+    sh: &Arc<Shared>,
+    (space, path): (Space, &str),
+    (to_space, to_path): (Space, &str),
+    progress: &Arc<Progress>,
+    cancel: watch::Receiver<bool>,
+) -> Result<FileEntry, PullError> {
+    let files = sh.hub.files().clone();
+    let (src, dest) = (path.to_string(), to_path.to_string());
+    let progress = progress.clone();
+    tokio::task::spawn_blocking(move || {
+        let (size, inner) = files.open_read(space, &src).map_err(|e| match e {
+            FilesError::NotFound => PullError::Refused {
+                status: 404,
+                msg: None,
+            },
+            e => PullError::Files(e),
+        })?;
+        progress.total.store(size, Ordering::Relaxed);
+        files
+            .ensure_space(to_space, size)
+            .map_err(PullError::Files)?;
+        let mut reader = Counting {
+            inner,
+            progress: &progress,
+            cancel: &cancel,
+        };
+        files
+            .write_from(to_space, &dest, &mut reader)
+            .map_err(|e| match *cancel.borrow() {
+                true => PullError::Cancelled,
+                false => PullError::Files(e),
+            })
+    })
+    .await
+    .map_err(|_| PullError::Internal)?
+}
+
+/// A reader that counts what it hands out and stops once `cancel` turns true.
+struct Counting<'a, R> {
+    inner: R,
+    progress: &'a Progress,
+    cancel: &'a watch::Receiver<bool>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counting<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if *self.cancel.borrow() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
 /// The `error` of a refusing peer's JSON body, if it sends one in time.
 async fn error_message(f: &mut Framed) -> Option<String> {
     let mut body = Vec::new();
