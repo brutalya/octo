@@ -60,6 +60,10 @@ Without a token the API only answers requests whose `Host` header is `127.0.0.1`
 
 The relay listener (`--relay-addr`) only forwards end-to-end encrypted frames between nodes of one network id and sees no plaintext. Without `--relay-secret-file` it is open to any Octo node; with it, upgrades without `Authorization: Bearer <secret>` get 401 before any handshake. `/healthz` stays open.
 
+## Limits
+
+Files have no size cap: uploads, downloads and transfers between devices stream through a temp file next to the target (fsync, then an atomic rename), so memory stays bounded. A file is refused with `507 {code: "insufficient_space", needed, free}` when the disk would keep less than 256 MiB free. Other request bodies (JSON) are capped at 16 MB; files in a Private share at 50 MB. A reverse proxy in front of the node must allow large bodies (Nginx / NPM: `client_max_body_size 0;` and `proxy_request_buffering off;` in the Advanced tab).
+
 ## Troubleshooting
 
 - Provider (Claude Code, Antigravity) missing on a node: the node looks up `claude` / `agy` in its PATH, then in `$HOME/.local/bin`. A service or non-login shell often lacks the installer's directory in PATH. The node log prints `octo: <name> not found in PATH or <dirs>` once. Install the CLI in one of those places or pass `--claude-bin <path>` / `--agy-bin <path>` (a path with a directory part is used as is).

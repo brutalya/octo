@@ -42,6 +42,12 @@ pub fn is_thread_messages(path: &str) -> bool {
     matches!(seg.as_slice(), ["threads", id, "messages"] if !id.is_empty())
 }
 
+/// True for a file upload (`POST /api/files/{space}`): its body is streamed through the
+/// tunnel instead of buffered, and has no size limit besides the target's free space.
+pub fn is_upload(method: &str, path: &str) -> bool {
+    method == "POST" && matches!(segments(path).as_slice(), ["files", "public" | "private"])
+}
+
 /// Collects every share unit id referenced in `attachments` of a `POST /api/threads/{id}/messages`
 /// JSON body. Fails closed (`None`) if the body is not a JSON object, `attachments` is present and
 /// not an array, or any attachment's `unit` field is not null/string.

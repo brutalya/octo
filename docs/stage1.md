@@ -22,8 +22,9 @@ Add HTTP providers next to CLI ones. `ProviderKind { Claude, Antigravity, Ollama
 | Method | Path | Notes |
 |---|---|---|
 | GET | /files/:space | tree `[{path, kind: file|dir, size, modified}]` |
-| POST | /files/:space?path=dir/ | multipart upload (limit 50 MB) |
-| GET | /files/:space/content?path= | download (decrypted for private) |
+| POST | /files/:space?path=dir/ | multipart upload, streamed (no size cap; 507 `insufficient_space` when it does not fit) |
+| GET | /files/:space/content?path= | download, streamed with `Content-Length` (decrypted for private) |
+| GET | /files/:space/free | `{free}`: bytes a new file may take (free disk space less a 256 MiB margin) |
 | POST | /files/:space/dir?path= | mkdir |
 | PATCH | /files/:space?path= | `{new_path}` rename/move |
 | DELETE | /files/:space?path= | file or empty dir |
@@ -45,7 +46,7 @@ Path validation: relative, no `..`, no absolute, normalized — pure fn with tes
 - `ProviderKind` serializes as `"openrouter"` (not serde's default `open_router`), matching the DB value and the TS type.
 - `GET /files/:space` returns a flat list ordered component-wise (a dir is followed by its children), not a nested tree; the client builds the tree. Entries carry `modified` (unix ms). The private `index.bin` additionally stores `kind` and `modified`.
 - Private blobs are bound to their id as AEAD associated data (and `index.bin` to a fixed tag), so blobs cannot be swapped between files undetected. Key/dirs: `<data>/keys/private.key` is created on first private access, not at startup.
-- Upload (`POST /files/:space?path=dir/`): each multipart file part is stored at `dir/<filename>`; the filename may itself contain `/` subpaths (validated). An existing file is overwritten; rename onto an existing path is 409; deleting a non-empty dir is 409. Parent dirs are created implicitly. The 50 MB limit is the request body limit (413).
+- Upload (`POST /files/:space?path=dir/`): each multipart file part is stored at `dir/<filename>`; the filename may itself contain `/` subpaths (validated). An existing file is overwritten; rename onto an existing path is 409; deleting a non-empty dir is 409. Parent dirs are created implicitly. Each part is streamed to a temp file next to the target (fsynced, then renamed), so memory stays bounded and a cut upload leaves nothing. A request whose `Content-Length` would leave less than 256 MiB free is refused up front with 507 `{error, code: "insufficient_space", needed, free}`.
 - Public store never follows or lists symlinks; any symlink component in a requested path is rejected.
 - Downloads are served as `application/octet-stream` with `nosniff` and `CSP: sandbox` so user files cannot run script in the app origin.
 - Attachments are inlined only into the turn that carries them; earlier turns are re-sent as their plain message text (token economy). The stored message keeps `attachments` refs, the `content` stays the user's text.

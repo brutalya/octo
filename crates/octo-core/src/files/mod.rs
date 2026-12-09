@@ -141,7 +141,10 @@ impl Files {
         match space {
             Space::Public => {
                 let (n, f) = self.public.open_read(path)?;
-                Ok((n, Box::new(std::io::BufReader::with_capacity(128 * 1024, f))))
+                Ok((
+                    n,
+                    Box::new(std::io::BufReader::with_capacity(128 * 1024, f)),
+                ))
             }
             Space::Private => self.private()?.open_read(path),
         }

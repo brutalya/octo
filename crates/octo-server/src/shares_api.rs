@@ -1,7 +1,7 @@
 //! Local API of the share units (`/api/shares`, docs/private-folders.md). Not reachable through
 //! the tunnel: only this device's own UI uses it.
+use crate::MAX_SHARE_FILE;
 use crate::node::{Node, NodeError};
-use crate::{MAX_UPLOAD, UPLOAD_LIMIT};
 use axum::extract::multipart::MultipartError;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -31,7 +31,7 @@ pub(crate) fn routes(node: Arc<Node>) -> Router {
             "/shares/{id}/files",
             get(files)
                 .post(upload)
-                .layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                .layer(DefaultBodyLimit::max(MAX_SHARE_FILE + 64 * 1024)),
         )
         .route(
             "/shares/{id}/files/{fid}",
@@ -57,10 +57,26 @@ pub(crate) fn files_status(f: &FilesError) -> StatusCode {
         | FilesError::NotDir
         | FilesError::HashMismatch
         | FilesError::Invalid => StatusCode::BAD_REQUEST,
+        FilesError::NoSpace { .. } => StatusCode::INSUFFICIENT_STORAGE,
         FilesError::Crypto(_) | FilesError::Corrupt | FilesError::Serialize | FilesError::Io(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }
+}
+
+/// 507 `{error, code: "insufficient_space", needed, free}` when `f` is a lack of disk space.
+pub(crate) fn no_space(f: &FilesError) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let FilesError::NoSpace { needed, free } = f else {
+        return None;
+    };
+    let body = serde_json::json!({
+        "error": f.to_string(),
+        "code": "insufficient_space",
+        "needed": needed,
+        "free": free,
+    });
+    Some((StatusCode::INSUFFICIENT_STORAGE, axum::Json(body)).into_response())
 }
 
 /// HTTP status of a share error.
@@ -176,7 +192,7 @@ async fn upload(
             Ok(d) => d,
             Err(e) => return multipart(e),
         };
-        if data.len() > MAX_UPLOAD {
+        if data.len() > MAX_SHARE_FILE {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
         let target = if q.path.is_empty() {

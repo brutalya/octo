@@ -149,7 +149,10 @@ fn a_failed_private_write_leaves_nothing_behind() {
     let s = PrivateFiles::open(d.path(), key()).unwrap();
     s.write("keep.txt", b"original").unwrap();
     let before = blob_files(d.path());
-    assert!(s.write_from("keep.txt", &mut Broken { ok: 200_000 }).is_err());
+    assert!(
+        s.write_from("keep.txt", &mut Broken { ok: 200_000 })
+            .is_err()
+    );
     assert_eq!(s.read("keep.txt").unwrap(), b"original");
     assert_eq!(blob_files(d.path()), before, "no partial blob is left");
     assert!(s.write_from("new.txt", &mut Broken { ok: 10 }).is_err());
@@ -248,7 +251,10 @@ fn free_space_is_checked_with_a_margin() {
             }
             other => panic!("expected NoSpace, got {other:?}"),
         }
-        let msg = files.ensure_space(space, u64::MAX / 4).unwrap_err().to_string();
+        let msg = files
+            .ensure_space(space, u64::MAX / 4)
+            .unwrap_err()
+            .to_string();
         assert!(msg.contains("insufficient space"), "{msg}");
     }
 }

@@ -38,7 +38,7 @@ Starts the server (127.0.0.1:7878) and Vite (http://localhost:5173).
     cd web && npm ci && npm run build
     cd .. && cargo run --release -p octo-server
 
-Open http://127.0.0.1:7878. `web/dist` is built locally and is not in git. Flags: [docs/deploy.md](docs/deploy.md#flags).
+Open http://127.0.0.1:7878. `web/dist` is built locally and is not in git. Flags: [docs/deploy.md](docs/deploy.md#flags). File sizes are limited only by free disk space: [docs/deploy.md](docs/deploy.md#limits).
 
 ## Checks
 

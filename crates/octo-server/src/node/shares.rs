@@ -19,6 +19,8 @@ pub(super) enum ShareMsg {
 }
 
 const SHARES_PREFIX: &str = "/api/sync/shares/";
+/// Largest file in a share: share files are still sealed and moved whole in memory.
+const MAX_BLOB: usize = crate::MAX_SHARE_FILE;
 
 impl Shared {
     /// This device's view of the network for share decisions.

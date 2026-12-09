@@ -1,3 +1,4 @@
+mod bridge;
 mod mcp;
 pub mod node;
 pub mod policy;
@@ -175,6 +176,15 @@ impl IntoResponse for ApiError {
                 return (e.status(), body).into_response();
             }
         };
+        let space = match &err {
+            CoreError::Files(f) | CoreError::Share(octo_core::shares::ShareError::Files(f)) => {
+                shares_api::no_space(f)
+            }
+            _ => None,
+        };
+        if let Some(r) = space {
+            return r;
+        }
         let status = match &err {
             CoreError::NotFound => StatusCode::NOT_FOUND,
             CoreError::Busy => StatusCode::CONFLICT,
@@ -266,10 +276,11 @@ struct RenameBody {
     new_path: String,
 }
 
-/// Largest accepted file upload / blob (50 MB). Defined once for the API, the tunnel and sync.
-pub(crate) const MAX_UPLOAD: usize = 50 * 1024 * 1024;
-/// Upload request limit: the file plus multipart framing. Also the largest tunneled body.
-pub(crate) const UPLOAD_LIMIT: usize = MAX_UPLOAD + 64 * 1024;
+/// Largest buffered request body (JSON and the like). File uploads are streamed and have no
+/// size limit besides the free disk space.
+pub(crate) const MAX_JSON: usize = 16 * 1024 * 1024;
+/// Largest file in a Private share: share files are sealed and moved whole in memory.
+pub(crate) const MAX_SHARE_FILE: usize = 50 * 1024 * 1024;
 
 /// Everything that varies between the server binary, the desktop app and the tests.
 #[derive(Default)]
@@ -529,9 +540,10 @@ fn local_api(hub: Shared) -> Router {
                 .post(upload_files)
                 .patch(rename_file)
                 .delete(delete_file)
-                .layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                .layer(DefaultBodyLimit::disable()),
         )
         .route("/files/{space}/content", get(file_content))
+        .route("/files/{space}/free", get(free_space))
         .route("/files/{space}/dir", post(make_dir))
         .with_state(hub)
 }
@@ -742,20 +754,27 @@ async fn upload_files(
     State(h): State<Shared>,
     Path(space): Path<Space>,
     Query(q): Query<PathQuery>,
+    headers: axum::http::HeaderMap,
     mut mp: Multipart,
 ) -> ApiResult<impl IntoResponse> {
+    // What the client announces; refused up front when it cannot fit.
+    let announced = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if let Some(len) = announced {
+        files_blocking(&h, move |f| f.ensure_space(space, len)).await?;
+    }
     let mut saved = vec![];
-    while let Some(field) = mp.next_field().await? {
+    while let Some(mut field) = mp.next_field().await? {
         let Some(name) = field.file_name().map(str::to_string) else {
             continue;
         };
-        let data = field.bytes().await?;
         let target = if q.path.is_empty() {
             name
         } else {
             format!("{}/{name}", q.path)
         };
-        saved.push(files_blocking(&h, move |f| f.write(space, &target, &data)).await?);
+        saved.push(store_field(&h, space, target, &mut field).await?);
     }
     if saved.is_empty() {
         return Err(CoreError::Invalid("no file in request").into());
@@ -763,21 +782,67 @@ async fn upload_files(
     Ok(Json(saved))
 }
 
+/// Streams one multipart file to the store chunk by chunk: memory stays bounded whatever
+/// the size; a cut upload leaves nothing behind.
+async fn store_field(
+    h: &Shared,
+    space: Space,
+    target: String,
+    field: &mut axum::extract::multipart::Field<'_>,
+) -> ApiResult<octo_core::files::FileEntry> {
+    let (feed, mut reader) = bridge::channel();
+    let files = h.files().clone();
+    let writer = tokio::task::spawn_blocking(move || files.write_from(space, &target, &mut reader));
+    loop {
+        match field.chunk().await {
+            Ok(Some(c)) => {
+                if !feed.send(c).await {
+                    break; // the writer failed: its error is the answer
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                feed.fail("upload cut off").await;
+                let _ = writer.await;
+                return Err(e.into());
+            }
+        }
+    }
+    drop(feed);
+    let entry = writer.await.map_err(|e| {
+        eprintln!("octo: upload task failed: {e}");
+        ApiError::Core(CoreError::Internal("task failed"))
+    })??;
+    Ok(entry)
+}
+
 async fn file_content(
     State(h): State<Shared>,
     Path(space): Path<Space>,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    let data = files_blocking(&h, move |f| f.read(space, &q.path)).await?;
+    let (size, reader) = files_blocking(&h, move |f| f.open_read(space, &q.path)).await?;
     // Never rendered by the browser: user files share the app's origin.
     Ok((
         [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CONTENT_SECURITY_POLICY, "sandbox"),
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
         ],
-        data,
+        bridge::reader_body(reader),
     ))
+}
+
+/// Bytes a new file may take in `space` (free disk space less the safety margin).
+async fn free_space(
+    State(h): State<Shared>,
+    Path(space): Path<Space>,
+) -> ApiResult<impl IntoResponse> {
+    let free = files_blocking(&h, move |f| f.free_space(space)).await?;
+    Ok(Json(json!({
+        "free": free.saturating_sub(octo_core::files::SPACE_MARGIN)
+    })))
 }
 
 async fn make_dir(
@@ -810,14 +875,22 @@ async fn delete_file(
 
 impl IntoResponse for NodeError {
     fn into_response(self) -> Response {
+        if let NodeError::Files(f) | NodeError::Share(octo_core::shares::ShareError::Files(f)) =
+            &self
+            && let Some(r) = shares_api::no_space(f)
+        {
+            return r;
+        }
         let status = match &self {
             NodeError::NoRelay | NodeError::BadCode | NodeError::BadPath | NodeError::BadRelay => {
                 StatusCode::BAD_REQUEST
             }
             NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             NodeError::Busy | NodeError::InNetwork => StatusCode::CONFLICT,
-            NodeError::NoPending | NodeError::UnknownNode => StatusCode::NOT_FOUND,
-            NodeError::Guest => StatusCode::FORBIDDEN,
+            NodeError::NoPending | NodeError::UnknownNode | NodeError::UnknownTransfer => {
+                StatusCode::NOT_FOUND
+            }
+            NodeError::Guest | NodeError::NotInPrivate => StatusCode::FORBIDDEN,
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
             NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             NodeError::Share(e) => shares_api::status(e),
@@ -843,6 +916,9 @@ impl IntoResponse for NodeError {
 fn node_routes(node: Arc<Node>) -> Router {
     Router::new()
         .route("/files/public/fetch", post(public_fetch))
+        .route("/files/fetch", post(fetch_file))
+        .route("/transfers", get(list_transfers))
+        .route("/transfers/{id}", axum::routing::delete(cancel_transfer))
         .route("/nodes", get(list_nodes))
         .route("/nodes/{id}", axum::routing::delete(remove_node))
         .route("/nodes/{id}/trust", axum::routing::patch(set_node_trust))
@@ -877,6 +953,26 @@ async fn public_fetch(
     Json(b): Json<PublicFetchBody>,
 ) -> Result<StatusCode, NodeError> {
     n.public_fetch(&b.path, &b.from).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fetch_file(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<node::FetchRequest>,
+) -> Result<impl IntoResponse, NodeError> {
+    let id = n.fetch(b).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "id": id }))))
+}
+
+async fn list_transfers(State(n): State<Arc<Node>>) -> impl IntoResponse {
+    Json(n.transfers())
+}
+
+async fn cancel_transfer(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, NodeError> {
+    n.cancel_transfer(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

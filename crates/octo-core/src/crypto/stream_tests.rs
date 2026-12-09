@@ -106,7 +106,14 @@ fn a_segment_from_another_file_fails() {
 #[test]
 fn tampering_fails() {
     let ct = seal(&data(SEGMENT + 5), b"a");
-    for at in [0, 9, HEADER_LEN - 1, HEADER_LEN, HEADER_LEN + SEGMENT + 3, ct.len() - 1] {
+    for at in [
+        0,
+        9,
+        HEADER_LEN - 1,
+        HEADER_LEN,
+        HEADER_LEN + SEGMENT + 3,
+        ct.len() - 1,
+    ] {
         let mut t = ct.clone();
         t[at] ^= 1;
         assert!(open(&t, b"a").is_err(), "flip at {at}");

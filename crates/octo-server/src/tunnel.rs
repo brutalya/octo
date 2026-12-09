@@ -2,7 +2,7 @@
 //!
 //! Request:  `u32 BE len || JSON ReqHead || body bytes... || end`.
 //! Response: `u32 BE len || JSON RespHead || body bytes... || end`.
-use octo_net::mux::Stream;
+use octo_net::mux::{Stream, StreamWriter};
 use octo_net::{NetError, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -34,14 +34,13 @@ impl Framed {
         Self { s, buf: Vec::new() }
     }
 
+    /// Writes to this stream while it is being read elsewhere (see [`Stream::writer`]).
+    pub fn writer(&self) -> FramedWriter {
+        FramedWriter(self.s.writer())
+    }
+
     pub async fn send_head<T: Serialize>(&self, h: &T) -> Result<()> {
-        let j = serde_json::to_vec(h)?;
-        if j.len() > MAX_HEAD {
-            return Err(NetError::TooLarge);
-        }
-        let mut b = (j.len() as u32).to_be_bytes().to_vec();
-        b.extend_from_slice(&j);
-        self.s.write(&b).await
+        self.writer().send_head(h).await
     }
 
     pub async fn read_head<T: DeserializeOwned>(&mut self) -> Result<T> {
@@ -73,10 +72,7 @@ impl Framed {
     }
 
     pub async fn write(&self, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.s.write(data).await
+        self.writer().write(data).await
     }
 
     pub async fn finish(&self) -> Result<()> {
@@ -85,5 +81,36 @@ impl Framed {
 
     pub async fn reset(&self) {
         self.s.reset().await
+    }
+}
+
+/// The writing half of a [`Framed`].
+#[derive(Clone)]
+pub struct FramedWriter(StreamWriter);
+
+impl FramedWriter {
+    pub async fn send_head<T: Serialize>(&self, h: &T) -> Result<()> {
+        let j = serde_json::to_vec(h)?;
+        if j.len() > MAX_HEAD {
+            return Err(NetError::TooLarge);
+        }
+        let mut b = (j.len() as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(&j);
+        self.0.write(&b).await
+    }
+
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.0.write(data).await
+    }
+
+    pub async fn finish(&self) -> Result<()> {
+        self.0.finish().await
+    }
+
+    pub async fn reset(&self) {
+        self.0.reset().await
     }
 }

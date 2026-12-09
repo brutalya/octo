@@ -82,10 +82,7 @@ impl PublicFiles {
         }
         let parent = p.parent().ok_or(FilesError::Invalid)?;
         fs::create_dir_all(parent).map_err(not_dir)?;
-        let tmp = parent.join(format!(
-            "{PART_PREFIX}{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let tmp = parent.join(format!("{PART_PREFIX}{}", uuid::Uuid::new_v4().simple()));
         let written = (|| -> Result<(), FilesError> {
             let mut f = fs::File::create_new(&tmp)?;
             let mut w = std::io::BufWriter::with_capacity(256 * 1024, &mut f);

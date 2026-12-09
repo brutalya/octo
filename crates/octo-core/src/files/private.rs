@@ -483,7 +483,9 @@ fn sweep(root: &Path, index: &Index) {
         let is_id = |n: &str| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit());
         let partial = name.strip_suffix(".part").is_some_and(is_id);
         let blob_like = is_id(name);
-        if (partial || (blob_like && !used.contains(name))) && e.file_type().is_ok_and(|t| t.is_file()) {
+        if (partial || (blob_like && !used.contains(name)))
+            && e.file_type().is_ok_and(|t| t.is_file())
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }

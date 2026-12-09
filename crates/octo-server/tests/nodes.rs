@@ -1396,7 +1396,8 @@ async fn pairing_does_not_overwrite_changes_made_while_it_runs() {
 }
 
 #[tokio::test]
-async fn oversized_forward_body_is_413() {
+async fn oversized_forward_json_body_is_413() {
+    // file uploads stream through without a cap; other bodies (JSON) keep a limit
     let url = relay().await;
     let a = start(&url, "alpha", None, None).await;
     let id = a.id().await;
@@ -1405,7 +1406,7 @@ async fn oversized_forward_body_is_413() {
         .app
         .clone()
         .oneshot(
-            Request::post(format!("/api/nodes/{id}/files/public"))
+            Request::post(format!("/api/nodes/{id}/threads"))
                 .body(Body::from(big))
                 .unwrap(),
         )

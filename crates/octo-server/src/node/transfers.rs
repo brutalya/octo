@@ -1,0 +1,312 @@
+//! Node-side file transfers ("Get here", "Move to Private"): this device pulls a file straight
+//! from the holder, one transfer at a time, with progress the UI polls and a cancel. Done and
+//! cancelled transfers are dropped from the list a little after they end; a failed one stays
+//! (with its reason) until it is dismissed or tried again.
+use super::pull::{self, Progress, PullError};
+use super::{NodeError, Shared};
+use octo_core::files::FilesError;
+use octo_core::storage::Space;
+use octo_net::identity::NodeId;
+use octo_net::membership::Trust;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, watch};
+
+/// How long a done or cancelled transfer stays in the list (so the UI sees how it ended).
+const KEEP_ENDED: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Deserialize)]
+pub struct FetchRequest {
+    pub space: Space,
+    pub path: String,
+    /// Holders to pull from, in order; empty = any member (online ones first).
+    #[serde(default)]
+    pub from: Vec<String>,
+    /// Where the file lands here (default: the same space and path).
+    #[serde(default)]
+    pub to_space: Option<Space>,
+    #[serde(default)]
+    pub to_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferView {
+    pub id: String,
+    pub space: Space,
+    pub path: String,
+    pub to_space: Space,
+    pub to_path: String,
+    /// The holder pulled from (the current one while running).
+    pub from: String,
+    pub from_name: String,
+    pub bytes_done: u64,
+    /// Size announced by the holder; 0 until known.
+    pub total: u64,
+    pub state: TransferState,
+    /// Why it failed, for the UI (e.g. "beta went offline").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+struct Entry {
+    view: TransferView,
+    progress: Arc<Progress>,
+    cancel: watch::Sender<bool>,
+    ended: Option<Instant>,
+}
+
+impl Entry {
+    fn active(&self) -> bool {
+        self.ended.is_none()
+    }
+}
+
+pub(super) struct Registry {
+    list: Mutex<Vec<Entry>>,
+    /// One transfer runs at a time; the rest wait their turn.
+    gate: Arc<Semaphore>,
+    next: AtomicU64,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            list: Mutex::new(Vec::new()),
+            gate: Arc::new(Semaphore::new(1)),
+            next: AtomicU64::new(1),
+        }
+    }
+}
+
+impl Registry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, id: &str, f: impl FnOnce(&mut Entry)) {
+        if let Some(e) = self.lock().iter_mut().find(|e| e.view.id == id) {
+            f(e);
+        }
+    }
+
+    fn end(&self, id: &str, state: TransferState, reason: Option<String>) {
+        self.update(id, |e| {
+            e.view.state = state;
+            e.view.reason = reason;
+            e.ended = Some(Instant::now());
+        });
+    }
+
+    pub(super) fn views(&self) -> Vec<TransferView> {
+        let mut g = self.lock();
+        g.retain(|e| {
+            e.view.state == TransferState::Failed
+                || e.ended.is_none_or(|t| t.elapsed() < KEEP_ENDED)
+        });
+        g.iter()
+            .map(|e| {
+                let mut v = e.view.clone();
+                v.bytes_done = e.progress.done.load(Ordering::Relaxed);
+                v.total = e.progress.total.load(Ordering::Relaxed);
+                v
+            })
+            .collect()
+    }
+
+    /// Cancels a waiting or running transfer, or dismisses one that ended.
+    pub(super) fn cancel(&self, id: &str) -> Result<(), NodeError> {
+        let mut g = self.lock();
+        let i = g
+            .iter()
+            .position(|e| e.view.id == id)
+            .ok_or(NodeError::UnknownTransfer)?;
+        if g[i].active() {
+            g[i].cancel.send_replace(true); // stored even before the run subscribes
+        } else {
+            g.remove(i);
+        }
+        Ok(())
+    }
+}
+
+/// Holders for a file of `space`: the given members (or all members, online ones first);
+/// Private data is only taken from devices in Private.
+fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, NodeError> {
+    let me = sh.key.node_id();
+    let mut out: Vec<NodeId> = Vec::new();
+    if from.is_empty() {
+        let online = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut rest = Vec::new();
+        for m in sh.membership().members() {
+            if m.node_id == me || (space == Space::Private && m.trust != Trust::Full) {
+                continue;
+            }
+            if online.get(&m.node_id).is_some_and(|p| p.0) {
+                out.push(m.node_id);
+            } else {
+                rest.push(m.node_id);
+            }
+        }
+        out.extend(rest);
+    } else {
+        for id in from {
+            let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
+            if peer == me || out.contains(&peer) {
+                continue;
+            }
+            match sh.trust_of(&peer) {
+                None => return Err(NodeError::UnknownNode),
+                Some(Trust::Full) => {}
+                Some(_) if space == Space::Private => return Err(NodeError::NotInPrivate),
+                Some(_) => {}
+            }
+            out.push(peer);
+        }
+    }
+    if out.is_empty() {
+        return Err(NodeError::UnknownNode);
+    }
+    Ok(out)
+}
+
+fn member_name(sh: &Shared, peer: &NodeId) -> String {
+    sh.members
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(peer)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| peer.to_string().chars().take(8).collect())
+}
+
+/// Queues a pull of `req.path` and returns its id at once. Refused up front: a bad path, a
+/// file already at the destination, an unknown holder, Private data from outside Private.
+pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String, NodeError> {
+    let norm = |p: &str| match octo_core::files::path::normalize(p) {
+        Ok(n) if !n.is_empty() => Ok(n),
+        _ => Err(NodeError::BadPath),
+    };
+    let path = norm(&req.path)?;
+    let to_path = match &req.to_path {
+        Some(p) => norm(p)?,
+        None => path.clone(),
+    };
+    let to_space = req.to_space.unwrap_or(req.space);
+    let peers = holders(sh, req.space, &req.from)?;
+    let files = sh.hub.files().clone();
+    let dest = to_path.clone();
+    let here = tokio::task::spawn_blocking(move || files.size(to_space, &dest))
+        .await
+        .map_err(|_| NodeError::Internal)?;
+    match here {
+        Ok(_) => return Err(NodeError::Files(FilesError::Exists)),
+        Err(FilesError::NotFound) => {}
+        Err(e) => return Err(NodeError::Files(e)),
+    }
+    let reg = &sh.transfers;
+    let id = {
+        let mut g = reg.lock();
+        let same = |e: &Entry| e.view.to_space == to_space && e.view.to_path == to_path;
+        if let Some(e) = g.iter().find(|e| e.active() && same(e)) {
+            return Ok(e.view.id.clone()); // already on its way
+        }
+        g.retain(|e| !same(e)); // a retry replaces the failed one
+        let id = format!("t{}", reg.next.fetch_add(1, Ordering::Relaxed));
+        let (cancel, _) = watch::channel(false);
+        g.push(Entry {
+            view: TransferView {
+                id: id.clone(),
+                space: req.space,
+                path: path.clone(),
+                to_space,
+                to_path: to_path.clone(),
+                from: peers[0].to_string(),
+                from_name: member_name(sh, &peers[0]),
+                bytes_done: 0,
+                total: 0,
+                state: TransferState::Queued,
+                reason: None,
+            },
+            progress: Arc::new(Progress::default()),
+            cancel,
+            ended: None,
+        });
+        id
+    };
+    let sh2 = sh.clone();
+    let id2 = id.clone();
+    sh.spawn(async move {
+        run(&sh2, &id2, req.space, &path, to_space, &to_path, peers).await;
+    });
+    Ok(id)
+}
+
+async fn run(
+    sh: &Arc<Shared>,
+    id: &str,
+    space: Space,
+    path: &str,
+    to_space: Space,
+    to_path: &str,
+    peers: Vec<NodeId>,
+) {
+    let reg = &sh.transfers;
+    let found = reg
+        .lock()
+        .iter()
+        .find(|e| e.view.id == id)
+        .map(|e| (e.cancel.subscribe(), e.progress.clone()));
+    let Some((mut cancel, progress)) = found else {
+        return;
+    };
+    let gate = reg.gate.clone();
+    let permit = tokio::select! {
+        p = gate.acquire_owned() => p.ok(),
+        _ = cancel.wait_for(|c| *c) => None,
+    };
+    let Some(_permit) = permit else {
+        reg.end(id, TransferState::Cancelled, None);
+        return;
+    };
+    let uri = pull::content_uri(space, path);
+    let mut last: Option<(PullError, String)> = None;
+    for peer in peers {
+        let name = member_name(sh, &peer);
+        reg.update(id, |e| {
+            e.view.state = TransferState::Running;
+            e.view.from = peer.to_string();
+            e.view.from_name = name.clone();
+        });
+        progress.done.store(0, Ordering::Relaxed);
+        let res =
+            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, cancel.clone()).await;
+        match res {
+            Ok(_) => {
+                reg.end(id, TransferState::Done, None);
+                return;
+            }
+            // Nothing moved yet: the next holder may have it.
+            Err(e @ PullError::Offline { moved: false }) => last = Some((e, name)),
+            Err(e) => {
+                last = Some((e, name));
+                break;
+            }
+        }
+    }
+    match last {
+        Some((PullError::Cancelled, _)) => reg.end(id, TransferState::Cancelled, None),
+        Some((e, name)) => reg.end(id, TransferState::Failed, Some(e.reason(&name))),
+        None => reg.end(id, TransferState::Failed, Some("no holder".into())),
+    }
+}
