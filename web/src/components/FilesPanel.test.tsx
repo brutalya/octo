@@ -181,6 +181,45 @@ describe('FilesPanel', () => {
       vi.unstubAllGlobals();
     });
 
+    describe('a file larger than the chat takes (20 MB a file)', () => {
+      const MB = 1024 * 1024;
+      const big = (path: string, size: number): FileEntry => ({ path, kind: 'file', size, modified: 1 });
+      let fetchMock: ReturnType<typeof vi.fn>;
+
+      beforeEach(() => {
+        useNodesStore.setState({ selectedId: null });
+        useTransfersStore.setState({ list: [], uploads: [], batch: [] });
+        fetchMock = vi.fn(async (url: string) => {
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/files/fetch') return new Response(JSON.stringify({ id: 'tx1' }), { status: 202 });
+          return new Response('[]');
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        useFilesStore.setState({
+          loadOthers,
+          entries: { private: [], public: [] },
+          others: { private: [], public: [{ id: 'pc', name: 'pc', entries: [big('big.bin', 30 * MB)] }] },
+        });
+      });
+      afterEach(() => vi.unstubAllGlobals());
+
+      it('cannot be picked for the chat, even under 40 MB in total', async () => {
+        render(<FilesPanel />);
+        await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+        expect(screen.getByText('Up to 20 MB a file')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Attach to chat' })).toBeDisabled();
+      });
+
+      it('is refused from the row menu with the same words, before anything is pulled', async () => {
+        render(<FilesPanel />);
+        fireEvent.contextMenu(screen.getByText('big.bin'));
+        await userEvent.click(screen.getByRole('menuitem', { name: 'Attach to chat' }));
+        expect(screen.getByRole('status')).toHaveTextContent('Up to 20 MB a file');
+        expect(fetchMock).not.toHaveBeenCalledWith('/api/files/fetch', expect.anything());
+        expect(useAttachStore.getState().fromFiles).toEqual([]);
+      });
+    });
+
     it('a file that landed here meanwhile (the pull answers 409) is attached without an error', async () => {
       useNodesStore.setState({ selectedId: null });
       useTransfersStore.setState({ list: [], uploads: [], batch: [] });
