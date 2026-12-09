@@ -5,6 +5,7 @@ import type {
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, TrustLevel,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
+import type { FetchRequest, TransferView } from './transfers';
 
 const LOCAL = '/api';
 let base = LOCAL;
@@ -70,6 +71,33 @@ async function requestAt(prefix: string, path: string, init?: RequestInit): Prom
     throw new ApiError(res.status, errorMessage(text, res.status));
   }
   return res;
+}
+
+/** Bytes sent so far and the total (0 = unknown). */
+export type OnProgress = (done: number, total: number) => void;
+
+/** A POST that reports upload progress (fetch cannot); same auth and errors as `requestAt`. */
+function postWithProgress(url: string, body: FormData, onProgress: OnProgress, signal?: AbortSignal): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    const token = (window as { __OCTO_TOKEN__?: string }).__OCTO_TOKEN__;
+    if (token) x.setRequestHeader('authorization', `Bearer ${token}`);
+    x.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : 0);
+    x.onload = () => {
+      if (x.status < 200 || x.status >= 300) return reject(new ApiError(x.status, errorMessage(x.responseText, x.status)));
+      try {
+        resolve(JSON.parse(x.responseText));
+      } catch {
+        reject(new Error('Bad answer from the server'));
+      }
+    };
+    x.onerror = () => reject(new Error('Upload failed'));
+    x.onabort = () => reject(new DOMException('Upload cancelled', 'AbortError'));
+    if (signal?.aborted) return reject(new DOMException('Upload cancelled', 'AbortError'));
+    signal?.addEventListener('abort', () => x.abort(), { once: true });
+    x.send(body);
+  });
 }
 
 /** Abort init for a request that must not hang forever (dead connection after resume). */
@@ -190,10 +218,29 @@ export const api = {
   fileBlobOn: async (nodeId: string | null, space: Space, path: string): Promise<Blob> =>
     (await requestAt(baseOf(nodeId), `/files/${space}/content?path=${encodeURIComponent(path)}`)).blob(),
   /** Returns the stored entries (their paths are what attachments refer to). */
-  uploadOn: async (nodeId: string | null, space: Space, dir: string, file: File): Promise<FileEntry[]> => {
+  uploadOn: async (
+    nodeId: string | null,
+    space: Space,
+    dir: string,
+    file: File,
+    progress?: { onProgress: OnProgress; signal?: AbortSignal },
+  ): Promise<FileEntry[]> => {
     const form = new FormData();
     form.append('file', file, file.name);
-    return (await requestAt(baseOf(nodeId), `/files/${space}?path=${encodeURIComponent(dir)}`, { method: 'POST', body: form })).json();
+    const path = `/files/${space}?path=${encodeURIComponent(dir)}`;
+    if (progress) return (await postWithProgress(baseOf(nodeId) + path, form, progress.onProgress, progress.signal)) as FileEntry[];
+    return (await requestAt(baseOf(nodeId), path, { method: 'POST', body: form })).json();
+  },
+  /** Bytes free for new files in `space` on this device (after the server's safety margin). */
+  freeSpace: async (space: Space): Promise<number> =>
+    ((await (await request(`/files/${space}/free`, undefined, true)).json()) as { free: number }).free,
+  /** Starts pulling a file here, node-side; returns the transfer id. */
+  fetchFile: async (req: FetchRequest): Promise<string> =>
+    ((await (await request('/files/fetch', jsonInit('POST', req), true)).json()) as { id: string }).id,
+  transfers: async (): Promise<TransferView[]> => (await request('/transfers', undefined, true)).json(),
+  /** Cancels a waiting or running transfer, or dismisses one that ended. */
+  cancelTransfer: async (id: string): Promise<void> => {
+    await request(`/transfers/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);
   },
   mkdirOn: async (nodeId: string | null, space: Space, path: string): Promise<void> => {
     await requestAt(baseOf(nodeId), `/files/${space}/dir?path=${encodeURIComponent(path)}`, { method: 'POST' });
