@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use octo_core::files::FilesError;
 use octo_core::files::public::PublicFiles;
 
