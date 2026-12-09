@@ -331,6 +331,21 @@ async fn uploads_over_50mb_are_streamed_and_served_with_their_length() {
 }
 
 #[tokio::test]
+async fn only_the_upload_is_unlimited_a_rename_body_is_not() {
+    let (app, _d) = app();
+    upload(&app, "public", "", &[("a.txt", b"a")]).await;
+    let long = "x".repeat(20 * 1024 * 1024);
+    let r = call(
+        &app,
+        "PATCH",
+        "/api/files/public?path=a.txt",
+        Some(json!({ "new_path": long })),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn an_upload_larger_than_the_free_space_is_refused_with_needed_and_free() {
     let (app, d) = app();
     for space in ["public", "private"] {

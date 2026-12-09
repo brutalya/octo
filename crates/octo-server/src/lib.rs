@@ -9,6 +9,7 @@ use axum::Json;
 pub use axum::Router;
 use axum::extract::multipart::MultipartError;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::handler::Handler;
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -535,10 +536,10 @@ fn local_api(hub: Shared) -> Router {
         .route(
             "/files/{space}",
             get(list_files)
-                .post(upload_files)
+                // streamed: no limit besides the free disk space; JSON bodies keep theirs
+                .post(upload_files.layer(DefaultBodyLimit::disable()))
                 .patch(rename_file)
-                .delete(delete_file)
-                .layer(DefaultBodyLimit::disable()),
+                .delete(delete_file),
         )
         .route("/files/{space}/content", get(file_content))
         .route("/files/{space}/free", get(free_space))
@@ -772,7 +773,8 @@ async fn upload_files(
         } else {
             format!("{}/{name}", q.path)
         };
-        saved.push(store_field(&h, space, target, &mut field).await?);
+        let unannounced = announced.is_none();
+        saved.push(store_field(&h, space, target, &mut field, unannounced).await?);
     }
     if saved.is_empty() {
         return Err(CoreError::Invalid("no file in request").into());
@@ -780,20 +782,37 @@ async fn upload_files(
     Ok(Json(saved))
 }
 
+/// Bytes an upload of unknown length may write between two free space checks.
+const SPACE_STEP: u64 = 64 * 1024 * 1024;
+
 /// Streams one multipart file to the store chunk by chunk: memory stays bounded whatever
-/// the size; a cut upload leaves nothing behind.
+/// the size; a cut upload leaves nothing behind. With `check_space` (the client did not say
+/// how much it sends) the free space is checked before every `SPACE_STEP` bytes.
 async fn store_field(
     h: &Shared,
     space: Space,
     target: String,
     field: &mut axum::extract::multipart::Field<'_>,
+    check_space: bool,
 ) -> ApiResult<octo_core::files::FileEntry> {
     let (feed, mut reader) = bridge::channel();
     let files = h.files().clone();
     let writer = tokio::task::spawn_blocking(move || files.write_from(space, &target, &mut reader));
+    let mut allowed = 0u64;
     loop {
         match field.chunk().await {
             Ok(Some(c)) => {
+                let len = c.len() as u64;
+                if check_space && len > allowed {
+                    let step = SPACE_STEP.max(len);
+                    if let Err(e) = files_blocking(h, move |f| f.ensure_space(space, step)).await {
+                        feed.fail("insufficient space").await;
+                        let _ = writer.await;
+                        return Err(e);
+                    }
+                    allowed = step;
+                }
+                allowed -= len.min(allowed);
                 if !feed.send(c).await {
                     break; // the writer failed: its error is the answer
                 }
