@@ -1,13 +1,18 @@
 //! Share units over the network (`docs/private-folders.md`): control messages (`share_log`,
 //! `share_key`, `share_hint`), pulls of sealed manifests, direct blob transfers from holders,
 //! serving both to effective members, and the node side of the local `/api/shares` API.
+use super::pull::{self, PullError};
 use super::*;
-use octo_core::files::private::content_hash;
+use crate::bridge;
+use octo_core::crypto::stream::Encryptor;
+use octo_core::files::private::{BlobReader, stream_err};
 use octo_core::shares::{
-    Broadcast, Details, Fetch, Listed, Manifest, Peers, ShareError, Shares, UnitKey, UnitLog,
-    UnitView, Ver, valid_id,
+    Broadcast, Details, Fetch, Listed, Manifest, Peers, ShareError, Shares, Stored, UnitKey,
+    UnitLog, UnitView, Ver, valid_id,
 };
+use octo_core::storage::Space;
 use std::collections::HashSet;
+use std::io::Read;
 
 /// Work for the share worker, processed in order (a unit's log must be applied before the key
 /// that follows it).
@@ -19,6 +24,9 @@ pub(super) enum ShareMsg {
 }
 
 const SHARES_PREFIX: &str = "/api/sync/shares/";
+/// Largest blob sealed in one piece, for a member that does not ask for segments (`?v=2`):
+/// members from before segmented seals take at most this.
+const ONE_SHOT_MAX: u64 = 50 * 1024 * 1024;
 
 impl Shared {
     /// This device's view of the network for share decisions.
@@ -300,60 +308,76 @@ pub(super) async fn shares_once(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
         if out.departed {
             continue;
         }
-        if autosync(sh, &shares, &unit).await {
+        let (took, all) = autosync(sh, &shares, &unit).await;
+        if took {
             sh.share_changed(&unit);
         }
+        // a file that could not be taken (holder away, session reset) is tried again
+        complete &= all;
     }
     complete.then_some(())
 }
 
 /// Downloads what autosync wants (files not held here, not deleted here). Returns whether
-/// anything was taken.
-async fn autosync(sh: &Arc<Shared>, shares: &Arc<Shares>, unit: &str) -> bool {
+/// anything was taken and whether every file wanted was.
+async fn autosync(sh: &Arc<Shared>, shares: &Arc<Shares>, unit: &str) -> (bool, bool) {
     let (s, u, p) = (shares.clone(), unit.to_string(), sh.peers());
     let Ok(plans) = blocking(move || s.autosync_plans(&u, &p)).await else {
-        return false;
+        return (false, false);
     };
-    let mut any = false;
+    let (mut any, mut all) = (false, true);
     for f in plans {
         match get_version(sh, shares, unit, &f, false).await {
             Ok(true) => any = true,
             Ok(false) => {}
-            Err(e) => eprintln!("octo: autosync of share {unit}: {e}"),
+            Err(e) => {
+                eprintln!("octo: autosync of share {unit}: {e}");
+                all = false;
+            }
         }
     }
-    any
+    (any, all)
 }
 
-/// Content of `f` from one of its holders (sealed with the unit key, hash verified). `None`
-/// when nothing needs downloading.
+/// Content of `f` from one of its holders, streamed: sealed with the unit key in segments
+/// (`?v=2`), unsealed and stored as a blob as it arrives, hash verified at the end. The blob
+/// stays out of garbage collection while the returned lease lives. `None` when nothing needs
+/// downloading.
 async fn download(
     sh: &Arc<Shared>,
     shares: &Arc<Shares>,
     unit: &str,
     f: &Fetch,
-) -> Result<Option<Vec<u8>>, NodeError> {
+) -> Result<Option<Stored>, NodeError> {
     if f.local || f.hash.is_empty() {
         return Ok(None);
     }
-    if f.size > MAX_BLOB as u64 {
-        return Err(NodeError::TooLarge);
+    let (files, size) = (sh.hub.files().clone(), f.size);
+    match tokio::task::spawn_blocking(move || files.ensure_space(Space::Private, size)).await {
+        Ok(r) => r.map_err(NodeError::Files)?,
+        Err(_) => return Err(NodeError::Internal),
     }
+    let (_keep, cancel) = pull::no_cancel();
     for h in &f.holders {
         let Ok(peer) = NodeId::parse(h) else { continue };
         if peer == sh.key.node_id() || sh.trust_of(&peer) != Some(Trust::Full) {
             continue;
         }
-        let uri = format!("{SHARES_PREFIX}{unit}/blob/{}", f.hash);
-        let Some(sealed) = peer_get(sh, peer, &uri, MAX_BLOB + 1024).await else {
-            continue;
-        };
+        let uri = format!("{SHARES_PREFIX}{unit}/blob/{}?v=2", f.hash);
         let (s, u, hash) = (shares.clone(), unit.to_string(), f.hash.clone());
-        let plain = blocking(move || s.unseal(&u, &hash, &sealed)).await;
-        match plain {
-            Ok(d) if content_hash(&d) == f.hash => return Ok(Some(d)),
-            Ok(_) => eprintln!("octo: share {unit}: {peer} sent the wrong content"),
-            Err(e) => eprintln!("octo: share {unit}: blob from {peer}: {e}"),
+        let progress = pull::Progress::default();
+        let got = pull::pull_stream(sh, peer, &uri, &progress, cancel.clone(), move |_, r| {
+            let mut plain = s.unseal_reader(&u, &hash, r).map_err(PullError::Share)?;
+            s.put(&u, &mut plain, Some(&hash)).map_err(PullError::Share)
+        })
+        .await;
+        match got {
+            Ok(stored) => return Ok(Some(stored)),
+            Err(PullError::Share(ShareError::Files(e @ FilesError::NoSpace { .. }))) => {
+                return Err(NodeError::Files(e));
+            }
+            Err(PullError::Offline { moved: false }) => {}
+            Err(e) => eprintln!("octo: share {unit}: blob from {peer}: {e:?}"),
         }
     }
     Err(NodeError::Share(ShareError::Offline))
@@ -367,19 +391,30 @@ async fn get_version(
     f: &Fetch,
     explicit: bool,
 ) -> Result<bool, NodeError> {
-    let data = download(sh, shares, unit, f).await?;
+    // Kept until the version is held, so the received blob is not collected before.
+    let _stored = download(sh, shares, unit, f).await?;
     let (s, u, f, p) = (shares.clone(), unit.to_string(), f.clone(), sh.peers());
-    blocking(move || s.hold(&u, &f, data.as_deref(), explicit, &p)).await
+    blocking(move || s.hold(&u, &f, None, explicit, &p)).await
 }
 
 // ---------------------------------------------------------------- serving
 
-fn sealed_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
+fn sealed_response(status: StatusCode, body: Body) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/octet-stream")
-        .body(Body::from(body))
+        .body(body)
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// What a share route answers with.
+enum Sealed {
+    /// A one-piece seal (manifests; blobs for members that do not ask for segments).
+    Whole(Vec<u8>),
+    /// A blob sealed in segments as it is read, written into the body.
+    Stream(Encryptor<bridge::BodyWriter>, BlobReader, Body),
+    /// A blob too large for a one-piece seal.
+    TooLarge,
 }
 
 /// `GET /api/sync/shares/:id/manifest` and `/blob/:hash`, answered only to a `full` caller
@@ -411,20 +446,56 @@ pub(super) async fn serve_share(sh: &Arc<Shared>, peer: NodeId, head: &ReqHead) 
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
     };
     let (p, caller) = (sh.peers(), peer.to_string());
+    let segmented = head
+        .uri
+        .split_once('?')
+        .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "v=2"));
     let r = blocking(move || match what {
         None => {
             let m = shares.manifest_for(&unit, &caller, &p)?;
             let plain = serde_json::to_vec(&m).map_err(|_| ShareError::Invalid("manifest"))?;
-            shares.seal(&unit, "manifest", &plain)
+            Ok(Sealed::Whole(shares.seal(&unit, "manifest", &plain)?))
         }
         Some(hash) => {
-            let data = shares.blob_for(&unit, &caller, &hash, &p)?;
-            shares.seal(&unit, &hash, &data)
+            let (size, mut r) = shares.blob_reader_for(&unit, &caller, &hash, &p)?;
+            if segmented {
+                let (w, body) = bridge::writer_body();
+                let enc = shares.seal_writer(&unit, &hash, w)?;
+                return Ok(Sealed::Stream(enc, r, body));
+            }
+            // A member from before segmented seals takes one piece of at most this.
+            if size > ONE_SHOT_MAX {
+                return Ok(Sealed::TooLarge);
+            }
+            let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+            r.read_to_end(&mut data)
+                .map_err(stream_err)
+                .map_err(ShareError::Files)?;
+            Ok(Sealed::Whole(shares.seal(&unit, &hash, &data)?))
         }
     })
     .await;
     match r {
-        Ok(body) => sealed_response(StatusCode::OK, body),
+        Ok(Sealed::Whole(body)) => sealed_response(StatusCode::OK, Body::from(body)),
+        Ok(Sealed::Stream(mut enc, mut r, body)) => {
+            tokio::task::spawn_blocking(move || {
+                // On any error the writer is dropped unclosed: the body is cut off, and the
+                // receiver, missing the final segment, refuses it.
+                if let Err(e) = std::io::copy(&mut r, &mut enc) {
+                    eprintln!("octo: serving a share blob: {e}");
+                    return;
+                }
+                match enc.finish() {
+                    Ok(w) => w.close(),
+                    Err(e) => eprintln!("octo: serving a share blob: {e}"),
+                }
+            });
+            sealed_response(StatusCode::OK, body)
+        }
+        Ok(Sealed::TooLarge) => reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too large for a one-piece seal; update Octo on this device",
+        ),
         Err(NodeError::Share(ShareError::NotMember)) => {
             reply(StatusCode::FORBIDDEN, "not a member of this share")
         }
@@ -558,16 +629,27 @@ impl Node {
         blocking(move || s.details(&u, &f, &p)).await
     }
 
-    pub async fn share_upload(
+    /// Free space for `size` more bytes of shared content here (507 when it does not fit).
+    pub async fn share_room(&self, size: u64) -> Result<(), NodeError> {
+        let files = self.sh.hub.files().clone();
+        match tokio::task::spawn_blocking(move || files.ensure_space(Space::Private, size)).await {
+            Ok(r) => r.map_err(NodeError::Files),
+            Err(_) => Err(NodeError::Internal),
+        }
+    }
+
+    /// Stores what `src` yields as `path` in the unit (a new file or a new version), sealed
+    /// in segments as it is read. A failing `src` leaves nothing behind.
+    pub async fn share_upload_from(
         &self,
         id: &str,
         path: &str,
-        data: Vec<u8>,
+        mut src: impl Read + Send + 'static,
     ) -> Result<Listed, NodeError> {
         check_id(id)?;
         let (s, p) = self.share_ctx()?;
         let (u, path) = (id.to_string(), path.to_string());
-        let l = blocking(move || s.upload(&u, &path, &data, &p)).await?;
+        let l = blocking(move || s.upload_from(&u, &path, &mut src, &p)).await?;
         self.sh.share_changed(id);
         Ok(l)
     }
@@ -606,11 +688,12 @@ impl Node {
         blocking(move || s.keep(&u, &f, &ver)).await
     }
 
-    pub async fn share_content(&self, id: &str, fid: &str) -> Result<Vec<u8>, NodeError> {
+    /// Size and a reader of the version of `fid` held here (decrypted as it is read).
+    pub async fn share_content(&self, id: &str, fid: &str) -> Result<(u64, BlobReader), NodeError> {
         check_id(id)?;
         let s = self.sh.shares()?;
         let (u, f) = (id.to_string(), fid.to_string());
-        blocking(move || s.content(&u, &f)).await
+        blocking(move || s.content_reader(&u, &f)).await
     }
 
     /// Get: the newest held version, from a holder, unless this device holds the file.
@@ -664,7 +747,7 @@ impl Node {
         id: &str,
         fid: &str,
         ver: &Ver,
-    ) -> Result<Option<Vec<u8>>, NodeError> {
+    ) -> Result<Option<Stored>, NodeError> {
         let (s2, u, f, v, p) = (
             s.clone(),
             id.to_string(),
@@ -680,9 +763,9 @@ impl Node {
     pub async fn share_update(&self, id: &str, fid: &str, ver: Ver) -> Result<(), NodeError> {
         check_id(id)?;
         let s = self.sh.shares()?;
-        let data = self.version_data(&s, id, fid, &ver).await?;
+        let _stored = self.version_data(&s, id, fid, &ver).await?;
         let (u, f, p) = (id.to_string(), fid.to_string(), self.sh.peers());
-        blocking(move || s.update(&u, &f, &ver, data.as_deref(), &p)).await?;
+        blocking(move || s.update(&u, &f, &ver, None, &p)).await?;
         self.sh.share_changed(id);
         Ok(())
     }
@@ -691,9 +774,9 @@ impl Node {
     pub async fn share_copy(&self, id: &str, fid: &str, ver: Ver) -> Result<String, NodeError> {
         check_id(id)?;
         let s = self.sh.shares()?;
-        let data = self.version_data(&s, id, fid, &ver).await?;
+        let _stored = self.version_data(&s, id, fid, &ver).await?;
         let (u, f, p) = (id.to_string(), fid.to_string(), self.sh.peers());
-        let path = blocking(move || s.save_copy(&u, &f, &ver, data.as_deref(), &p)).await?;
+        let path = blocking(move || s.save_copy(&u, &f, &ver, None, &p)).await?;
         self.sh.share_changed(id);
         Ok(path)
     }

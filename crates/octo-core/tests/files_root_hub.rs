@@ -405,3 +405,67 @@ fn saving_other_settings_reports_the_public_folder_in_use() {
         .unwrap();
     assert_eq!(v.public_dir, hub.files().public_dir().to_string_lossy());
 }
+
+/// Streamed writes (uploads, transfers, sync) follow the freeze like any other change, and
+/// one already running when a move starts ends with "Public folder is moving" instead of
+/// holding the move up or landing in the folder being moved.
+#[test]
+fn streamed_public_writes_respect_a_move() {
+    use octo_core::files::{Files, FilesError};
+    use std::io::Read;
+    use std::sync::mpsc;
+    let tmp = tempfile::tempdir().unwrap();
+    let files = Arc::new(Files::open(tmp.path(), "test-node").unwrap());
+    files.set_public_moving(true);
+    let moving = |r: Result<octo_core::files::FileEntry, FilesError>| {
+        let e = r.unwrap_err();
+        assert!(matches!(e, FilesError::Moving), "{e:?}");
+    };
+    moving(files.write_from(Space::Public, "a.txt", &mut &b"a"[..]));
+    moving(files.write_new_from(Space::Public, "a.txt", &mut &b"a"[..]));
+    files
+        .write_from(Space::Private, "p.txt", &mut &b"p"[..])
+        .unwrap();
+    files.set_public_moving(false);
+
+    /// Hands out one chunk per message; ends when the sender is dropped.
+    struct Slow(mpsc::Receiver<Vec<u8>>);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.recv() {
+                Ok(c) => {
+                    buf[..c.len()].copy_from_slice(&c);
+                    Ok(c.len())
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+    let (chunks, rx) = mpsc::channel::<Vec<u8>>();
+    let f = files.clone();
+    let writer = std::thread::spawn(move || f.write_from(Space::Public, "big.bin", &mut Slow(rx)));
+    chunks.send(vec![1; 1024]).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // the move starts while the upload is half way; it must not wait for the upload to end
+    let (done_tx, done_rx) = mpsc::channel();
+    let f = files.clone();
+    std::thread::spawn(move || {
+        f.set_public_moving(true);
+        let _ = done_tx.send(());
+    });
+    while !files.public_moving() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // the read the upload is already waiting in ends with the next chunk
+    let _ = chunks.send(vec![2; 1024]);
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the move waited for a running upload");
+    moving(writer.join().unwrap());
+    drop(chunks);
+    let left: Vec<_> = fs::read_dir(files.public_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

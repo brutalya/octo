@@ -1399,7 +1399,8 @@ async fn pairing_does_not_overwrite_changes_made_while_it_runs() {
 }
 
 #[tokio::test]
-async fn oversized_forward_body_is_413() {
+async fn oversized_forward_json_body_is_413() {
+    // file uploads stream through without a cap; other bodies (JSON) keep a limit
     let url = relay().await;
     let a = start(&url, "alpha", None, None).await;
     let id = a.id().await;
@@ -1408,7 +1409,7 @@ async fn oversized_forward_body_is_413() {
         .app
         .clone()
         .oneshot(
-            Request::post(format!("/api/nodes/{id}/files/public"))
+            Request::post(format!("/api/nodes/{id}/threads"))
                 .body(Body::from(big))
                 .unwrap(),
         )
@@ -1810,12 +1811,11 @@ async fn access_tells_what_the_caller_may_do() {
     assert_eq!(v, json!({"agents": true, "private_files": true}));
 }
 
-/// A relay that drops frames (its queue towards a node is tiny) loses parts of a large upload.
-/// That must never arrive as a cut file, nor hang until the stream idles out: the session is
-/// reset, the request is sent again once, and it fails cleanly in seconds.
+/// A relay whose queue towards a node is tiny slows the sender instead of dropping frames:
+/// a large upload through the tunnel arrives whole and the session is never reset.
 #[tokio::test]
-async fn a_stalled_upload_fails_fast_instead_of_hanging() {
-    println!("[Step 1/3] relay that keeps only 2 frames per connection");
+async fn a_relay_with_a_tiny_queue_carries_a_large_upload_whole() {
+    println!("[Step 1/3] relay that queues only 2 frames per connection");
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let limits = octo_net::relay::RelayLimits {
@@ -1827,23 +1827,20 @@ async fn a_stalled_upload_fails_fast_instead_of_hanging() {
         let _ = axum::serve(l, app).await;
     });
     let url = format!("ws://{addr}/relay");
-    let opts = NodeOpts {
-        stall_timeout: Duration::from_millis(800),
-        ..Default::default()
-    };
-    let a = start_opts(&url, "alpha", None, None, opts.clone()).await;
-    let b = start_opts(&url, "beta", None, None, opts).await;
+    let a = start_opts(&url, "alpha", None, None, NodeOpts::default()).await;
+    let b = start_opts(&url, "beta", None, None, NodeOpts::default()).await;
     pair_nodes(&a, &b, None).await;
     let id_b = b.id().await;
     wait_online(&a, &id_b).await;
 
-    println!("[Step 2/3] upload 4 MB to b through the tunnel");
+    println!("[Step 2/3] upload 24 MB to b through the tunnel");
+    let data: Vec<u8> = (0..24u32 << 20).map(|i| (i % 251) as u8).collect();
     let boundary = "XB";
     let mut body = format!(
         "--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\ncontent-type: application/octet-stream\r\n\r\n"
     )
     .into_bytes();
-    body.extend(std::iter::repeat_n(7u8, 4 << 20));
+    body.extend_from_slice(&data);
     body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
     let req = Request::builder()
         .method("POST")
@@ -1854,32 +1851,18 @@ async fn a_stalled_upload_fails_fast_instead_of_hanging() {
         )
         .body(Body::from(body))
         .unwrap();
-    let started = std::time::Instant::now();
     let r = a.app.clone().oneshot(req).await.unwrap();
-
-    println!("[Step 3/3] a clear error within seconds, not after the 60 s idle timeout");
     let status = r.status();
     let text = r.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(
-        status,
-        StatusCode::BAD_GATEWAY,
-        "{}",
-        String::from_utf8_lossy(&text)
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(15),
-        "{:?}",
-        started.elapsed()
-    );
-    let (_, files) = b.json("GET", "/api/files/public", None).await;
-    assert!(
-        files
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f["path"] != "big.bin"),
-        "no cut file is saved: {files}"
-    );
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&text));
+
+    println!("[Step 3/3] the file on b is whole, and a can still reach b");
+    let got = read_public(&b, "big.bin").await.expect("saved on b");
+    assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    let (s, _) = a
+        .json("GET", &format!("/api/nodes/{id_b}/files/public"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 async fn read_public(n: &N, path: &str) -> Option<Vec<u8>> {

@@ -101,6 +101,13 @@ fn body_inspection() {
     assert!(!body_touches_private(
         br#"{"content":"x","attachments":[]}"#
     ));
+    // a transfer from Public into Private names it only as its destination
+    assert!(body_touches_private(
+        br#"{"space":"public","path":"a","to_space":"private"}"#
+    ));
+    assert!(!body_touches_private(
+        br#"{"space":"public","path":"a","to_space":"public"}"#
+    ));
     assert!(!body_touches_private(b""));
     // Garbage that contains the word is not JSON the router would accept anyway.
     assert!(!body_touches_private(b"not json private"));
@@ -372,4 +379,16 @@ fn message_share_units_extraction_and_fail_closed() {
     assert!(message_share_units(br#"{"attachments":null}"#).is_none());
     assert!(message_share_units(br#"{"attachments":[123]}"#).is_none());
     assert!(message_share_units(br#"{"attachments":[{"unit":123}]}"#).is_none());
+}
+
+#[test]
+fn only_file_uploads_stream_through_the_tunnel() {
+    use octo_server::policy::is_upload;
+    assert!(is_upload("POST", "/api/files/public"));
+    assert!(is_upload("POST", "/api/files/private?path=a/b"));
+    assert!(!is_upload("GET", "/api/files/public"));
+    assert!(!is_upload("POST", "/api/files/public/dir"));
+    assert!(!is_upload("POST", "/api/files/public/fetch"));
+    assert!(!is_upload("POST", "/api/files/secret"));
+    assert!(!is_upload("POST", "/api/threads/t1/messages"));
 }

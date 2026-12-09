@@ -106,15 +106,19 @@ pub struct RelayLimits {
     pub max_connections: usize,
     /// Per-connection outbound queue (messages).
     pub queue: usize,
-    /// A connection that stays over its limit this long (continuously) is closed.
+    /// A connection that stays over its limit this long while nothing it sends is delivered
+    /// (keepalives, unreachable peers) is closed. A sender whose frames are delivered is only
+    /// paced, however long it streams.
     pub abuse_after: Duration,
 }
 
 impl Default for RelayLimits {
     fn default() -> Self {
         Self {
-            msgs_per_sec: 200.0,
-            msg_burst: 400.0,
+            // One mux frame (up to 16 KiB) per message: twice the byte rate in such frames,
+            // so small control frames in between never cap a transfer below the byte limit.
+            msgs_per_sec: 1024.0,
+            msg_burst: 2048.0,
             bytes_per_sec: 8.0 * 1024.0 * 1024.0,
             byte_burst: 16.0 * 1024.0 * 1024.0,
             handshake_timeout: Duration::from_secs(5),
@@ -356,7 +360,7 @@ async fn read_loop(
     let now = Instant::now();
     let mut msgs = TokenBucket::new(l.msg_burst, l.msgs_per_sec, now);
     let mut bytes = TokenBucket::new(l.byte_burst, l.bytes_per_sec, now);
-    // Start of the current uninterrupted over-limit period.
+    // Start of the current over-limit period in which nothing was delivered.
     let mut over_since: Option<Instant> = None;
     loop {
         let Ok(Some(ct)) = tokio::time::timeout(l.idle_timeout, recv_bin_stream(&mut stream)).await
@@ -377,19 +381,25 @@ async fn read_loop(
         let t = Instant::now();
         // Backpressure: stop reading this connection until the debt is repaid, so the sender's
         // WebSocket/TCP window fills. Frames are never dropped. The writer keeps flowing.
+        // Being paced is not abuse: only time over the limit with nothing delivered counts.
         let wait = msgs
             .reserve(1.0, t)
             .max(bytes.reserve(payload.len() as f64, t));
         if wait.is_zero() {
             over_since = None;
         } else {
-            let since = *over_since.get_or_insert(t);
-            if t + wait > since + l.abuse_after {
+            if over_since.is_some_and(|since| t + wait > since + l.abuse_after) {
                 return;
             }
             tokio::time::sleep(wait).await;
         }
+        let undelivered = |over_since: &mut Option<Instant>| {
+            if !wait.is_zero() {
+                over_since.get_or_insert(t);
+            }
+        };
         if pt[0] == T_KEEPALIVE {
+            undelivered(&mut over_since);
             continue;
         }
         let Ok(to) = <[u8; 16]>::try_from(&pt[1..17]) else {
@@ -402,16 +412,22 @@ async fn read_loop(
                 m.push(T_DELIVER);
                 m.extend_from_slice(me.as_bytes());
                 m.extend_from_slice(payload);
-                match tx.try_send(m) {
-                    Ok(()) => None,
-                    Err(mpsc::error::TrySendError::Full(_)) => Some(ERR_BUSY),
-                    Err(mpsc::error::TrySendError::Closed(_)) => Some(ERR_PEER_UNAVAILABLE),
+                // Backpressure again: a full queue stops reading this connection until the
+                // receiver takes frames, never drops one. A receiver stuck longer than a write
+                // may take is closed by its own writer; the frame is then refused as busy.
+                match tokio::time::timeout(l.write_timeout, tx.send(m)).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(_)) => Some(ERR_PEER_UNAVAILABLE),
+                    Err(_) => Some(ERR_BUSY),
                 }
             }
         };
-        if let Some(c) = code
-            && ctl.send(vec![T_ERROR, c]).await.is_err()
-        {
+        let Some(c) = code else {
+            over_since = None;
+            continue;
+        };
+        undelivered(&mut over_since);
+        if ctl.send(vec![T_ERROR, c]).await.is_err() {
             return;
         }
     }

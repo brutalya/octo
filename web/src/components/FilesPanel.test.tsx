@@ -7,6 +7,7 @@ import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
+import { useTransfersStore } from '../stores/transfers';
 import type { FileEntry, Thread } from '../api/types';
 
 const th = (id: string, space: Thread['space']): Thread => ({
@@ -23,6 +24,20 @@ beforeEach(() => {
 });
 
 describe('FilesPanel', () => {
+  it('shows the transfers strip above the drop area while files move', () => {
+    useTransfersStore.setState({
+      batch: ['u1'],
+      list: [],
+      uploads: [{ id: 'u1', space: 'public', path: 'n.bin', done: 1024 * 1024, total: 2 * 1024 * 1024, state: 'running' }],
+    });
+    render(<FilesPanel />);
+    const strip = screen.getByText('Uploading 1 of 1 · 1.0 MB / 2.0 MB');
+    const drop = screen.getByText('Drop files here');
+    expect(strip.compareDocumentPosition(drop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => useTransfersStore.setState({ batch: [], uploads: [] }));
+    expect(screen.queryByText(/Uploading/)).toBeNull();
+  });
+
   it('tab follows the active thread space', () => {
     render(<FilesPanel />);
     expect(screen.getByRole('tab', { name: 'Public' })).toHaveAttribute('aria-selected', 'true');
@@ -115,12 +130,23 @@ describe('FilesPanel', () => {
       ]);
     });
 
-    it('picked files go to the chat; ones only elsewhere are fetched on this node first', async () => {
+    it('picked files go to the chat; ones only elsewhere are pulled to this node first as a transfer with progress', async () => {
       console.log('[Step 1/3] this device runs the chat; b.md is only on pc');
       useNodesStore.setState({ selectedId: null });
+      useTransfersStore.setState({ list: [], uploads: [], batch: [] });
       const fetchMock = vi.fn(async (url: string) => {
         if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
-        if (url === '/api/files/public/fetch') return new Response(null, { status: 204 });
+        if (url === '/api/files/fetch') return new Response(JSON.stringify({ id: 'tx1' }), { status: 202 });
+        if (url === '/api/transfers') {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 'tx1', space: 'public', path: 'b.md', to_space: 'public', to_path: 'b.md',
+                from: 'pc', from_name: 'pc', bytes_done: 1, total: 1, state: 'done',
+              },
+            ]),
+          );
+        }
         return new Response('[]');
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -136,7 +162,7 @@ describe('FilesPanel', () => {
       const clearBtn = screen.getByRole('button', { name: 'Clear' });
       expect(clearBtn.textContent).toBe('');
       await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
-      console.log('[Step 3/3] b.md was fetched on this node, both are attached, the bar is gone');
+      console.log('[Step 3/3] b.md was pulled here node-side (transfers API), both are attached, the bar is gone');
       await vi.waitFor(() =>
         expect(useAttachStore.getState().fromFiles).toEqual([
           { space: 'public', path: 'a.md' },
@@ -144,13 +170,79 @@ describe('FilesPanel', () => {
         ]),
       );
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/files/public/fetch',
+        '/api/files/fetch',
         expect.objectContaining({
           method: 'POST',
-          body: JSON.stringify({ path: 'b.md', from: ['pc'] }),
+          body: JSON.stringify({ space: 'public', path: 'b.md', from: ['pc'] }),
         }),
       );
+      expect(fetchMock).not.toHaveBeenCalledWith('/api/files/public/fetch', expect.anything());
       expect(screen.queryByText(/selected/)).toBeNull();
+      vi.unstubAllGlobals();
+    });
+
+    describe('a file larger than the chat takes (20 MB a file)', () => {
+      const MB = 1024 * 1024;
+      const big = (path: string, size: number): FileEntry => ({ path, kind: 'file', size, modified: 1 });
+      let fetchMock: ReturnType<typeof vi.fn>;
+
+      beforeEach(() => {
+        useNodesStore.setState({ selectedId: null });
+        useTransfersStore.setState({ list: [], uploads: [], batch: [] });
+        fetchMock = vi.fn(async (url: string) => {
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/files/fetch') return new Response(JSON.stringify({ id: 'tx1' }), { status: 202 });
+          return new Response('[]');
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        useFilesStore.setState({
+          loadOthers,
+          entries: { private: [], public: [] },
+          others: { private: [], public: [{ id: 'pc', name: 'pc', entries: [big('big.bin', 30 * MB)] }] },
+        });
+      });
+      afterEach(() => vi.unstubAllGlobals());
+
+      it('cannot be picked for the chat, even under 40 MB in total', async () => {
+        render(<FilesPanel />);
+        await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+        expect(screen.getByText('Up to 20 MB a file')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Attach to chat' })).toBeDisabled();
+      });
+
+      it('is refused from the row menu with the same words, before anything is pulled', async () => {
+        render(<FilesPanel />);
+        fireEvent.contextMenu(screen.getByText('big.bin'));
+        await userEvent.click(screen.getByRole('menuitem', { name: 'Attach to chat' }));
+        expect(screen.getByRole('status')).toHaveTextContent('Up to 20 MB a file');
+        expect(fetchMock).not.toHaveBeenCalledWith('/api/files/fetch', expect.anything());
+        expect(useAttachStore.getState().fromFiles).toEqual([]);
+      });
+    });
+
+    it('a file that landed here meanwhile (the pull answers 409) is attached without an error', async () => {
+      useNodesStore.setState({ selectedId: null });
+      useTransfersStore.setState({ list: [], uploads: [], batch: [] });
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/files/fetch') {
+          return new Response(JSON.stringify({ error: 'already exists' }), { status: 409 });
+        }
+        return new Response('[]');
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      useFilesStore.setState({
+        loadOthers,
+        entries: { private: [], public: [] },
+        others: { private: [], public: [{ id: 'pc', name: 'pc', entries: [f('b.md')] }] },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      await vi.waitFor(() =>
+        expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'public', path: 'b.md' }]),
+      );
+      expect(screen.queryByText(/already exists/)).toBeNull();
       vi.unstubAllGlobals();
     });
 

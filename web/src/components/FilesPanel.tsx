@@ -6,15 +6,26 @@ import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
 import { FileTree } from './FileTree';
+import { TransferStrip } from './Transfers';
+import { useTransfersStore } from '../stores/transfers';
 import type { Reach, SharedEntry } from '../lib/shared';
 import { attachDisableReason, baseName, mergedSpaceEntries, nodeName } from '../lib/shareTree';
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import type { AttachmentRef, Space } from '../api/types';
 
-/** Most files and total bytes one message can carry (the server's limits). */
+/** Most files, bytes per file and total bytes one message can carry (the server's limits). */
 const MAX_ATTACH = 10;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 40 * 1024 * 1024;
+
+/** Why these files cannot go into one message (`null` = they can). Checked before anything is pulled. */
+function attachLimit(sizes: number[]): string | null {
+  if (sizes.length > MAX_ATTACH) return `Up to ${MAX_ATTACH} files`;
+  if (sizes.some((n) => n > MAX_FILE_BYTES)) return 'Up to 20 MB a file';
+  if (sizes.reduce((a, n) => a + n, 0) > MAX_TOTAL_BYTES) return 'Up to 40 MB total';
+  return null;
+}
 
 const REFRESH_MS = 20_000;
 const RETRY_MS = 3_000;
@@ -96,6 +107,13 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
       live = false;
     };
   }, [shown]);
+  // Transfers started before (another tab, a reload) and the free space a Get is weighed against.
+  useEffect(() => {
+    if (!shown) return;
+    const t = useTransfersStore.getState();
+    void t.refresh();
+    void t.loadFree(space);
+  }, [shown, space]);
   const toggleSync = () => {
     const next = !publicSync;
     setPublicSync(next);
@@ -148,8 +166,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
   const canAttach = threadSpace === space && (space === 'public' || !selectedId || units.some((u) => u.members.includes(selectedId)));
   const allMerged = mergedSpaceEntries(space, device, entries[space], others[space], units, unitFiles, me, nodes);
   const byPath = new Map(allMerged.map((e) => [e.path, e]));
-  let totalBytes = 0;
-  for (const p of selected) totalBytes += byPath.get(p)?.size ?? 0;
+  const limit = attachLimit([...selected].map((p) => byPath.get(p)?.size ?? 0));
 
   /**
    * Attaches `items` to the active chat. Files missing on the chat device are fetched directly on
@@ -162,6 +179,11 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
     const ready: SharedEntry[] = [];
     const failures: string[] = [];
     const toFetch: { entry: SharedEntry; fromIds: string[]; label: string }[] = [];
+    const over = attachLimit(items.map((e) => e.size));
+    if (over) {
+      setReason(over);
+      return;
+    }
 
     for (const e of items) {
       const why = attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName);
@@ -222,7 +244,17 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
           try {
             if (item.entry.share?.file) {
               await api.shareFetchOn(chatNode, item.entry.share.unit.id, item.entry.share.file.file_id);
+            } else if (chatNode === null) {
+              // Pulled here node-side, with its progress in the row and the strip. 409: it
+              // landed here meanwhile, which is all attaching needs.
+              await useTransfersStore
+                .getState()
+                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds }, item.entry.size ?? 0)
+                .catch((err: unknown) => {
+                  if (!(err instanceof ApiError && err.status === 409)) throw err;
+                });
             } else {
+              // The chat's device pulls it from a holder itself; the browser relays nothing.
               await api.publicFetchOn(chatNode, item.entry.path, item.fromIds);
             }
             ready.push(item.entry);
@@ -418,10 +450,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
             ) : (
               `${selected.size} selected`
             )}
-            {!busy && selected.size > MAX_ATTACH && <span className="block text-xs text-slate-400">Up to {MAX_ATTACH} files</span>}
-            {!busy && selected.size <= MAX_ATTACH && totalBytes > MAX_TOTAL_BYTES && (
-              <span className="block text-xs text-slate-400">Up to 40 MB total</span>
-            )}
+            {!busy && limit && <span className="block text-xs text-slate-400">{limit}</span>}
           </span>
           <button
             aria-label="Clear"
@@ -437,7 +466,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
           </button>
           {canAttach && (
             <button
-              disabled={busy || selected.size > MAX_ATTACH || totalBytes > MAX_TOTAL_BYTES}
+              disabled={busy || limit !== null}
               onClick={attachPicked}
               className="h-9 shrink-0 rounded-md bg-indigo-500 px-3 text-sm font-medium text-slate-50 hover:bg-indigo-600 disabled:opacity-40 max-md:h-11"
             >
@@ -446,6 +475,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
           )}
         </div>
       )}
+      <TransferStrip />
       {!sheet && selected.size === 0 && (
         <div className="m-3 rounded-lg border border-dashed border-slate-300 p-3 text-center text-xs text-slate-400">
           Drop files here

@@ -42,6 +42,12 @@ pub fn is_thread_messages(path: &str) -> bool {
     matches!(seg.as_slice(), ["threads", id, "messages"] if !id.is_empty())
 }
 
+/// True for a file upload (`POST /api/files/{space}`): its body is streamed through the
+/// tunnel instead of buffered, and has no size limit besides the target's free space.
+pub fn is_upload(method: &str, path: &str) -> bool {
+    method == "POST" && matches!(segments(path).as_slice(), ["files", "public" | "private"])
+}
+
 /// Collects every share unit id referenced in `attachments` of a `POST /api/threads/{id}/messages`
 /// JSON body. Fails closed (`None`) if the body is not a JSON object, `attachments` is present and
 /// not an array, or any attachment's `unit` field is not null/string.
@@ -148,13 +154,15 @@ pub fn thread_id(path: &str) -> Option<&str> {
     }
 }
 
-/// True if a JSON body names the private space at top level or in any attachment.
+/// True if a JSON body names the private space at top level (as `space` or `to_space`) or
+/// in any attachment.
 pub fn body_touches_private(body: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
     let is_private = |x: &Value| x.get("space").and_then(Value::as_str) == Some("private");
     is_private(&v)
+        || v.get("to_space").and_then(Value::as_str) == Some("private")
         || v.get("attachments")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(is_private))

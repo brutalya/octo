@@ -1,10 +1,14 @@
 //! The node service: identity, membership, relay link, IK sessions, stream muxes and the
 //! pairing state machine. One actor task owns the relay handle and the sessions; HTTP handlers
 //! talk to it through commands. Tunneled requests are dispatched into the local router in-process.
+mod pull;
 mod shares;
+mod transfers;
+
+pub use transfers::{FetchRequest, TransferState, TransferView};
 
 use crate::policy::{self, TunnelReq};
-use crate::tunnel::{Framed, ReqHead, RespHead};
+use crate::tunnel::{Framed, FramedWriter, ReqHead, RespHead};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
@@ -34,18 +38,22 @@ use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
 /// Request headers forwarded through the tunnel (the bearer token is deliberately absent).
-const REQ_HEADERS: [&str; 2] = ["content-type", "accept"];
+const REQ_HEADERS: [&str; 3] = ["content-type", "accept", "content-length"];
 /// Response headers the target puts on the wire (the receiving side sanitizes them again).
-const RESP_HEADERS: [&str; 5] = [
+const RESP_HEADERS: [&str; 6] = [
     "content-type",
+    "content-length",
     "cache-control",
     "content-disposition",
     "x-content-type-options",
     "content-security-policy",
 ];
-/// Largest request body accepted through the tunnel (same as the upload limit).
-const MAX_BODY: usize = crate::UPLOAD_LIMIT;
+/// Largest buffered request body through the tunnel; file uploads are streamed instead.
+const MAX_BODY: usize = crate::MAX_JSON;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a streamed upload waits for its answer after the last byte: the target answers
+/// once the file is stored (synced to disk), which can take long for a large file.
+const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// A mobile link can take a few seconds; one slow answer is not a dead session.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// While a tunneled request or stream to a peer is open, its liveness is checked this often
@@ -75,6 +83,9 @@ pub struct NodeOpts {
     /// How long a pairing waits for the other device while it is away (an app in the
     /// background) or for this device's own pairing link.
     pub pair_grace: Duration,
+    /// How long a forwarded request waits for the answer's head once it is sent (a streamed
+    /// upload waits [`UPLOAD_ANSWER_TIMEOUT`] instead: the target answers after storing it).
+    pub answer_timeout: Duration,
 }
 
 impl Default for NodeOpts {
@@ -83,6 +94,7 @@ impl Default for NodeOpts {
             connect_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(20),
             pair_grace: pairing::PEER_GRACE,
+            answer_timeout: HEAD_TIMEOUT,
         }
     }
 }
@@ -110,6 +122,10 @@ pub enum NodeError {
     BadRelay,
     #[error("invalid path")]
     BadPath,
+    #[error("unknown transfer")]
+    UnknownTransfer,
+    #[error("Private files are only taken from devices in Private")]
+    NotInPrivate,
     #[error("request body too large")]
     TooLarge,
     #[error("node unreachable")]
@@ -207,6 +223,8 @@ struct Shared {
     tasks: Mutex<tokio::task::JoinSet<()>>,
     /// Status view of the actor's current relay link (None while no link is kept).
     link: Mutex<Option<LinkStatus>>,
+    /// File transfers to this device ("Get here", "Move to Private").
+    transfers: transfers::Registry,
 }
 
 /// At most one share pull per peer; `dirty` requests another run after the current one.
@@ -457,6 +475,7 @@ impl Node {
             tunnels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),
+            transfers: transfers::Registry::default(),
         });
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
         let task = actor.abort_handle();
@@ -585,25 +604,43 @@ impl Node {
             }
             candidates.extend(rest);
         }
-        let q: String = url::form_urlencoded::byte_serialize(norm.as_bytes()).collect();
-        let uri = format!("/api/files/public/content?path={q}");
+        let uri = pull::content_uri(Space::Public, &norm);
+        let (_keep, cancel) = pull::no_cancel();
         for peer in candidates {
-            let Some(data) = peer_get(&self.sh, peer, &uri, MAX_BLOB).await else {
-                continue;
-            };
-            let files = self.sh.hub.files().clone();
-            let p = norm.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                if files.size(Space::Public, &p).is_ok() {
-                    return Ok(());
-                }
-                files.write(Space::Public, &p, &data).map(|_| ())
-            })
+            let progress = pull::Progress::default();
+            match pull::pull_file(
+                &self.sh,
+                peer,
+                &uri,
+                Space::Public,
+                &norm,
+                &progress,
+                cancel.clone(),
+            )
             .await
-            .map_err(|_| NodeError::Internal)?;
-            return res.map_err(NodeError::Files);
+            {
+                // Put here by something else meanwhile (the pull never replaces it): it is here.
+                Ok(_) | Err(pull::PullError::Files(FilesError::Exists)) => return Ok(()),
+                Err(pull::PullError::Files(e)) => return Err(NodeError::Files(e)),
+                Err(_) => continue,
+            }
         }
         Err(NodeError::Share(ShareError::Offline))
+    }
+
+    /// Starts pulling a file here from a holder (see `transfers`); returns the transfer id.
+    pub async fn fetch(&self, req: FetchRequest) -> Result<String, NodeError> {
+        transfers::start(&self.sh, req).await
+    }
+
+    /// Transfers to this device: waiting, running, and recently ended.
+    pub fn transfers(&self) -> Vec<TransferView> {
+        self.sh.transfers.views()
+    }
+
+    /// Cancels a waiting or running transfer, or dismisses one that ended.
+    pub fn cancel_transfer(&self, id: &str) -> Result<(), NodeError> {
+        self.sh.transfers.cancel(id)
     }
 
     // ------------------------------------------------------------ forwarding
@@ -636,18 +673,32 @@ impl Node {
             uri,
             headers,
         };
-        let body = axum::body::to_bytes(body, MAX_BODY)
-            .await
-            .map_err(|_| NodeError::TooLarge)?;
         if peer == self.node_id() {
             return Ok(dispatch(&self.sh, Caller::Local, head, body).await);
         }
         if !self.sh.is_member(&peer) {
             return Err(NodeError::UnknownNode);
         }
+        let upload = policy::is_upload(&head.method, &head.uri);
         let open = TunnelOpen::new(&self.sh, peer);
-        let (mut f, link) = self.send_request(peer, &head, &body).await?;
-        let resp: RespHead = match tokio::time::timeout(HEAD_TIMEOUT, f.read_head()).await {
+        let (mut f, link, early) = if upload {
+            self.send_streamed(peer, &head, body).await?
+        } else {
+            let body = axum::body::to_bytes(body, MAX_BODY)
+                .await
+                .map_err(|_| NodeError::TooLarge)?;
+            let (f, link) = self.send_request(peer, &head, &body).await?;
+            (f, link, None)
+        };
+        let wait = match upload {
+            true => UPLOAD_ANSWER_TIMEOUT,
+            false => self.sh.opts.answer_timeout,
+        };
+        let answer = match early {
+            Some(h) => Ok(Ok(h)),
+            None => tokio::time::timeout(wait, f.read_head()).await,
+        };
+        let resp: RespHead = match answer {
             Ok(Ok(h)) => h,
             r => {
                 let why = match r {
@@ -658,7 +709,11 @@ impl Node {
                     "octo: tunnel to {peer}: {} {}: {why}",
                     head.method, head.uri
                 );
-                let _ = self.sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
+                // A slow upload answer is that request's problem, not the session's (the ping
+                // verdict resets a dead session anyway); dropping `f` resets just this stream.
+                if !upload {
+                    let _ = self.sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
+                }
                 return Err(NodeError::Unreachable);
             }
         };
@@ -701,6 +756,57 @@ impl Node {
             tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
         .map_err(|_| NodeError::Unreachable)
+    }
+
+    /// Sends a request whose body is streamed as it arrives (a file upload of any size).
+    /// Not retried: the body is gone once sent. The target may answer before the whole body
+    /// is in (e.g. a refusal); that answer is returned and the rest is not sent.
+    async fn send_streamed(
+        &self,
+        peer: NodeId,
+        head: &ReqHead,
+        body: Body,
+    ) -> Result<(Framed, Link, Option<RespHead>), NodeError> {
+        let stall = self.sh.opts.stall_timeout;
+        let within = |r: Result<Result<(), NetError>, tokio::time::error::Elapsed>| match r {
+            Ok(r) => r,
+            Err(_) => Err(NetError::Timeout),
+        };
+        let (stream, link) = self.sh.open(peer).await?;
+        let mut f = Framed::new(stream);
+        let w = f.writer();
+        let sending = async move {
+            within(tokio::time::timeout(stall, w.send_head(head)).await)?;
+            let mut data = body.into_data_stream();
+            while let Some(piece) = data.next().await {
+                // The browser stopped sending: the target must not keep a partial file.
+                let piece = piece.map_err(|_| NetError::Closed)?;
+                within(tokio::time::timeout(stall, w.write(&piece)).await)?;
+            }
+            within(tokio::time::timeout(stall, w.finish()).await)
+        };
+        tokio::pin!(sending);
+        let sent = tokio::select! {
+            r = &mut sending => r,
+            h = f.read_head::<RespHead>() => match h {
+                Ok(h) => return Ok((f, link, Some(h))),
+                Err(e) => Err(e),
+            },
+        };
+        match sent {
+            Ok(()) => Ok((f, link, None)),
+            Err(e) => {
+                eprintln!(
+                    "octo: tunnel to {peer}: sending {} {} failed: {e}",
+                    head.method, head.uri
+                );
+                f.reset().await;
+                if !matches!(e, NetError::Closed) {
+                    let _ = self.sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
+                }
+                Err(NodeError::Unreachable)
+            }
+        }
     }
 
     // ------------------------------------------------------------ trust
@@ -1541,7 +1647,7 @@ enum Caller {
 }
 
 /// Runs a request against the local router (no TCP, no bearer token).
-async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Response<Body> {
+async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Body) -> Response<Body> {
     // What the caller may do here; answered from the caller itself, never routed further.
     if head.method == "GET" && head.uri.split('?').next() == Some("/api/access") {
         let access = match caller {
@@ -1563,6 +1669,16 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
     if !policy::path_allowed(&head.uri) {
         return reply(StatusCode::FORBIDDEN, "not available through the tunnel");
     }
+    // A file upload goes on streaming (its space is in the path, checked below); any other
+    // body is small and read whole for the checks.
+    let (body, bytes) = if policy::is_upload(&head.method, &head.uri) {
+        (body, Bytes::new())
+    } else {
+        match axum::body::to_bytes(body, MAX_BODY).await {
+            Ok(b) => (Body::from(b.clone()), b),
+            Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+        }
+    };
     let trust = match caller {
         Caller::Local => Trust::Full,
         Caller::Member {
@@ -1594,8 +1710,8 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
                 path: &head.uri,
                 thread_space: meta.map(|m| m.0),
                 thread_provider: meta.map(|m| m.1),
-                body_private: policy::body_touches_private(&body),
-                body_agents: policy::body_agent_fields(&body),
+                body_private: policy::body_touches_private(&bytes),
+                body_agents: policy::body_agent_fields(&bytes),
             };
             if !policy::tunnel_allows(trust, agents, &req) {
                 return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
@@ -1605,7 +1721,7 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
                 required_units.push(unit_id.to_owned());
             }
             if head.method == "POST" && policy::is_thread_messages(&head.uri) {
-                let Some(units) = policy::message_share_units(&body) else {
+                let Some(units) = policy::message_share_units(&bytes) else {
                     return reply(StatusCode::FORBIDDEN, "not a member of this share");
                 };
                 required_units.extend(units);
@@ -1642,7 +1758,7 @@ async fn dispatch(sh: &Shared, caller: Caller, head: ReqHead, body: Bytes) -> Re
             b = b.header(k, v);
         }
     }
-    let Ok(req) = b.body(Body::from(body)) else {
+    let Ok(req) = b.body(body) else {
         return reply(StatusCode::BAD_REQUEST, "bad request");
     };
     let Some(router) = sh.router.get() else {
@@ -1675,17 +1791,13 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
     let Ok(head) = f.read_head::<ReqHead>().await else {
         return;
     };
-    let respond = |status: u16| RespHead {
-        status,
-        headers: vec![],
-    };
     let Some(caller) = sh.caller_of(&peer) else {
-        let _ = f.send_head(&respond(403)).await;
+        let _ = f.send_head(&respond_status(403)).await;
         let _ = f.finish().await;
         return;
     };
     if head.method == "PING" {
-        if f.send_head(&respond(204)).await.is_ok() && f.finish().await.is_ok() {
+        if f.send_head(&respond_status(204)).await.is_ok() && f.finish().await.is_ok() {
             sh.pinged_by
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1693,12 +1805,38 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
         }
         return;
     }
+    if policy::is_upload(&head.method, &head.uri) && !shares::is_share_route(&head.uri) {
+        // The body streams into the handler while it arrives; the answer may go out first.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+        let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let w = f.writer();
+        let pump = async {
+            loop {
+                match f.next_body().await {
+                    Ok(Some(c)) => {
+                        if tx.send(Ok(c.into())).await.is_err() {
+                            return; // answered already
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(_) => {
+                        let cut = std::io::Error::other("upload cut off");
+                        let _ = tx.send(Err(cut)).await;
+                        return;
+                    }
+                }
+            }
+        };
+        let answer = respond(&sh, peer, caller, head, body, &w);
+        tokio::join!(pump, answer);
+        return;
+    }
     let mut body = Vec::new();
     loop {
         match f.next_body().await {
             Ok(Some(c)) => {
                 if body.len() + c.len() > MAX_BODY {
-                    let _ = f.send_head(&respond(413)).await;
+                    let _ = f.send_head(&respond_status(413)).await;
                     let _ = f.finish().await;
                     return;
                 }
@@ -1708,6 +1846,26 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
             Err(_) => return,
         }
     }
+    let w = f.writer();
+    respond(&sh, peer, caller, head, Body::from(body), &w).await;
+}
+
+fn respond_status(status: u16) -> RespHead {
+    RespHead {
+        status,
+        headers: vec![],
+    }
+}
+
+/// Runs a tunneled request here and writes the answer to the stream.
+async fn respond(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    caller: Caller,
+    head: ReqHead,
+    body: Body,
+    f: &FramedWriter,
+) {
     let was_full = matches!(
         caller,
         Caller::Member {
@@ -1717,9 +1875,9 @@ async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) {
     );
     let (method, uri) = (head.method.clone(), head.uri.clone());
     let resp = if shares::is_share_route(&head.uri) {
-        shares::serve_share(&sh, peer, &head).await
+        shares::serve_share(sh, peer, &head).await
     } else {
-        dispatch(&sh, caller, head, body.into()).await
+        dispatch(sh, caller, head, body).await
     };
     if let Some(line) = tunnel_failure_line(&method, &uri, resp.status()) {
         eprintln!("{line}");
@@ -2120,7 +2278,7 @@ impl Actor {
                 self.open_peer(from).await;
             }
             Ok(Handled::Established) => self.open_peer(from).await,
-            // Frames lost on the way (a relay drops when a queue is full) leave holes in the
+            // Frames lost on the way (a relay that refused one as busy) leave holes in the
             // streams: their data would arrive cut or they would wait forever. Start over, so
             // requests fail cleanly and are sent again on a fresh session.
             Ok(Handled::Data(_)) if self.sessions.take_gap(&from) => {
@@ -2129,16 +2287,12 @@ impl Actor {
             }
             Ok(Handled::Data(d)) => match d.split_first() {
                 Some((&PLAIN_MUX, rest)) => {
-                    let lost = self
-                        .peers
-                        .get(&from)
-                        .is_some_and(|p| p.in_tx.try_send(rest.to_vec()).is_err());
-                    if lost {
-                        // A dropped mux frame stalls its streams for good: start over.
-                        eprintln!(
-                            "octo: inbound queue for a peer overflowed, resetting its session"
-                        );
-                        self.drop_peer(&from);
+                    // Waits for room (the mux reader never blocks): a frame is never dropped.
+                    let in_tx = self.peers.get(&from).map(|p| p.in_tx.clone());
+                    if let Some(in_tx) = in_tx
+                        && in_tx.send(rest.to_vec()).await.is_err()
+                    {
+                        self.drop_peer(&from); // its mux is gone
                     }
                 }
                 Some((&PLAIN_CTL, rest)) => self.on_ctl(from, rest).await,
@@ -2404,7 +2558,6 @@ async fn peer_task(
 
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 const HINT_DEBOUNCE: Duration = Duration::from_secs(1);
-const MAX_BLOB: usize = crate::MAX_UPLOAD;
 const MAX_MANIFEST: usize = 32 * 1024 * 1024;
 const SYNC_RETRIES: u32 = 6;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2466,7 +2619,6 @@ fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
 struct RemoteEntry {
     path: String,
     kind: octo_core::files::FileKind,
-    size: u64,
 }
 
 /// Pulls Public files `peer` has and this device lacks, when auto-sync is on. Additive only:
@@ -2510,50 +2662,54 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
         return;
     };
     let have: std::collections::HashSet<String> = local.into_iter().map(|e| e.path).collect();
+    let (_keep, cancel) = pull::no_cancel();
     for e in remote {
         // a peer on an older version may list the temp files of its own move
         let temp = e
             .path
             .split('/')
             .any(|c| c.starts_with(octo_core::files::root::PART_PREFIX));
-        if temp || e.kind != FileKind::File || have.contains(&e.path) || e.size > MAX_BLOB as u64 {
+        if temp || e.kind != FileKind::File || have.contains(&e.path) {
             continue;
         }
         if !sh.net().public_sync || sh.hub.files().public_moving() {
             return; // turned off or moving meanwhile
         }
-        let q: String = url::form_urlencoded::byte_serialize(e.path.as_bytes()).collect();
-        let Some(data) = peer_get(
-            sh,
-            peer,
-            &format!("/api/files/public/content?path={q}"),
-            MAX_BLOB,
-        )
-        .await
-        else {
-            continue;
-        };
+        // Re-checked right before pulling, and the pull only creates (never replaces): a
+        // file put here meanwhile is kept.
         let files = sh.hub.files().clone();
         let path = e.path.clone();
-        let wrote = tokio::task::spawn_blocking(move || {
-            // Re-checked right before writing: a file put here meanwhile is kept.
-            if files.size(Space::Public, &path).is_ok() {
-                return Ok(());
-            }
-            files.write(Space::Public, &path, &data).map(|_| ())
-        })
-        .await;
-        if matches!(wrote, Ok(Err(FilesError::Moving | FilesError::Unavailable))) {
-            return; // a move started meanwhile, or the folder is gone (an unplugged drive)
-        }
-        // A folder or file of that name here is a lasting conflict: not worth a log line a minute.
-        if let Ok(Err(err)) = wrote
-            && !matches!(
-                err,
-                FilesError::NotDir | FilesError::IsDir | FilesError::Exists
-            )
+        if let Ok(Ok(_)) =
+            tokio::task::spawn_blocking(move || files.size(Space::Public, &path)).await
         {
-            eprintln!("octo: public sync from {peer}: {:?}: {err}", e.path);
+            continue;
+        }
+        let uri = pull::content_uri(Space::Public, &e.path);
+        let progress = pull::Progress::default();
+        let res = pull::pull_file(
+            sh,
+            peer,
+            &uri,
+            Space::Public,
+            &e.path,
+            &progress,
+            cancel.clone(),
+        )
+        .await;
+        match res {
+            Ok(_) => {}
+            Err(pull::PullError::Offline { .. }) => return,
+            // a move started meanwhile, or the folder is gone (an unplugged drive)
+            Err(pull::PullError::Files(FilesError::Moving | FilesError::Unavailable)) => return,
+            // A folder or file of that name here is a lasting conflict, and a full disk
+            // is reported by the UI: not worth a log line a minute.
+            Err(pull::PullError::Files(
+                FilesError::NotDir
+                | FilesError::IsDir
+                | FilesError::Exists
+                | FilesError::NoSpace { .. },
+            )) => {}
+            Err(err) => eprintln!("octo: public sync from {peer}: {:?}: {err:?}", e.path),
         }
     }
 }

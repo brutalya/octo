@@ -23,6 +23,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
 ts-rs = "12.0.1"
 uuid = { version = "1.29.0", features = ["v4"] }
+fs4 = { version = "1", default-features = false, features = ["sync"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", features = ["signal", "process"] }

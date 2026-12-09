@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useFilesStore } from './files';
+import { useTransfersStore } from './transfers';
 import type { FileEntry } from '../api/types';
 
 const entries: FileEntry[] = [
@@ -9,6 +10,44 @@ const entries: FileEntry[] = [
 const json = (v: unknown) =>
   new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
 const call = (f: ReturnType<typeof vi.fn>, i = 0) => f.mock.calls[i] as unknown as [string, RequestInit];
+const posted = (f: ReturnType<typeof vi.fn>, url: string) =>
+  (f.mock.calls as unknown as [string, RequestInit | undefined][])
+    .filter(([u, i]) => u === url && i?.method === 'POST')
+    .map(([, i]) => JSON.parse(i?.body as string));
+
+/** XMLHttpRequest as the browser drives an upload: progress, then the answer. */
+class FakeXhr {
+  static sent: FakeXhr[] = [];
+  static answer: { status: number; body: unknown } = { status: 200, body: [] };
+  method = '';
+  url = '';
+  body: unknown = null;
+  status = 0;
+  responseText = '';
+  upload: { onprogress: ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) | null } = { onprogress: null };
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onabort: (() => void) | null = null;
+  open(method: string, url: string) {
+    this.method = method;
+    this.url = url;
+  }
+  setRequestHeader() {}
+  send(body: unknown) {
+    this.body = body;
+    FakeXhr.sent.push(this);
+    queueMicrotask(() => {
+      this.upload.onprogress?.({ loaded: 1, total: 2, lengthComputable: true });
+      this.status = FakeXhr.answer.status;
+      const b = FakeXhr.answer.body;
+      this.responseText = typeof b === 'string' ? b : JSON.stringify(b);
+      this.onload?.();
+    });
+  }
+  abort() {
+    this.onabort?.();
+  }
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -32,19 +71,36 @@ describe('files store', () => {
     expect(useFilesStore.getState().entries.private).toEqual([]);
   });
 
-  it('upload posts multipart to the dir, reloads and returns the stored entries', async () => {
+  it('upload posts multipart to the dir with progress, reloads and returns the stored entries', async () => {
     // The server answers an upload with the entries it stored.
     const saved = [{ path: 'docs/n.txt', kind: 'file', size: 2, modified: 1 }];
-    const f = vi.fn(async (url: string) => (url.includes('?') ? json(saved) : json(entries)));
+    FakeXhr.sent = [];
+    FakeXhr.answer = { status: 200, body: saved };
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const f = vi.fn(async () => json(entries));
     vi.stubGlobal('fetch', f);
+    const seen: number[] = [];
+    const stop = useTransfersStore.subscribe((s) => seen.push(...s.uploads.map((u) => u.done)));
     const got = await useFilesStore.getState().upload('private', 'docs/', [new File(['hi'], 'n.txt')]);
+    stop();
     expect(got).toEqual(saved);
-    const [url, init] = call(f);
-    expect(url).toBe('/api/files/private?path=docs%2F');
-    expect(init.method).toBe('POST');
-    expect(init.body).toBeInstanceOf(FormData);
-    expect(call(f, 1)[0]).toBe('/api/files/private');
+    const x = FakeXhr.sent[0];
+    expect(x.url).toBe('/api/files/private?path=docs%2F');
+    expect(x.method).toBe('POST');
+    expect(x.body).toBeInstanceOf(FormData);
+    expect(seen).toContain(1);
+    expect(useTransfersStore.getState().uploads).toEqual([]);
+    expect(call(f)[0]).toBe('/api/files/private');
     expect(useFilesStore.getState().entries.private).toEqual(entries);
+  });
+
+  it('a refused upload says why', async () => {
+    FakeXhr.answer = { status: 507, body: { error: 'not enough space', code: 'insufficient_space', needed: 9, free: 1 } };
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    vi.stubGlobal('fetch', vi.fn(async () => json([])));
+    const got = await useFilesStore.getState().upload('public', '', [new File(['hi'], 'n.txt')]);
+    expect(got).toEqual([]);
+    expect(useFilesStore.getState().error).toBe('not enough space');
   });
 
   it('rename PATCHes new_path and reloads', async () => {
@@ -87,6 +143,9 @@ describe('files store', () => {
   it('a change while the Public folder moves shows the server reason', async () => {
     const moving = () => new Response('{"error":"Public folder is moving"}', { status: 409 });
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => (init?.method ? moving() : json(entries))));
+    // uploads go through XMLHttpRequest (progress)
+    FakeXhr.answer = { status: 409, body: { error: 'Public folder is moving' } };
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
     await useFilesStore.getState().upload('public', '', [new File(['x'], 'a')]);
     expect(useFilesStore.getState().error).toBe('Public folder is moving');
     useFilesStore.setState({ error: null });
@@ -95,10 +154,9 @@ describe('files store', () => {
   });
 
   it('upload reloads even when a file fails', async () => {
-    const f = vi.fn(async (_url: string, init?: RequestInit) =>
-      init?.method === 'POST' ? new Response('no', { status: 500 }) : json(entries),
-    );
-    vi.stubGlobal('fetch', f);
+    FakeXhr.answer = { status: 500, body: 'no' };
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    vi.stubGlobal('fetch', vi.fn(async () => json(entries)));
     await useFilesStore.getState().upload('public', '', [new File(['x'], 'a')]);
     expect(useFilesStore.getState().entries.public).toEqual(entries);
     expect(useFilesStore.getState().error).toBe('no');
@@ -184,22 +242,20 @@ describe('files store', () => {
       expect(useFilesStore.getState().others.public.map((h) => h.id)).toEqual(['pc']);
     });
 
-    it('getHere copies each file from a device that has it into the same folder here', async () => {
-      const f = vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === '/api/nodes/lin/files/public/content?path=docs%2Fb.md') return new Response('bee');
-        if (init?.method === 'POST') return json([{ path: 'docs/b.md', kind: 'file', size: 3, modified: 1 }]);
-        return json(entries);
+    it('getHere has this device pull each file from the devices that have it, into the same place', async () => {
+      const f = vi.fn(async (url: string) => {
+        if (url === '/api/files/fetch') return json({ id: 't1' });
+        return json([]);
       });
       vi.stubGlobal('fetch', f);
       const got = await useFilesStore.getState().getHere('public', [
         { path: 'docs/b.md', kind: 'file', size: 3, modified: 1, here: false, on: [lin, pc] },
+        { path: 'docs/a.md', kind: 'file', size: 3, modified: 1, here: true, on: [lin] },
       ]);
       expect(got).toBe(1);
-      const post = f.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === 'POST') as unknown as [string, RequestInit];
-      expect(post[0]).toBe('/api/files/public?path=docs');
-      const sent = (post[1].body as FormData).get('file') as File;
-      expect(sent.name).toBe('b.md');
-      expect(await sent.text()).toBe('bee');
+      expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'docs/b.md', from: ['lin', 'pc'] }]);
+      // nothing passes through the browser
+      expect(f.mock.calls.some((c) => String(c[0]).includes('/content'))).toBe(false);
     });
 
     it('removeEverywhere deletes here and on every device that has it', async () => {
@@ -212,6 +268,28 @@ describe('files store', () => {
       expect(deletes).toEqual(['/api/files/public?path=r.pdf', '/api/nodes/lin/files/public?path=r.pdf']);
     });
 
+    it('removeEverywhere says whether the delete went through', async () => {
+      const ok = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
+      vi.stubGlobal('fetch', ok);
+      const e = { path: 'r.pdf', kind: 'file' as const, size: 1, modified: 1, here: false, on: [lin] };
+      expect(await useFilesStore.getState().removeEverywhere('public', e)).toBe(true);
+      // the holder is offline: its node answers 502
+      const down = vi.fn(async (url: string) => (url.includes('?') ? new Response('offline', { status: 502 }) : json([])));
+      vi.stubGlobal('fetch', down);
+      expect(await useFilesStore.getState().removeEverywhere('public', e)).toBe(false);
+      expect(useFilesStore.getState().error).not.toBeNull();
+    });
+
+    it('a failed removeEverywhere leaves the file listed on the device that still has it', async () => {
+      const file = { path: 'r.pdf', kind: 'file' as const, size: 1, modified: 1 };
+      useFilesStore.setState((s) => ({ others: { ...s.others, public: [{ ...lin, entries: [file] }] } }));
+      // the holder is offline: its node answers 502, so the file was not deleted there
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.includes('?') ? new Response('offline', { status: 502 }) : json([]))));
+      const e = { ...file, here: false, on: [lin] };
+      expect(await useFilesStore.getState().removeEverywhere('public', e)).toBe(false);
+      expect(useFilesStore.getState().others.public[0].entries).toEqual([file]);
+    });
+
     it('renameEverywhere renames on every device that has it', async () => {
       const f = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
       vi.stubGlobal('fetch', f);
@@ -222,37 +300,61 @@ describe('files store', () => {
       expect(patches).toEqual(['/api/nodes/lin/files/public?path=r.pdf', '/api/nodes/pc/files/public?path=r.pdf']);
     });
 
-    it('moveToPrivate copies into Private (never over a file there), then removes every Public copy', async () => {
-      console.log('[Step 1/2] a.md is on pc and linux; Private already has an a.md in docs');
-      const f = vi.fn(async (url: string, init?: RequestInit) => {
+    /** This device ('me') and a server whose transfer ends in `state`. */
+    const moveServer = (state: string) =>
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/nodes') return json([{ node_id: 'me', name: 'pc', is_self: true, online: true }]);
         if (url === '/api/files/private') return json([{ path: 'docs/a.md', kind: 'file', size: 1, modified: 1 }]);
-        if (url === '/api/files/public/content?path=docs%2Fa.md') return new Response('aaa');
-        if (init?.method === 'POST') return json([{ path: 'docs/a (1).md', kind: 'file', size: 3, modified: 1 }]);
+        if (url === '/api/files/fetch') return json({ id: 't1' });
+        if (url === '/api/transfers') {
+          return json([{ id: 't1', space: 'public', path: 'docs/a.md', to_space: 'private', to_path: 'docs/a (1).md', from: 'me', from_name: 'pc', bytes_done: 3, total: 3, state, reason: state === 'failed' ? 'saving failed' : undefined }]);
+        }
         if (init?.method === 'DELETE') return new Response(null, { status: 200 });
         return json([]);
       });
+
+    it('moveToPrivate has this device copy into Private (never over a file there), then removes every Public copy', async () => {
+      console.log('[Step 1/2] a.md is here and on linux; Private already has an a.md in docs');
+      const f = moveServer('done');
       vi.stubGlobal('fetch', f);
       await useFilesStore.getState().moveToPrivate({
         path: 'docs/a.md', kind: 'file', size: 3, modified: 1, here: true, on: [lin],
       });
       console.log('[Step 2/2] stored as docs/a (1).md in Private; Public copies gone');
-      const post = f.mock.calls.find((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'POST') as unknown as [string, RequestInit];
-      expect(post[0]).toBe('/api/files/private?path=docs');
-      expect(((post[1].body as FormData).get('file') as File).name).toBe('a (1).md');
+      expect(posted(f, '/api/files/fetch')).toEqual([
+        { space: 'public', path: 'docs/a.md', from: ['me'], to_space: 'private', to_path: 'docs/a (1).md' },
+      ]);
       const deletes = f.mock.calls.filter((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE').map((c) => c[0]);
       expect(deletes).toEqual(['/api/files/public?path=docs%2Fa.md', '/api/nodes/lin/files/public?path=docs%2Fa.md']);
     });
 
+    it('moveToPrivate of a file only elsewhere pulls it from the devices that have it', async () => {
+      const f = moveServer('done');
+      vi.stubGlobal('fetch', f);
+      await useFilesStore.getState().moveToPrivate({
+        path: 'docs/a.md', kind: 'file', size: 3, modified: 1, here: false, on: [lin, pc],
+      });
+      expect(posted(f, '/api/files/fetch')[0].from).toEqual(['lin', 'pc']);
+    });
+
     it('moveToPrivate keeps the Public copies when the copy failed', async () => {
-      const f = vi.fn(async (url: string, init?: RequestInit) => {
-        if (init?.method === 'POST') return new Response('{"error":"too large"}', { status: 413 });
-        if (url.includes('/content')) return new Response('aaa');
+      const f = moveServer('failed');
+      vi.stubGlobal('fetch', f);
+      await useFilesStore.getState().moveToPrivate({ path: 'docs/a.md', kind: 'file', size: 3, modified: 1, here: true, on: [] });
+      expect(f.mock.calls.some((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE')).toBe(false);
+      expect(useTransfersStore.getState().list[0].reason).toBe('saving failed');
+    });
+
+    it('moveToPrivate refused up front says why and keeps the Public copies', async () => {
+      const f = vi.fn(async (url: string) => {
+        if (url === '/api/nodes') return json([{ node_id: 'me', name: 'pc', is_self: true, online: true }]);
+        if (url === '/api/files/fetch') return new Response('{"error":"not enough space"}', { status: 507 });
         return json([]);
       });
       vi.stubGlobal('fetch', f);
       await useFilesStore.getState().moveToPrivate({ path: 'a.md', kind: 'file', size: 3, modified: 1, here: true, on: [] });
       expect(f.mock.calls.some((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE')).toBe(false);
-      expect(useFilesStore.getState().error).toBe('too large');
+      expect(useFilesStore.getState().error).toBe('not enough space');
     });
   });
 
@@ -390,18 +492,13 @@ describe('files store', () => {
     });
 
     it('getHere takes the file from a device that answered, skipping a cached-only holder', async () => {
-      const f = vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === '/api/nodes/pc/files/public/content?path=old.txt') return new Response('x');
-        if (init?.method === 'POST') return json([]);
-        return json([]);
-      });
+      const f = vi.fn(async (url: string) => (url === '/api/files/fetch' ? json({ id: 't1' }) : json([])));
       vi.stubGlobal('fetch', f);
       const got = await state().getHere('public', [
         { path: 'old.txt', kind: 'file', size: 1, modified: 1, here: false, on: [{ ...lin, stale: 'offline' }, pc] },
       ]);
       expect(got).toBe(1);
-      expect(f.mock.calls.map((c) => c[0])).toContain('/api/nodes/pc/files/public/content?path=old.txt');
-      expect(f.mock.calls.some((c) => String(c[0]).includes('/nodes/lin/'))).toBe(false);
+      expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'old.txt', from: ['pc'] }]);
     });
 
     it('one device that times out holds up no other; its cached files stay (#95)', async () => {

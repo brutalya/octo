@@ -1,11 +1,12 @@
 use super::path::normalize;
 use super::{FileEntry, FileKind, FilesError};
-use crate::crypto::{Key, decrypt, encrypt};
+use crate::crypto::stream::{Decryptor, Encryptor};
+use crate::crypto::{CryptoError, Key, decrypt, encrypt};
 use crate::fsutil::now_ms;
 use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -26,7 +27,13 @@ struct Entry {
     /// Tombstone of the removed whole-space sync (4b); dropped when an index is opened.
     #[serde(default, skip_serializing)]
     deleted: bool,
+    /// Blob format: 0/1 = one-shot (`nonce || ciphertext`), 2 = chunked stream.
+    #[serde(default)]
+    v: u8,
 }
+
+/// Format of the blobs written now (see `crypto::stream`).
+const BLOB_V2: u8 = 2;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Index {
@@ -81,16 +88,75 @@ fn dir_entry(path: &str, now: i64) -> Entry {
         modified: now,
         hash: String::new(),
         deleted: false,
+        v: 0,
     }
 }
 
 /// BLAKE2s-256 hex of plaintext.
 pub fn content_hash(data: &[u8]) -> String {
-    Blake2s256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&Blake2s256::digest(data))
 }
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `content_hash` computed while streaming.
+#[derive(Default)]
+pub struct Hasher {
+    h: Blake2s256,
+    len: u64,
+}
+
+impl Hasher {
+    pub fn update(&mut self, data: &[u8]) {
+        self.h.update(data);
+        self.len += data.len() as u64;
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn finish(self) -> String {
+        hex(&self.h.finalize())
+    }
+}
+
+/// Copies `src` to `dst` in 64 KiB pieces, hashing the bytes; returns the hash and length.
+pub fn copy_hashed(src: &mut dyn Read, dst: &mut dyn Write) -> std::io::Result<(String, u64)> {
+    let mut h = Hasher::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        h.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    let len = h.len();
+    Ok((h.finish(), len))
+}
+
+/// A failed stream open (tampered, truncated, wrong key) is a crypto error, as for one-shot
+/// blobs; other I/O errors stay I/O errors.
+pub fn stream_err(e: std::io::Error) -> FilesError {
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        FilesError::Crypto(CryptoError::Decrypt)
+    } else {
+        FilesError::Io(e)
+    }
+}
+
+/// Plaintext of a blob, streamed.
+pub type BlobReader = Box<dyn Read + Send>;
 
 /// Encrypted file store. Blobs are named by random id; names, sizes and the tree live
 /// only in the encrypted `index.bin`. Plaintext is never written to disk.
@@ -119,6 +185,7 @@ impl PrivateFiles {
         // v1 indexes have no hashes: compute them from the blobs (sharing needs them).
         for e in &mut index.entries {
             if e.kind == FileKind::File && e.hash.is_empty() {
+                // (only v1 blobs lack a hash: they are one-shot and small)
                 let plain = std::fs::read(root.join(&e.id))
                     .map_err(FilesError::from)
                     .and_then(|ct| Ok(decrypt(&key, &ct, e.id.as_bytes())?));
@@ -165,17 +232,44 @@ impl PrivateFiles {
         self.root.join(id)
     }
 
-    fn read_blob(&self, id: &str) -> Result<Vec<u8>, FilesError> {
-        let ct = std::fs::read(self.blob(id))?;
-        Ok(decrypt(&self.key, &ct, id.as_bytes())?)
+    /// Opens blob `id` (format `v`) for reading. One-shot (v1) blobs are decrypted whole.
+    fn open_blob(&self, id: &str, v: u8) -> Result<BlobReader, FilesError> {
+        let f = std::fs::File::open(self.blob(id))?;
+        if v < BLOB_V2 {
+            let mut ct = Vec::new();
+            std::io::BufReader::new(f).read_to_end(&mut ct)?;
+            let plain = decrypt(&self.key, &ct, id.as_bytes())?;
+            return Ok(Box::new(std::io::Cursor::new(plain)));
+        }
+        let r = std::io::BufReader::with_capacity(128 * 1024, f);
+        Ok(Box::new(
+            Decryptor::new(&self.key, id.as_bytes(), r).map_err(stream_err)?,
+        ))
     }
 
-    /// Encrypts `data` into a new blob and returns its id.
-    fn store_blob(&self, data: &[u8]) -> Result<String, FilesError> {
+    /// Encrypts `src` into a new chunked blob; returns its id, the plaintext hash and size.
+    /// The blob is written to `<id>.part`, synced and renamed: nothing partial is left.
+    fn store_blob(&self, src: &mut dyn Read) -> Result<(String, String, u64), FilesError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let ct = encrypt(&self.key, data, id.as_bytes())?;
-        self.write_private(&self.blob(&id), &ct)?;
-        Ok(id)
+        let tmp = self.root.join(format!("{id}.part"));
+        let r = (|| -> Result<(String, u64), FilesError> {
+            let mut f = crate::fsutil::create_new_private(&tmp)?;
+            let w = std::io::BufWriter::with_capacity(256 * 1024, &mut f);
+            let mut enc = Encryptor::new(&self.key, id.as_bytes(), w)?;
+            let (hash, len) = copy_hashed(src, &mut enc)?;
+            enc.finish()?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, self.blob(&id))?;
+            Ok((hash, len))
+        })();
+        match r {
+            Ok((hash, len)) => Ok((id, hash, len)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     fn remove_blob(&self, id: &str) {
@@ -201,10 +295,45 @@ impl PrivateFiles {
     }
 
     pub fn write(&self, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
+        self.write_from(path, &mut &data[..])
+    }
+
+    /// Streams `src` into a new blob, then points `path` at it (replacing an older version).
+    pub fn write_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, false)
+    }
+
+    /// As [`Self::write_from`], but fails with `Exists` (and keeps nothing) when `path`
+    /// exists by the time the blob is written: a pull never replaces a file put here meanwhile.
+    pub fn write_new_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, true)
+    }
+
+    fn write_from_mode(
+        &self,
+        path: &str,
+        src: &mut dyn Read,
+        create_only: bool,
+    ) -> Result<FileEntry, FilesError> {
         let path = non_root(path)?;
+        let check = |index: &Index| -> Result<(), FilesError> {
+            match index.find(&path) {
+                Some(e) if e.kind == FileKind::Dir => return Err(FilesError::IsDir),
+                Some(_) if create_only => return Err(FilesError::Exists),
+                _ => {}
+            }
+            let mut probe = Index {
+                entries: index.entries.clone(),
+            };
+            probe.ensure_parents(&path, 0)
+        };
+        // Fail early, before streaming; checked again once the blob is written.
+        check(&self.lock())?;
+        let (id, hash, size) = self.store_blob(src)?;
         let mut index = self.lock();
-        if matches!(index.find(&path), Some(e) if e.kind == FileKind::Dir) {
-            return Err(FilesError::IsDir);
+        if let Err(e) = check(&index) {
+            self.remove_blob(&id);
+            return Err(e);
         }
         let now = now_ms();
         let mut next = Index {
@@ -214,16 +343,16 @@ impl PrivateFiles {
         let old = next.take(&path);
         let created_at = old.as_ref().map(|e| e.created_at).unwrap_or(now);
         let old_id = old.map(|e| e.id).unwrap_or_default();
-        let id = self.store_blob(data)?;
         next.entries.push(Entry {
             id: id.clone(),
             path: path.clone(),
             kind: FileKind::File,
-            size: data.len() as u64,
+            size,
             created_at,
             modified: now,
-            hash: content_hash(data),
+            hash,
             deleted: false,
+            v: BLOB_V2,
         });
         if let Err(e) = self.save_index(&next) {
             self.remove_blob(&id);
@@ -234,7 +363,7 @@ impl PrivateFiles {
         Ok(FileEntry {
             path,
             kind: FileKind::File,
-            size: data.len() as u64,
+            size,
             modified: now,
         })
     }
@@ -251,26 +380,35 @@ impl PrivateFiles {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>, FilesError> {
+        let (size, mut r) = self.open_read(path)?;
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        r.read_to_end(&mut out).map_err(stream_err)?;
+        Ok(out)
+    }
+
+    /// The plaintext size and a reader that decrypts as it goes (bounded memory for chunked
+    /// blobs). A read error of kind `InvalidData` means tampered or truncated data.
+    pub fn open_read(&self, path: &str) -> Result<(u64, BlobReader), FilesError> {
         let path = non_root(path)?;
         let mut attempt = 0;
         loop {
-            let id = {
+            let (id, v, size) = {
                 let index = self.lock();
                 let e = index.find(&path).ok_or(FilesError::NotFound)?;
                 if e.kind == FileKind::Dir {
                     return Err(FilesError::IsDir);
                 }
-                e.id.clone()
+                (e.id.clone(), e.v, e.size)
             };
-            match self.read_blob(&id) {
-                // The file was replaced between lookup and read (its old blob is gone):
+            match self.open_blob(&id, v) {
+                // The file was replaced between lookup and open (its old blob is gone):
                 // look it up again once.
                 Err(FilesError::Io(e))
                     if e.kind() == std::io::ErrorKind::NotFound && attempt == 0 =>
                 {
                     attempt += 1;
                 }
-                r => return r,
+                r => return r.map(|r| (size, r)),
             }
         }
     }
@@ -342,8 +480,9 @@ impl PrivateFiles {
     }
 }
 
-/// Removes leftovers of interrupted writes: a stale `index.bin.tmp` and blob files (32 hex
-/// chars) that no index entry refers to. Unknown files are left alone.
+/// Removes leftovers of interrupted writes: a stale `index.bin.tmp`, partial blobs
+/// (`<id>.part`) and blob files (32 hex chars) that no index entry refers to. Unknown files
+/// are left alone.
 fn sweep(root: &Path, index: &Index) {
     let _ = std::fs::remove_file(root.join("index.bin.tmp"));
     let used: HashSet<&str> = index
@@ -358,8 +497,12 @@ fn sweep(root: &Path, index: &Index) {
     for e in dir.flatten() {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
-        let blob_like = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
-        if blob_like && !used.contains(name) && e.file_type().is_ok_and(|t| t.is_file()) {
+        let is_id = |n: &str| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit());
+        let partial = name.strip_suffix(".part").is_some_and(is_id);
+        let blob_like = is_id(name);
+        if (partial || (blob_like && !used.contains(name)))
+            && e.file_type().is_ok_and(|t| t.is_file())
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }

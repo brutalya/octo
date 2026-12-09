@@ -7,7 +7,7 @@ use crate::crypto::{CryptoError, Key};
 use crate::shares::{ShareError, Shares};
 use crate::storage::Space;
 use path::PathError;
-use private::PrivateFiles;
+use private::{BlobReader, PrivateFiles};
 use public::PublicFiles;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -59,6 +59,8 @@ pub enum FilesError {
     Corrupt,
     #[error("cannot serialize the private index")]
     Serialize,
+    #[error("insufficient space: {needed} bytes needed, {free} free")]
+    NoSpace { needed: u64, free: u64 },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     /// The Public folder is being moved to a new files root: changes would be left behind.
@@ -68,6 +70,9 @@ pub enum FilesError {
     #[error("Public folder is not available")]
     Unavailable,
 }
+
+/// Kept free on the target disk besides what a file needs (`Files::ensure_space`).
+pub const SPACE_MARGIN: u64 = 256 * 1024 * 1024;
 
 /// Both spaces on disk: the Public folder (plain; `<data>/public` unless the files root
 /// setting moves it) and `<data>/private` (encrypted).
@@ -184,6 +189,98 @@ impl Files {
         }
     }
 
+    /// Streams `src` into `path` (temp file, then an atomic rename; nothing partial is kept).
+    pub fn write_from(
+        &self,
+        space: Space,
+        path: &str,
+        src: &mut dyn std::io::Read,
+    ) -> Result<FileEntry, FilesError> {
+        match space {
+            Space::Public => self.public_stream(src, |public, src| public.write_from(path, src)),
+            Space::Private => self.private()?.write_from(path, src),
+        }
+    }
+
+    /// A streamed Public change: refused while a move runs, like any change. One that is
+    /// running when a move starts stops at its next read, so the move never waits for a
+    /// slow upload, and ends with `Moving` (its temp file removed).
+    fn public_stream(
+        &self,
+        src: &mut dyn std::io::Read,
+        write: impl FnOnce(&PublicFiles, &mut dyn std::io::Read) -> Result<FileEntry, FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        let (_gate, public) = self.public_change()?;
+        let mut src = Frozen {
+            inner: src,
+            moving: &self.public_moving,
+        };
+        match write(&public, &mut src) {
+            Err(_) if self.public_moving() => Err(FilesError::Moving),
+            r => r,
+        }
+    }
+
+    /// As [`Self::write_from`], but fails with `Exists` when `path` exists by the time the
+    /// file would land (create-only): pulls and sync never replace a file put here meanwhile.
+    pub fn write_new_from(
+        &self,
+        space: Space,
+        path: &str,
+        src: &mut dyn std::io::Read,
+    ) -> Result<FileEntry, FilesError> {
+        match space {
+            Space::Public => {
+                self.public_stream(src, |public, src| public.write_new_from(path, src))
+            }
+            Space::Private => self.private()?.write_new_from(path, src),
+        }
+    }
+
+    /// The size and a reader of `path`; private files are decrypted as they are read.
+    pub fn open_read(&self, space: Space, path: &str) -> Result<(u64, BlobReader), FilesError> {
+        match space {
+            Space::Public => {
+                let (n, f) = self.public().open_read(path)?;
+                Ok((
+                    n,
+                    Box::new(std::io::BufReader::with_capacity(128 * 1024, f)),
+                ))
+            }
+            Space::Private => self.private()?.open_read(path),
+        }
+    }
+
+    fn space_dir(&self, space: Space) -> Result<std::path::PathBuf, FilesError> {
+        match space {
+            Space::Public => self.public().dir(),
+            Space::Private => {
+                std::fs::create_dir_all(&self.private_root)?;
+                Ok(self.private_root.clone())
+            }
+        }
+    }
+
+    /// Bytes available to this process on the disk that holds `space`.
+    pub fn free_space(&self, space: Space) -> Result<u64, FilesError> {
+        Ok(fs4::available_space(self.space_dir(space)?)?)
+    }
+
+    /// Refuses (`NoSpace`) unless `size` more bytes (plus encryption overhead for Private and
+    /// `SPACE_MARGIN`) fit on the disk that holds `space`.
+    pub fn ensure_space(&self, space: Space, size: u64) -> Result<(), FilesError> {
+        let stored = match space {
+            Space::Public => size,
+            Space::Private => crate::crypto::stream::encrypted_len(size),
+        };
+        let needed = stored.saturating_add(SPACE_MARGIN);
+        let free = self.free_space(space)?;
+        if needed > free {
+            return Err(FilesError::NoSpace { needed, free });
+        }
+        Ok(())
+    }
+
     /// File size (plaintext for private files) without reading the content.
     pub fn size(&self, space: Space, path: &str) -> Result<u64, FilesError> {
         match space {
@@ -257,4 +354,19 @@ impl Files {
 /// Component-wise order so a directory is immediately followed by its children.
 pub(crate) fn sort_entries(v: &mut [FileEntry]) {
     v.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+}
+
+/// Reads `inner` until a move of the Public folder starts, then fails.
+struct Frozen<'a> {
+    inner: &'a mut dyn std::io::Read,
+    moving: &'a AtomicBool,
+}
+
+impl std::io::Read for Frozen<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.moving.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("Public folder is moving"));
+        }
+        self.inner.read(buf)
+    }
 }

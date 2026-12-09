@@ -1,8 +1,14 @@
 use super::path::{PathError, normalize};
 use super::{FileEntry, FileKind, FilesError};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+/// Name prefix of a file being written (temp next to its target, renamed into place when
+/// complete), shared with the temp files of a move (`.octo-part-move-*`). Never listed or
+/// addressable; leftovers of writes are removed on open.
+pub use super::root::PART_PREFIX;
 
 /// Plain files under a root directory. Symlinks are never followed or listed.
 pub struct PublicFiles {
@@ -29,22 +35,26 @@ impl PublicFiles {
         }
     }
 
-    /// Octo's own folder (`<data>/public`): created when missing.
+    /// Octo's own folder (`<data>/public`): created when missing. Also removes the temp
+    /// files of writes that were interrupted.
     pub fn open(root: &Path) -> Result<Self, FilesError> {
         fs::create_dir_all(root)?;
+        sweep_parts(root);
         Ok(Self {
             root: root.into(),
             fixed: false,
         })
     }
 
-    /// A chosen folder: it must exist and is never created again (see `fixed`).
+    /// A chosen folder: it must exist and is never created again (see `fixed`). Also
+    /// removes the temp files of writes that were interrupted.
     pub fn open_existing(root: &Path) -> Result<Self, FilesError> {
         let s = Self {
             root: root.into(),
             fixed: true,
         };
         s.present()?;
+        sweep_parts(root);
         Ok(s)
     }
 
@@ -88,6 +98,12 @@ impl PublicFiles {
         Ok(())
     }
 
+    /// The root, once it is there (`Unavailable` for a chosen folder that is gone).
+    pub fn dir(&self) -> Result<PathBuf, FilesError> {
+        self.present()?;
+        Ok(self.root.clone())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -114,7 +130,7 @@ impl PublicFiles {
     fn target(&self, path: &str) -> Result<(String, PathBuf), FilesError> {
         self.present()?;
         let norm = normalize(path)?;
-        if norm.is_empty() {
+        if norm.is_empty() || norm.split('/').any(|c| c.starts_with(PART_PREFIX)) {
             return Err(FilesError::Invalid);
         }
         let p = self.resolve(&norm)?;
@@ -140,14 +156,64 @@ impl PublicFiles {
     }
 
     pub fn write(&self, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
+        self.write_from(path, &mut &data[..])
+    }
+
+    /// Streams `src` into a temp file next to the target, syncs it and renames it into place:
+    /// a reader never sees a partial file, and a failed write leaves nothing behind.
+    pub fn write_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, false)
+    }
+
+    /// As [`Self::write_from`], but fails with `Exists` (and keeps nothing) when `path`
+    /// exists at rename time: the temp file is linked into place, which never replaces a file.
+    pub fn write_new_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, true)
+    }
+
+    fn write_from_mode(
+        &self,
+        path: &str,
+        src: &mut dyn Read,
+        create_only: bool,
+    ) -> Result<FileEntry, FilesError> {
         let (norm, p) = self.target(path)?;
         if p.is_dir() {
             return Err(FilesError::IsDir);
         }
-        if let Some(parent) = p.parent() {
-            self.make_dirs(parent)?;
+        if create_only && p.exists() {
+            return Err(FilesError::Exists);
         }
-        fs::write(&p, data).map_err(|e| self.gone_root(not_dir(e)))?;
+        let parent = p.parent().ok_or(FilesError::Invalid)?;
+        self.make_dirs(parent)?;
+        let tmp = parent.join(format!("{PART_PREFIX}{}", uuid::Uuid::new_v4().simple()));
+        let written = (|| -> Result<(), FilesError> {
+            let mut f = fs::File::create_new(&tmp).map_err(not_dir)?;
+            let mut w = std::io::BufWriter::with_capacity(256 * 1024, &mut f);
+            std::io::copy(src, &mut w)?;
+            w.flush()?;
+            drop(w);
+            f.sync_all()?;
+            drop(f);
+            if p.is_dir() {
+                return Err(FilesError::IsDir);
+            }
+            if create_only {
+                // Never replacing: fails if anything is at `p` by now.
+                crate::fsutil::place_new(&tmp, &p).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => FilesError::Exists,
+                    _ => e.into(),
+                })?;
+                let _ = fs::remove_file(&tmp);
+            } else {
+                fs::rename(&tmp, &p)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(self.gone_root(e));
+        }
         let md = fs::metadata(&p)?;
         Ok(FileEntry {
             path: norm,
@@ -155,6 +221,20 @@ impl PublicFiles {
             size: md.len(),
             modified: modified(&md),
         })
+    }
+
+    /// The file's size and an open handle to stream it from.
+    pub fn open_read(&self, path: &str) -> Result<(u64, fs::File), FilesError> {
+        let (_, p) = self.target(path)?;
+        match fs::metadata(&p) {
+            Ok(md) if md.is_dir() => Err(FilesError::IsDir),
+            Ok(_) => {
+                let f = fs::File::open(&p).map_err(not_found)?;
+                let len = f.metadata()?.len();
+                Ok((len, f))
+            }
+            Err(e) => Err(not_found(e)),
+        }
     }
 
     /// Size in bytes from metadata, without reading the file.
@@ -285,8 +365,7 @@ fn walk_entries(
         let Ok(name) = e.file_name().into_string() else {
             continue;
         };
-        // temp files of a move are not files yet
-        if name.starts_with(super::root::PART_PREFIX) {
+        if name.starts_with(PART_PREFIX) {
             continue;
         }
         let path = if prefix.is_empty() {
@@ -312,4 +391,17 @@ fn walk_entries(
         }
     }
     Ok(())
+}
+
+/// Removes `PART_PREFIX` files left by interrupted writes, in every folder below `dir`.
+fn sweep_parts(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            sweep_parts(&e.path());
+        } else if t.is_file() && e.file_name().to_string_lossy().starts_with(PART_PREFIX) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }

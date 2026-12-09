@@ -4,6 +4,7 @@ import { errMsg } from '../lib/format';
 import { uniqueName } from '../lib/files';
 import { putCache, pruneCache, readCache } from '../lib/filesCache';
 import type { Holder, Reach, SharedEntry } from '../lib/shared';
+import { useTransfersStore } from './transfers';
 import type { FileEntry, Space } from '../api/types';
 
 const PREVIEW_MAX = 200_000;
@@ -54,11 +55,12 @@ interface FilesState {
   others: Record<Space, Holder[]>;
   /** `online: false` = not asked now (its last list is kept). */
   loadOthers: (space: Space, devices: { id: string; name: string; online?: boolean }[]) => Promise<void>;
-  /** Copies files that are only on other devices to the same folders here; returns how many. */
+  /** Has this device pull files that are only on other devices into the same folders; returns how many started. */
   getHere: (space: Space, items: SharedEntry[]) => Promise<number>;
-  removeEverywhere: (space: Space, e: SharedEntry) => Promise<void>;
+  /** False when any device could not delete it; the failure is in `error`. */
+  removeEverywhere: (space: Space, e: SharedEntry) => Promise<boolean>;
   renameEverywhere: (space: Space, e: SharedEntry, newPath: string) => Promise<void>;
-  /** Copies a Public file into Private (same folder), then removes every Public copy. */
+  /** Has this device copy a Public file into Private (same folder); once it landed, removes every Public copy. */
   moveToPrivate: (e: SharedEntry) => Promise<void>;
   /** Follows a Public folder move on the server and reloads Public once it ended (whether Settings is open or not). */
   watchMove: () => void;
@@ -69,6 +71,19 @@ export const MOVE_POLL_MS = 1000;
 
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
+/** Holders that answered this session (a cached-only one cannot serve the file). */
+const live = (e: SharedEntry) =>
+  e.on
+    .filter((h) => !h.stale)
+    .map((h) => h.id)
+    .filter((id): id is string => id !== null);
+
+async function selfId(): Promise<string> {
+  const me = (await api.nodes()).find((n) => n.is_self);
+  if (!me) throw new Error('This device is not ready yet');
+  return me.node_id;
+}
 
 export const useFilesStore = create<FilesState>((set, get) => {
   const misses = new Map<string, number>();
@@ -87,14 +102,21 @@ export const useFilesStore = create<FilesState>((set, get) => {
 
   const fail = (e: unknown) => set({ error: unreachable(e) ? UNREACHABLE : errMsg(e) });
 
-  /** Runs `f`; failures land in `error`. */
-  const run = async (f: () => Promise<void>) => {
+  /** Runs `f`; failures land in `error`. True when it went through. */
+  const attempt = async (f: () => Promise<void>) => {
     set({ error: null });
     try {
       await f();
+      return true;
     } catch (e) {
       fail(e);
+      return false;
     }
+  };
+
+  /** Runs `f`; failures land in `error`. */
+  const run = async (f: () => Promise<void>) => {
+    await attempt(f);
   };
 
   const load = async (space: Space) => {
@@ -178,7 +200,22 @@ export const useFilesStore = create<FilesState>((set, get) => {
       const stored: FileEntry[] = [];
       await run(async () => {
         try {
-          for (const f of files) stored.push(...(await api.uploadOn(nodeId, space, dir, f)));
+          for (const f of files) {
+            if (nodeId !== null) {
+              stored.push(...(await api.uploadOn(nodeId, space, dir, f)));
+              continue;
+            }
+            // Here: with progress, and the strip can stop it.
+            const up = useTransfersStore.getState().beginUpload(space, join(dir.replace(/\/+$/, ''), f.name), f.size);
+            try {
+              stored.push(...(await api.uploadOn(null, space, dir, f, { onProgress: up.progress, signal: up.signal })));
+            } catch (e) {
+              if (up.signal.aborted) return; // cancelled: the rest is not sent either
+              throw e;
+            } finally {
+              up.end();
+            }
+          }
         } finally {
           if (nodeId === null) await load(space);
         }
@@ -275,32 +312,27 @@ export const useFilesStore = create<FilesState>((set, get) => {
       );
     },
     getHere: async (space, items) => {
-      let done = 0;
+      let started = 0;
       await run(async () => {
-        try {
-          for (const e of items) {
-            // A holder that has not answered yet cannot serve the file.
-            const from = e.on.find((h) => !h.stale);
-            if (e.here || e.kind !== 'file' || !from) continue;
-            const blob = await api.fileBlobOn(from.id, space, e.path);
-            await api.uploadOn(null, space, parentOf(e.path), new File([await blob.arrayBuffer()], nameOf(e.path)));
-            done++;
-          }
-        } finally {
-          await load(space);
+        for (const e of items) {
+          const from = live(e);
+          if (e.here || e.kind !== 'file' || !from.length) continue;
+          await useTransfersStore.getState().start({ space, path: e.path, from }, e.size);
+          started++;
         }
       });
-      return done;
+      return started;
     },
     removeEverywhere: async (space, e) => {
-      await run(async () => {
+      const ok = await attempt(async () => {
         if (e.here) await api.deleteFileOn(null, space, e.path);
         for (const h of e.on) await api.deleteFileOn(h.id, space, e.path);
         const p = get().preview;
         if (p && p.space === space && (p.path === e.path || p.path.startsWith(e.path + '/'))) setPreview(null);
       });
-      dropOthers(space, e.path);
+      if (ok) dropOthers(space, e.path);
       await load(space);
+      return ok;
     },
     renameEverywhere: async (space, e, newPath) => {
       await run(async () => {
@@ -311,23 +343,27 @@ export const useFilesStore = create<FilesState>((set, get) => {
       await load(space);
     },
     moveToPrivate: async (e) => {
-      const from = e.here ? null : e.on.find((h) => !h.stale);
-      if (e.kind !== 'file' || (!e.here && !from)) return;
-      let moved = false;
+      const holders = live(e);
+      if (e.kind !== 'file' || (!e.here && !holders.length)) return;
       await run(async () => {
-        const blob = await api.fileBlobOn(from ? from.id : null, 'public', e.path);
+        // A file that is here is copied within this device.
+        const from = e.here ? [await selfId()] : holders;
         const dir = parentOf(e.path);
         const inDir = (await api.filesOn(null, 'private'))
           .filter((x) => parentOf(x.path) === dir)
           .map((x) => nameOf(x.path));
-        await api.uploadOn(null, 'private', dir, new File([await blob.arrayBuffer()], uniqueName(nameOf(e.path), inDir)));
-        // Only once the private copy is stored.
-        if (e.here) await api.deleteFileOn(null, 'public', e.path);
-        for (const h of e.on) await api.deleteFileOn(h.id, 'public', e.path);
-        moved = true;
+        const to = join(dir, uniqueName(nameOf(e.path), inDir));
+        const req = { space: 'public' as const, path: e.path, from, to_space: 'private' as const, to_path: to };
+        await useTransfersStore.getState().start(req, e.size, async () => {
+          // Only once the private copy is stored.
+          await run(async () => {
+            if (e.here) await api.deleteFileOn(null, 'public', e.path);
+            for (const h of e.on) await api.deleteFileOn(h.id, 'public', e.path);
+            dropOthers('public', e.path);
+          });
+          await load('public');
+        });
       });
-      if (moved) dropOthers('public', e.path);
-      await Promise.all([load('public'), load('private')]);
     },
   };
 });

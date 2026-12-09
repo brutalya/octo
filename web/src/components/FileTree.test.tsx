@@ -3,9 +3,11 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { FileTree } from './FileTree';
 import { useFilesStore } from '../stores/files';
+import { useTransfersStore } from '../stores/transfers';
+import type { TransferView } from '../api/transfers';
 
 const renameEverywhere = vi.fn(async () => {});
-const removeEverywhere = vi.fn(async () => {});
+const removeEverywhere = vi.fn(async () => true);
 const getHere = vi.fn(async () => 1);
 const mkdir = vi.fn(async () => {});
 const open = vi.fn(async () => {});
@@ -24,6 +26,7 @@ beforeEach(() => {
     others: { private: [], public: [] },
     renameEverywhere, removeEverywhere, getHere, mkdir, open,
   });
+  useTransfersStore.setState({ list: [], uploads: [], batch: [], free: { public: null, private: null } });
 });
 
 describe('FileTree', () => {
@@ -359,6 +362,113 @@ describe('FileTree', () => {
       await userEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
       expect(removeEverywhere).not.toHaveBeenCalled();
       expect(screen.getByRole('status')).toHaveTextContent('linux is offline');
+    });
+  });
+
+  describe('transfers', () => {
+    const MB = 1024 * 1024;
+    const GB = 1024 * MB;
+    const linux = (files: { path: string; size: number }[]) =>
+      useFilesStore.setState({
+        others: {
+          private: [],
+          public: [{ id: 'lin', name: 'linux', entries: files.map((f) => ({ ...f, kind: 'file' as const, modified: 1 })) }],
+        },
+      });
+    const pull = (o: Partial<TransferView>): TransferView => ({
+      id: 't1', space: 'public', path: 'big.bin', to_space: 'public', to_path: 'big.bin',
+      from: 'lin', from_name: 'linux', bytes_done: 0, total: 0, state: 'running', ...o,
+    });
+
+    it('a file on its way here shows its progress in its row instead of where it is', () => {
+      linux([{ path: 'big.bin', size: 61 * MB }]);
+      useTransfersStore.setState({ list: [pull({ bytes_done: 12.4 * MB, total: 61 * MB })] });
+      render(<FileTree space="public" device="pc" />);
+      const row = screen.getByText('big.bin').closest('li') as HTMLElement;
+      expect(row).toHaveTextContent('12.4 / 61.0 MB · 20%');
+      expect(row).not.toHaveTextContent('linux');
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '20');
+    });
+
+    it('a file moving to Private shows it in its Public row; a failed one offers Retry', async () => {
+      const retry = vi.fn(async () => {});
+      useTransfersStore.setState({
+        retry,
+        list: [pull({ path: 'top.txt', to_space: 'private', to_path: 'top.txt', state: 'failed', bytes_done: 140 * MB, total: 380 * MB, reason: 'saving failed' })],
+      });
+      render(<FileTree space="public" device="pc" />);
+      expect(screen.getByText('Failed at 140 / 380 MB: saving failed')).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(retry).toHaveBeenCalledWith('t1');
+    });
+
+    it('deleting a file clears its failed transfer', async () => {
+      const forget = vi.fn(async () => {});
+      useTransfersStore.setState({
+        forget,
+        list: [pull({ path: 'top.txt', to_path: 'top.txt', state: 'failed', reason: 'x' })],
+      });
+      render(<FileTree space="public" device="pc" />);
+      fireEvent.contextMenu(screen.getByText('top.txt'));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      expect(removeEverywhere).toHaveBeenCalled();
+      await vi.waitFor(() => expect(forget).toHaveBeenCalledWith('public', 'top.txt'));
+    });
+
+    it('a delete that failed keeps its failed transfer', async () => {
+      // The holder was offline: nothing was deleted, so the failure and its Retry stay.
+      removeEverywhere.mockResolvedValueOnce(false);
+      const forget = vi.fn(async () => {});
+      useTransfersStore.setState({
+        forget,
+        list: [pull({ path: 'top.txt', to_path: 'top.txt', state: 'failed', reason: 'x' })],
+      });
+      render(<FileTree space="public" device="pc" />);
+      fireEvent.contextMenu(screen.getByText('top.txt'));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      await vi.waitFor(() => expect(removeEverywhere).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(forget).not.toHaveBeenCalled();
+    });
+
+    it('a retried file shows the new pull, not the old failure', () => {
+      linux([{ path: 'big.bin', size: 61 * MB }]);
+      useTransfersStore.setState({
+        list: [
+          pull({ state: 'failed', reason: 'linux went offline', total: 61 * MB }),
+          pull({ id: 't2', bytes_done: 12.4 * MB, total: 61 * MB }),
+        ],
+      });
+      render(<FileTree space="public" device="pc" />);
+      const row = screen.getByText('big.bin').closest('li') as HTMLElement;
+      expect(row).toHaveTextContent('12.4 / 61.0 MB · 20%');
+      expect(row).not.toHaveTextContent('Failed');
+    });
+
+    it('a Get of several files asks first, with their size and the free space here', async () => {
+      linux([{ path: 'a.bin', size: 1.2 * GB }, { path: 'b.bin', size: 1.2 * GB }]);
+      useTransfersStore.setState({ free: { public: 9.8 * GB, private: null } });
+      render(<FileTree space="public" device="pc" />);
+      await userEvent.click(screen.getByRole('button', { name: 'Public actions' }));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Get all on pc' }));
+      expect(getHere).not.toHaveBeenCalled();
+      expect(screen.getByRole('menu')).toHaveTextContent('Get 2 files here?2.4 GB');
+      expect(screen.getByRole('menu')).toHaveTextContent('pc has 9.8 GB free.');
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Get' }));
+      expect(getHere).toHaveBeenCalledWith('public', [expect.objectContaining({ path: 'a.bin' }), expect.objectContaining({ path: 'b.bin' })]);
+      expect(screen.queryByRole('menu')).toBeNull();
+    });
+
+    it('a Get of more than fits here is not offered', async () => {
+      linux([{ path: 'big.bin', size: 3 * GB }]);
+      useTransfersStore.setState({ free: { public: 1 * GB, private: null } });
+      render(<FileTree space="public" device="pc" />);
+      await userEvent.click(screen.getByText('big.bin'));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Get on pc' }));
+      expect(screen.getByRole('menu')).toHaveTextContent('Not enough space.');
+      expect(screen.getByRole('menuitem', { name: 'Get' })).toBeDisabled();
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Cancel' }));
+      expect(getHere).not.toHaveBeenCalled();
     });
   });
 

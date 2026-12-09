@@ -389,6 +389,69 @@ impl Stream {
         self.inner.id
     }
 
+    /// A handle that writes to this stream while another task reads it (e.g. a request body
+    /// still going out while the answer comes in).
+    pub fn writer(&self) -> StreamWriter {
+        StreamWriter {
+            inner: self.inner.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Writes all of `data`, waiting for peer credit as needed (backpressure).
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        self.writer().write(data).await
+    }
+
+    /// Half-close: no more writes from this side.
+    pub async fn finish(&self) -> Result<()> {
+        self.writer().finish().await
+    }
+
+    pub async fn reset(&self) {
+        self.shared.kill(&self.inner, true);
+    }
+
+    /// Next chunk; `Ok(None)` after the peer's `finish`. Reading returns credit to the peer.
+    pub async fn read(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.read_done {
+            return Ok(None);
+        }
+        match self.inbox.recv().await {
+            Some(Msg::Data(b)) => {
+                self.shared.touch(&self.inner);
+                self.inner
+                    .credit
+                    .fetch_add(b.len() as i64, Ordering::SeqCst);
+                if !self.inner.remote_end.load(Ordering::SeqCst)
+                    && !self.inner.dead.load(Ordering::SeqCst)
+                {
+                    let w = (b.len() as u32).to_be_bytes();
+                    self.shared.send_ctl(frame(self.inner.id, K_WINDOW, &w));
+                }
+                Ok(Some(b))
+            }
+            Some(Msg::End) => {
+                self.read_done = true;
+                Ok(None)
+            }
+            Some(Msg::Reset) | None => {
+                self.read_done = true;
+                Err(NetError::Reset)
+            }
+        }
+    }
+}
+
+/// The writing side of a [`Stream`] (see [`Stream::writer`]); it does not keep the stream
+/// open: dropping the `Stream` resets it as usual.
+#[derive(Clone)]
+pub struct StreamWriter {
+    inner: Arc<StreamInner>,
+    shared: Arc<Shared>,
+}
+
+impl StreamWriter {
     /// Writes all of `data`, waiting for peer credit as needed (backpressure).
     pub async fn write(&self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(WRITE_CHUNK) {
@@ -436,36 +499,6 @@ impl Stream {
 
     pub async fn reset(&self) {
         self.shared.kill(&self.inner, true);
-    }
-
-    /// Next chunk; `Ok(None)` after the peer's `finish`. Reading returns credit to the peer.
-    pub async fn read(&mut self) -> Result<Option<Vec<u8>>> {
-        if self.read_done {
-            return Ok(None);
-        }
-        match self.inbox.recv().await {
-            Some(Msg::Data(b)) => {
-                self.shared.touch(&self.inner);
-                self.inner
-                    .credit
-                    .fetch_add(b.len() as i64, Ordering::SeqCst);
-                if !self.inner.remote_end.load(Ordering::SeqCst)
-                    && !self.inner.dead.load(Ordering::SeqCst)
-                {
-                    let w = (b.len() as u32).to_be_bytes();
-                    self.shared.send_ctl(frame(self.inner.id, K_WINDOW, &w));
-                }
-                Ok(Some(b))
-            }
-            Some(Msg::End) => {
-                self.read_done = true;
-                Ok(None)
-            }
-            Some(Msg::Reset) | None => {
-                self.read_done = true;
-                Err(NetError::Reset)
-            }
-        }
     }
 }
 

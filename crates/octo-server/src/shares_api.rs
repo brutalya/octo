@@ -1,10 +1,10 @@
 //! Local API of the share units (`/api/shares`, docs/private-folders.md). Not reachable through
 //! the tunnel: only this device's own UI uses it.
+use crate::bridge;
 use crate::node::{Node, NodeError};
-use crate::{MAX_UPLOAD, UPLOAD_LIMIT};
 use axum::extract::multipart::MultipartError;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -31,7 +31,8 @@ pub(crate) fn routes(node: Arc<Node>) -> Router {
             "/shares/{id}/files",
             get(files)
                 .post(upload)
-                .layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                // streamed: no limit besides the free disk space
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/shares/{id}/files/{fid}",
@@ -60,10 +61,26 @@ pub(crate) fn files_status(f: &FilesError) -> StatusCode {
         | FilesError::NotDir
         | FilesError::HashMismatch
         | FilesError::Invalid => StatusCode::BAD_REQUEST,
+        FilesError::NoSpace { .. } => StatusCode::INSUFFICIENT_STORAGE,
         FilesError::Crypto(_) | FilesError::Corrupt | FilesError::Serialize | FilesError::Io(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }
+}
+
+/// 507 `{error, code: "insufficient_space", needed, free}` when `f` is a lack of disk space.
+pub(crate) fn no_space(f: &FilesError) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let FilesError::NoSpace { needed, free } = f else {
+        return None;
+    };
+    let body = serde_json::json!({
+        "error": f.to_string(),
+        "code": "insufficient_space",
+        "needed": needed,
+        "free": free,
+    });
+    Some((StatusCode::INSUFFICIENT_STORAGE, axum::Json(body)).into_response())
 }
 
 /// HTTP status of a share error.
@@ -161,13 +178,23 @@ async fn upload(
     State(n): N,
     Path(id): Path<String>,
     Query(q): Query<PathQuery>,
+    headers: HeaderMap,
     mut mp: Multipart,
 ) -> Response {
     let multipart =
         |e: MultipartError| (e.status(), Json(json!({"error": e.body_text()}))).into_response();
+    // What the client announces; refused up front when it cannot fit.
+    let announced = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if let Some(len) = announced
+        && let Err(e) = n.share_room(len).await
+    {
+        return e.into_response();
+    }
     let mut saved = vec![];
     loop {
-        let field = match mp.next_field().await {
+        let mut field = match mp.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => return multipart(e),
@@ -175,21 +202,38 @@ async fn upload(
         let Some(name) = field.file_name().map(str::to_string) else {
             continue;
         };
-        let data = match field.bytes().await {
-            Ok(d) => d,
-            Err(e) => return multipart(e),
-        };
-        if data.len() > MAX_UPLOAD {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        }
         let target = if q.path.is_empty() {
             name
         } else {
             format!("{}/{name}", q.path)
         };
-        match n.share_upload(&id, &target, data.to_vec()).await {
-            Ok(l) => saved.push(l),
-            Err(e) => return e.into_response(),
+        // Streamed chunk by chunk into the unit: memory stays bounded whatever the size.
+        let (feed, reader) = bridge::channel();
+        let (n2, id2) = (n.clone(), id.clone());
+        let store = tokio::spawn(async move { n2.share_upload_from(&id2, &target, reader).await });
+        let cut = loop {
+            match field.chunk().await {
+                Ok(Some(c)) => {
+                    if !feed.send(c).await {
+                        break None; // the store failed: its error is the answer
+                    }
+                }
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        match cut {
+            Some(_) => feed.fail("upload cut off").await,
+            None => feed.finish().await,
+        }
+        let stored = store.await;
+        if let Some(e) = cut {
+            return multipart(e);
+        }
+        match stored {
+            Ok(Ok(l)) => saved.push(l),
+            Ok(Err(e)) => return e.into_response(),
+            Err(_) => return NodeError::Internal.into_response(),
         }
     }
     if saved.is_empty() {
@@ -255,15 +299,16 @@ async fn copy(
 }
 
 async fn content(State(n): N, Path((id, fid)): Path<(String, String)>) -> R<impl IntoResponse> {
-    let data = n.share_content(&id, &fid).await?;
+    let (size, reader) = n.share_content(&id, &fid).await?;
     // Never rendered by the browser: user files share the app's origin.
     Ok((
         [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CONTENT_SECURITY_POLICY, "sandbox"),
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
         ],
-        data,
+        bridge::reader_body(reader),
     ))
 }
 

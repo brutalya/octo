@@ -147,7 +147,54 @@ async fn burst_over_limit_is_delayed_not_dropped() {
 }
 
 #[tokio::test]
-async fn sustained_over_limit_closes_connection() {
+async fn a_paced_stream_longer_than_abuse_after_is_not_cut() {
+    // A sender held back by the rate limit is throttled, not abusive: a transfer streaming
+    // at the limit for longer than `abuse_after` must arrive whole on one connection.
+    let limits = RelayLimits {
+        msgs_per_sec: 100.0,
+        msg_burst: 5.0,
+        abuse_after: Duration::from_millis(500),
+        ..RelayLimits::default()
+    };
+    let (addr, _s) = spawn_relay(limits).await;
+    let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
+    let a = online(addr, &ka, NET1).await;
+    let mut b = online(addr, &kb, NET1).await;
+    // 250 frames at 100/s: about 2.5 s, five times `abuse_after`
+    const N: u32 = 250;
+    let t0 = std::time::Instant::now();
+    let tx = tokio::spawn(async move {
+        for i in 0..N {
+            let mut m = i.to_be_bytes().to_vec();
+            m.resize(1024, 7);
+            a.send(kb.node_id(), m).await.unwrap();
+        }
+        a
+    });
+    for i in 0..N {
+        match next(&mut b).await {
+            Event::Frame { payload, .. } => assert_eq!(payload[..4], i.to_be_bytes(), "frame {i}"),
+            e => panic!("frame {i}: {e:?}"),
+        }
+    }
+    assert!(t0.elapsed() >= Duration::from_secs(2), "{:?}", t0.elapsed());
+    let mut a = tx.await.unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match a.recv().await {
+                Some(e @ (Event::Disconnected | Event::RelayError(_))) => return e,
+                Some(_) => continue,
+                None => return Event::Disconnected,
+            }
+        }
+    })
+    .await;
+    assert!(r.is_err(), "paced sender was cut: {r:?}");
+}
+
+#[tokio::test]
+async fn a_flood_to_an_unreachable_peer_is_cut() {
+    // Over the limit with nothing delivered, for longer than `abuse_after`: abusive.
     let limits = RelayLimits {
         msgs_per_sec: 20.0,
         msg_burst: 2.0,
@@ -155,15 +202,13 @@ async fn sustained_over_limit_closes_connection() {
         ..RelayLimits::default()
     };
     let (addr, _s) = spawn_relay(limits).await;
-    let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
+    let (ka, kc) = (NodeKey::generate(), NodeKey::generate());
     let mut a = online(addr, &ka, NET1).await;
-    let _b = online(addr, &kb, NET1).await;
     for _ in 0..2000 {
-        if a.send(kb.node_id(), vec![1; 10]).await.is_err() {
+        if a.send(kc.node_id(), vec![1; 10]).await.is_err() {
             break;
         }
     }
-    // The client reconnects within milliseconds, so watch for the event, not the state.
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(e) = a.recv().await {
             if e == Event::Disconnected {
@@ -173,7 +218,19 @@ async fn sustained_over_limit_closes_connection() {
         false
     })
     .await;
-    assert_eq!(closed, Ok(true), "abusive connection not closed");
+    assert_eq!(closed, Ok(true), "flooding connection not closed");
+}
+
+#[test]
+fn default_message_rate_carries_the_byte_rate_in_mux_frames() {
+    // Each relay message carries one mux frame of up to 16 KiB; the message limit must not
+    // cap a transfer below the byte limit.
+    let l = RelayLimits::default();
+    assert!(
+        l.msgs_per_sec * 16_384.0 >= l.bytes_per_sec * 2.0,
+        "{} msgs/s",
+        l.msgs_per_sec
+    );
 }
 
 #[tokio::test]
@@ -349,6 +406,53 @@ impl Raw {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_full_queue_slows_the_sender_and_loses_nothing() {
+    let limits = RelayLimits {
+        msgs_per_sec: 1e9,
+        msg_burst: 1e9,
+        bytes_per_sec: 1e12,
+        byte_burst: 1e12,
+        queue: 4,
+        ..RelayLimits::default()
+    };
+    let (addr, _s) = spawn_relay(limits).await;
+    let (ka, kb) = (NodeKey::generate(), NodeKey::generate());
+    let a = online(addr, &ka, NET1).await;
+    let mut b = online(addr, &kb, NET1).await;
+    // far more than b's event queue, the relay queue and the socket buffers hold
+    const N: u32 = 4000;
+    let tx = tokio::spawn(async move {
+        for i in 0..N {
+            let mut m = i.to_be_bytes().to_vec();
+            m.resize(16_384, 7);
+            a.send(kb.node_id(), m).await.unwrap();
+        }
+        a
+    });
+    // b reads nothing for a while: everything backs up to the relay
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for i in 0..N {
+        match next(&mut b).await {
+            Event::Frame { payload, .. } => assert_eq!(payload[..4], i.to_be_bytes(), "frame {i}"),
+            e => panic!("frame {i}: {e:?}"),
+        }
+    }
+    let mut a = tokio::time::timeout(Duration::from_secs(30), tx)
+        .await
+        .expect("sender done")
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            if let Some(Event::RelayError(c)) = a.recv().await {
+                return c;
+            }
+        }
+    })
+    .await;
+    assert!(r.is_err(), "unexpected relay error {r:?}");
 }
 
 #[tokio::test]

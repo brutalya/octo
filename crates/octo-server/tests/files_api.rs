@@ -305,12 +305,79 @@ async fn upload_without_file_and_unknown_space() {
 }
 
 #[tokio::test]
-async fn upload_over_50mb_is_rejected() {
-    let (app, d) = app();
-    let big = vec![b'a'; 51 * 1024 * 1024];
-    let r = upload(&app, "public", "", &[("big.txt", &big)]).await;
+async fn uploads_over_50mb_are_streamed_and_served_with_their_length() {
+    let (app, _d) = app();
+    let big: Vec<u8> = (0..60 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect();
+    for space in ["public", "private"] {
+        let r = upload(&app, space, "dir", &[("big.bin", &big)]).await;
+        assert_eq!(r.status(), StatusCode::OK, "{space}");
+        let v = json_of(r).await;
+        assert_eq!(v[0]["size"], big.len() as u64);
+        let r = call(
+            &app,
+            "GET",
+            &format!("/api/files/{space}/content?path=dir/big.bin"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers()["content-length"].to_str().unwrap(),
+            big.len().to_string()
+        );
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert!(bytes(r).await == big, "{space}: content round-trips");
+    }
+}
+
+#[tokio::test]
+async fn only_the_upload_is_unlimited_a_rename_body_is_not() {
+    let (app, _d) = app();
+    upload(&app, "public", "", &[("a.txt", b"a")]).await;
+    let long = "x".repeat(20 * 1024 * 1024);
+    let r = call(
+        &app,
+        "PATCH",
+        "/api/files/public?path=a.txt",
+        Some(json!({ "new_path": long })),
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(!d.path().join("public/big.txt").exists());
+}
+
+#[tokio::test]
+async fn an_upload_larger_than_the_free_space_is_refused_with_needed_and_free() {
+    let (app, d) = app();
+    for space in ["public", "private"] {
+        let body = multipart(&[("huge.bin", b"tiny")]);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/files/{space}"))
+            .header("content-type", format!("multipart/form-data; boundary={B}"))
+            // what the client says it is about to send
+            .header("content-length", (1u64 << 60).to_string())
+            .body(Body::from(body))
+            .unwrap();
+        let r = send(&app, req).await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE, "{space}");
+        let v = json_of(r).await;
+        assert_eq!(v["code"], "insufficient_space", "{v}");
+        assert!(v["needed"].as_u64().unwrap() >= 1u64 << 60, "{v}");
+        assert!(v["free"].as_u64().unwrap() > 0, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("insufficient space"));
+    }
+    assert!(!d.path().join("public/huge.bin").exists());
+}
+
+#[tokio::test]
+async fn free_space_is_reported_per_space() {
+    let (app, _d) = app();
+    for space in ["public", "private"] {
+        let r = call(&app, "GET", &format!("/api/files/{space}/free"), None).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = json_of(r).await;
+        assert!(v["free"].as_u64().unwrap() > 0, "{v}");
+    }
 }
 
 #[tokio::test]
