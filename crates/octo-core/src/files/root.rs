@@ -452,7 +452,7 @@ fn hash_file(p: &Path) -> std::io::Result<(u64, Vec<u8>)> {
 
 /// Copies `src` to `dst` (which must not exist) through a hidden temp file next to it: the
 /// copy is fsynced and read back, and only a copy with the same size and hash is put in
-/// place. The modified time is kept.
+/// place. The modified time and the permissions are kept.
 pub fn copy_verified(src: &Path, dst: &Path) -> Result<(), RootError> {
     let dir = dst.parent().ok_or(RootError::NotDir)?;
     let tmp = dir.join(format!("{PART_PREFIX}move-{}", uuid::Uuid::new_v4()));
@@ -461,6 +461,8 @@ pub fn copy_verified(src: &Path, dst: &Path) -> Result<(), RootError> {
             let name = src.file_name().unwrap_or_default().to_string_lossy();
             return Err(RootError::Verify(name.into_owned()));
         }
+        // after the read-back, which a write-only mode would refuse
+        fs::set_permissions(&tmp, fs::metadata(src)?.permissions())?;
         if fs::symlink_metadata(dst).is_ok() {
             return Err(std::io::Error::from(ErrorKind::AlreadyExists).into());
         }

@@ -292,6 +292,22 @@ fn copy_verified_keeps_content_and_modified_time() {
     assert_eq!(names, vec![std::ffi::OsString::from("f.bin")]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_copying_move_keeps_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let to = e.base.join("octo/public");
+    write(&e.public.join("run.sh"), b"#!/bin/sh\n");
+    write(&e.public.join("d/notes"), b"n");
+    fs::set_permissions(e.public.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(e.public.join("d/notes"), fs::Permissions::from_mode(0o640)).unwrap();
+    move_tree_copying(&e.public, &to, &mut |_, _| {}).unwrap();
+    let mode = |p: &str| fs::metadata(to.join(p)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode("run.sh"), 0o755);
+    assert_eq!(mode("d/notes"), 0o640);
+}
+
 #[test]
 fn system_trees_cover_macos_var_and_the_root_home() {
     use octo_core::files::root::is_system;
