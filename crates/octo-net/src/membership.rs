@@ -62,28 +62,109 @@ pub fn network_id_of(k: &NetworkKey) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// A member of the network with its device properties (network v2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "MemberWire", into = "MemberWire")]
 pub struct Member {
     pub node_id: NodeId,
-    #[serde(with = "hex32")]
     pub pubkey: [u8; 32],
     pub name: String,
     pub added_at: u64,
-    #[serde(default)]
-    pub trust: Trust,
+    /// Network-wide access to the Private space.
+    pub private: PrivateAccess,
+    /// Network-wide: manages other devices (false: a managed device, it requests nothing).
+    pub manages: bool,
     /// Local opinion of this node: may the member run CLI agents here. Never sent to or
     /// accepted from other nodes.
-    #[serde(default)]
     pub agents: bool,
     /// When the member last renamed itself (its own clock, Unix ms; 0 = name from pairing).
-    #[serde(default)]
     pub name_ts: u64,
+}
+
+/// A member as stored and sent. Records written before device properties carry only `trust`
+/// (`full` = full Private access); records written now carry the properties and, for nodes
+/// that only know `trust`, the trust they amount to.
+#[derive(Serialize, Deserialize)]
+struct MemberWire {
+    node_id: NodeId,
+    #[serde(with = "hex32")]
+    pubkey: [u8; 32],
+    name: String,
+    added_at: u64,
+    #[serde(default)]
+    trust: Trust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private: Option<PrivateAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manages: Option<bool>,
+    #[serde(default)]
+    agents: bool,
+    #[serde(default)]
+    name_ts: u64,
+}
+
+impl From<MemberWire> for Member {
+    fn from(w: MemberWire) -> Self {
+        Self {
+            node_id: w.node_id,
+            pubkey: w.pubkey,
+            name: w.name,
+            added_at: w.added_at,
+            private: w.private.unwrap_or(match w.trust {
+                Trust::Full => PrivateAccess::Full,
+                Trust::Public => PrivateAccess::None,
+            }),
+            manages: w.manages.unwrap_or(true),
+            agents: w.agents,
+            name_ts: w.name_ts,
+        }
+    }
+}
+
+impl From<Member> for MemberWire {
+    fn from(m: Member) -> Self {
+        Self {
+            trust: m.trust(),
+            node_id: m.node_id,
+            pubkey: m.pubkey,
+            name: m.name,
+            added_at: m.added_at,
+            private: Some(m.private),
+            manages: Some(m.manages),
+            agents: m.agents,
+            name_ts: m.name_ts,
+        }
+    }
 }
 
 impl Member {
     /// Whether this member holds and serves Private data (full Private access).
     pub fn in_private(&self) -> bool {
-        Caller::from_trust(self.trust, false).private == PrivateAccess::Full
+        self.private == PrivateAccess::Full
+    }
+
+    /// The trust level these properties amount to (what nodes before device properties and
+    /// today's UI know): `full` only with full Private access.
+    pub fn trust(&self) -> Trust {
+        if self.private == PrivateAccess::Full {
+            Trust::Full
+        } else {
+            Trust::Public
+        }
+    }
+
+    /// Sets Private access from a trust level (`full` = full, `public` = none).
+    pub fn set_trust(&mut self, trust: Trust) {
+        self.private = access_for(trust.into());
+    }
+
+    /// This member as a caller here, with the local `agents` permission given.
+    pub fn caller(&self, agents: bool) -> Caller {
+        Caller {
+            private: self.private,
+            manages: self.manages,
+            agents,
+        }
     }
 
     pub fn new(pubkey: [u8; 32], name: &str) -> Self {
@@ -100,7 +181,8 @@ impl Member {
                 .take(MAX_NAME_CHARS)
                 .collect(),
             added_at,
-            trust: Trust::Public,
+            private: PrivateAccess::None,
+            manages: true,
             agents: false,
             name_ts: 0,
         }
@@ -216,11 +298,12 @@ fn decode_key(s: &str) -> Result<[u8; 32]> {
         .map_err(|_| NetError::Malformed)
 }
 
-fn trust_for(state: MemberState) -> Trust {
+/// Private access a decision grants (a removal leaves none).
+fn access_for(state: MemberState) -> PrivateAccess {
     if state == MemberState::Full {
-        Trust::Full
+        PrivateAccess::Full
     } else {
-        Trust::Public
+        PrivateAccess::None
     }
 }
 
@@ -329,10 +412,10 @@ impl Membership {
         let Some(m) = next.members.iter_mut().find(|m| &m.node_id == id) else {
             return Ok(false);
         };
-        if m.trust == trust {
+        if m.trust() == trust {
             return Ok(false);
         }
-        m.trust = trust;
+        m.set_trust(trust);
         self.commit(next)?;
         Ok(true)
     }
@@ -352,20 +435,35 @@ impl Membership {
     }
 
     pub fn trust_of(&self, id: &NodeId) -> Option<Trust> {
-        self.get(id).map(|m| m.trust)
+        self.get(id).map(Member::trust)
     }
 
     /// Whether member `id` is in Private (holds and serves Private data). A property of the
     /// member, for what this device sends to or takes from it; requests go through [`Self::may`].
+    /// A guest (this device not in Private) serves and sends no Private to anyone (network v2
+    /// rule 2), whatever access the network gives the member.
     pub fn in_private(&self, id: &NodeId) -> bool {
-        self.get(id).is_some_and(Member::in_private)
+        !self.is_guest() && self.get(id).is_some_and(Member::in_private)
     }
 
     /// May member `id` do `action` (decided by [`authorize`]; agents count as not allowed,
     /// that permission is kept by each device for itself)? False for a non-member.
+    /// May member `id` tell this device what Private it holds (share logs and keys)? Taken by
+    /// the member's properties also on a guest, so a device taken out of Private still hears
+    /// that it left its units; serving and sending Private follow [`Self::may`].
+    pub fn takes_private_ctl_from(&self, id: &NodeId) -> bool {
+        self.get(id)
+            .is_some_and(|m| authorize(m.caller(false), Action::ChangePrivate))
+    }
+
+    /// On a guest no member reaches Private ([`Self::in_private`]); decisions still follow the
+    /// member's properties.
     pub fn may(&self, id: &NodeId, action: Action) -> bool {
-        self.trust_of(id)
-            .is_some_and(|t| authorize(Caller::from_trust(t, false), action))
+        if self.is_guest() && matches!(action, Action::ReadPrivate | Action::ChangePrivate) {
+            return false;
+        }
+        self.get(id)
+            .is_some_and(|m| authorize(m.caller(false), action))
     }
 
     pub fn network_id(&self) -> [u8; 32] {
@@ -509,7 +607,7 @@ impl Membership {
             self.members.push(m);
         }
         if let Some(m) = self.members.iter_mut().find(|m| m.node_id == id) {
-            m.trust = trust_for(c.state);
+            m.private = access_for(c.state);
         }
     }
 
@@ -535,7 +633,7 @@ impl Membership {
         let mut next = self.clone();
         next.removed.retain(|x| x.node_id != m.node_id);
         if let Some(c) = c {
-            m.trust = trust_for(c.state);
+            m.private = access_for(c.state);
             next.changes.retain(|x| x.node_id != c.node_id);
             next.changes.push(c.clone());
         }
@@ -567,17 +665,16 @@ impl Membership {
             .is_some_and(|c| c.state == MemberState::Public)
     }
 
-    /// A decision about this device received from member `from` over its session. Taken from
-    /// any member (the own state only gates what this device offers, adding devices; full
-    /// members still ignore announcements from guests), as `full` or `public` (a removal comes
-    /// as the `removed` notice), and only when newer than the one on record. Returns whether
-    /// it was taken.
+    /// A decision about this device received from member `from` over its session. Taken only
+    /// from a member that may manage (network v2 rule 5: a guest's decision changes nothing),
+    /// as `full` or `public` (a removal comes as the `removed` notice), and only when newer
+    /// than the one on record. Returns whether it was taken.
     pub fn apply_own(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
         let newer = self
             .own_state
             .as_ref()
             .is_none_or(|old| c.order() > old.order());
-        if self.get(from).is_none()
+        if !self.may(from, Action::Manage)
             || !self.is_me(&c.node_id)
             || c.state == MemberState::Removed
             || !newer

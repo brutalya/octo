@@ -590,9 +590,10 @@ impl Actor {
         for m in member_catch_up(&self.sh.membership(), &peer) {
             self.send_ctl(peer, &m).await;
         }
-        if self.sh.may(&peer, Action::Manage) {
+        if self.sh.membership().get(&peer).is_some_and(|m| m.manages) {
             // Catch-up first: the decision log goes out before any queued key, so a member
-            // never holds a key without the downgrades and removals that led to it.
+            // never holds a key without the downgrades and removals that led to it. Every
+            // managing member gets it, guests too, so they know who manages (#162).
             let log = pairing::log_messages(self.sh.membership().changes()).unwrap_or_default();
             for m in log {
                 self.send_ctl(peer, &m).await;

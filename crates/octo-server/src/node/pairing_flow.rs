@@ -254,7 +254,7 @@ async fn host_flow(sh: &Arc<Shared>, gen_: u64, host: &mut PairHost) {
             .record_local(
                 sh.key.node_id(),
                 &member.node_id,
-                member.trust.into(),
+                member.trust().into(),
                 now_ms(),
             )
             .unwrap_or_else(|e| {

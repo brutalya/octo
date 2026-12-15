@@ -159,7 +159,7 @@ enum ShareCtl {
 }
 
 async fn on_share_ctl(sh: &Arc<Shared>, from: NodeId, bytes: &[u8]) -> Result<(), NodeError> {
-    if !sh.may(&from, Action::ChangePrivate) {
+    if !sh.membership().takes_private_ctl_from(&from) {
         return Ok(());
     }
     let Ok(msg) = serde_json::from_slice::<ShareCtl>(bytes) else {

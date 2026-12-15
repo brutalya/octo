@@ -1786,7 +1786,7 @@ async fn access_tells_what_the_caller_may_do() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v, json!({"agents": false, "private_files": false}));
 
-    println!("[Step 3/3] b allows agents and private files for a");
+    println!("[Step 3/3] b allows agents for a, a takes b into Private");
     let id_a = a.id().await;
     let (s, _) = b
         .json(
@@ -1796,14 +1796,9 @@ async fn access_tells_what_the_caller_may_do() {
         )
         .await;
     assert!(s.is_success());
-    let (s, _) = b
-        .json(
-            "PATCH",
-            &format!("/api/nodes/{id_a}/trust"),
-            Some(json!({"trust": "full"})),
-        )
-        .await;
-    assert!(s.is_success());
+    // b is a guest and serves no Private (network v2 rule 2): a takes it into Private.
+    set_trust(&a, &id_b, "full").await;
+    assert!(guest_within(&b, false, Duration::from_secs(5)).await);
     let (_, v) = a
         .json("GET", &format!("/api/nodes/{id_b}/access"), None)
         .await;
@@ -2522,6 +2517,42 @@ async fn public_device_cannot_change_anyones_trust() {
 }
 
 #[tokio::test]
+async fn a_guest_knows_who_manages_and_cannot_make_anyone_a_guest() {
+    // #162 (network v2 rule 5): a guest's decision about another device changes nothing there,
+    // and a guest follows the managing devices' decisions, so one that is raised by a device
+    // it saw taken out of Private and back still takes it.
+    let (a, b, c, id_b, id_c) = trio_with_guest().await;
+    let id_a = a.id().await;
+    wait_online(&c, &id_a).await;
+    println!("[Step 1/4] a guest shows nobody with Private access");
+    assert_eq!(trust_at(&c, &id_a).await, "public");
+    println!("[Step 2/4] a takes b out of Private and back, then b raises c");
+    set_trust(&a, &id_b, "public").await;
+    assert!(guest_within(&b, true, Duration::from_secs(5)).await);
+    set_trust(&a, &id_b, "full").await;
+    assert!(guest_within(&b, false, Duration::from_secs(5)).await);
+    // a told c at the same moment it told b.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    set_trust(&b, &id_c, "full").await;
+    assert!(guest_within(&c, false, Duration::from_secs(5)).await);
+    assert_eq!(trust_at(&c, &id_b).await, "full");
+    println!("[Step 3/4] a makes c a guest again");
+    set_trust(&a, &id_c, "public").await;
+    assert!(guest_within(&c, true, Duration::from_secs(5)).await);
+    println!("[Step 4/4] c marks b as public: b is no guest");
+    set_trust(&c, &id_b, "public").await;
+    assert!(!guest_within(&b, true, Duration::from_secs(3)).await);
+}
+
+#[tokio::test]
+async fn a_removed_guest_is_told() {
+    let (a, _b, c, _id_b, id_c) = trio_with_guest().await;
+    let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_removed(&c, "alpha").await;
+}
+
+#[tokio::test]
 async fn last_change_wins_and_an_older_one_is_ignored() {
     let (a, b, c, id_b, id_c) = trio().await;
     let id_a = a.id().await;
@@ -2536,6 +2567,7 @@ async fn last_change_wins_and_an_older_one_is_ignored() {
         for m in v["members"].as_array_mut().unwrap() {
             if m["node_id"] == id_c.as_str() {
                 m["trust"] = json!("public");
+                m["private"] = json!("none");
             }
         }
         for ch in v["changes"].as_array_mut().unwrap() {
@@ -2754,6 +2786,29 @@ async fn a_rename_reaches_every_member_also_one_that_was_offline() {
     wait_online(&b, &id_c).await;
     wait_name(&c, &id_b, "bravo").await;
     assert_eq!(name_at(&c, &a.id().await).await, "alpha");
+}
+
+#[tokio::test]
+async fn a_device_renamed_and_paired_again_has_its_new_name_on_every_member() {
+    // #150: a phone renamed, then paired again, kept its old name on the other devices.
+    let (a, b, c, id_b, _id_c) = trio().await;
+    println!("[Step 1/3] b leaves the network and is renamed");
+    let r = b.call("POST", "/api/network/leave", None).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let (s, v) = b
+        .json(
+            "PATCH",
+            "/api/settings",
+            Some(json!({"node_name": "bravo"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    println!("[Step 2/3] a pairs b again");
+    pair_nodes(&a, &b, Some(true)).await;
+    wait_online(&a, &id_b).await;
+    println!("[Step 3/3] a and c show the new name");
+    wait_name(&a, &id_b, "bravo").await;
+    wait_name(&c, &id_b, "bravo").await;
 }
 
 #[tokio::test]

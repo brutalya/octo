@@ -2,11 +2,14 @@
 //! requests, share control and pulls, sync, transfers, membership decisions).
 
 use crate::membership::Trust;
+use serde::{Deserialize, Serialize};
 
 /// A device's access to the Private space, set network-wide by a full device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrivateAccess {
     /// No Private data at all.
+    #[default]
     None,
     /// Holds sealed copies of Private without the keys to read them.
     Stores,
