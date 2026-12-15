@@ -1,4 +1,5 @@
 //! Network membership: the list of paired nodes plus the 32-byte network key.
+use crate::access::{Action, Caller, PrivateAccess, authorize};
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, create_private};
 use blake2::{Blake2s256, Digest};
@@ -80,6 +81,11 @@ pub struct Member {
 }
 
 impl Member {
+    /// Whether this member holds and serves Private data (full Private access).
+    pub fn in_private(&self) -> bool {
+        Caller::from_trust(self.trust, false).private == PrivateAccess::Full
+    }
+
     pub fn new(pubkey: [u8; 32], name: &str) -> Self {
         let added_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -349,6 +355,19 @@ impl Membership {
         self.get(id).map(|m| m.trust)
     }
 
+    /// Whether member `id` is in Private (holds and serves Private data). A property of the
+    /// member, for what this device sends to or takes from it; requests go through [`Self::may`].
+    pub fn in_private(&self, id: &NodeId) -> bool {
+        self.get(id).is_some_and(Member::in_private)
+    }
+
+    /// May member `id` do `action` (decided by [`authorize`]; agents count as not allowed,
+    /// that permission is kept by each device for itself)? False for a non-member.
+    pub fn may(&self, id: &NodeId, action: Action) -> bool {
+        self.trust_of(id)
+            .is_some_and(|t| authorize(Caller::from_trust(t, false), action))
+    }
+
     pub fn network_id(&self) -> [u8; 32] {
         network_id_of(&self.key)
     }
@@ -451,7 +470,7 @@ impl Membership {
     /// target is known here (member or removed), it does not raise the sender's or the maker's
     /// own trust, and it is newer than the decision on record. Returns whether it was taken.
     pub fn apply_change(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
-        if self.trust_of(from) != Some(Trust::Full) || !self.accepts(c) {
+        if !self.may(from, Action::Manage) || !self.accepts(c) {
             return Ok(false);
         }
         if c.state == MemberState::Full && (c.node_id == *from || c.node_id == c.by) {
@@ -499,7 +518,7 @@ impl Membership {
     /// back only with a newer decision. Returns whether it was added.
     pub fn add_announced(&mut self, from: &NodeId, m: Member, c: Option<&Change>) -> Result<bool> {
         m.validate()?;
-        if self.trust_of(from) != Some(Trust::Full) {
+        if !self.may(from, Action::Manage) {
             return Err(NetError::NotMember);
         }
         if self.get(&m.node_id).is_some() || m.node_id == *from {

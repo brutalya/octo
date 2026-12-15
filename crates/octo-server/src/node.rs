@@ -34,6 +34,7 @@ use octo_core::nodes::{
 use octo_core::settings::NetSettings;
 use octo_core::shares::ShareError;
 use octo_net::NetError;
+use octo_net::access::{self, Action};
 use octo_net::identity::{NodeId, NodeKey};
 use octo_net::membership::{Change, MemberState, Membership, Trust};
 use octo_net::mux::{Mux, Stream};
@@ -312,16 +313,23 @@ impl Shared {
             .get(id)
             .map(|m| Caller::Member {
                 id: *id,
-                trust: m.trust,
-                agents: m.agents,
+                access: access::Caller::from_trust(m.trust, m.agents),
             })
     }
 
-    fn trust_of(&self, id: &NodeId) -> Option<Trust> {
+    /// May member `id` do `action` here ([`access::authorize`], with this device's agents
+    /// permission for it)? False for a non-member.
+    fn may(&self, id: &NodeId, action: Action) -> bool {
+        matches!(self.caller_of(id), Some(Caller::Member { access, .. }) if access::authorize(access, action))
+    }
+
+    /// Whether member `id` holds and serves Private data: what this device may send to it or
+    /// take from it.
+    fn in_private(&self, id: &NodeId) -> bool {
         self.members
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .trust_of(id)
+            .in_private(id)
     }
 
     fn net(&self) -> NetSettings {
@@ -848,10 +856,11 @@ impl Node {
     }
 }
 
+/// Members that take part in management decisions (they get every decision).
 fn full_members(m: &Membership) -> Vec<NodeId> {
     m.members()
         .iter()
-        .filter(|x| x.trust == Trust::Full)
+        .filter(|x| m.may(&x.node_id, Action::Manage))
         .map(|x| x.node_id)
         .collect()
 }

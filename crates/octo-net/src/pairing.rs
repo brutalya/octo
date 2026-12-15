@@ -14,6 +14,7 @@
 //! Frames: `[3][kind][bytes]`, kind 0x21 msg1, 0x22 msg2, 0x23 msg3, 0x24 transport (JSON),
 //! 0x25 busy (plaintext: the code is taken), 0x26 heartbeat (plaintext; body `[1]`: "I was off
 //! the relay, send again what I may have missed", older versions ignore the body).
+use crate::access::Action;
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
 use crate::membership::{
@@ -1210,7 +1211,10 @@ pub fn handle_control(
     from: &NodeId,
     plaintext: &[u8],
 ) -> Result<Applied> {
-    let trust = membership.trust_of(from).ok_or(NetError::NotMember)?;
+    if membership.get(from).is_none() {
+        return Err(NetError::NotMember);
+    }
+    let manages = membership.may(from, Action::Manage);
     let mut out = Applied::default();
     match serde_json::from_slice::<Control>(plaintext)? {
         Control::MemberAdded { member, change } => {
@@ -1236,7 +1240,7 @@ pub fn handle_control(
             }
         }
         Control::Removed { by } => {
-            if trust == Trust::Full {
+            if manages {
                 out.removed_by = Some(by);
             }
         }

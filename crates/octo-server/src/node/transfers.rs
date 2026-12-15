@@ -7,7 +7,6 @@ use super::{NodeError, Shared};
 use octo_core::files::FilesError;
 use octo_core::storage::Space;
 use octo_net::identity::NodeId;
-use octo_net::membership::Trust;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -162,7 +161,7 @@ fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, No
         let online = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut rest = Vec::new();
         for m in sh.membership().members() {
-            if m.node_id == me || (space == Space::Private && m.trust != Trust::Full) {
+            if m.node_id == me || (space == Space::Private && !m.in_private()) {
                 continue;
             }
             if online.get(&m.node_id).is_some_and(|p| p.0) {
@@ -182,11 +181,11 @@ fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, No
                 out.push(peer); // a copy within this device
                 continue;
             }
-            match sh.trust_of(&peer) {
-                None => return Err(NodeError::UnknownNode),
-                Some(Trust::Full) => {}
-                Some(_) if space == Space::Private => return Err(NodeError::NotInPrivate),
-                Some(_) => {}
+            if !sh.is_member(&peer) {
+                return Err(NodeError::UnknownNode);
+            }
+            if space == Space::Private && !sh.in_private(&peer) {
+                return Err(NodeError::NotInPrivate);
             }
             out.push(peer);
         }

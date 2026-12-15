@@ -1,8 +1,10 @@
-//! Authorization of tunneled requests on the target node, by the requesting member's trust.
-//! Full-trust members may use everything the tunnel allow-list exposes; public-trust members
-//! never touch the private space (threads, files, attachments, creation, import).
+//! Authorization of tunneled requests on the target node: each request is mapped to the
+//! actions it does ([`tunnel_actions`]) and every one goes through [`authorize`]. Members
+//! without Private access never touch the private space (threads, files, attachments,
+//! creation, import).
 use octo_core::providers::ProviderKind;
 use octo_core::storage::Space;
+use octo_net::access::{Action, Caller, authorize};
 use octo_net::membership::Trust;
 use serde_json::Value;
 
@@ -98,37 +100,58 @@ fn is_cli(p: ProviderKind) -> bool {
     !p.is_http()
 }
 
-/// The single decision point: may a member with `trust` (and the local `agents` permission)
-/// make this request?
-pub fn tunnel_allows(trust: Trust, agents: bool, req: &TunnelReq) -> bool {
+/// What a tunneled request does here, as the actions [`authorize`] decides on. An empty list
+/// means the tunnel never serves it (other `/api/shares/*` routes).
+pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
     let seg = segments(req.path);
     if seg.first() == Some(&"shares") {
-        return trust == Trust::Full
-            && req.method == "POST"
-            && share_fetch_unit(req.path).is_some();
+        return if req.method == "POST" && share_fetch_unit(req.path).is_some() {
+            vec![Action::ReadPrivate]
+        } else {
+            Vec::new()
+        };
     }
-    if !agents {
-        let cli_thread = req.thread_provider.is_some_and(is_cli);
-        let sends = req.method == "POST" && seg.get(2) == Some(&"messages");
-        let patches = req.method == "PATCH";
-        let approvals = seg.get(2) == Some(&"approvals");
-        // runs the agent CLI on the thread's session
-        let context = seg.get(2) == Some(&"context");
-        if seg.first() == Some(&"import")
-            || approvals
-            || context
-            || req.body_agents
-            || (cli_thread && (sends || patches))
-        {
-            return false;
-        }
-    }
-    if trust == Trust::Full {
-        return true;
+    let read = req.method == "GET";
+    let mut out = vec![if read {
+        Action::ReadPublic
+    } else {
+        Action::ChangePublic
+    }];
+    let cli_thread = req.thread_provider.is_some_and(is_cli);
+    let sends = req.method == "POST" && seg.get(2) == Some(&"messages");
+    let patches = req.method == "PATCH";
+    let approvals = seg.get(2) == Some(&"approvals");
+    // runs the agent CLI on the thread's session
+    let context = seg.get(2) == Some(&"context");
+    if seg.first() == Some(&"import")
+        || approvals
+        || context
+        || req.body_agents
+        || (cli_thread && (sends || patches))
+    {
+        out.push(Action::RunAgent);
     }
     let private_files = seg.first() == Some(&"files") && seg.get(1) == Some(&"private");
     let sync = seg.first() == Some(&"sync");
-    !(private_files || sync || req.thread_space == Some(Space::Private) || req.body_private)
+    if private_files || sync || req.thread_space == Some(Space::Private) || req.body_private {
+        out.push(if read {
+            Action::ReadPrivate
+        } else {
+            Action::ChangePrivate
+        });
+    }
+    out
+}
+
+/// May `caller` make this tunneled request? Every action it does must be authorized.
+pub fn tunnel_allows_caller(caller: Caller, req: &TunnelReq) -> bool {
+    let actions = tunnel_actions(req);
+    !actions.is_empty() && actions.into_iter().all(|a| authorize(caller, a))
+}
+
+/// [`tunnel_allows_caller`] for a member with today's `trust` and the local `agents` permission.
+pub fn tunnel_allows(trust: Trust, agents: bool, req: &TunnelReq) -> bool {
+    tunnel_allows_caller(Caller::from_trust(trust, agents), req)
 }
 
 /// True if a JSON body picks a CLI provider (`claude`, `antigravity`) or sets `approval` or
