@@ -2400,11 +2400,24 @@ fn edit_membership(dir: &tempfile::TempDir, f: impl FnOnce(&mut Value)) {
 async fn downgrade_on_one_device_applies_on_every_full_member() {
     let (a, b, c, id_b, id_c) = trio().await;
     let id_a = a.id().await;
-    println!("[Step 1/2] a takes c out of Private; b follows");
+    // c reads b's Private first, which opens the c-b session the refusal is checked on. The
+    // first dial may outlast the test's connect timeout under load (502, #139), so it is
+    // retried; the refusal below is not.
+    println!("[Step 1/3] c, still full, reads b's Private files");
+    let p = format!("/api/nodes/{id_b}/files/private");
+    let mut s = StatusCode::BAD_GATEWAY;
+    for _ in 0..20 {
+        s = raw(&c, "GET", &p).await.0;
+        if s != StatusCode::BAD_GATEWAY {
+            break;
+        }
+    }
+    assert_eq!(s, StatusCode::OK, "c -> b before the downgrade");
+    println!("[Step 2/3] a takes c out of Private; b follows");
     set_trust(&a, &id_c, "public").await;
     wait_trust(&b, &id_c, json!("public")).await;
     assert_eq!(trust_at(&b, &id_a).await, "full");
-    println!("[Step 2/2] b stops serving Private data to c");
+    println!("[Step 3/3] b stops serving Private data to c");
     for p in [
         format!("/api/nodes/{id_b}/sync/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/manifest"),
         format!("/api/nodes/{id_b}/files/private"),
