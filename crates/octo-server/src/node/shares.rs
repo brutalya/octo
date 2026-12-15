@@ -45,7 +45,7 @@ impl Shared {
         let mut names = HashMap::new();
         for m in g.members() {
             names.insert(m.node_id.to_string(), m.name.clone());
-            if m.trust == Trust::Full {
+            if m.in_private() {
                 full.insert(m.node_id.to_string());
             }
         }
@@ -159,7 +159,7 @@ enum ShareCtl {
 }
 
 async fn on_share_ctl(sh: &Arc<Shared>, from: NodeId, bytes: &[u8]) -> Result<(), NodeError> {
-    if sh.trust_of(&from) != Some(Trust::Full) {
+    if !sh.may(&from, Action::ChangePrivate) {
         return Ok(());
     }
     let Ok(msg) = serde_json::from_slice::<ShareCtl>(bytes) else {
@@ -281,7 +281,7 @@ pub(super) async fn shares_once(sh: &Arc<Shared>, peer: NodeId) -> Option<()> {
             continue;
         };
         // Trust may have been withdrawn while the manifest was on its way.
-        if sh.trust_of(&peer) != Some(Trust::Full) {
+        if !sh.in_private(&peer) {
             return Some(());
         }
         let (s, u, from, p2) = (shares.clone(), unit.clone(), peer.to_string(), sh.peers());
@@ -360,7 +360,7 @@ async fn download(
     let (_keep, cancel) = pull::no_cancel();
     for h in &f.holders {
         let Ok(peer) = NodeId::parse(h) else { continue };
-        if peer == sh.key.node_id() || sh.trust_of(&peer) != Some(Trust::Full) {
+        if peer == sh.key.node_id() || !sh.in_private(&peer) {
             continue;
         }
         let uri = format!("{SHARES_PREFIX}{unit}/blob/{}?v=2", f.hash);
@@ -424,7 +424,7 @@ pub(super) fn is_share_route(uri: &str) -> bool {
 }
 
 pub(super) async fn serve_share(sh: &Arc<Shared>, peer: NodeId, head: &ReqHead) -> Response<Body> {
-    if sh.trust_of(&peer) != Some(Trust::Full) {
+    if !sh.may(&peer, Action::ReadPrivate) {
         return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
     }
     if head.method != "GET" {

@@ -392,3 +392,59 @@ fn only_file_uploads_stream_through_the_tunnel() {
     assert!(!is_upload("POST", "/api/files/secret"));
     assert!(!is_upload("POST", "/api/threads/t1/messages"));
 }
+
+#[test]
+fn tunnel_requests_map_to_v2_actions() {
+    use octo_net::access::Action::*;
+    let cases: [(&str, &str, Option<Space>, &[octo_net::access::Action]); 7] = [
+        ("GET", "/api/threads", None, &[ReadPublic]),
+        ("POST", "/api/threads", None, &[ChangePublic]),
+        (
+            "GET",
+            "/api/files/private?path=a",
+            None,
+            &[ReadPublic, ReadPrivate],
+        ),
+        (
+            "DELETE",
+            "/api/files/private?path=a",
+            None,
+            &[ChangePublic, ChangePrivate],
+        ),
+        (
+            "POST",
+            "/api/threads/t/messages",
+            Some(Space::Private),
+            &[ChangePublic, ChangePrivate],
+        ),
+        ("POST", "/api/import", None, &[ChangePublic, RunAgent]),
+        ("POST", "/api/shares/u/files/f/fetch", None, &[ReadPrivate]),
+    ];
+    for (m, path, space, want) in cases {
+        let mut r = req(m, path);
+        r.thread_space = space;
+        assert_eq!(octo_server::policy::tunnel_actions(&r), want, "{m} {path}");
+    }
+    assert!(octo_server::policy::tunnel_actions(&req("GET", "/api/shares/u")).is_empty());
+}
+
+#[test]
+fn a_managed_device_gets_nothing_through_the_tunnel() {
+    use octo_net::access::{Caller, PrivateAccess};
+    let managed = Caller {
+        private: PrivateAccess::Full,
+        manages: false,
+        agents: true,
+    };
+    for (m, path) in [
+        ("GET", "/api/threads"),
+        ("GET", "/api/files/public"),
+        ("GET", "/api/files/private"),
+        ("POST", "/api/shares/u/files/f/fetch"),
+    ] {
+        assert!(
+            !octo_server::policy::tunnel_allows_caller(managed, &req(m, path)),
+            "{m} {path}"
+        );
+    }
+}

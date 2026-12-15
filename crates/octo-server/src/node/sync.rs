@@ -20,7 +20,7 @@ pub(super) async fn debounce_hints(sh: Arc<Shared>) {
 /// Starts a share pull from `peer` (full members only) unless one is running; then it runs
 /// once more.
 pub(super) fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
-    if sh.trust_of(&peer) != Some(Trust::Full) {
+    if !sh.in_private(&peer) {
         return;
     }
     {
@@ -48,7 +48,7 @@ pub(super) fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
             }
             let mut g = sh.sync.lock().unwrap_or_else(|e| e.into_inner());
             let slot = g.entry(peer).or_default();
-            let full = sh.trust_of(&peer) == Some(Trust::Full);
+            let full = sh.in_private(&peer);
             if full && (retry || slot.dirty) {
                 slot.dirty = false;
             } else {

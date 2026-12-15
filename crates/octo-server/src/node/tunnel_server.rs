@@ -26,8 +26,7 @@ pub(super) enum Caller {
     Local,
     Member {
         id: NodeId,
-        trust: Trust,
-        agents: bool,
+        access: access::Caller,
     },
 }
 
@@ -45,9 +44,9 @@ pub(super) async fn dispatch(
                 agents: true,
                 private_files: true,
             },
-            Caller::Member { trust, agents, .. } => AccessView {
-                agents,
-                private_files: trust == Trust::Full,
+            Caller::Member { access, .. } => AccessView {
+                agents: access::authorize(access, Action::RunAgent),
+                private_files: access::authorize(access, Action::ReadPrivate),
             },
         };
         let json = serde_json::to_vec(&access).unwrap_or_default();
@@ -69,13 +68,9 @@ pub(super) async fn dispatch(
             Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
         }
     };
-    let trust = match caller {
-        Caller::Local => Trust::Full,
-        Caller::Member {
-            id: peer,
-            trust,
-            agents,
-        } => {
+    let access = match caller {
+        Caller::Local => access::Caller::LOCAL,
+        Caller::Member { id: peer, access } => {
             // Fail closed: if the thread cannot be looked up, nothing is decided from a guess.
             let meta = match policy::thread_id(&head.uri) {
                 Some(id) => {
@@ -103,7 +98,7 @@ pub(super) async fn dispatch(
                 body_private: policy::body_touches_private(&bytes),
                 body_agents: policy::body_agent_fields(&bytes),
             };
-            if !policy::tunnel_allows(trust, agents, &req) {
+            if !policy::tunnel_allows_caller(access, &req) {
                 return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
             }
             let mut required_units = Vec::new();
@@ -128,10 +123,10 @@ pub(super) async fn dispatch(
                     return reply(StatusCode::FORBIDDEN, "not a member of this share");
                 }
             }
-            trust
+            access
         }
     };
-    let filter_list = trust != Trust::Full
+    let filter_list = !access::authorize(access, Action::ReadPrivate)
         && head.method == "GET"
         && head.uri.split('?').next() == Some("/api/threads");
     let Ok(method) = Method::from_bytes(head.method.as_bytes()) else {
@@ -258,10 +253,7 @@ async fn respond(
 ) {
     let was_full = matches!(
         caller,
-        Caller::Member {
-            trust: Trust::Full,
-            ..
-        }
+        Caller::Member { access, .. } if access::authorize(access, Action::ReadPrivate)
     );
     let (method, uri) = (head.method.clone(), head.uri.clone());
     let resp = if shares::is_share_route(&head.uri) {
@@ -288,7 +280,7 @@ async fn respond(
     while let Some(chunk) = data.next().await {
         // A response that may carry Private data (e.g. a private thread's event stream) stops
         // once the caller is taken out of Private or removed.
-        if was_full && sh.trust_of(&peer) != Some(Trust::Full) {
+        if was_full && !sh.may(&peer, Action::ReadPrivate) {
             f.reset().await;
             return;
         }

@@ -397,10 +397,9 @@ impl Actor {
         let Ok(msg) = serde_json::from_slice::<serde_json::Value>(bytes) else {
             return; // not a control message
         };
-        let full = self.sh.trust_of(&from) == Some(Trust::Full);
         match msg.get("t").and_then(|t| t.as_str()) {
             Some("share_hint") => {
-                if full {
+                if self.sh.may(&from, Action::ChangePrivate) {
                     trigger_sync(&self.sh, from);
                 }
             }
@@ -431,7 +430,7 @@ impl Actor {
         let msgs: Vec<(NodeId, Vec<u8>)> = self
             .peers
             .keys()
-            .filter(|p| m.trust_of(p) == Some(Trust::Public))
+            .filter(|p| m.get(p).is_some() && !m.may(p, Action::Manage))
             .filter_map(|p| Some((*p, pairing::state_message(m.change_of(p)?).ok()?)))
             .collect();
         for (p, msg) in msgs {
@@ -591,8 +590,7 @@ impl Actor {
         for m in member_catch_up(&self.sh.membership(), &peer) {
             self.send_ctl(peer, &m).await;
         }
-        let full = self.sh.trust_of(&peer) == Some(Trust::Full);
-        if full {
+        if self.sh.may(&peer, Action::Manage) {
             // Catch-up first: the decision log goes out before any queued key, so a member
             // never holds a key without the downgrades and removals that led to it.
             let log = pairing::log_messages(self.sh.membership().changes()).unwrap_or_default();
@@ -608,7 +606,7 @@ impl Actor {
             self.send_ctl(peer, &m).await;
         }
         trigger_public(&self.sh, peer);
-        if full {
+        if self.sh.in_private(&peer) {
             trigger_sync(&self.sh, peer);
         }
     }
