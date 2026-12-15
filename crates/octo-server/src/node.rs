@@ -1228,6 +1228,19 @@ fn full_members(m: &Membership) -> Vec<NodeId> {
         .collect()
 }
 
+/// Announcements of every member other than `peer`, each with the decision on record about it
+/// (as at pairing). None from a guest: members take announcements only from full members.
+fn member_catch_up(m: &Membership, peer: &NodeId) -> Vec<Vec<u8>> {
+    if m.is_guest() {
+        return Vec::new();
+    }
+    m.members()
+        .iter()
+        .filter(|x| x.node_id != *peer)
+        .filter_map(|x| pairing::announcement_with(x, m.change_of(&x.node_id)).ok())
+        .collect()
+}
+
 /// One open tunneled request to `peer` (head and response body); dropped when it ends.
 /// The first one starts a watcher that pings the peer while any of them is open.
 struct TunnelOpen {
@@ -2501,6 +2514,11 @@ impl Actor {
             .and_then(|(n, ts)| pairing::name_message(n, ts).ok());
         if let Some(msg) = own {
             self.send_ctl(peer, &msg).await;
+        }
+        // Every member this device knows, so a peer that missed an announcement (offline, or
+        // queued here and lost on a restart) catches up. Known members change nothing there.
+        for m in member_catch_up(&self.sh.membership(), &peer) {
+            self.send_ctl(peer, &m).await;
         }
         let full = self.sh.trust_of(&peer) == Some(Trust::Full);
         if full {
