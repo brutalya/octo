@@ -11,13 +11,13 @@
 //! A side that is away for a while (relay link down, a phone app in the background) is waited
 //! for up to `PEER_GRACE`: its link reconnects to the same pairing and a sealed message the
 //! relay could not deliver meanwhile is sent again (the receiver ignores copies it already read).
-//! Frames: `[2][kind][bytes]`, kind 0x21 msg1, 0x22 msg2, 0x23 msg3, 0x24 transport (JSON),
+//! Frames: `[3][kind][bytes]`, kind 0x21 msg1, 0x22 msg2, 0x23 msg3, 0x24 transport (JSON),
 //! 0x25 busy (plaintext: the code is taken), 0x26 heartbeat (plaintext; body `[1]`: "I was off
 //! the relay, send again what I may have missed", older versions ignore the body).
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
 use crate::membership::{
-    Change, Member, MemberState, Membership, NetworkKey, PrivateKey, Trust, valid_display_name,
+    Change, Member, MemberState, Membership, NetworkKey, Trust, valid_display_name,
 };
 use crate::relay_client::{
     ERR_BUSY, ERR_PEER_UNAVAILABLE, Event, LinkWaker, RelayClientConfig, RelayHandle,
@@ -35,8 +35,10 @@ use zeroize::Zeroizing;
 pub use crate::XX_PARAMS;
 /// Validity of a pairing code.
 pub const PAIR_TTL: Duration = Duration::from_secs(300);
-/// Version byte of pairing frames. Version 1 had no `ack` (the host stored the joiner on send).
-pub const PAIR_VERSION: u8 = 2;
+/// Version byte of pairing frames. Version 1 had no `ack` (the host stored the joiner on send);
+/// version 2 told the joiner it was trusted fully by handing it the retired membership private
+/// key, version 3 says so with `full`.
+pub const PAIR_VERSION: u8 = 3;
 const K_HS1: u8 = 0x21;
 const K_HS2: u8 = 0x22;
 const K_HS3: u8 = 0x23;
@@ -205,9 +207,9 @@ enum PairMsg {
         host: Box<Member>,
         members: Vec<Member>,
         network_key: String,
-        /// Present only when the host trusts the joiner fully.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        private_key: Option<WirePrivate>,
+        /// The host trusts the joiner fully (Private).
+        #[serde(default)]
+        full: bool,
         /// The host's name for the network, if it set one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_name: Option<String>,
@@ -215,12 +217,6 @@ enum PairMsg {
         #[serde(default)]
         done: bool,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-struct WirePrivate {
-    epoch: u64,
-    key: String,
 }
 
 fn fail(m: &str) -> NetError {
@@ -760,13 +756,6 @@ impl HostPending {
         }
         let mut member = Member::new(self.peer_pub, &self.peer_name);
         member.trust = trust;
-        let private_key = match (trust, membership.private_key()) {
-            (Trust::Full, Some(k)) => Some(WirePrivate {
-                epoch: membership.private_epoch(),
-                key: HEXLOWER.encode(k.as_bytes()),
-            }),
-            _ => None,
-        };
         let welcome = PairMsg::Welcome {
             host: Box::new(Member::new(self.host_key.public(), &self.host_name)),
             members: membership
@@ -780,7 +769,7 @@ impl HostPending {
                 })
                 .collect(),
             network_key: HEXLOWER.encode(membership.network_key().as_bytes()),
-            private_key,
+            full: trust == Trust::Full,
             network_name: self.network_name.clone(),
             done: true,
         };
@@ -1026,12 +1015,12 @@ impl JoinPending {
                     host,
                     members,
                     network_key,
-                    private_key,
+                    full,
                     network_name,
                     done,
                 } => {
                     return self
-                        .adopt(membership, *host, members, network_key, private_key)
+                        .adopt(membership, *host, members, network_key, full)
                         .map(|()| {
                             let name = network_name
                                 .filter(|n| !n.trim().is_empty() && valid_display_name(n));
@@ -1054,7 +1043,7 @@ impl JoinPending {
         mut host: Member,
         mut members: Vec<Member>,
         network_key: String,
-        private_key: Option<WirePrivate>,
+        full: bool,
     ) -> Result<()> {
         host.validate()?;
         host.agents = false;
@@ -1069,13 +1058,9 @@ impl JoinPending {
             m.validate()?;
         }
         members.retain(|m| m.node_id != self.own && m.node_id != host.node_id);
-        // Trust labels are the host's opinion: take them only when the host handed us the
-        // private key (it trusts us, so we treat it as full); otherwise everyone is public.
-        let private = match private_key {
-            Some(p) => Some((p.epoch, PrivateKey::from_bytes(decode32(&p.key)?))),
-            None => None,
-        };
-        if private.is_some() {
+        // Trust labels are the host's opinion: take them only when the host trusts us fully (so
+        // we treat it as full); otherwise everyone is public.
+        if full {
             host.trust = Trust::Full;
         } else {
             host.trust = Trust::Public;
@@ -1083,10 +1068,10 @@ impl JoinPending {
                 m.trust = Trust::Public;
             }
         }
-        // How the host let this device in (a guest without the key); any later decision wins.
+        // How the host let this device in (a guest unless full); any later decision wins.
         let own = Change {
             node_id: self.own,
-            state: if private.is_some() {
+            state: if full {
                 MemberState::Full
             } else {
                 MemberState::Public
@@ -1095,7 +1080,7 @@ impl JoinPending {
             by: host.node_id,
         };
         members.push(host);
-        membership.adopt(NetworkKey::from_bytes(key), members, private, own)?;
+        membership.adopt(NetworkKey::from_bytes(key), members, own)?;
         Ok(())
     }
 
@@ -1137,13 +1122,6 @@ pub fn announcement_with(m: &Member, change: Option<&Change>) -> Result<Vec<u8>>
         v["change"] = serde_json::to_value(c)?;
     }
     Ok(serde_json::to_vec(&v)?)
-}
-
-/// Plaintext handing the private key of `epoch` to a full-trust member.
-pub fn private_key_message(epoch: u64, key: &[u8; 32]) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(
-        &serde_json::json!({"t": "private_key", "epoch": epoch, "key": HEXLOWER.encode(key)}),
-    )?)
 }
 
 /// One decision about a member, sent by the device that made it to the full members.
@@ -1192,10 +1170,6 @@ enum Control {
         #[serde(default)]
         change: Option<Change>,
     },
-    PrivateKey {
-        epoch: u64,
-        key: String,
-    },
     MemberState(Change),
     MemberLog {
         changes: Vec<Change>,
@@ -1223,7 +1197,7 @@ pub struct Applied {
 }
 
 /// Applies a control message received over an IK session from `from`: `member_added` or
-/// `private_key`. Only full-trust members may send either.
+/// another control message. Only full-trust members may change trust.
 pub fn apply_control(membership: &mut Membership, from: &NodeId, plaintext: &[u8]) -> Result<()> {
     handle_control(membership, from, plaintext).map(|_| ())
 }
@@ -1254,13 +1228,6 @@ pub fn handle_control(
                 }
                 None => apply_announcement_with(membership, from, member, change.as_ref())?,
             }
-        }
-        Control::PrivateKey { epoch, key } => {
-            if trust != Trust::Full {
-                return Err(NetError::NotMember);
-            }
-            let key = PrivateKey::from_bytes(decode32(&key)?);
-            membership.adopt_private(epoch, &key)?;
         }
         Control::MemberState(c) => apply_record(membership, from, &c, &mut out)?,
         Control::MemberLog { changes } => {

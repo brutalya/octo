@@ -4,7 +4,6 @@ use octo_net::identity::NodeKey;
 use octo_net::membership::{Member, Membership, NetworkKey, Trust};
 use octo_net::pairing::{
     PairHost, PairingCode, announcement, apply_announcement, apply_control, join,
-    private_key_message,
 };
 use octo_net::relay::RelayLimits;
 use std::time::Duration;
@@ -35,23 +34,16 @@ async fn pair(trust: Trust) -> (Membership, Membership, NodeKey, NodeKey) {
 }
 
 #[tokio::test]
-async fn welcome_without_private_key_for_public_trust() {
+async fn welcome_for_public_trust() {
     let (ma, mb, ka, kb) = pair(Trust::Public).await;
     assert_eq!(ma.get(&kb.node_id()).unwrap().trust, Trust::Public);
-    assert!(ma.private_key().is_some());
-    assert!(mb.private_key().is_none());
-    assert_eq!(mb.private_epoch(), 0);
     assert_eq!(mb.get(&ka.node_id()).unwrap().trust, Trust::Public);
 }
 
 #[tokio::test]
-async fn welcome_with_private_key_for_full_trust() {
+async fn welcome_for_full_trust() {
     let (ma, mb, ka, kb) = pair(Trust::Full).await;
     assert_eq!(ma.get(&kb.node_id()).unwrap().trust, Trust::Full);
-    let (ka_, kb_) = (ma.private_key().unwrap(), mb.private_key().unwrap());
-    assert_eq!(ka_.as_bytes(), kb_.as_bytes());
-    assert_eq!(ma.private_epoch(), mb.private_epoch());
-    assert_ne!(ka_.as_bytes(), ma.network_key().as_bytes());
     assert_eq!(mb.get(&ka.node_id()).unwrap().trust, Trust::Full);
 }
 
@@ -64,53 +56,6 @@ async fn a_joiner_knows_whether_it_joined_as_a_guest() {
     assert_eq!((own.node_id, own.by), (kb.node_id(), ka.node_id()));
     let (_, mb, _, _) = pair(Trust::Full).await;
     assert!(!mb.is_guest());
-}
-
-#[test]
-fn rotation_and_adoption_by_epoch() {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("m.json");
-    let mut m = Membership::load_or_create(&p).unwrap();
-    let (e1, k1) = (m.private_epoch(), m.private_key().unwrap().clone());
-    let e2 = m.rotate_private_key().unwrap().unwrap();
-    assert_eq!(e2, e1 + 1);
-    assert_ne!(m.private_key().unwrap().as_bytes(), k1.as_bytes());
-    let again = Membership::load_or_create(&p).unwrap();
-    assert_eq!(again.private_epoch(), e2);
-    assert_eq!(
-        again.private_key().unwrap().as_bytes(),
-        m.private_key().unwrap().as_bytes()
-    );
-    // Older or equal epochs are ignored.
-    assert!(!m.adopt_private(e1, &k1).unwrap());
-    assert!(!m.adopt_private(e2, &k1).unwrap());
-    assert!(m.adopt_private(e2 + 1, &k1).unwrap());
-    assert_eq!(m.private_epoch(), e2 + 1);
-}
-
-#[test]
-fn only_a_key_minted_here_is_ours_to_hand_out() {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("m.json");
-    let mut m = Membership::load_or_create(&p).unwrap();
-    assert!(m.minted_private(), "fresh network: this node made the key");
-    let k = m.private_key().unwrap().clone();
-    assert!(m.adopt_private(m.private_epoch() + 1, &k).unwrap());
-    assert!(
-        !m.minted_private(),
-        "a key received from a member is not ours"
-    );
-    assert!(!Membership::load_or_create(&p).unwrap().minted_private());
-    m.rotate_private_key().unwrap();
-    assert!(m.minted_private());
-    assert!(Membership::load_or_create(&p).unwrap().minted_private());
-}
-
-#[tokio::test]
-async fn joiner_did_not_mint_the_hosts_key() {
-    let (ma, mb, _, _) = pair(Trust::Full).await;
-    assert!(ma.minted_private());
-    assert!(!mb.minted_private());
 }
 
 #[test]
@@ -181,36 +126,6 @@ fn announcement_never_overwrites_an_existing_member() {
 }
 
 #[test]
-fn private_key_message_only_from_full_and_newer() {
-    let (a, b) = (NodeKey::generate(), NodeKey::generate());
-    let mut m = Membership::ephemeral(NetworkKey::generate());
-    let mut ma = Member::new(a.public(), "a");
-    ma.trust = Trust::Full;
-    m.add(ma).unwrap();
-    m.add(Member::new(b.public(), "b")).unwrap();
-    let k = NetworkKey::generate();
-    let msg = private_key_message(5, k.as_bytes()).unwrap();
-    assert!(apply_control(&mut m, &b.node_id(), &msg).is_err());
-    assert_eq!(m.private_epoch(), 1);
-    apply_control(&mut m, &a.node_id(), &msg).unwrap();
-    assert_eq!(m.private_epoch(), 5);
-    assert_eq!(m.private_key().unwrap().as_bytes(), k.as_bytes());
-    // Stale epoch ignored.
-    let old = private_key_message(4, &[7; 32]).unwrap();
-    let _ = apply_control(&mut m, &a.node_id(), &old);
-    assert_eq!(m.private_epoch(), 5);
-    // Announcements still route through apply_control.
-    let c = NodeKey::generate();
-    apply_control(
-        &mut m,
-        &a.node_id(),
-        &announcement(&Member::new(c.public(), "c")).unwrap(),
-    )
-    .unwrap();
-    assert!(m.get(&c.node_id()).is_some());
-}
-
-#[test]
 fn agents_flag_is_local_only() {
     let (a, c) = (NodeKey::generate(), NodeKey::generate());
     let mut m = Membership::ephemeral(NetworkKey::generate());
@@ -259,7 +174,7 @@ fn agents_flag_persists_and_old_files_read_false() {
     );
 }
 
-/// Leaving a network: members gone, a new network key and private key, persisted.
+/// Leaving a network: members gone, a new network key, persisted.
 #[test]
 fn reset_starts_a_fresh_network() {
     let d = tempfile::tempdir().unwrap();
@@ -267,13 +182,51 @@ fn reset_starts_a_fresh_network() {
     let mut m = Membership::load_or_create(&p).unwrap();
     m.add(Member::new(NodeKey::generate().public(), "a"))
         .unwrap();
-    let (old_id, old_private) = (m.network_id(), *m.private_key().unwrap().as_bytes());
+    let old_id = m.network_id();
     m.reset().unwrap();
     let again = Membership::load_or_create(&p).unwrap();
     for x in [&m, &again] {
         assert!(x.members().is_empty());
         assert_ne!(x.network_id(), old_id);
-        assert_ne!(*x.private_key().unwrap().as_bytes(), old_private);
     }
     assert_eq!(again.network_id(), m.network_id());
+}
+
+/// The retired membership private key (pre-v2) is dropped from disk the first time an old
+/// `membership.json` is loaded; everything else in it stays.
+#[test]
+fn legacy_private_key_is_scrubbed_on_load() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let mut m = Membership::load_or_create(&p).unwrap();
+    let a = NodeKey::generate();
+    m.add(Member::new(a.public(), "a")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    v["private_key"] = "11".repeat(32).into();
+    v["private_epoch"] = 7.into();
+    v["private_minted"] = true.into();
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let again = Membership::load_or_create(&p).unwrap();
+    assert_eq!(again.network_id(), m.network_id());
+    assert!(again.get(&a.node_id()).is_some());
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    for k in ["private_key", "private_epoch", "private_minted"] {
+        assert!(v.get(k).is_none(), "{k} still on disk");
+    }
+}
+
+/// A `private_key` control message (sent by older nodes) is unknown: it changes nothing.
+#[test]
+fn private_key_control_message_is_unknown() {
+    let a = NodeKey::generate();
+    let mut m = Membership::ephemeral(NetworkKey::generate());
+    let mut ma = Member::new(a.public(), "a");
+    ma.trust = Trust::Full;
+    m.add(ma).unwrap();
+    let msg = serde_json::to_vec(
+        &serde_json::json!({"t": "private_key", "epoch": 9, "key": "22".repeat(32)}),
+    )
+    .unwrap();
+    assert!(apply_control(&mut m, &a.node_id(), &msg).is_err());
 }

@@ -935,14 +935,14 @@ async fn full_trust_reaches_private_and_trust_is_changeable() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-fn private_state(n: &N) -> (u64, Option<String>) {
+/// The retired membership private key is never written.
+fn assert_no_private_key(n: &N) {
     let v: Value =
         serde_json::from_slice(&std::fs::read(n.dir.path().join("membership.json")).unwrap())
             .unwrap();
-    (
-        v["private_epoch"].as_u64().unwrap_or(0),
-        v["private_key"].as_str().map(str::to_string),
-    )
+    for k in ["private_key", "private_epoch", "private_minted"] {
+        assert!(v.get(k).is_none(), "{k} in membership.json");
+    }
 }
 
 /// a hosts b and c, both full. Returns (a, b, c, id_b, id_c).
@@ -973,7 +973,6 @@ async fn trio() -> (N, N, N, String, String) {
 #[tokio::test]
 async fn removing_a_member_is_local_only_and_rotates_no_network_key() {
     let (a, b, c, id_b, id_c) = trio().await;
-    let before = private_state(&a);
     // Not tunnelable.
     for (m, p) in [
         ("PATCH", format!("/api/nodes/{id_b}/nodes/{id_c}/trust")),
@@ -990,10 +989,10 @@ async fn removing_a_member_is_local_only_and_rotates_no_network_key() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v) = a.json("GET", "/api/nodes", None).await;
     assert_eq!(v.as_array().unwrap().len(), 2);
-    // The membership private key is retired: never rotated or sent any more.
+    // There is no membership private key to rotate or send.
     wait_trust(&b, &id_c, Value::Null).await;
-    assert_eq!(private_state(&a), before);
-    assert_eq!(private_state(&b), before);
+    assert_no_private_key(&a);
+    assert_no_private_key(&b);
     drop(c);
     // Cannot talk to the removed node any more.
     let (s, _) = a
@@ -2497,7 +2496,6 @@ async fn trio_with_guest() -> (N, N, N, String, String) {
 async fn public_device_cannot_change_anyones_trust() {
     let (a, b, c, id_b, id_c) = trio_with_guest().await;
     let id_a = a.id().await;
-    let (e0, _) = private_state(&a);
     println!("[Step 1/3] c marks a and b as full on its own side, then downgrades b");
     set_trust(&c, &id_a, "full").await;
     set_trust(&c, &id_b, "full").await;
@@ -2508,7 +2506,7 @@ async fn public_device_cannot_change_anyones_trust() {
     assert_eq!(trust_at(&a, &id_b).await, "full");
     assert_eq!(trust_at(&a, &id_c).await, "public");
     assert_eq!(trust_at(&b, &id_c).await, "public");
-    assert_eq!(private_state(&a).0, e0);
+    assert_no_private_key(&a);
     println!("[Step 3/3] no device can raise itself: there is no own entry to change");
     let (s, _) = c
         .json(

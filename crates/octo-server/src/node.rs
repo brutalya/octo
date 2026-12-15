@@ -386,8 +386,8 @@ impl Shared {
         p.waker = None;
     }
 
-    /// Leaves the network: ends any pairing, forgets members and tombstones (new network and
-    /// private keys), the relay and the network name. `removed_by` is kept for the UI when
+    /// Leaves the network: ends any pairing, forgets members and tombstones (new network
+    /// key), the relay and the network name. `removed_by` is kept for the UI when
     /// another device removed this one. Returns the peers that were known.
     fn leave_network(&self, removed_by: Option<String>) -> Result<Vec<NodeId>, NodeError> {
         self.cancel_pairing();
@@ -853,8 +853,7 @@ impl Node {
 
     /// Changes a member's network-wide trust: the decision goes to every full member, which
     /// apply it too, and to the member itself (it keeps its own state: a guest cannot add
-    /// devices). Taking a device out of Private also takes it out of every share unit
-    /// (the membership private key is retired: never rotated or sent).
+    /// devices). Taking a device out of Private also takes it out of every share unit.
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
@@ -1099,7 +1098,7 @@ impl Node {
         Ok(self.network())
     }
 
-    /// Leaves the network: ends any pairing, forgets members (new network and private keys),
+    /// Leaves the network: ends any pairing, forgets members (new network key),
     /// the relay and the network name. The other devices see this one go offline.
     /// The UI is in front again (phone unlocked, app resumed): a relay link that died
     /// meanwhile is found and replaced within seconds instead of after its timeouts.
@@ -1947,7 +1946,7 @@ struct PeerEntry {
 }
 
 /// Control messages waiting for a session with an offline peer. A newer message replaces an
-/// older one of the same kind (a stale `private_key` is worthless once a newer one exists), so
+/// older one of the same kind (a stale `member_name` is worthless once a newer one exists), so
 /// the queue stays small however long the peer is away.
 #[derive(Default)]
 struct CtlQueue {
@@ -2865,12 +2864,12 @@ mod tests {
     fn ctl_queue_keeps_only_the_latest_per_type() {
         let (a, b) = (id(), id());
         let mut q = CtlQueue::default();
-        q.push(a, msg("private_key", r#","epoch":1"#));
-        q.push(a, msg("private_key", r#","epoch":2"#));
-        q.push(a, msg("private_key", r#","epoch":3"#));
-        q.push(b, msg("private_key", r#","epoch":9"#));
+        q.push(a, msg("member_name", r#","ts":1"#));
+        q.push(a, msg("member_name", r#","ts":2"#));
+        q.push(a, msg("member_name", r#","ts":3"#));
+        q.push(b, msg("member_name", r#","ts":9"#));
         let got = q.take(&a);
-        assert_eq!(got, vec![msg("private_key", r#","epoch":3"#)]);
+        assert_eq!(got, vec![msg("member_name", r#","ts":3"#)]);
         assert!(q.take(&a).is_empty());
         // Announcements about different members are different messages.
         q.push(a, msg("member_added", r#","member":{"node_id":"x"}"#));
