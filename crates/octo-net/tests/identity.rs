@@ -103,7 +103,6 @@ fn failed_save_leaves_membership_unchanged() {
     let mut m = Membership::load_or_create(&p).unwrap();
     let (a, b) = (NodeKey::generate(), NodeKey::generate());
     m.add(Member::new(a.public(), "a")).unwrap();
-    let epoch = m.private_epoch();
     // Make saving impossible: the target becomes a non-empty directory.
     std::fs::remove_file(&p).unwrap();
     std::fs::create_dir_all(p.join("x")).unwrap();
@@ -113,11 +112,6 @@ fn failed_save_leaves_membership_unchanged() {
     assert_eq!(m.get(&a.node_id()).unwrap().trust, Trust::Public);
     assert!(m.remove(&a.node_id()).is_err());
     assert!(m.get(&a.node_id()).is_some());
-    assert!(m.rotate_private_key().is_err());
-    assert_eq!(m.private_epoch(), epoch);
-    let k = octo_net::membership::PrivateKey::generate();
-    assert!(m.adopt_private(epoch + 5, &k).is_err());
-    assert_eq!(m.private_epoch(), epoch);
 }
 
 #[test]

@@ -103,7 +103,7 @@ Core: `octo_core::shares` (store and rules, no network). Node: `octo-server/src/
 - **Pruning** of versions nobody holds is not done; they are just not listed.
 - **Online**: `GET /api/shares/:id/files` pings the holders in the background (the `GET /api/nodes` rule), so `online` follows them.
 - **API details**: `POST /api/shares` returns the unit; upload returns the listed entries; `POST .../copy` returns `{path}`; `POST /api/shares/:id/fetch?path=` returns `{fetched}` (files only, not folders). Errors: 404 unknown unit or entry, 400 invalid, 409 conflict (not held here, key mismatch, nested share), 403 not a member, 502 no holder reachable (`no device holding this file is online`). All `/api` answers carry `Cache-Control: no-store`; unknown `/api` paths are a JSON 404.
-- **Old key**: the pairing welcome still carries the membership `private_key`, because the joiner reads it as the host's full-trust signal; no control message sends it and it is never rotated.
+- **Old key**: the membership `private_key` is gone. The pairing welcome says `full: true` instead (pairing version 3); an old `membership.json` that still holds the key is rewritten without it on load, and a `private_key` control message from an older node is ignored.
 - The hub must be opened with the node id of `keys/node.key` (`Node::start` refuses otherwise): records and holdings are stamped with it.
 
 ## Implementation (phase 2: web)

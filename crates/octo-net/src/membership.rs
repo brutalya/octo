@@ -43,35 +43,8 @@ impl NetworkKey {
     }
 }
 
-/// Symmetric key of the private space (synced between full-trust members only). Same shape as
-/// the network key; a distinct type so the two are never mixed up.
-#[derive(Clone)]
-pub struct PrivateKey(Zeroizing<[u8; 32]>);
-
-impl std::fmt::Debug for PrivateKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PrivateKey(..)")
-    }
-}
-
-impl PrivateKey {
-    pub fn generate() -> Self {
-        let mut k = Zeroizing::new([0u8; 32]);
-        rand::fill(&mut k[..]);
-        Self(k)
-    }
-
-    pub fn from_bytes(b: [u8; 32]) -> Self {
-        Self(Zeroizing::new(b))
-    }
-
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-/// Network-wide trust of a member. `Full` members may use the private
-/// space and hold the private key; `Public` members only reach public data.
+/// Network-wide trust of a member. `Full` members may use the private space; `Public` members
+/// only reach public data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trust {
@@ -192,12 +165,9 @@ impl Change {
 struct Stored {
     network_key: String,
     members: Vec<Member>,
-    #[serde(default)]
-    private_key: Option<String>,
-    #[serde(default)]
-    private_epoch: u64,
-    #[serde(default)]
-    private_minted: bool,
+    /// Retired membership private key (before v2): read only to drop it from disk on load.
+    #[serde(default, skip_serializing)]
+    private_key: Option<serde::de::IgnoredAny>,
     /// Latest decision per member (network-wide trust).
     #[serde(default)]
     changes: Vec<Change>,
@@ -222,10 +192,6 @@ pub struct Membership {
     path: Option<PathBuf>,
     key: NetworkKey,
     members: Vec<Member>,
-    /// Private space key and its epoch; `None` on a node that is only public-trusted.
-    private: Option<(u64, PrivateKey)>,
-    /// This node made the current private key (created the network or rotated it).
-    minted: bool,
     changes: Vec<Change>,
     removed: Vec<Member>,
     removed_by: Option<String>,
@@ -258,8 +224,6 @@ impl Membership {
             path,
             key,
             members: Vec::new(),
-            private: Some((1, PrivateKey::generate())),
-            minted: true,
             changes: Vec::new(),
             removed: Vec::new(),
             removed_by: None,
@@ -284,23 +248,21 @@ impl Membership {
                 for m in s.members.iter().chain(&s.removed) {
                     m.validate()?;
                 }
-                let private = match &s.private_key {
-                    Some(p) => Some((s.private_epoch, PrivateKey::from_bytes(decode_key(p)?))),
-                    None => None,
-                };
-                Ok(Self {
+                let m = Self {
                     path: Some(path.to_owned()),
                     key: NetworkKey::from_bytes(k),
                     members: s.members,
-                    private,
-                    minted: s.private_minted,
                     changes: s.changes,
                     removed: s.removed,
                     removed_by: s.removed_by,
                     own_name: s.own_name.map(|n| (n, s.own_name_ts)),
                     own_state: s.own_state,
                     me: None,
-                })
+                };
+                if s.private_key.is_some() {
+                    m.write(&m)?;
+                }
+                Ok(m)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let m = Self::fresh(Some(path.to_owned()), NetworkKey::generate());
@@ -322,12 +284,7 @@ impl Membership {
         let stored = Stored {
             network_key: HEXLOWER.encode(next.key.as_bytes()),
             members: next.members.clone(),
-            private_key: next
-                .private
-                .as_ref()
-                .map(|(_, k)| HEXLOWER.encode(k.as_bytes())),
-            private_epoch: next.private.as_ref().map_or(0, |(e, _)| *e),
-            private_minted: next.minted,
+            private_key: None,
             changes: next.changes.clone(),
             removed: next.removed.clone(),
             removed_by: next.removed_by.clone(),
@@ -358,46 +315,6 @@ impl Membership {
 
     pub fn network_key(&self) -> &NetworkKey {
         &self.key
-    }
-
-    /// Key of the private space; `None` when no full-trust member gave it to this node.
-    pub fn private_key(&self) -> Option<&PrivateKey> {
-        self.private.as_ref().map(|(_, k)| k)
-    }
-
-    /// Whether this node made the current private key.
-    pub fn minted_private(&self) -> bool {
-        self.minted && self.private.is_some()
-    }
-
-    /// Epoch of the private key (0 = none).
-    pub fn private_epoch(&self) -> u64 {
-        self.private.as_ref().map_or(0, |(e, _)| *e)
-    }
-
-    /// New random private key with the next epoch. `None` when this node holds no private key.
-    pub fn rotate_private_key(&mut self) -> Result<Option<u64>> {
-        let Some((e, _)) = &self.private else {
-            return Ok(None);
-        };
-        let e = e + 1;
-        let mut next = self.clone();
-        next.private = Some((e, PrivateKey::generate()));
-        next.minted = true;
-        self.commit(next)?;
-        Ok(Some(e))
-    }
-
-    /// Takes a key received from a full-trust member if its epoch is newer than ours.
-    pub fn adopt_private(&mut self, epoch: u64, key: &PrivateKey) -> Result<bool> {
-        if epoch <= self.private_epoch() {
-            return Ok(false);
-        }
-        let mut next = self.clone();
-        next.private = Some((epoch, key.clone()));
-        next.minted = false;
-        self.commit(next)?;
-        Ok(true)
     }
 
     /// Changes a member's trust; false if there is no such member or nothing changed.
@@ -674,27 +591,24 @@ impl Membership {
         }
     }
 
-    /// Takes network key, members and private key from `other` (a pairing run on a detached
+    /// Takes network key and members from `other` (a pairing run on a detached
     /// copy), but only while this membership is still empty. Returns whether it did.
     pub fn adopt_from(&mut self, other: &Membership) -> Result<bool> {
         if !self.members.is_empty() {
             return Ok(false);
         }
-        self.adopt_minted(
+        self.adopt_network(
             other.key.clone(),
             other.members.clone(),
-            other.private.clone(),
-            other.minted,
             other.own_state.clone(),
         )?;
         Ok(true)
     }
 
-    /// Leaves the network: no members, a new network key and a new private key, persisted.
+    /// Leaves the network: no members and a new network key, persisted.
     pub fn reset(&mut self) -> Result<()> {
         let key = NetworkKey::generate();
-        let private = Some((1, PrivateKey::generate()));
-        self.adopt_minted(key, Vec::new(), private, true, None)
+        self.adopt_network(key, Vec::new(), None)
     }
 
     /// Replaces key and members (a joining node adopting the host's network); `own` is how
@@ -703,28 +617,23 @@ impl Membership {
         &mut self,
         key: NetworkKey,
         members: Vec<Member>,
-        private: Option<(u64, PrivateKey)>,
         own: Change,
     ) -> Result<()> {
-        self.adopt_minted(key, members, private, false, Some(own))
+        self.adopt_network(key, members, Some(own))
     }
 
     /// A new network: the old one's decisions, tombstones and removal notice are gone (this
     /// device's own name stays).
-    fn adopt_minted(
+    fn adopt_network(
         &mut self,
         key: NetworkKey,
         members: Vec<Member>,
-        private: Option<(u64, PrivateKey)>,
-        minted: bool,
         own_state: Option<Change>,
     ) -> Result<()> {
         self.commit(Self {
             path: None,
             key,
             members,
-            private,
-            minted,
             changes: Vec::new(),
             removed: Vec::new(),
             removed_by: None,
