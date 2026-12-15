@@ -204,36 +204,136 @@ describe('Network: in a network', () => {
   });
 
 
-  it('per-member trust toggle, lock icon and remove', async () => {
+  it('members are one row each; icons show the permissions; a tap opens them', async () => {
     render(<Network />);
-    await screen.findByText('Vps');
-    // Lock only next to the full-trust member.
-    expect(screen.getAllByTestId('trust-lock')).toHaveLength(1);
-    const vps = screen.getByRole('checkbox', { name: 'Trust private Vps' });
-    const pc = screen.getByRole('checkbox', { name: 'Trust private Pc' });
-    expect(vps).not.toBeChecked();
-    expect(pc).toBeChecked();
+    const vps = await screen.findByRole('button', { name: /^Vps/ });
+    const pc = screen.getByRole('button', { name: /^Pc/ });
+    expect(vps).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getAllByRole('img', { name: 'Private access' })).toHaveLength(1);
+    expect(screen.getAllByRole('img', { name: 'No Private access' })).toHaveLength(1);
+    expect(screen.getAllByRole('img', { name: 'Can run agents here' })).toHaveLength(1);
+    expect(screen.getAllByRole('img', { name: 'Cannot run agents here' })).toHaveLength(1);
+    expect(screen.queryByRole('checkbox', { name: 'Access to Private for Vps' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Remove from network...' })).not.toBeInTheDocument();
     await userEvent.click(vps);
-    const up = calls('PATCH', '/api/nodes/vps/trust')[0];
-    expect(JSON.parse((up[1] as RequestInit).body as string)).toEqual({ trust: 'full' });
+    expect(vps).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('checkbox', { name: 'Access to Private for Vps' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).not.toBeChecked();
+    expect(screen.getByText('Run agents on Home')).toBeInTheDocument();
+    // One open row at a time.
     await userEvent.click(pc);
-    const down = calls('PATCH', '/api/nodes/pc/trust')[0];
-    expect(JSON.parse((down[1] as RequestInit).body as string)).toEqual({ trust: 'public' });
-    await userEvent.click(screen.getByRole('button', { name: 'Remove Vps' }));
-    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(1);
+    expect(vps).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('checkbox', { name: 'Access to Private for Pc' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Run agents for Pc' })).toBeChecked();
   });
 
-  it('per-member agents toggle', async () => {
+  it('turning Private on asks first; Cancel has focus and changes nothing', async () => {
     render(<Network />);
-    await screen.findByText('Vps');
-    const vps = screen.getByRole('checkbox', { name: 'Allow agents Vps' });
-    const pc = screen.getByRole('checkbox', { name: 'Allow agents Pc' });
-    expect(vps).not.toBeChecked();
-    expect(pc).toBeChecked();
-    await userEvent.click(vps);
+    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Vps' }));
+    expect(calls('PATCH', '/api/nodes/vps/trust')).toHaveLength(0);
+    const ask = screen.getByRole('alertdialog', { name: 'Give Vps access to Private?' });
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    // Enter on the focused button cancels.
+    await userEvent.keyboard('{Enter}');
+    expect(ask).not.toBeInTheDocument();
+    expect(calls('PATCH', '/api/nodes/vps/trust')).toHaveLength(0);
+    expect(screen.getByRole('checkbox', { name: 'Access to Private for Vps' })).not.toBeChecked();
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Vps' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Give access' }));
+    const up = calls('PATCH', '/api/nodes/vps/trust')[0];
+    expect(JSON.parse((up[1] as RequestInit).body as string)).toEqual({ trust: 'full' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('escape cancels a confirm without closing Settings', async () => {
+    const onDocKey = vi.fn();
+    document.addEventListener('keydown', onDocKey);
+    try {
+      render(<Network />);
+      await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Vps' }));
+      expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+      await userEvent.keyboard('{Escape}');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(calls('PATCH', '/api/nodes/vps/trust')).toHaveLength(0);
+      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
+    } finally {
+      document.removeEventListener('keydown', onDocKey);
+    }
+  });
+
+  it('a row says online in words, not only by colour', async () => {
+    render(<Network />);
+    expect(await screen.findByRole('button', { name: /^Vps Online/ })).toBeInTheDocument();
+  });
+
+  it('closing a confirm gives the focus back to the control that opened it', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Vps' }));
+    await userEvent.keyboard('{Enter}');
+    expect(screen.getByRole('checkbox', { name: 'Access to Private for Vps' })).toHaveFocus();
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
+    await userEvent.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: 'Remove from network...' })).toHaveFocus();
+  });
+
+  it('escape still cancels after a click on the confirm text', async () => {
+    const onDocKey = vi.fn();
+    document.addEventListener('keydown', onDocKey);
+    try {
+      render(<Network />);
+      await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+      await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
+      await userEvent.click(screen.getByText(/It disappears on every device/));
+      await userEvent.keyboard('{Escape}');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
+    } finally {
+      document.removeEventListener('keydown', onDocKey);
+    }
+  });
+
+  it('turning Private off is one tap', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Pc' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    const down = calls('PATCH', '/api/nodes/pc/trust')[0];
+    expect(JSON.parse((down[1] as RequestInit).body as string)).toEqual({ trust: 'public' });
+  });
+
+  it('turning agents on asks first; off is one tap', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Run agents for Vps' }));
+    expect(calls('PATCH', '/api/nodes/vps/agents')).toHaveLength(0);
+    screen.getByRole('alertdialog', { name: 'Let Vps run agents on Home?' });
+    expect(screen.getByText('Public chats only: Vps has no Private access')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await userEvent.click(screen.getByRole('button', { name: 'Allow agents' }));
     expect(JSON.parse((calls('PATCH', '/api/nodes/vps/agents')[0][1] as RequestInit).body as string)).toEqual({ agents: true });
-    await userEvent.click(pc);
+    await userEvent.click(screen.getByRole('button', { name: /^Pc/ }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Run agents for Pc' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     expect(JSON.parse((calls('PATCH', '/api/nodes/pc/agents')[0][1] as RequestInit).body as string)).toEqual({ agents: false });
+  });
+
+  it('remove sits in the open row and asks first', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
+    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
+    screen.getByRole('alertdialog', { name: 'Remove Vps from the network?' });
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(1);
+    // The row closes, so a removed device does not come back already open.
+    expect(screen.getByRole('button', { name: /^Vps/ })).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('SAS dialog carries allow_agents for host and joiner', async () => {
@@ -307,12 +407,11 @@ describe('Network: in a network', () => {
 
   it('each device names its permissions in words', async () => {
     render(<Network />);
-    await screen.findByText('Vps');
-    expect(screen.getAllByText('Mine')).toHaveLength(2);
-    expect(screen.getAllByText('Run agents here')).toHaveLength(2);
-    // Trust is network-wide: the switch says it applies on every device.
-    expect(screen.getByText('Private folders can be shared with Vps, on every device')).toBeInTheDocument();
-    expect(screen.getByText('Vps can start Claude and Antigravity on Home')).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    expect(screen.getByText('Access to Private')).toBeInTheDocument();
+    // Private is network-wide, agents are this device only: the words say so.
+    expect(screen.getByText(/^Vps sees Private chats and files on all your devices.*Applies on every device\.$/)).toBeInTheDocument();
+    expect(screen.getByText(/^Vps can start Claude and Antigravity on this device\..*Only this device\.$/)).toBeInTheDocument();
   });
 
   it('when adding a device the host shows whom the new device will meet and how', async () => {
