@@ -214,7 +214,7 @@ describe('Network: in a network', () => {
     expect(screen.getAllByRole('img', { name: 'Can run agents here' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'Cannot run agents here' })).toHaveLength(1);
     expect(screen.queryByRole('checkbox', { name: 'Access to Private for Vps' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Remove Vps' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Remove from network...' })).not.toBeInTheDocument();
     await userEvent.click(vps);
     expect(vps).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByRole('checkbox', { name: 'Access to Private for Vps' })).not.toBeChecked();
@@ -263,6 +263,38 @@ describe('Network: in a network', () => {
     }
   });
 
+  it('a row says online in words, not only by colour', async () => {
+    render(<Network />);
+    expect(await screen.findByRole('button', { name: /^Vps Online/ })).toBeInTheDocument();
+  });
+
+  it('closing a confirm gives the focus back to the control that opened it', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Access to Private for Vps' }));
+    await userEvent.keyboard('{Enter}');
+    expect(screen.getByRole('checkbox', { name: 'Access to Private for Vps' })).toHaveFocus();
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
+    await userEvent.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: 'Remove from network...' })).toHaveFocus();
+  });
+
+  it('escape still cancels after a click on the confirm text', async () => {
+    const onDocKey = vi.fn();
+    document.addEventListener('keydown', onDocKey);
+    try {
+      render(<Network />);
+      await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+      await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
+      await userEvent.click(screen.getByText(/It disappears on every device/));
+      await userEvent.keyboard('{Escape}');
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
+    } finally {
+      document.removeEventListener('keydown', onDocKey);
+    }
+  });
+
   it('turning Private off is one tap', async () => {
     render(<Network />);
     await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));
@@ -291,15 +323,17 @@ describe('Network: in a network', () => {
   it('remove sits in the open row and asks first', async () => {
     render(<Network />);
     await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-    await userEvent.click(screen.getByRole('button', { name: 'Remove Vps' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
     expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
     screen.getByRole('alertdialog', { name: 'Remove Vps from the network?' });
     expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
-    await userEvent.click(screen.getByRole('button', { name: 'Remove Vps' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
     await userEvent.click(screen.getByRole('button', { name: 'Remove' }));
     expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(1);
+    // The row closes, so a removed device does not come back already open.
+    expect(screen.getByRole('button', { name: /^Vps/ })).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('SAS dialog carries allow_agents for host and joiner', async () => {

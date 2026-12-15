@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Lock, SquareTerminal } from 'lucide-react';
 import { api } from '../api/client';
 import type { NodeInfo } from '../api/types';
@@ -32,6 +32,8 @@ function Confirm({
     <div
       role="alertdialog"
       aria-labelledby={id}
+      // Focusable, so a click on its text keeps Escape here instead of closing Settings.
+      tabIndex={-1}
       onKeyDown={(e) => {
         // Escape cancels this confirm only, not the whole Settings page.
         if (e.key === 'Escape') {
@@ -39,7 +41,7 @@ function Confirm({
           onNo();
         }
       }}
-      className={`flex flex-col gap-2.5 rounded-lg border p-3.5 ${tones[tone].box}`}
+      className={`flex flex-col gap-2.5 rounded-lg border p-3.5 outline-none ${tones[tone].box}`}
     >
       <span id={id} className="flex items-center gap-2 text-sm font-semibold text-slate-800">
         {icon}
@@ -72,12 +74,26 @@ function Flag({ on, label, children }: { on: boolean; label: string; children: R
 export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; selfName: string; act: Act }) {
   const [open, setOpen] = useState<string | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
+  // A confirm replaces the control that opened it; when it closes, the focus goes back there.
+  const base = useId();
+  const cid = (node: string, what: Ask | 'row') => `${base}-${node}-${what}`;
+  const refocus = useRef<string | null>(null);
+  useEffect(() => {
+    if (refocus.current) {
+      document.getElementById(refocus.current)?.focus();
+      refocus.current = null;
+    }
+  });
   const toggle = (id: string) => {
     setOpen((o) => (o === id ? null : id));
     setAsk(null);
   };
-  const confirm = (f: () => Promise<void>) => {
+  const close = (node: string, what: Ask | 'row' = ask ?? 'row') => {
+    refocus.current = cid(node, what);
     setAsk(null);
+  };
+  const confirm = (node: string, f: () => Promise<void>) => {
+    close(node);
     void act(f);
   };
 
@@ -90,6 +106,7 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
         return (
           <li key={n.node_id} className={isOpen ? 'bg-slate-100/30' : undefined}>
             <button
+              id={cid(n.node_id, 'row')}
               aria-expanded={isOpen}
               onClick={() => toggle(n.node_id)}
               className="flex h-14 w-full items-center gap-3 px-4 text-left hover:bg-slate-100/50"
@@ -99,8 +116,12 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                 className={`h-2 w-2 shrink-0 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-slate-300'}`}
               />
               <span className="flex min-w-0 flex-1 items-baseline gap-2">
-                <span className="truncate font-semibold text-slate-800">{n.name}</span>
-                {!n.online && <span className="text-xs text-slate-500">Offline</span>}
+                <span className="truncate font-semibold text-slate-800">{n.name}</span>{' '}
+                {n.online ? (
+                  <span className="sr-only">Online</span>
+                ) : (
+                  <span className="text-xs text-slate-500">Offline</span>
+                )}
               </span>
               <span className="flex items-center gap-2.5">
                 <Flag on={full} label={full ? 'Private access' : 'No Private access'}>
@@ -124,8 +145,8 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                     icon={<Lock size={16} className="text-violet-300" />}
                     title={`Give ${n.name} access to Private?`}
                     yes="Give access"
-                    onNo={() => setAsk(null)}
-                    onYes={() => confirm(() => api.setNodeTrust(n.node_id, 'full'))}
+                    onNo={() => close(n.node_id)}
+                    onYes={() => confirm(n.node_id, () => api.setNodeTrust(n.node_id, 'full'))}
                   >
                     <ul className={list}>
                       <li>Sees your Private chats and files on all your devices</li>
@@ -141,6 +162,7 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                     icon={<Lock size={14} className="text-violet-300" />}
                     title="Access to Private"
                     detail={`${n.name} sees Private chats and files on all your devices, holds the Private key, and can add, remove and trust devices. Applies on every device.`}
+                    id={cid(n.node_id, 'private')}
                     label={`Access to Private for ${n.name}`}
                     checked={full}
                     disabled={ask !== null}
@@ -153,8 +175,8 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                     icon={<SquareTerminal size={16} className="text-indigo-500" />}
                     title={`Let ${n.name} run agents on ${selfName}?`}
                     yes="Allow agents"
-                    onNo={() => setAsk(null)}
-                    onYes={() => confirm(() => api.setNodeAgents(n.node_id, true))}
+                    onNo={() => close(n.node_id)}
+                    onYes={() => confirm(n.node_id, () => api.setNodeAgents(n.node_id, true))}
                   >
                     <ul className={list}>
                       <li>Starts Claude and Antigravity on this device</li>
@@ -171,6 +193,7 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                     icon={<SquareTerminal size={14} className="text-indigo-500" />}
                     title={`Run agents on ${selfName}`}
                     detail={`${n.name} can start Claude and Antigravity on this device. They can read and change files here. Only this device.`}
+                    id={cid(n.node_id, 'agents')}
                     label={`Run agents for ${n.name}`}
                     checked={agents}
                     disabled={ask !== null}
@@ -182,8 +205,13 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                     tone="remove"
                     title={`Remove ${n.name} from the network?`}
                     yes="Remove"
-                    onNo={() => setAsk(null)}
-                    onYes={() => confirm(() => api.removeNode(n.node_id))}
+                    onNo={() => close(n.node_id)}
+                    onYes={() => {
+                      // The row closes: a removed device must not come back already open.
+                      setOpen(null);
+                      close(n.node_id, 'row');
+                      void act(() => api.removeNode(n.node_id));
+                    }}
                   >
                     <span className="text-[13px] leading-relaxed text-slate-700">
                       It disappears on every device and leaves all shared folders. Its own files stay on it. To bring it
@@ -192,7 +220,7 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                   </Confirm>
                 ) : (
                   <button
-                    aria-label={`Remove ${n.name}`}
+                    id={cid(n.node_id, 'remove')}
                     disabled={ask !== null}
                     onClick={() => setAsk('remove')}
                     className="h-9 self-end rounded-lg border border-red-200 px-3 text-sm text-red-400 hover:bg-red-50 disabled:opacity-40 max-md:h-11"

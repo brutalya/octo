@@ -2,7 +2,7 @@ import type React from 'react';
 
 /** A permission: title, one line of meaning, and a switch. The checkbox keeps its own label. */
 export function Permission({
-  icon, title, detail, label, checked, disabled = false, onChange,
+  icon, title, detail, label, checked, disabled = false, onChange, id,
 }: {
   icon: React.ReactNode;
   title: string;
@@ -11,6 +11,7 @@ export function Permission({
   checked: boolean;
   disabled?: boolean;
   onChange: (on: boolean) => void;
+  id?: string;
 }) {
   return (
     <label className={`flex items-start gap-3 rounded-lg bg-slate-100/50 p-3 ${disabled ? 'opacity-40' : 'cursor-pointer'}`}>
@@ -23,6 +24,7 @@ export function Permission({
       </span>
       <input
         type="checkbox"
+        id={id}
         aria-label={label}
         checked={checked}
         disabled={disabled}
