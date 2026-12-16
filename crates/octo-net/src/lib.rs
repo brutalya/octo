@@ -6,6 +6,7 @@ pub mod identity;
 pub mod membership;
 pub mod mux;
 pub mod pairing;
+pub mod recovery;
 pub mod relay;
 pub mod relay_client;
 pub mod session;
