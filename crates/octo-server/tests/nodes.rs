@@ -3031,6 +3031,88 @@ async fn a_storing_device_is_set_network_wide_and_gets_no_key() {
     wait_master(&b, &Value::Null).await;
 }
 
+/// The public recovery key `n` knows (hex), or `Null`.
+async fn recovery_at(n: &N) -> Value {
+    let (s, v) = n.json("GET", "/api/recovery", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["recovery"].clone()
+}
+
+/// Polls until `n` knows the recovery key `want`.
+async fn wait_recovery(n: &N, want: &Value) {
+    for _ in 0..150 {
+        if recovery_at(n).await == *want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "recovery key: expected {want}, got {}",
+        recovery_at(n).await
+    );
+}
+
+/// The public recovery key the phrase `words` gives, in hex.
+fn recovery_of(words: &[String]) -> Value {
+    let p = octo_core::recovery::Phrase::parse(&words.join(" ")).unwrap();
+    let hex: String = p
+        .master_key()
+        .recovery()
+        .public()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    json!(hex)
+}
+
+#[tokio::test]
+async fn every_member_learns_the_recovery_key_and_only_full_ones_the_master_key() {
+    let (a, b, c, _id_b, id_c) = trio_with_guest().await;
+    println!("[Step 1/3] c stores Private before there is a phrase");
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_private(&b, &id_c, "stores").await;
+    assert_eq!(recovery_at(&c).await, Value::Null);
+    println!("[Step 2/3] a makes the phrase: its recovery key is the phrase's");
+    let (words, id) = new_phrase(&a).await;
+    let want = recovery_of(&words);
+    assert_eq!(recovery_at(&a).await, want);
+    println!("[Step 3/3] the full device b and the store c learn it, c gets no master key");
+    wait_recovery(&b, &want).await;
+    wait_recovery(&c, &want).await;
+    wait_master(&b, &id).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_device_paired_after_the_phrase_learns_the_recovery_key() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    let (words, _) = new_phrase(&a).await;
+    pair_nodes(&a, &c, Some(false)).await;
+    wait_recovery(&c, &recovery_of(&words)).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_device_with_an_older_master_key_knows_its_recovery_key_after_a_restart() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let (words, _) = new_phrase(&a).await;
+    println!("[Step 1/2] a membership file from before the recovery key");
+    let dir = take_offline(a);
+    let path = dir.path().join("membership.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    m.as_object_mut().unwrap().remove("recovery");
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    println!("[Step 2/2] the restarted device derives it from the master key it holds");
+    let a = restart(dir).await;
+    assert_eq!(recovery_at(&a).await, recovery_of(&words));
+}
+
 /// a and b full, c public; every device pushes its vault every `vault_every`.
 async fn trio_with_vaults(vault_every: Duration) -> (N, N, N, String, String) {
     let url = relay().await;

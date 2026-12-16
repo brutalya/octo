@@ -121,3 +121,43 @@ fn a_key_dated_far_in_the_future_is_refused() {
     assert!(ahead(now + 2 * 24 * 3600 * 1000));
     assert!(ahead(u64::MAX));
 }
+
+#[test]
+fn the_recovery_key_comes_from_the_phrase_and_signs() {
+    use octo_core::recovery::verify_recovery;
+    let p = Phrase::generate().unwrap();
+    let typed = Phrase::parse(&p.words().join(" ")).unwrap();
+    let a = p.master_key().recovery();
+    println!("[Step 1/3] the same phrase gives the same public key, another phrase another");
+    assert_eq!(a.public(), typed.master_key().recovery().public());
+    let other = Phrase::generate().unwrap().master_key().recovery();
+    assert_ne!(a.public(), other.public());
+    println!("[Step 2/3] a signature checks only for its message and key");
+    let sig = a.sign(b"join");
+    assert!(verify_recovery(&a.public(), b"join", &sig));
+    assert!(!verify_recovery(&a.public(), b"joim", &sig));
+    assert!(!verify_recovery(&other.public(), b"join", &sig));
+    println!("[Step 3/3] the signer never shows its secret");
+    let shown = format!("{a:?}");
+    assert!(!shown.contains(&p.master_key().to_hex()[..16]));
+}
+
+#[test]
+fn the_recovery_key_never_changes() {
+    // Pinned like the master key: every member checks a recovering device against it.
+    let p = Phrase::parse(
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    )
+    .unwrap();
+    let hex: String = p
+        .master_key()
+        .recovery()
+        .public()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "4953eba2164b4a011a69eceddf9169e0709ad756a11930a11693a65f44c9dfa1"
+    );
+}

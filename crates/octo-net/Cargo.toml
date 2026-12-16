@@ -19,6 +19,7 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 url = "2"
 webpki-roots = "1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+ed25519-dalek = "3.0.0"
 zeroize = "1.9.1"
 
 [dev-dependencies]

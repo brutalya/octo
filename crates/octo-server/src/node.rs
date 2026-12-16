@@ -198,6 +198,9 @@ enum Cmd {
     /// Send the master key to the peer if it is in Private at send time; never queued (a
     /// session open sends it anyway), so a key cannot outlive a later downgrade in a queue.
     Master(NodeId),
+    /// Send the network's public recovery key to the peer (any member: guests and stores
+    /// devices check a recovering device with it).
+    Recovery(NodeId),
     /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
     Removed(NodeId),
     /// The peer was taken out of Private here: drop share messages queued for it.
@@ -555,6 +558,8 @@ impl Node {
             vault_root: data_dir.join("vault"),
             vault_wake: tokio::sync::Notify::new(),
         });
+        // A device that held the master key before the recovery key existed learns it here.
+        sh.sync_recovery();
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
         let task = actor.abort_handle();
         // An actor that panics would silently leave the node deaf: say so.

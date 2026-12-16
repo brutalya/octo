@@ -316,6 +316,17 @@ impl Actor {
                     self.send_ctl(peer, &m).await;
                 }
             }
+            Cmd::Recovery(peer) => {
+                if self.relay.is_none() || !self.sh.is_member(&peer) {
+                    return;
+                }
+                if !self.sessions.is_established(&peer) {
+                    return self.maybe_connect(peer).await;
+                }
+                if let Some(m) = self.sh.recovery_message() {
+                    self.send_ctl(peer, &m).await;
+                }
+            }
         }
     }
 
@@ -418,6 +429,7 @@ impl Actor {
                 let _ = self.sh.share_tx.send(ShareMsg::Ctl(from, bytes.to_vec()));
             }
             Some("master_key") => self.sh.on_master_message(&from, bytes),
+            Some("recovery_key") => self.sh.on_recovery_message(&from, bytes),
             _ => {
                 let applied = {
                     let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
@@ -631,6 +643,9 @@ impl Actor {
         }
         // After the decision log, so the peer knows it is in Private when the key comes.
         if let Some(m) = self.sh.master_message(&peer) {
+            self.send_ctl(peer, &m).await;
+        }
+        if let Some(m) = self.sh.recovery_message() {
             self.send_ctl(peer, &m).await;
         }
         // Share units: logs the peer has a record in, then the keys it should hold.

@@ -2,8 +2,13 @@
 //! full device, held only by devices with full access to Private, sent to them over IK
 //! sessions (`master_key` control message), forgotten when a device leaves Private or the
 //! network. A later key wins (`Stored::newer_than`).
+//!
+//! The public half of the recovery key derived from it goes to every member (`recovery_key`
+//! control message), guests and stores devices too: any of them can check a device that
+//! proves the phrase. It follows the master key's decision (`ts`, `by`).
 use super::*;
 use octo_core::recovery::{MasterKey, Phrase, RecoveryError, Stored};
+use octo_net::membership::Recovery;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -19,6 +24,29 @@ impl From<RecoveryError> for NodeError {
         eprintln!("octo: master key: {e}");
         NodeError::Internal
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoveryMsg {
+    t: String,
+    key: String,
+    ts: u64,
+    by: NodeId,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 fn network_of(g: &Membership) -> String {
@@ -66,6 +94,10 @@ impl Shared {
         let Ok(key) = MasterKey::from_hex(&m.key) else {
             return;
         };
+        // One spelling of the maker, so the master key and its recovery key order alike.
+        let Ok(by) = NodeId::parse(&m.by) else {
+            return;
+        };
         let _l = self.master_lock.lock().unwrap_or_else(|e| e.into_inner());
         let network = {
             let g = self.members.read().unwrap_or_else(|e| e.into_inner());
@@ -74,7 +106,7 @@ impl Shared {
             }
             network_of(&g)
         };
-        let incoming = Stored::new(key, &network, m.ts, &m.by);
+        let incoming = Stored::new(key, &network, m.ts, &by.to_string());
         if incoming.from_the_future(now_ms()) {
             return eprintln!("octo: master key from {from} refused: dated ahead of this clock");
         }
@@ -82,10 +114,104 @@ impl Shared {
             Ok(h) => h,
             Err(e) => return eprintln!("octo: master key: {e}"),
         };
-        if held.is_none_or(|h| incoming.newer_than(&h))
-            && let Err(e) = incoming.save(&self.master_path)
-        {
-            eprintln!("octo: master key: {e}");
+        if !held.is_none_or(|h| incoming.newer_than(&h)) {
+            return;
+        }
+        if let Err(e) = incoming.save(&self.master_path) {
+            return eprintln!("octo: master key: {e}");
+        }
+        drop(_l);
+        if self.sync_recovery() {
+            self.announce_recovery();
+        }
+    }
+
+    /// Records the recovery key of the master key this device holds: that key decides, over
+    /// whatever a member sent. Under the master key lock and the membership lock together, so
+    /// a network left meanwhile never gets the old network's key. Returns whether it changed.
+    pub(super) fn sync_recovery(&self) -> bool {
+        let _l = self.master_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.members.write().unwrap_or_else(|e| e.into_inner());
+        if g.is_guest() {
+            return false;
+        }
+        let held = match Stored::load(&self.master_path, &network_of(&g)) {
+            Ok(Some(s)) => s,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("octo: master key: {e}");
+                return false;
+            }
+        };
+        let Ok(by) = NodeId::parse(&held.by) else {
+            return false;
+        };
+        let r = Recovery {
+            key: held.key.recovery().public(),
+            ts: held.ts,
+            by,
+        };
+        g.apply_recovery(None, r).unwrap_or_else(|e| {
+            eprintln!("octo: recovery key: {e}");
+            false
+        })
+    }
+
+    /// Sends the recovery key to every member (offline ones get it on the next session open).
+    pub(super) fn announce_recovery(&self) {
+        let to: Vec<NodeId> = self
+            .membership()
+            .members()
+            .iter()
+            .map(|m| m.node_id)
+            .collect();
+        for p in to {
+            let _ = self.cmd.try_send(Cmd::Recovery(p));
+        }
+    }
+
+    /// The `recovery_key` message, if this device knows the key and is not a guest (a guest
+    /// decides nothing, so nobody takes the key from it).
+    pub(super) fn recovery_message(&self) -> Option<Vec<u8>> {
+        let g = self.members.read().unwrap_or_else(|e| e.into_inner());
+        if g.is_guest() {
+            return None;
+        }
+        let r = g.recovery()?;
+        serde_json::to_vec(&RecoveryMsg {
+            t: "recovery_key".into(),
+            key: hex(&r.key),
+            ts: r.ts,
+            by: r.by,
+        })
+        .ok()
+    }
+
+    /// A `recovery_key` message from `from`: taken from a member that may manage, on every
+    /// device that holds no master key (its own key decides there), when not dated ahead of
+    /// this clock and later than the key on record.
+    pub(super) fn on_recovery_message(&self, from: &NodeId, bytes: &[u8]) {
+        let Ok(m) = serde_json::from_slice::<RecoveryMsg>(bytes) else {
+            return;
+        };
+        let Some(key) = unhex32(&m.key) else {
+            return;
+        };
+        if m.ts > now_ms().saturating_add(24 * 3600 * 1000) {
+            return eprintln!("octo: recovery key from {from} refused: dated ahead of this clock");
+        }
+        let r = Recovery {
+            key,
+            ts: m.ts,
+            by: m.by,
+        };
+        let _l = self.master_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.members.write().unwrap_or_else(|e| e.into_inner());
+        if !g.is_guest() && !matches!(Stored::load(&self.master_path, &network_of(&g)), Ok(None)) {
+            return;
+        }
+        if let Err(e) = g.apply_recovery(Some(from), r) {
+            eprintln!("octo: recovery key: {e}");
         }
     }
 }
@@ -99,6 +225,11 @@ pub struct MasterView {
 }
 
 impl Node {
+    /// The network's public recovery key (hex), if this device knows it.
+    pub fn recovery_key(&self) -> Option<String> {
+        self.sh.membership().recovery().map(|r| hex(&r.key))
+    }
+
     pub fn master(&self) -> Result<Option<MasterView>, NodeError> {
         Ok(self.sh.master()?.map(|s| MasterView {
             id: s.key.id(),
@@ -146,6 +277,9 @@ impl Node {
             s.save(&self.sh.master_path)?;
             s.key.id()
         };
+        if self.sh.sync_recovery() {
+            self.sh.announce_recovery();
+        }
         let to: Vec<NodeId> = self.sh.membership().private_members().copied().collect();
         for p in to {
             self.send_master(p).await;

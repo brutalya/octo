@@ -986,9 +986,12 @@ fn node_routes(node: Arc<Node>) -> Router {
         .with_state(node)
 }
 
-/// The master key this device holds (its public id only), or `null`.
+/// The master key this device holds (its public id only), or `null`, and the network's public
+/// recovery key (hex), or `null`.
 async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
-    Ok(Json(json!({ "key": n.master()? })))
+    Ok(Json(
+        json!({ "key": n.master()?, "recovery": n.recovery_key() }),
+    ))
 }
 
 /// Makes the network's recovery phrase and master key. The words are in this answer only.
