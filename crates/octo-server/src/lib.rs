@@ -981,6 +981,7 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/network/dismiss", post(network_dismiss))
         .route("/recovery", get(recovery_view))
         .route("/recovery/phrase", post(recovery_phrase))
+        .route("/recovery/phrase/replace", post(replace_phrase))
         .route("/vault/{keeper}", get(vault_owners))
         .route("/vault/{keeper}/restore", post(vault_restore))
         .with_state(node)
@@ -997,6 +998,12 @@ async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Va
 /// Makes the network's recovery phrase and master key. The words are in this answer only.
 async fn recovery_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
     let (words, id) = n.new_phrase().await?;
+    Ok(Json(json!({ "words": words, "id": id })))
+}
+
+/// Replaces the recovery phrase: new words (in this answer only) and a new master key.
+async fn replace_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
+    let (words, id) = n.replace_phrase().await?;
     Ok(Json(json!({ "words": words, "id": id })))
 }
 
