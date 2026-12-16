@@ -3313,6 +3313,10 @@ async fn a_full_device_restores_private_from_a_store() {
     let nobody = "a".repeat(26);
     let (s, _) = b.json("POST", &uri, Some(json!({"owner": nobody}))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    for bad in ["", "../x", "A"] {
+        let (s, _) = b.json("POST", &uri, Some(json!({"owner": bad}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "owner {bad:?}");
+    }
     let (s, _) = b.json("GET", &format!("/api/vault/{id_a}"), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 

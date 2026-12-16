@@ -5,9 +5,8 @@ use super::pull::{Progress, PullError, pull_stream};
 use super::vault::{MAX_INDEX, Owners, VAULT_PREFIX};
 use super::*;
 use octo_core::files::FileKind;
-use octo_core::files::private::Hasher;
 use octo_core::storage::Space;
-use octo_core::vault::{VaultEntry, VaultIndex, VaultKeys};
+use octo_core::vault::{VaultEntry, VaultIndex, VaultKeys, valid_blob_id};
 use serde::Serialize;
 use std::io::Read;
 
@@ -69,17 +68,26 @@ impl Node {
         let mut done = Restored::default();
         // Sorted by path: a folder comes before what is in it.
         for e in idx.entries {
-            // Taken out of Private meanwhile: stop.
-            self.sh.restore_from(keeper)?;
+            // Taken out of Private, or the store left, meanwhile: stop.
+            self.sh.may_restore(peer)?;
             match e.kind {
                 FileKind::Dir => {
                     let (f, p) = (files.clone(), e.path.clone());
-                    // A file already at that path stays; its folder entries are made anyway.
-                    let _ = tokio::task::spawn_blocking(move || f.mkdir(Space::Private, &p)).await;
+                    let r = tokio::task::spawn_blocking(move || f.mkdir(Space::Private, &p)).await;
+                    match r {
+                        Ok(Ok(())) | Ok(Err(FilesError::Exists)) => {}
+                        Ok(Err(err)) => {
+                            eprintln!("octo: restoring a folder: {err:?}");
+                            done.failed += 1;
+                        }
+                        Err(_) => return Err(NodeError::Internal),
+                    }
                 }
+                FileKind::File if !valid_blob_id(&e.blob) || e.hash.is_empty() => done.failed += 1,
                 FileKind::File => match restore_file(&self.sh, peer, &keys, owner, &e).await {
                     Ok(true) => done.restored += 1,
                     Ok(false) => done.skipped += 1,
+                    Err(err) if stops_restore(&err) => return Err(pull_error(err)),
                     Err(err) => {
                         eprintln!("octo: restoring a file from {peer}: {err:?}");
                         done.failed += 1;
@@ -96,23 +104,38 @@ impl Shared {
     /// access to Private (so it holds the master key) and `keeper` is a member.
     fn restore_from(&self, keeper: &str) -> Result<(NodeId, Arc<VaultKeys>), NodeError> {
         let peer = NodeId::parse(keeper).map_err(|_| NodeError::UnknownNode)?;
-        {
-            let g = self.members.read().unwrap_or_else(|e| e.into_inner());
-            if g.is_guest() {
-                return Err(NodeError::NotMine);
-            }
-            if g.get(&peer).is_none() {
-                return Err(NodeError::UnknownNode);
-            }
-        }
+        self.may_restore(peer)?;
         let master = self.master()?.ok_or(NodeError::NoPhrase)?;
         Ok((peer, Arc::new(VaultKeys::from_master(&master.key))))
+    }
+
+    /// This device has full access to Private and `peer` is a member.
+    fn may_restore(&self, peer: NodeId) -> Result<(), NodeError> {
+        let g = self.members.read().unwrap_or_else(|e| e.into_inner());
+        if g.is_guest() {
+            return Err(NodeError::NotMine);
+        }
+        if g.get(&peer).is_none() {
+            return Err(NodeError::UnknownNode);
+        }
+        Ok(())
     }
 
     fn member_name(&self, owner: &str) -> Option<String> {
         let id = NodeId::parse(owner).ok()?;
         let g = self.members.read().unwrap_or_else(|e| e.into_inner());
         g.get(&id).map(|m| m.name.clone())
+    }
+}
+
+/// Errors every further file would meet as well (the store is gone or refuses, the disk is
+/// full): the restore stops instead of counting each file as failed.
+fn stops_restore(e: &PullError) -> bool {
+    match e {
+        PullError::Refused { status, .. } => *status != 404,
+        PullError::Files(f) => matches!(f, FilesError::NoSpace { .. }),
+        PullError::Offline { .. } | PullError::Cancelled | PullError::Internal => true,
+        PullError::Cut | PullError::Share(_) => false,
     }
 }
 
@@ -134,18 +157,16 @@ async fn fetch_all(
     max: u64,
 ) -> Result<Vec<u8>, NodeError> {
     let (_cancel, never) = tokio::sync::watch::channel(false);
-    pull_stream(sh, peer, uri, &Progress::default(), never, move |_, r| {
+    let got = pull_stream(sh, peer, uri, &Progress::default(), never, move |_, r| {
         let mut out = Vec::new();
         r.take(max + 1)
             .read_to_end(&mut out)
             .map_err(|_| PullError::Cut)?;
-        if out.len() as u64 > max {
-            return Err(PullError::Cut);
-        }
-        Ok(out)
+        Ok((out.len() as u64 <= max).then_some(out))
     })
     .await
-    .map_err(pull_error)
+    .map_err(pull_error)?;
+    got.ok_or(NodeError::TooLarge)
 }
 
 async fn fetch_index(
@@ -206,38 +227,34 @@ async fn restore_file(
             files
                 .ensure_space(Space::Private, size)
                 .map_err(PullError::Files)?;
-            let inner = keys.open_blob(&id, reader).map_err(|_| PullError::Cut)?;
-            let mut src = Hashing {
-                inner,
-                h: Hasher::default(),
-            };
-            match files.write_new_from(Space::Private, &path, &mut src) {
-                Ok(_) => {}
+            let mut src = keys.open_blob(&id, reader).map_err(|_| PullError::Cut)?;
+            // Opened under this id with this key, so a store cannot swap content; the hash is
+            // checked anyway before the file shows up.
+            match files.write_private_checked(&path, &mut src, &hash) {
+                Ok(_) => Ok(true),
                 // Made here meanwhile: kept.
-                Err(FilesError::Exists) | Err(FilesError::IsDir) => return Ok(false),
-                Err(e) => return Err(PullError::Files(e)),
+                Err(FilesError::Exists) | Err(FilesError::IsDir) => Ok(false),
+                Err(e) => Err(PullError::Files(e)),
             }
-            // Opened under this id with this key, so a store cannot swap content; checked anyway.
-            if src.h.finish() != hash {
-                let _ = files.delete(Space::Private, &path);
-                return Err(PullError::Cut);
-            }
-            Ok(true)
         },
     )
     .await
 }
 
-/// Hashes what is read through it.
-struct Hashing<R> {
-    inner: R,
-    h: Hasher,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl<R: Read> Read for Hashing<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.h.update(&buf[..n]);
-        Ok(n)
+    #[test]
+    fn a_store_gone_or_a_full_disk_stops_a_restore_a_bad_file_does_not() {
+        let refused = |status| PullError::Refused { status, msg: None };
+        assert!(stops_restore(&PullError::Offline { moved: true }));
+        assert!(stops_restore(&refused(403)));
+        assert!(stops_restore(&refused(500)));
+        let full = FilesError::NoSpace { needed: 2, free: 1 };
+        assert!(stops_restore(&PullError::Files(full)));
+        assert!(!stops_restore(&refused(404)));
+        assert!(!stops_restore(&PullError::Cut));
+        assert!(!stops_restore(&PullError::Files(FilesError::HashMismatch)));
     }
 }

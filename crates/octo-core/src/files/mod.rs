@@ -249,6 +249,16 @@ impl Files {
         }
     }
 
+    /// A new Private file whose content must hash to `hash`; nothing is kept otherwise.
+    pub fn write_private_checked(
+        &self,
+        path: &str,
+        src: &mut dyn std::io::Read,
+        hash: &str,
+    ) -> Result<FileEntry, FilesError> {
+        self.private()?.write_new_checked(path, src, hash)
+    }
+
     /// The size and a reader of `path`; private files are decrypted as they are read.
     pub fn open_read(&self, space: Space, path: &str) -> Result<(u64, BlobReader), FilesError> {
         match space {
