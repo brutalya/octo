@@ -1,5 +1,6 @@
 //! Network membership: the list of paired nodes plus the 32-byte network key.
 use crate::access::{Action, Caller, PrivateAccess, authorize};
+use crate::admission::Admission;
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, create_private};
 use blake2::{Blake2s256, Digest};
@@ -10,6 +11,10 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const NETWORK_ID_DOMAIN: &[u8] = b"octo-net-id-v1";
+
+/// How far ahead of this device's clock a dated decision from elsewhere may be (one day): the
+/// recovery key, a recovery admission.
+pub const MAX_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
 /// Longest display name, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
@@ -696,15 +701,21 @@ impl Membership {
         if raises && (c.node_id == *from || c.node_id == c.by) {
             return Ok(false);
         }
+        // A removal of a device never seen here is kept, but changes nobody here.
+        let seen = self.get(&c.node_id).is_some() || self.is_removed(&c.node_id);
         let mut next = self.clone();
         next.apply_state(c);
         self.commit(next)?;
-        Ok(true)
+        Ok(seen)
     }
 
-    /// Target known and `c` newer than the decision on record.
+    /// Target known (or a removal: kept even for a device never seen here, so an older
+    /// recovery admission of it heard later changes nothing) and `c` newer than the decision on
+    /// record.
     fn accepts(&self, c: &Change) -> bool {
-        let known = self.get(&c.node_id).is_some() || self.is_removed(&c.node_id);
+        let known = self.get(&c.node_id).is_some()
+            || self.is_removed(&c.node_id)
+            || c.state == MemberState::Removed;
         known
             && self
                 .change_of(&c.node_id)
@@ -907,6 +918,51 @@ impl Membership {
         }
         let mut next = self.clone();
         next.recovery = Some(r);
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    /// Lets in a device that proved the recovery phrase: `a` must be signed by the recovery
+    /// key on record for this network. Any member takes it, guests too: the phrase is the
+    /// authority, not the member that passes it on. The device becomes full and manages, as
+    /// the decision `{full, a.ts, by: the device}`, so only an admission newer than the decision
+    /// on record counts (a replay does not undo a later removal). An admission more than a day
+    /// ahead of `now_ms` is refused: no removal made now could undo it. Returns whether it
+    /// changed.
+    pub fn admit(&mut self, a: &Admission, now_ms: u64) -> Result<bool> {
+        if a.ts > now_ms.saturating_add(MAX_AHEAD_MS) {
+            return Ok(false);
+        }
+        let Some(rec) = &self.recovery else {
+            return Ok(false);
+        };
+        let member = a.member();
+        let id = member.node_id;
+        if !a.verify(&rec.key, &self.network_id()) || self.is_me(&id) {
+            return Ok(false);
+        }
+        // On equal `ts` the larger `by` wins, as for every decision; a phrase holder can always
+        // date a new admission later, so this decides nothing it could not.
+        let c = Change {
+            node_id: id,
+            state: MemberState::Full,
+            ts: a.ts,
+            by: id,
+        };
+        if self
+            .change_of(&id)
+            .is_some_and(|old| c.order() <= old.order())
+        {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        if next.get(&id).is_none() && !next.is_removed(&id) {
+            next.members.push(member);
+        }
+        next.apply_state(&c);
+        if let Some(m) = next.members.iter_mut().find(|m| m.node_id == id) {
+            m.manages = true;
+        }
         self.commit(next)?;
         Ok(true)
     }

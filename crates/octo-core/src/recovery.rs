@@ -56,18 +56,59 @@ impl Phrase {
             .map_err(|_| RecoveryError::BadPhrase)
     }
 
+    /// The recovery signing key of this network: BLAKE2s-256 of the BIP39 seed under the
+    /// context `octo-recovery-sign-v1` (fixed forever), a branch the master key does not reach.
+    /// Its public half goes to every member; only a device that types the phrase can sign, so
+    /// a device that merely held the master key (stolen, removed) cannot admit itself.
+    pub fn recovery(&self) -> RecoverySigner {
+        let seed = Zeroizing::new(self.0.to_seed_normalized(""));
+        let mut h = Blake2s256::new();
+        h.update(b"octo-recovery-sign-v1");
+        h.update(&seed[..]);
+        let k: Zeroizing<[u8; 32]> = Zeroizing::new(h.finalize().into());
+        RecoverySigner(ed25519_dalek::SigningKey::from_bytes(&k))
+    }
+
     pub fn words(&self) -> Vec<&'static str> {
         self.0.words().collect()
     }
 
-    /// The master key this phrase opens. The derivation is fixed forever: BIP39 seed (no
-    /// passphrase), then BLAKE2s-256 under the context `octo-master-v1`.
-    pub fn master_key(&self) -> MasterKey {
+    /// The secret half the master key is made from: BLAKE2s-256 of the BIP39 seed (no
+    /// passphrase) under `octo-master-seed-v1` (fixed forever). It gives nothing about the
+    /// recovery signer.
+    pub fn master_seed(&self) -> MasterSeed {
         let seed = Zeroizing::new(self.0.to_seed_normalized(""));
         let mut h = Blake2s256::new();
-        h.update(b"octo-master-v1");
+        h.update(b"octo-master-seed-v1");
         h.update(&seed[..]);
-        MasterKey(h.finalize().into())
+        MasterSeed(Zeroizing::new(h.finalize().into()))
+    }
+
+    /// The master key this phrase opens: its master seed bound to its public recovery key
+    /// (`MasterKey::bound`). Fixed forever, so the same words give the same key on any device.
+    pub fn master_key(&self) -> MasterKey {
+        MasterKey::bound(&self.master_seed(), &self.recovery().public())
+    }
+}
+
+/// The secret the master key is derived from, with the public recovery key. It is what is
+/// stored and sent, so the recovery key cannot be changed without changing the master key.
+/// Zeroized on drop; `Debug` never prints it.
+pub struct MasterSeed(Zeroizing<[u8; 32]>);
+
+impl std::fmt::Debug for MasterSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterSeed(..)")
+    }
+}
+
+impl MasterSeed {
+    pub fn to_hex(&self) -> String {
+        hex(&self.0[..])
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, RecoveryError> {
+        unhex32(s).map(|b| Self(Zeroizing::new(b)))
     }
 }
 
@@ -110,24 +151,28 @@ impl MasterKey {
         Zeroizing::new(h.finalize().into())
     }
 
-    /// The recovery signing key of this network (label `recovery-sign-v1`, fixed forever). Its
-    /// public half goes to every member; a device that types the phrase proves it by signing.
-    pub fn recovery(&self) -> RecoverySigner {
+    /// The member certificate signing key (label `member-cert-v1`, fixed forever): a device
+    /// that holds the master key certifies members with it, so a device that only typed the
+    /// phrase can tell a member from a stranger. Not the recovery key: that one needs the words.
+    pub fn cert_signer(&self) -> RecoverySigner {
         RecoverySigner(ed25519_dalek::SigningKey::from_bytes(
-            &self.derive(b"recovery-sign-v1"),
+            &self.derive(b"member-cert-v1"),
         ))
     }
 
     pub fn from_hex(s: &str) -> Result<Self, RecoveryError> {
-        if s.len() != 64 || !s.is_ascii() {
-            return Err(RecoveryError::BadKey);
-        }
-        let mut b = [0u8; 32];
-        for (i, out) in b.iter_mut().enumerate() {
-            *out =
-                u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| RecoveryError::BadKey)?;
-        }
-        Ok(Self(b))
+        unhex32(s).map(Self)
+    }
+
+    /// The master key of `seed` and the public recovery key `recovery`: BLAKE2s-256 under
+    /// `octo-master-v2` over both (fixed forever). A device that holds the master key cannot
+    /// pair it with another recovery key.
+    pub fn bound(seed: &MasterSeed, recovery: &[u8; 32]) -> Self {
+        let mut h = Blake2s256::new();
+        h.update(b"octo-master-v2");
+        h.update(&seed.0[..]);
+        h.update(recovery);
+        Self(h.finalize().into())
     }
 }
 
@@ -171,7 +216,11 @@ fn hex(b: &[u8]) -> String {
 /// `by`.
 #[derive(Debug)]
 pub struct Stored {
+    /// Derived from `seed` and `recovery`, never stored or sent itself.
     pub key: MasterKey,
+    pub seed: MasterSeed,
+    /// Public recovery key of the phrase (the master key cannot give it: it travels with it).
+    pub recovery: [u8; 32],
     pub network: String,
     pub ts: u64,
     pub by: String,
@@ -180,15 +229,18 @@ pub struct Stored {
 #[derive(Serialize, Deserialize)]
 struct File {
     network: String,
-    key: String,
+    seed: String,
+    recovery: String,
     ts: u64,
     by: String,
 }
 
 impl Stored {
-    pub fn new(key: MasterKey, network: &str, ts: u64, by: &str) -> Self {
+    pub fn new(seed: MasterSeed, recovery: [u8; 32], network: &str, ts: u64, by: &str) -> Self {
         Self {
-            key,
+            key: MasterKey::bound(&seed, &recovery),
+            seed,
+            recovery,
             network: network.to_owned(),
             ts,
             by: by.to_owned(),
@@ -220,7 +272,9 @@ impl Stored {
             return Ok(None);
         }
         Ok(Some(Self {
-            key: MasterKey::from_hex(&f.key)?,
+            key: MasterKey::bound(&MasterSeed::from_hex(&f.seed)?, &unhex32(&f.recovery)?),
+            seed: MasterSeed::from_hex(&f.seed)?,
+            recovery: unhex32(&f.recovery)?,
             network: f.network.clone(),
             ts: f.ts,
             by: f.by.clone(),
@@ -235,7 +289,8 @@ impl Stored {
         let body = Zeroizing::new(
             serde_json::to_vec(&File {
                 network: self.network.clone(),
-                key: self.key.to_hex(),
+                seed: self.seed.to_hex(),
+                recovery: hex(&self.recovery),
                 ts: self.ts,
                 by: self.by.clone(),
             })
@@ -263,8 +318,19 @@ impl Stored {
     }
 }
 
+fn unhex32(s: &str) -> Result<[u8; 32], RecoveryError> {
+    if s.len() != 64 || !s.is_ascii() {
+        return Err(RecoveryError::BadKey);
+    }
+    let mut b = [0u8; 32];
+    for (i, out) in b.iter_mut().enumerate() {
+        *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| RecoveryError::BadKey)?;
+    }
+    Ok(b)
+}
+
 impl Zeroize for File {
     fn zeroize(&mut self) {
-        self.key.zeroize();
+        self.seed.zeroize();
     }
 }

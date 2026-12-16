@@ -3,18 +3,23 @@
 //! sessions (`master_key` control message), forgotten when a device leaves Private or the
 //! network. A later key wins (`Stored::newer_than`).
 //!
-//! The public half of the recovery key derived from it goes to every member (`recovery_key`
+//! The public half of the recovery key (from the phrase itself, not from the master key; it
+//! travels with the master key) goes to every member (`recovery_key`
 //! control message), guests and stores devices too: any of them can check a device that
 //! proves the phrase. It follows the master key's decision (`ts`, `by`).
 use super::*;
-use octo_core::recovery::{MasterKey, Phrase, RecoveryError, Stored};
+use octo_core::recovery::{MasterSeed, Phrase, RecoveryError, Stored};
 use octo_net::membership::Recovery;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 struct Msg {
     t: String,
-    key: String,
+    /// The master seed: the receiver derives the master key from it and `recovery`, so the
+    /// two always belong together.
+    seed: String,
+    /// Public recovery key of the phrase the master key came from.
+    recovery: String,
     ts: u64,
     by: String,
 }
@@ -78,7 +83,8 @@ impl Shared {
         let s = self.master().ok()??;
         serde_json::to_vec(&Msg {
             t: "master_key".into(),
-            key: s.key.to_hex(),
+            seed: s.seed.to_hex(),
+            recovery: hex(&s.recovery),
             ts: s.ts,
             by: s.by,
         })
@@ -91,7 +97,8 @@ impl Shared {
         let Ok(m) = serde_json::from_slice::<Msg>(bytes) else {
             return;
         };
-        let Ok(key) = MasterKey::from_hex(&m.key) else {
+        let (Ok(seed), Some(recovery)) = (MasterSeed::from_hex(&m.seed), unhex32(&m.recovery))
+        else {
             return;
         };
         // One spelling of the maker, so the master key and its recovery key order alike.
@@ -106,7 +113,7 @@ impl Shared {
             }
             network_of(&g)
         };
-        let incoming = Stored::new(key, &network, m.ts, &by.to_string());
+        let incoming = Stored::new(seed, recovery, &network, m.ts, &by.to_string());
         if incoming.from_the_future(now_ms()) {
             return eprintln!("octo: master key from {from} refused: dated ahead of this clock");
         }
@@ -148,7 +155,7 @@ impl Shared {
             return false;
         };
         let r = Recovery {
-            key: held.key.recovery().public(),
+            key: held.recovery,
             ts: held.ts,
             by,
         };
@@ -198,7 +205,7 @@ impl Shared {
         let Some(key) = unhex32(&m.key) else {
             return;
         };
-        if m.ts > now_ms().saturating_add(24 * 3600 * 1000) {
+        if m.ts > now_ms().saturating_add(octo_net::membership::MAX_AHEAD_MS) {
             return eprintln!("octo: recovery key from {from} refused: dated ahead of this clock");
         }
         let r = Recovery {
@@ -287,7 +294,8 @@ impl Node {
                 (None, false) => now_ms(),
             };
             let s = Stored::new(
-                phrase.master_key(),
+                phrase.master_seed(),
+                phrase.recovery().public(),
                 &network,
                 ts,
                 &self.node_id().to_string(),
