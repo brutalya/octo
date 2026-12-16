@@ -3037,6 +3037,7 @@ async fn trio_with_vaults(vault_every: Duration) -> (N, N, N, String, String) {
     let opts = || NodeOpts {
         pair_grace: PAIR_GRACE,
         vault_every,
+        vault_retry: Duration::from_millis(300),
         ..Default::default()
     };
     let a = start_opts(&url, "alpha", None, None, opts()).await;
@@ -3191,6 +3192,31 @@ async fn a_store_made_again_gets_its_vault_back_at_once() {
         set_private(&a, &id_c, "stores").await,
         StatusCode::NO_CONTENT
     );
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+}
+
+#[tokio::test]
+async fn a_push_that_fails_is_tried_again_soon() {
+    use octo_core::storage::Space;
+    // The interval never comes in this test: only a retry can fill c.
+    let (a, b, c, _id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "kept.txt", b"kept")
+        .unwrap();
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    println!("[Step 1/2] c is offline when a makes it a store: the push fails");
+    let dir_c = take_offline(c);
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("[Step 2/2] c comes back, hears it stores and gets the vault");
+    let c = restart(dir_c).await;
+    wait_online(&a, &id_c).await;
     wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
 }
 

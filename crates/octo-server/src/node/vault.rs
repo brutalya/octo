@@ -244,14 +244,19 @@ async fn take(
 pub(super) async fn vault_loop(sh: Arc<Shared>) {
     sh.drop_vault_unless_kept().await;
     let mut pushed: HashMap<NodeId, String> = HashMap::new();
+    let mut failed = false;
     loop {
+        let wait = match failed {
+            true => sh.opts.vault_retry.min(sh.opts.vault_every),
+            false => sh.opts.vault_every,
+        };
         tokio::select! {
-            _ = tokio::time::sleep(sh.opts.vault_every) => {}
+            _ = tokio::time::sleep(wait) => {}
             // Woken when a device becomes a store: it may have dropped what it held before,
             // so what each store got last says nothing any more.
             _ = sh.vault_wake.notified() => pushed.clear(),
         }
-        push_all(&sh, &mut pushed).await;
+        failed = !push_all(&sh, &mut pushed).await;
     }
 }
 
@@ -275,18 +280,19 @@ fn digest(key_id: &str, idx: &VaultIndex) -> String {
     octo_core::files::private::content_hash(&all)
 }
 
-async fn push_all(sh: &Arc<Shared>, pushed: &mut HashMap<NodeId, String>) {
+/// Pushes to every store whose vault is behind; false when a push failed (tried again soon).
+async fn push_all(sh: &Arc<Shared>, pushed: &mut HashMap<NodeId, String>) -> bool {
     let targets = stores(sh);
     pushed.retain(|p, _| targets.contains(p));
     if targets.is_empty() {
-        return;
+        return true;
     }
     let master = match sh.master() {
         Ok(Some(s)) => s,
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(e) => {
             eprintln!("octo: vault: master key: {e}");
-            return;
+            return true;
         }
     };
     let keys = Arc::new(VaultKeys::from_master(&master.key));
@@ -298,9 +304,9 @@ async fn push_all(sh: &Arc<Shared>, pushed: &mut HashMap<NodeId, String>) {
         Ok(Ok(e)) => e,
         Ok(Err(e)) => {
             eprintln!("octo: vault: listing Private: {e}");
-            return;
+            return false;
         }
-        Err(_) => return,
+        Err(_) => return false,
     };
     let mut idx = VaultIndex {
         owner: sh.key.node_id().to_string(),
@@ -324,6 +330,7 @@ async fn push_all(sh: &Arc<Shared>, pushed: &mut HashMap<NodeId, String>) {
     };
     idx.entries.sort_by(|a, b| a.path.cmp(&b.path));
     let now = digest(&key_id, &idx);
+    let mut ok = true;
     for peer in targets {
         if pushed.get(&peer) == Some(&now) {
             continue;
@@ -332,9 +339,13 @@ async fn push_all(sh: &Arc<Shared>, pushed: &mut HashMap<NodeId, String>) {
             Ok(()) => {
                 pushed.insert(peer, now.clone());
             }
-            Err(e) => eprintln!("octo: vault to {peer}: {e}"),
+            Err(e) => {
+                eprintln!("octo: vault to {peer}: {e}");
+                ok = false;
+            }
         }
     }
+    ok
 }
 
 #[derive(Debug, thiserror::Error)]

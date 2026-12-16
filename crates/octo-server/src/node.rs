@@ -104,6 +104,8 @@ pub struct NodeOpts {
     pub answer_timeout: Duration,
     /// How often a full device sends its changed Private to the devices that store encrypted.
     pub vault_every: Duration,
+    /// How soon a push that failed (a store offline or not yet aware it stores) is tried again.
+    pub vault_retry: Duration,
 }
 
 impl Default for NodeOpts {
@@ -114,12 +116,16 @@ impl Default for NodeOpts {
             pair_grace: pairing::PEER_GRACE,
             answer_timeout: HEAD_TIMEOUT,
             vault_every: VAULT_EVERY,
+            vault_retry: VAULT_RETRY,
         }
     }
 }
 
 /// Default of [`NodeOpts::vault_every`].
 const VAULT_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Default of [`NodeOpts::vault_retry`].
+const VAULT_RETRY: Duration = Duration::from_secs(30);
 
 /// Request bodies go out in pieces this size, each within `stall_timeout`.
 const SEND_PIECE: usize = 1 << 20;
