@@ -917,7 +917,9 @@ impl IntoResponse for NodeError {
             NodeError::NoPending | NodeError::UnknownNode | NodeError::UnknownTransfer => {
                 StatusCode::NOT_FOUND
             }
-            NodeError::Guest | NodeError::NotInPrivate => StatusCode::FORBIDDEN,
+            NodeError::Guest | NodeError::GuestDecides | NodeError::NotInPrivate => {
+                StatusCode::FORBIDDEN
+            }
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
             NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             NodeError::Share(e) => shares_api::status(e),

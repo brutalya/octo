@@ -313,7 +313,7 @@ fn announcement_applies_only_with_known_sender() {
     let nk = octo_net::membership::NetworkKey::generate();
     let mut mb = Membership::ephemeral(nk);
     let mut ma = octo_net::membership::Member::new(a.public(), "a");
-    ma.trust = Trust::Full;
+    ma.set_trust(Trust::Full);
     mb.add(ma).unwrap();
     let cm = octo_net::membership::Member::new(c.public(), "c");
     let _ = announcement(&cm).unwrap();

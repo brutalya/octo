@@ -756,7 +756,7 @@ impl HostPending {
             }
         }
         let mut member = Member::new(self.peer_pub, &self.peer_name);
-        member.trust = trust;
+        member.set_trust(trust);
         let welcome = PairMsg::Welcome {
             host: Box::new(Member::new(self.host_key.public(), &self.host_name)),
             members: membership
@@ -1059,16 +1059,10 @@ impl JoinPending {
             m.validate()?;
         }
         members.retain(|m| m.node_id != self.own && m.node_id != host.node_id);
-        // Trust labels are the host's opinion: take them only when the host trusts us fully (so
-        // we treat it as full); otherwise everyone is public.
-        if full {
-            host.trust = Trust::Full;
-        } else {
-            host.trust = Trust::Public;
-            for m in &mut members {
-                m.trust = Trust::Public;
-            }
-        }
+        // The host invites only while it is full (a guest cannot host a pairing), and its labels
+        // are the network's decisions: a guest takes them too, so it knows who manages and
+        // takes their decisions about itself (#162).
+        host.set_trust(Trust::Full);
         // How the host let this device in (a guest unless full); any later decision wins.
         let own = Change {
             node_id: self.own,

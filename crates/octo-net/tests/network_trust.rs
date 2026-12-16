@@ -24,7 +24,7 @@ fn network(path: Option<&std::path::Path>) -> (Membership, NodeKey, NodeKey, Nod
         (&c, "c", Trust::Public),
     ] {
         let mut mem = Member::new(k.public(), name);
-        mem.trust = trust;
+        mem.set_trust(trust);
         m.add(mem).unwrap();
     }
     (m, a, b, c)
@@ -182,7 +182,7 @@ fn removed_member_comes_back_only_with_a_newer_decision() {
     let gone = change(&c.node_id(), MemberState::Removed, 100, &a.node_id());
     assert!(m.apply_change(&a.node_id(), &gone).unwrap());
     let mut back = Member::new(c.public(), "c");
-    back.trust = Trust::Public;
+    back.set_trust(Trust::Public);
     println!("[Step 1/3] a plain announcement does not resurrect it");
     let msg = announcement(&back).unwrap();
     handle_control(&mut m, &a.node_id(), &msg).unwrap();
@@ -210,7 +210,7 @@ fn a_known_member_takes_the_newer_decision_carried_by_an_announcement() {
     let down = change(&idb, MemberState::Public, 100, &ida);
     assert!(m.apply_change(&ida, &down).unwrap());
     let mut again = Member::new(b.public(), "renamed");
-    again.trust = Trust::Full;
+    again.set_trust(Trust::Full);
     println!("[Step 1/4] an older or equal decision changes nothing");
     for ts in [50, 100] {
         let msg =
@@ -249,26 +249,26 @@ fn a_known_member_takes_the_newer_decision_carried_by_an_announcement() {
 }
 
 #[test]
-fn a_device_learns_its_own_state_from_any_member() {
-    // #93: a device made public is told, keeps that, and knows it is a guest. Its own state
-    // only gates what this device offers (adding devices), so any member may tell it.
+fn a_device_learns_its_own_state_from_a_managing_member() {
+    // #93: a device made public is told, keeps that, and knows it is a guest. #162 (network v2
+    // rule 5): only a member that may manage is heard; a guest's decision changes nothing.
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("m.json");
     let me = NodeKey::generate().node_id();
-    let (mut m, a, _b, c) = network(Some(&p));
+    let (mut m, a, b, c) = network(Some(&p));
     m.set_me(me);
-    let (ida, idc) = (a.node_id(), c.node_id());
+    let (ida, idb, idc) = (a.node_id(), b.node_id(), c.node_id());
     assert!(
         !m.is_guest(),
         "a device that made its network is not a guest"
     );
-    println!("[Step 1/5] a full member makes this device public");
+    println!("[Step 1/6] a full member makes this device public");
     let down = change(&me, MemberState::Public, 10, &ida);
     let got = handle_control(&mut m, &ida, &state_message(&down).unwrap()).unwrap();
     assert!(got.own_changed);
     assert!(m.is_guest());
     assert_eq!(m.own_state(), Some(&down));
-    println!("[Step 2/5] an older record changes nothing, a stranger is not heard");
+    println!("[Step 2/6] an older record changes nothing, a stranger is not heard");
     let stranger = NodeKey::generate().node_id();
     let up = change(&me, MemberState::Full, 20, &stranger);
     assert!(handle_control(&mut m, &stranger, &state_message(&up).unwrap()).is_err());
@@ -276,21 +276,43 @@ fn a_device_learns_its_own_state_from_any_member() {
     let msgs = log_messages(&[stale]).unwrap();
     handle_control(&mut m, &ida, &msgs[0]).unwrap();
     assert!(m.is_guest());
-    println!("[Step 3/5] a removal is not taken this way (the removed notice does that)");
+    println!("[Step 3/6] a removal is not taken this way (the removed notice does that)");
     let gone = change(&me, MemberState::Removed, 30, &ida);
     handle_control(&mut m, &ida, &state_message(&gone).unwrap()).unwrap();
     assert!(m.is_guest());
-    println!("[Step 4/5] it survives a restart");
+    println!("[Step 4/6] it survives a restart");
     let mut m = Membership::load_or_create(&p).unwrap();
     m.set_me(me);
     assert!(m.is_guest());
-    println!("[Step 5/5] a member this device has as public takes it back (in a log too)");
+    println!("[Step 5/6] a member this device has as public is not heard (#162)");
     let up = change(&me, MemberState::Full, 40, &idc);
+    let got = handle_control(&mut m, &idc, &state_message(&up).unwrap()).unwrap();
+    assert!(!got.own_changed);
     let msgs = log_messages(std::slice::from_ref(&up)).unwrap();
     let got = handle_control(&mut m, &idc, &msgs[0]).unwrap();
+    assert!(!got.own_changed);
+    assert!(m.is_guest());
+    println!("[Step 6/6] a managing member takes it back (in a log too)");
+    let up = change(&me, MemberState::Full, 50, &idb);
+    let msgs = log_messages(std::slice::from_ref(&up)).unwrap();
+    let got = handle_control(&mut m, &idb, &msgs[0]).unwrap();
     assert!(got.own_changed && got.changed.is_empty());
     assert!(!m.is_guest());
     assert_eq!(m.own_state(), Some(&up));
+}
+
+#[test]
+fn a_guest_cannot_make_a_full_device_a_guest() {
+    // #162: a guest's local decision about this device reaches it and changes nothing.
+    let (mut m, _a, _b, c) = network(None);
+    let me = NodeKey::generate().node_id();
+    m.set_me(me);
+    let idc = c.node_id();
+    let down = change(&me, MemberState::Public, 10, &idc);
+    let got = handle_control(&mut m, &idc, &state_message(&down).unwrap()).unwrap();
+    assert!(!got.own_changed);
+    assert!(!m.is_guest());
+    assert_eq!(m.own_state(), None);
 }
 
 #[test]

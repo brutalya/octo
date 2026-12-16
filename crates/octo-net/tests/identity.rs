@@ -109,7 +109,7 @@ fn failed_save_leaves_membership_unchanged() {
     assert!(m.add(Member::new(b.public(), "b")).is_err());
     assert!(m.get(&b.node_id()).is_none());
     assert!(m.set_trust(&a.node_id(), Trust::Full).is_err());
-    assert_eq!(m.get(&a.node_id()).unwrap().trust, Trust::Public);
+    assert_eq!(m.get(&a.node_id()).unwrap().trust(), Trust::Public);
     assert!(m.remove(&a.node_id()).is_err());
     assert!(m.get(&a.node_id()).is_some());
 }

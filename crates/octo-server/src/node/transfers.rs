@@ -160,8 +160,9 @@ fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, No
     if from.is_empty() {
         let online = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut rest = Vec::new();
-        for m in sh.membership().members() {
-            if m.node_id == me || (space == Space::Private && !m.in_private()) {
+        let g = sh.membership();
+        for m in g.members() {
+            if m.node_id == me || (space == Space::Private && !g.in_private(&m.node_id)) {
                 continue;
             }
             if online.get(&m.node_id).is_some_and(|p| p.0) {

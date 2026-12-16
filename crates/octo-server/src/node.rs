@@ -132,6 +132,10 @@ pub enum NodeError {
     InNetwork,
     #[error("Only a device marked Mine can add devices; this one is a guest in the network")]
     Guest,
+    #[error(
+        "Only a device marked Mine can change other devices; this one is a guest in the network"
+    )]
+    GuestDecides,
     #[error("the relay code must be a ws:// or wss:// address")]
     BadRelay,
     #[error("invalid path")]
@@ -306,15 +310,18 @@ impl Shared {
             .is_some()
     }
 
+    /// Member `id` as a caller of this device's API. A guest serves no Private to anyone
+    /// (network v2 rule 2), so there every member counts as without Private access.
     fn caller_of(&self, id: &NodeId) -> Option<Caller> {
-        self.members
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .map(|m| Caller::Member {
-                id: *id,
-                access: access::Caller::from_trust(m.trust, m.agents),
-            })
+        let g = self.members.read().unwrap_or_else(|e| e.into_inner());
+        let guest = g.is_guest();
+        g.get(id).map(|m| {
+            let mut access = m.caller(m.agents);
+            if guest {
+                access.private = access::PrivateAccess::None;
+            }
+            Caller::Member { id: *id, access }
+        })
     }
 
     /// May member `id` do `action` here ([`access::authorize`], with this device's agents
@@ -554,9 +561,10 @@ impl Node {
                 name: mem.name.clone(),
                 is_self: false,
                 online: known.get(&mem.node_id).is_some_and(|p| p.0),
-                trust: Some(match mem.trust {
-                    Trust::Full => TrustLevel::Full,
-                    Trust::Public => TrustLevel::Public,
+                // What the member may do here: nothing Private on a guest.
+                trust: Some(match mem.trust() {
+                    Trust::Full if !m.is_guest() => TrustLevel::Full,
+                    _ => TrustLevel::Public,
                 }),
                 agents: Some(mem.agents),
             });
@@ -672,6 +680,9 @@ impl Node {
         let me = self.node_id();
         let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+            if g.is_guest() {
+                return Err(NodeError::GuestDecides);
+            }
             let old = g.trust_of(&peer).ok_or(NodeError::UnknownNode)?;
             if old == trust {
                 return Ok(());
@@ -679,7 +690,7 @@ impl Node {
             let change = g
                 .record_local(me, &peer, trust.into(), now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
-            let mut to: Vec<NodeId> = full_members(&g)
+            let mut to: Vec<NodeId> = managing_members(&g)
                 .into_iter()
                 .filter(|x| *x != peer)
                 .collect();
@@ -724,10 +735,13 @@ impl Node {
         let me = self.node_id();
         let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+            if g.is_guest() {
+                return Err(NodeError::GuestDecides);
+            }
             let change = g
                 .record_local(me, &peer, MemberState::Removed, now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
-            (change, full_members(&g))
+            (change, managing_members(&g))
         };
         let _ = self.sh.cmd.send(Cmd::Removed(peer)).await;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
@@ -856,7 +870,18 @@ impl Node {
     }
 }
 
-/// Members that take part in management decisions (they get every decision).
+/// Members that hear every membership decision: all that manage (network v2: managing
+/// devices see everything, managed ones nothing). Each takes a decision only from a member it
+/// has as full and managing.
+fn managing_members(m: &Membership) -> Vec<NodeId> {
+    m.members()
+        .iter()
+        .filter(|x| x.manages)
+        .map(|x| x.node_id)
+        .collect()
+}
+
+/// Members this device takes management decisions from (full and managing).
 fn full_members(m: &Membership) -> Vec<NodeId> {
     m.members()
         .iter()

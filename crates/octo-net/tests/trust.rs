@@ -29,22 +29,24 @@ async fn pair(trust: Trust) -> (Membership, Membership, NodeKey, NodeKey) {
     });
     let hp = host.wait_peer().await.unwrap();
     let m = hp.finish(true, trust, &mut ma).await.unwrap();
-    assert_eq!(m.trust, trust);
+    assert_eq!(m.trust(), trust);
     (ma, j.await.unwrap(), ka, kb)
 }
 
 #[tokio::test]
 async fn welcome_for_public_trust() {
+    // #162: a guest keeps the host's labels (a host invites only while full), so it knows who
+    // manages and takes their decisions about itself.
     let (ma, mb, ka, kb) = pair(Trust::Public).await;
-    assert_eq!(ma.get(&kb.node_id()).unwrap().trust, Trust::Public);
-    assert_eq!(mb.get(&ka.node_id()).unwrap().trust, Trust::Public);
+    assert_eq!(ma.get(&kb.node_id()).unwrap().trust(), Trust::Public);
+    assert_eq!(mb.get(&ka.node_id()).unwrap().trust(), Trust::Full);
 }
 
 #[tokio::test]
 async fn welcome_for_full_trust() {
     let (ma, mb, ka, kb) = pair(Trust::Full).await;
-    assert_eq!(ma.get(&kb.node_id()).unwrap().trust, Trust::Full);
-    assert_eq!(mb.get(&ka.node_id()).unwrap().trust, Trust::Full);
+    assert_eq!(ma.get(&kb.node_id()).unwrap().trust(), Trust::Full);
+    assert_eq!(mb.get(&ka.node_id()).unwrap().trust(), Trust::Full);
 }
 
 #[tokio::test]
@@ -65,14 +67,14 @@ fn set_trust_changes_and_persists() {
     let mut m = Membership::load_or_create(&p).unwrap();
     let a = NodeKey::generate();
     m.add(Member::new(a.public(), "a")).unwrap();
-    assert_eq!(m.get(&a.node_id()).unwrap().trust, Trust::Public);
+    assert_eq!(m.get(&a.node_id()).unwrap().trust(), Trust::Public);
     assert!(m.set_trust(&a.node_id(), Trust::Full).unwrap());
     assert_eq!(
         Membership::load_or_create(&p)
             .unwrap()
             .get(&a.node_id())
             .unwrap()
-            .trust,
+            .trust(),
         Trust::Full
     );
     assert!(
@@ -90,18 +92,18 @@ fn announced_trust_only_from_full_members() {
     );
     let mut m = Membership::ephemeral(NetworkKey::generate());
     let mut ma = Member::new(a.public(), "a");
-    ma.trust = Trust::Full;
+    ma.set_trust(Trust::Full);
     m.add(ma).unwrap();
     m.add(Member::new(b.public(), "b")).unwrap();
     let mut cm = Member::new(c.public(), "c");
-    cm.trust = Trust::Full;
+    cm.set_trust(Trust::Full);
     let msg = announcement(&cm).unwrap();
     // From a public member: ignored entirely.
     assert!(apply_control(&mut m, &b.node_id(), &msg).is_err());
     assert!(m.get(&c.node_id()).is_none());
     // From a full member: trust is taken over.
     apply_control(&mut m, &a.node_id(), &msg).unwrap();
-    assert_eq!(m.get(&c.node_id()).unwrap().trust, Trust::Full);
+    assert_eq!(m.get(&c.node_id()).unwrap().trust(), Trust::Full);
 }
 
 #[test]
@@ -109,17 +111,17 @@ fn announcement_never_overwrites_an_existing_member() {
     let (a, b) = (NodeKey::generate(), NodeKey::generate());
     let mut m = Membership::ephemeral(NetworkKey::generate());
     let mut ma = Member::new(a.public(), "a");
-    ma.trust = Trust::Full;
+    ma.set_trust(Trust::Full);
     m.add(ma).unwrap();
     let mut mb = Member::new(b.public(), "b");
-    mb.trust = Trust::Full;
+    mb.set_trust(Trust::Full);
     m.add(mb).unwrap();
     // A full announcer cannot downgrade or rename an existing member.
     let mut other = Member::new(b.public(), "renamed");
-    other.trust = Trust::Public;
+    other.set_trust(Trust::Public);
     apply_announcement(&mut m, &a.node_id(), other).unwrap();
     let got = m.get(&b.node_id()).unwrap();
-    assert_eq!((got.trust, got.name.as_str()), (Trust::Full, "b"));
+    assert_eq!((got.trust(), got.name.as_str()), (Trust::Full, "b"));
     // `add` itself reports and ignores an existing id.
     assert!(!m.add(Member::new(b.public(), "x")).unwrap());
     assert_eq!(m.get(&b.node_id()).unwrap().name, "b");
@@ -130,7 +132,7 @@ fn agents_flag_is_local_only() {
     let (a, c) = (NodeKey::generate(), NodeKey::generate());
     let mut m = Membership::ephemeral(NetworkKey::generate());
     let mut ma = Member::new(a.public(), "a");
-    ma.trust = Trust::Full;
+    ma.set_trust(Trust::Full);
     m.add(ma).unwrap();
     // Default is off; an announcement claiming agents=true is ignored for that flag.
     let mut cm = Member::new(c.public(), "c");
@@ -222,7 +224,7 @@ fn private_key_control_message_is_unknown() {
     let a = NodeKey::generate();
     let mut m = Membership::ephemeral(NetworkKey::generate());
     let mut ma = Member::new(a.public(), "a");
-    ma.trust = Trust::Full;
+    ma.set_trust(Trust::Full);
     m.add(ma).unwrap();
     let msg = serde_json::to_vec(
         &serde_json::json!({"t": "private_key", "epoch": 9, "key": "22".repeat(32)}),
