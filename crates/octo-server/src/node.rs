@@ -171,6 +171,9 @@ enum Cmd {
     Reset(NodeId, Option<Link>),
     Reconfigure,
     Control(NodeId, Vec<u8>),
+    /// Send the master key to the peer if it is in Private at send time; never queued (a
+    /// session open sends it anyway), so a key cannot outlive a later downgrade in a queue.
+    Master(NodeId),
     /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
     Removed(NodeId),
     /// The peer was taken out of Private here: drop share messages queued for it.

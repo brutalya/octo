@@ -305,6 +305,17 @@ impl Actor {
                     self.maybe_connect(peer).await;
                 }
             }
+            Cmd::Master(peer) => {
+                if self.relay.is_none() || !self.sh.is_member(&peer) {
+                    return;
+                }
+                if !self.sessions.is_established(&peer) {
+                    return self.maybe_connect(peer).await;
+                }
+                if let Some(m) = self.sh.master_message(&peer) {
+                    self.send_ctl(peer, &m).await;
+                }
+            }
         }
     }
 
@@ -498,7 +509,11 @@ impl Actor {
                     removed = true;
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                 }
-                MemberState::Full => trigger_sync(&self.sh, *id),
+                MemberState::Full => {
+                    trigger_sync(&self.sh, *id);
+                    // Whoever decided may not hold the key; every holder hands it over.
+                    let _ = self.sh.cmd.try_send(Cmd::Master(*id));
+                }
             }
         }
         if removed {

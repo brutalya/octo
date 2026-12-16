@@ -76,7 +76,7 @@ impl Shared {
         };
         let incoming = Stored::new(key, &network, m.ts, &m.by);
         if incoming.from_the_future(now_ms()) {
-            return;
+            return eprintln!("octo: master key from {from} refused: dated ahead of this clock");
         }
         let held = match Stored::load(&self.master_path, &network) {
             Ok(h) => h,
@@ -153,10 +153,9 @@ impl Node {
         Ok((phrase.words(), id))
     }
 
-    /// Sends the master key to `peer` if it is in Private (queued while it is offline).
+    /// Sends the master key to `peer` if it is in Private; while it is offline, the next
+    /// session open does.
     pub(super) async fn send_master(&self, peer: NodeId) {
-        if let Some(msg) = self.sh.master_message(&peer) {
-            let _ = self.sh.cmd.send(Cmd::Control(peer, msg)).await;
-        }
+        let _ = self.sh.cmd.send(Cmd::Master(peer)).await;
     }
 }
