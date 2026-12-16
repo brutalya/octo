@@ -17,6 +17,19 @@ use serde::{Deserialize, Serialize};
 
 const CERT_DOMAIN: &[u8] = b"octo-member-cert-v1";
 const ADMIT_DOMAIN: &[u8] = b"octo-recovery-admit-v1";
+const NET_DOMAIN: &[u8] = b"octo-recovery-net-v1";
+
+/// What the recovery key signs, when the phrase is made, to name the network it belongs to.
+/// Only the words give it, so a device that held only the master key (a removed one) cannot
+/// steer a recovering device into a network of its own.
+pub fn net_message(network_id: &[u8; 32]) -> Vec<u8> {
+    [NET_DOMAIN, network_id.as_slice()].concat()
+}
+
+/// Whether the recovery key `recovery` named `network_id` as its network.
+pub fn verify_net(recovery: &[u8; 32], network_id: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify(recovery, &net_message(network_id), sig)
+}
 
 /// What the certificate key signs to certify `pubkey` as a member of network `network_id`.
 pub fn cert_message(network_id: &[u8; 32], pubkey: &[u8; 32]) -> Vec<u8> {
