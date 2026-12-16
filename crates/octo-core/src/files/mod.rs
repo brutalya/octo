@@ -35,6 +35,13 @@ pub struct FileEntry {
     pub modified: i64,
 }
 
+/// A Private entry with the BLAKE2s-256 hex of its plaintext (empty for a directory).
+#[derive(Debug, Clone)]
+pub struct HashedEntry {
+    pub entry: FileEntry,
+    pub hash: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FilesError {
     #[error(transparent)]
@@ -170,6 +177,11 @@ impl Files {
         let p = Arc::new(PrivateFiles::open(&self.private_root, key)?);
         *slot = Some(p.clone());
         Ok(p)
+    }
+
+    /// The Private entries with their content hashes (see [`PrivateFiles::hashed`]).
+    pub fn private_hashed(&self) -> Result<Vec<HashedEntry>, FilesError> {
+        self.private()?.hashed()
     }
 
     pub fn list(&self, space: Space) -> Result<Vec<FileEntry>, FilesError> {

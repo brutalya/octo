@@ -3030,3 +3030,167 @@ async fn a_storing_device_is_set_network_wide_and_gets_no_key() {
     );
     wait_master(&b, &Value::Null).await;
 }
+
+/// a and b full, c public; every device pushes its vault every `vault_every`.
+async fn trio_with_vaults(vault_every: Duration) -> (N, N, N, String, String) {
+    let url = relay().await;
+    let opts = || NodeOpts {
+        pair_grace: PAIR_GRACE,
+        vault_every,
+        ..Default::default()
+    };
+    let a = start_opts(&url, "alpha", None, None, opts()).await;
+    let b = start_opts(&url, "beta", None, None, opts()).await;
+    let c = start_opts(&url, "gamma", None, None, opts()).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    pair_nodes(&a, &c, Some(false)).await;
+    let id_c = c.id().await;
+    wait_online(&a, &id_c).await;
+    wait_member(&b, &id_c).await;
+    (a, b, c, id_b, id_c)
+}
+
+/// The index `owner` keeps in `keeper`'s vault, opened with the phrase; polls until `done`.
+async fn wait_vault(
+    keeper: &N,
+    owner: &str,
+    words: &[String],
+    done: impl Fn(&octo_core::vault::VaultIndex) -> bool,
+) -> octo_core::vault::VaultIndex {
+    let phrase = octo_core::recovery::Phrase::parse(&words.join(" ")).unwrap();
+    let keys = octo_core::vault::VaultKeys::from_master(&phrase.master_key());
+    let store = octo_core::vault::VaultStore::new(&keeper.dir.path().join("vault"));
+    let mut last = None;
+    for _ in 0..150 {
+        if let Ok(Some(sealed)) = store.index(owner) {
+            let idx = keys.open_index(owner, &sealed).unwrap();
+            if done(&idx) {
+                return idx;
+            }
+            last = Some(idx);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("vault of {owner}: never as expected, last {last:?}");
+}
+
+fn vault_plain(keeper: &N, owner: &str, words: &[String], blob: &str) -> Vec<u8> {
+    use std::io::Read;
+    let phrase = octo_core::recovery::Phrase::parse(&words.join(" ")).unwrap();
+    let keys = octo_core::vault::VaultKeys::from_master(&phrase.master_key());
+    let store = octo_core::vault::VaultStore::new(&keeper.dir.path().join("vault"));
+    let mut out = Vec::new();
+    keys.open_blob(blob, store.open_blob(owner, blob).unwrap())
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn a_storing_device_keeps_sealed_copies_of_private() {
+    use octo_core::storage::Space;
+    let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_millis(300)).await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "diary/secret-name.txt", b"TOP-SECRET-VAULT")
+        .unwrap();
+    a.hub
+        .files()
+        .write(Space::Private, "gone.txt", b"bye")
+        .unwrap();
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    println!("[Step 1/5] c made a store gets a's Private, sealed");
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 3).await;
+    let secret = idx
+        .entries
+        .iter()
+        .find(|e| e.path == "diary/secret-name.txt")
+        .unwrap();
+    assert_eq!(
+        vault_plain(&c, &id_a, &words, &secret.blob),
+        b"TOP-SECRET-VAULT"
+    );
+    println!("[Step 2/5] c holds no plaintext names or content, and no key");
+    assert!(!any_file_contains(c.dir.path(), b"secret-name"));
+    assert!(!any_file_contains(c.dir.path(), b"TOP-SECRET-VAULT"));
+    assert_eq!(master_at(&c).await, Value::Null);
+    println!("[Step 3/5] b keeps its own (empty) vault on c");
+    wait_vault(&c, &id_b, &words, |i| i.entries.is_empty()).await;
+    println!("[Step 4/5] a deleted file leaves the vault");
+    let gone = idx
+        .entries
+        .iter()
+        .find(|e| e.path == "gone.txt")
+        .unwrap()
+        .blob
+        .clone();
+    a.hub.files().delete(Space::Private, "gone.txt").unwrap();
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
+    let store = octo_core::vault::VaultStore::new(&c.dir.path().join("vault"));
+    for _ in 0..50 {
+        if store.missing(&id_a, std::slice::from_ref(&gone)).unwrap() == vec![gone.clone()] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        store.missing(&id_a, std::slice::from_ref(&gone)).unwrap(),
+        vec![gone]
+    );
+    println!("[Step 5/5] c no longer a store: its vault is gone");
+    assert_eq!(set_private(&a, &id_c, "none").await, StatusCode::NO_CONTENT);
+    for _ in 0..100 {
+        if !c.dir.path().join("vault").exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("c kept its vault after leaving `stores`");
+}
+
+/// `n` asks device `at` which blobs it lacks; the status.
+async fn vault_missing(n: &N, at: &str) -> StatusCode {
+    let uri = format!("/api/nodes/{at}/sync/vault/missing");
+    n.json("POST", &uri, Some(json!({"blobs": []}))).await.0
+}
+
+#[tokio::test]
+async fn only_managing_full_devices_fill_a_vault() {
+    let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
+    let id_a = a.id().await;
+    println!("[Step 1/4] a device that is not a store refuses vault requests");
+    assert_eq!(vault_missing(&a, &id_b).await, StatusCode::FORBIDDEN);
+    println!("[Step 2/4] a store takes them from a managing full device");
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_private(&b, &id_c, "stores").await;
+    for _ in 0..50 {
+        if vault_missing(&a, &id_c).await == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(vault_missing(&a, &id_c).await, StatusCode::OK);
+    println!("[Step 3/4] the store itself fills nobody's vault");
+    assert_eq!(vault_missing(&c, &id_a).await, StatusCode::FORBIDDEN);
+    println!("[Step 4/4] a device taken out of Private is refused by the store");
+    assert_eq!(set_private(&a, &id_b, "none").await, StatusCode::NO_CONTENT);
+    for _ in 0..50 {
+        if vault_missing(&b, &id_c).await == StatusCode::FORBIDDEN {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the store kept taking vault requests from a public device");
+}

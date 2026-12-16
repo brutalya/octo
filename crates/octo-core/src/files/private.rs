@@ -1,5 +1,5 @@
 use super::path::normalize;
-use super::{FileEntry, FileKind, FilesError};
+use super::{FileEntry, FileKind, FilesError, HashedEntry};
 use crate::crypto::stream::{Decryptor, Encryptor};
 use crate::crypto::{CryptoError, Key, decrypt, encrypt};
 use crate::fsutil::now_ms;
@@ -292,6 +292,24 @@ impl PrivateFiles {
             .collect();
         super::sort_entries(&mut out);
         Ok(out)
+    }
+
+    /// Every entry with the content hash of files (empty for directories), unsorted.
+    pub fn hashed(&self) -> Result<Vec<HashedEntry>, FilesError> {
+        Ok(self
+            .lock()
+            .entries
+            .iter()
+            .map(|e| HashedEntry {
+                entry: FileEntry {
+                    path: e.path.clone(),
+                    kind: e.kind,
+                    size: e.size,
+                    modified: e.modified,
+                },
+                hash: e.hash.clone(),
+            })
+            .collect())
     }
 
     pub fn write(&self, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {

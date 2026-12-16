@@ -118,6 +118,15 @@ impl BodyWriter {
     pub fn close(mut self) {
         self.closed = true;
     }
+
+    /// Ends the body with an error (waits for room, unlike a drop): the receiver never takes
+    /// what was written for a whole body.
+    pub fn fail(mut self, why: &str) {
+        self.closed = true;
+        let _ = self
+            .tx
+            .blocking_send(Err(io::Error::other(why.to_string())));
+    }
 }
 
 impl io::Write for BodyWriter {

@@ -41,7 +41,7 @@ impl Node {
         let upload = policy::is_upload(&head.method, &head.uri);
         let open = TunnelOpen::new(&self.sh, peer);
         let (mut f, link, early) = if upload {
-            self.send_streamed(peer, &head, body).await?
+            self.sh.send_streamed(peer, &head, body).await?
         } else {
             let body = axum::body::to_bytes(body, MAX_BODY)
                 .await
@@ -117,57 +117,6 @@ impl Node {
         .map_err(|_| NodeError::Unreachable)
     }
 
-    /// Sends a request whose body is streamed as it arrives (a file upload of any size).
-    /// Not retried: the body is gone once sent. The target may answer before the whole body
-    /// is in (e.g. a refusal); that answer is returned and the rest is not sent.
-    async fn send_streamed(
-        &self,
-        peer: NodeId,
-        head: &ReqHead,
-        body: Body,
-    ) -> Result<(Framed, Link, Option<RespHead>), NodeError> {
-        let stall = self.sh.opts.stall_timeout;
-        let within = |r: Result<Result<(), NetError>, tokio::time::error::Elapsed>| match r {
-            Ok(r) => r,
-            Err(_) => Err(NetError::Timeout),
-        };
-        let (stream, link) = self.sh.open(peer).await?;
-        let mut f = Framed::new(stream);
-        let w = f.writer();
-        let sending = async move {
-            within(tokio::time::timeout(stall, w.send_head(head)).await)?;
-            let mut data = body.into_data_stream();
-            while let Some(piece) = data.next().await {
-                // The browser stopped sending: the target must not keep a partial file.
-                let piece = piece.map_err(|_| NetError::Closed)?;
-                within(tokio::time::timeout(stall, w.write(&piece)).await)?;
-            }
-            within(tokio::time::timeout(stall, w.finish()).await)
-        };
-        tokio::pin!(sending);
-        let sent = tokio::select! {
-            r = &mut sending => r,
-            h = f.read_head::<RespHead>() => match h {
-                Ok(h) => return Ok((f, link, Some(h))),
-                Err(e) => Err(e),
-            },
-        };
-        match sent {
-            Ok(()) => Ok((f, link, None)),
-            Err(e) => {
-                eprintln!(
-                    "octo: tunnel to {peer}: sending {} {} failed: {e}",
-                    head.method, head.uri
-                );
-                f.reset().await;
-                if !matches!(e, NetError::Closed) {
-                    let _ = self.sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
-                }
-                Err(NodeError::Unreachable)
-            }
-        }
-    }
-
     // ------------------------------------------------------------ trust
 
     /// Opens a stream to `peer` and sends the request. A send that stalls (a frame lost on the
@@ -208,5 +157,58 @@ impl Node {
             }
         }
         Err(NodeError::Unreachable)
+    }
+}
+
+impl Shared {
+    /// Sends a request whose body is streamed as it arrives (a file upload of any size).
+    /// Not retried: the body is gone once sent. The target may answer before the whole body
+    /// is in (e.g. a refusal); that answer is returned and the rest is not sent.
+    pub(super) async fn send_streamed(
+        &self,
+        peer: NodeId,
+        head: &ReqHead,
+        body: Body,
+    ) -> Result<(Framed, Link, Option<RespHead>), NodeError> {
+        let stall = self.opts.stall_timeout;
+        let within = |r: Result<Result<(), NetError>, tokio::time::error::Elapsed>| match r {
+            Ok(r) => r,
+            Err(_) => Err(NetError::Timeout),
+        };
+        let (stream, link) = self.open(peer).await?;
+        let mut f = Framed::new(stream);
+        let w = f.writer();
+        let sending = async move {
+            within(tokio::time::timeout(stall, w.send_head(head)).await)?;
+            let mut data = body.into_data_stream();
+            while let Some(piece) = data.next().await {
+                // The browser stopped sending: the target must not keep a partial file.
+                let piece = piece.map_err(|_| NetError::Closed)?;
+                within(tokio::time::timeout(stall, w.write(&piece)).await)?;
+            }
+            within(tokio::time::timeout(stall, w.finish()).await)
+        };
+        tokio::pin!(sending);
+        let sent = tokio::select! {
+            r = &mut sending => r,
+            h = f.read_head::<RespHead>() => match h {
+                Ok(h) => return Ok((f, link, Some(h))),
+                Err(e) => Err(e),
+            },
+        };
+        match sent {
+            Ok(()) => Ok((f, link, None)),
+            Err(e) => {
+                eprintln!(
+                    "octo: tunnel to {peer}: sending {} {} failed: {e}",
+                    head.method, head.uri
+                );
+                f.reset().await;
+                if !matches!(e, NetError::Closed) {
+                    let _ = self.cmd.send(Cmd::Reset(peer, Some(link))).await;
+                }
+                Err(NodeError::Unreachable)
+            }
+        }
     }
 }

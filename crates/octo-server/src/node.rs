@@ -11,6 +11,7 @@ mod sync;
 mod transfers;
 mod tunnel_client;
 mod tunnel_server;
+mod vault;
 
 pub use transfers::{FetchRequest, TransferState, TransferView};
 
@@ -101,6 +102,8 @@ pub struct NodeOpts {
     /// How long a forwarded request waits for the answer's head once it is sent (a streamed
     /// upload waits [`UPLOAD_ANSWER_TIMEOUT`] instead: the target answers after storing it).
     pub answer_timeout: Duration,
+    /// How often a full device sends its changed Private to the devices that store encrypted.
+    pub vault_every: Duration,
 }
 
 impl Default for NodeOpts {
@@ -110,9 +113,13 @@ impl Default for NodeOpts {
             stall_timeout: Duration::from_secs(20),
             pair_grace: pairing::PEER_GRACE,
             answer_timeout: HEAD_TIMEOUT,
+            vault_every: VAULT_EVERY,
         }
     }
 }
+
+/// Default of [`NodeOpts::vault_every`].
+const VAULT_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Request bodies go out in pieces this size, each within `stall_timeout`.
 const SEND_PIECE: usize = 1 << 20;
@@ -253,6 +260,10 @@ struct Shared {
     master_path: std::path::PathBuf,
     /// Serializes reads and writes of the master key file.
     master_lock: Mutex<()>,
+    /// `vault/`: the vaults this device keeps while it stores encrypted.
+    vault_root: std::path::PathBuf,
+    /// Wakes the vault pusher (a device was made a store).
+    vault_wake: tokio::sync::Notify,
 }
 
 /// At most one share pull per peer; `dirty` requests another run after the current one.
@@ -447,6 +458,10 @@ impl Shared {
         if let Err(e) = self.master() {
             eprintln!("octo: forgetting the master key: {e}");
         }
+        // A device out of the network stores nothing for it.
+        if let Err(e) = octo_core::vault::VaultStore::new(&self.vault_root).clear() {
+            eprintln!("octo: deleting the vault: {e}");
+        }
         // Out of the network, out of every unit: the files held here stay as Private files.
         match self.shares() {
             Ok(s) => s.depart_all(),
@@ -520,6 +535,8 @@ impl Node {
             transfers: transfers::Registry::default(),
             master_path: data_dir.join("keys").join("master.key"),
             master_lock: Mutex::new(()),
+            vault_root: data_dir.join("vault"),
+            vault_wake: tokio::sync::Notify::new(),
         });
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
         let task = actor.abort_handle();
@@ -534,6 +551,7 @@ impl Node {
         let hint_task = tokio::spawn(debounce_hints(sh.clone()));
         sh.spawn(shares::share_worker(sh.clone(), share_rx));
         sh.spawn(liveness(sh.clone()));
+        sh.spawn(vault::vault_loop(sh.clone()));
         Ok(Arc::new(Self {
             sh,
             task,
@@ -740,6 +758,9 @@ impl Node {
         } else {
             let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
+        }
+        if level == PrivateLevel::Stores {
+            self.sh.vault_wake.notify_one();
         }
         Ok(())
     }
