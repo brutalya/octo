@@ -25,7 +25,8 @@ use crate::admission::{Admission, verify_cert, verify_net};
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
 use crate::membership::{
-    Change, Member, MemberState, Membership, NetworkKey, network_id_of, valid_display_name,
+    Change, MAX_AHEAD_MS, Member, MemberState, Membership, NetworkKey, network_id_of,
+    valid_display_name,
 };
 use crate::relay_client::{
     ERR_NO_LISTENER, ERR_PEER_UNAVAILABLE, Event, RelayClientConfig, RelayHandle,
@@ -108,6 +109,9 @@ enum Reply {
         network_key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_name: Option<String>,
+        /// When and by whom the phrase in force here was made (the recovery key's decision).
+        phrase_ts: u64,
+        phrase_by: NodeId,
     },
     Refused,
 }
@@ -270,7 +274,8 @@ impl Listener {
                 Ok(false) => Self::already_in(membership, &a),
                 Err(_) => false,
             };
-        let reply = if welcome {
+        let made = membership.recovery().map(|r| (r.ts, r.by));
+        let reply = if let (true, Some((phrase_ts, phrase_by))) = (welcome, made) {
             let id = NodeId::from_pubkey(&peer);
             Reply::Welcome {
                 members: membership
@@ -285,6 +290,8 @@ impl Listener {
                     .collect(),
                 network_key: HEXLOWER.encode(membership.network_key().as_bytes()),
                 network_name: self.network_name.clone(),
+                phrase_ts,
+                phrase_by,
             }
         } else {
             Reply::Refused
@@ -333,6 +340,9 @@ pub struct Recovered {
     /// The member that let this device in.
     pub listener: NodeId,
     pub network_name: Option<String>,
+    /// When and by whom the phrase in force was made, as the listener has it on record: the
+    /// master key from the words is dated so, and no older key outranks it.
+    pub phrase_made: (u64, NodeId),
     own: Change,
 }
 
@@ -528,14 +538,25 @@ async fn exchange(
         .await
         .ok_or(NetError::Timeout)?;
     let n = t.read_message(&body, &mut buf)?;
-    let (members, network_key, network_name) = match serde_json::from_slice(&buf[..n])? {
+    let (members, network_key, network_name, phrase_made) = match serde_json::from_slice(&buf[..n])?
+    {
         Reply::Welcome {
             members,
             network_key,
             network_name,
-        } => (members, network_key, network_name),
+            phrase_ts,
+            phrase_by,
+        } => (members, network_key, network_name, (phrase_ts, phrase_by)),
         Reply::Refused => return Ok(None),
     };
+    // Dated ahead of this clock, it would keep a later phrase from replacing it here.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    if phrase_made.0 > now.saturating_add(MAX_AHEAD_MS) {
+        return Err(NetError::Malformed);
+    }
     let network_key = NetworkKey::from_bytes(unhex(&network_key)?);
     if network_id_of(&network_key) != net {
         return Err(NetError::Malformed);
@@ -557,6 +578,7 @@ async fn exchange(
         members: list,
         listener: peer,
         network_name: network_name.filter(|n| !n.trim().is_empty() && valid_display_name(n)),
+        phrase_made,
         own: Change {
             node_id: own,
             state: MemberState::Full,

@@ -422,3 +422,26 @@ fn an_admission_taken_is_kept_to_pass_on_until_a_later_decision() {
     m.reset().unwrap();
     assert!(m.admissions().is_empty());
 }
+
+#[test]
+fn a_self_made_decision_is_not_taken_from_an_announcement() {
+    let (mut m, _me, host) = network();
+    let dev = NodeKey::generate();
+    let own = Change {
+        node_id: dev.node_id(),
+        state: MemberState::Full,
+        ts: 20,
+        by: dev.node_id(),
+    };
+    println!("[Step 1/2] a member announcing a device that let itself in is not believed");
+    let announced = Member::new(dev.public(), "phone");
+    assert!(
+        !m.add_announced(&host.node_id(), announced.clone(), Some(&own))
+            .unwrap()
+    );
+    assert!(m.get(&dev.node_id()).is_none());
+    println!("[Step 2/2] its admission, checked against the phrase, lets it in");
+    let a = admission(&phrase_key(7), &m.network_id(), &dev, 20);
+    assert!(m.admit(&a, NOW).unwrap());
+    assert!(m.get(&dev.node_id()).is_some());
+}

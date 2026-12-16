@@ -779,6 +779,12 @@ impl Membership {
             return Ok(false);
         }
         let c = c.filter(|c| c.node_id == m.node_id && c.state != MemberState::Removed);
+        // A device that let itself in (recovery) is believed only from its admission, checked
+        // here against the phrase (`admit`): a member that took an admission of old words
+        // (it missed a new phrase) cannot pass it on as a decision.
+        if c.is_some_and(|c| c.by == c.node_id) {
+            return Ok(false);
+        }
         let recorded = self.change_of(&m.node_id).map(Change::order);
         match (c, recorded) {
             (None, Some(_)) => return Ok(false),

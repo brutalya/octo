@@ -172,6 +172,8 @@ async fn a_device_with_the_phrase_finds_a_member_and_gets_in() {
 
     assert_eq!(got.network_id(), net);
     assert_eq!(got.listener, me.node_id());
+    // When and by whom the phrase in force was made, to date the master key from the words.
+    assert_eq!(got.phrase_made, (10, owner.node_id()));
     let own = got.own_change();
     assert_eq!(
         (own.node_id, own.state, own.ts, own.by),
@@ -571,6 +573,8 @@ async fn a_welcome_with_a_key_of_another_network_is_not_taken() {
         "t": "welcome",
         "members": [Member::new(owner.public(), "owner")],
         "network_key": hex(&[5u8; 32]),
+        "phrase_ts": 10,
+        "phrase_by": owner.node_id(),
     });
     let (_node, _l) = scripted(addr, &p, hello, reply);
     let dev = NodeKey::generate();
@@ -611,6 +615,8 @@ async fn a_listener_that_lists_itself_as_full_is_still_a_guest() {
         "t": "welcome",
         "members": [me_full, Member::new(owner.public(), "owner")],
         "network_key": hex(m.network_key().as_bytes()),
+        "phrase_ts": 10,
+        "phrase_by": owner.node_id(),
     });
     let (node, _l) = scripted(addr, &p, hello, reply);
     let dev = NodeKey::generate();

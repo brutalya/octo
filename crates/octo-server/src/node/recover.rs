@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 
 /// How often a listener checks whether what it answers with changed (a new phrase, a
 /// certificate, a new relay, this device made public).
-const LISTEN_CHECK: Duration = Duration::from_secs(2);
+const LISTEN_CHECK: Duration = Duration::from_secs(1);
 
 #[derive(Serialize, Deserialize)]
 struct CertMsg {
@@ -183,7 +183,6 @@ pub(super) async fn listen_loop(sh: Arc<Shared>) {
         });
         let mut l = Listener::new(sh.key.clone(), cfg.cert, cfg.net_sig, &cfg.name);
         l.set_network_name(cfg.network_name.clone());
-        sh.listens.store(true, Ordering::Relaxed);
         let mut check = tokio::time::interval(LISTEN_CHECK);
         check.reset();
         loop {
@@ -193,6 +192,7 @@ pub(super) async fn listen_loop(sh: Arc<Shared>) {
                         tokio::time::sleep(LISTEN_CHECK).await;
                         break;
                     };
+                    sh.listens.store(relay.is_online(), Ordering::Relaxed);
                     let Event::Frame { from, payload } = ev else {
                         continue;
                     };
@@ -208,6 +208,7 @@ pub(super) async fn listen_loop(sh: Arc<Shared>) {
                     }
                 }
                 _ = check.tick() => {
+                    sh.listens.store(relay.is_online(), Ordering::Relaxed);
                     if sh.listen_cfg().as_ref() != Some(&cfg) {
                         break;
                     }
@@ -283,43 +284,54 @@ impl Node {
             e => NodeError::Net(e),
         })?;
         let net = found.network_id();
-        let network_name = found.network_name.clone();
+        let (made_ts, made_by) = found.phrase_made;
+        // The relay first: a device in the network without it could reach nobody.
+        let patch = octo_core::settings::SettingsPatch {
+            relay_url: Some(url.to_owned()),
+            network_name: found.network_name.clone(),
+            ..Default::default()
+        };
+        self.sh.hub.update_settings(patch).map_err(|e| match e {
+            octo_core::CoreError::Settings(octo_core::settings::SettingsError::BadRelayUrl) => {
+                NodeError::BadRelay
+            }
+            e => NodeError::Net(NetError::Relay(e.to_string())),
+        })?;
         {
             let _l = self
                 .sh
                 .master_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let network = {
-                let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
-                if !g.members().is_empty() {
-                    return Err(NodeError::InNetwork);
-                }
-                found.adopt(&mut g)?;
-                g.network_id()
-            };
-            // The words give the master key; dated before any the members hold, so theirs
-            // wins (the same key, unless the phrase was replaced since: then the new one).
+            // The words give the master key, dated as the phrase in force was made: the key
+            // members hold is the same one, and an older one (a member that missed a new
+            // phrase) does not outrank it. Saved before the network is taken (under the lock,
+            // so nothing reads it meanwhile), so the device is never in without it.
             let held = Stored::new(
                 phrase.master_seed(),
                 recovery,
                 signer.sign(&net_message(&net)),
-                &hex(&network),
-                0,
-                &self.node_id().to_string(),
+                &hex(&net),
+                made_ts,
+                &made_by.to_string(),
             );
             held.save(&self.sh.master_path)?;
+            let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+            let taken = if g.members().is_empty() {
+                found.adopt(&mut g).map_err(NodeError::from)
+            } else {
+                Err(NodeError::InNetwork)
+            };
+            if let Err(e) = taken {
+                drop(g);
+                if let Err(f) = Stored::forget(&self.sh.master_path) {
+                    eprintln!("octo: master key: {f}");
+                }
+                return Err(e);
+            }
         }
         // Its recovery key before any member's word on it.
         self.sh.sync_recovery();
-        let patch = octo_core::settings::SettingsPatch {
-            relay_url: Some(url.to_owned()),
-            network_name: Some(network_name.unwrap_or_default()),
-            ..Default::default()
-        };
-        if let Err(e) = self.sh.hub.update_settings(patch) {
-            eprintln!("octo: recovery: saving the relay failed: {e}");
-        }
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
         self.sh.vault_wake.notify_one();
         Ok(())

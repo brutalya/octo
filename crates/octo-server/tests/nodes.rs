@@ -3633,6 +3633,10 @@ async fn a_device_gets_back_in_with_the_phrase_through_a_full_member() {
     let id_d = d.id().await;
     let (s, v) = join_by_phrase(&d, &url, &words.join(" ")).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    // The key from the words is dated as the phrase was made, so no older key outranks it.
+    let (_, held_a) = a.json("GET", "/api/recovery", None).await;
+    let (_, held_d) = d.json("GET", "/api/recovery", None).await;
+    assert_eq!(held_d["key"], held_a["key"]);
     println!("[Step 3/4] both members see it as full, it sees both");
     wait_private(&a, &id_d, "full").await;
     wait_private(&b, &id_d, "full").await;
@@ -3713,4 +3717,21 @@ async fn other_words_get_nowhere_and_leave_the_device_alone() {
     println!("[Step 3/3] a device in a network does not recover into another");
     let (s, _) = join_by_phrase(&b, &url, &other.words().join(" ")).await;
     assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn the_old_words_get_nowhere_after_a_new_phrase() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let (old, _) = new_phrase(&a).await;
+    let (_, id) = replace_phrase(&a).await;
+    wait_master(&b, &id).await;
+    wait_listens(&a, true).await;
+    wait_listens(&b, true).await;
+    let d = start_recovering(&url).await;
+    let (s, v) = join_by_phrase(&d, &url, &old.join(" ")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(recovery_at(&d).await, Value::Null);
 }

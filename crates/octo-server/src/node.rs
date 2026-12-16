@@ -1003,6 +1003,9 @@ fn member_catch_up(m: &Membership, peer: &NodeId) -> Vec<Vec<u8>> {
     m.members()
         .iter()
         .filter(|x| x.node_id != *peer)
+        // A device that let itself in spreads by its admission only (checked against the
+        // phrase by each member), never as this device's word.
+        .filter(|x| m.change_of(&x.node_id).is_none_or(|c| c.by != x.node_id))
         .filter_map(|x| pairing::announcement_with(x, m.change_of(&x.node_id)).ok())
         .collect()
 }
