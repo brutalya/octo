@@ -77,7 +77,14 @@ fn a_stored_key_is_kept_per_network_and_private_to_its_owner() {
     let path = dir.path().join("keys").join("master.key");
     assert!(Stored::load(&path, "net1").unwrap().is_none());
     let p = Phrase::generate().unwrap();
-    let s = Stored::new(p.master_seed(), p.recovery().public(), "net1", 5, "nodeA");
+    let s = Stored::new(
+        p.master_seed(),
+        p.recovery().public(),
+        [3; 64],
+        "net1",
+        5,
+        "nodeA",
+    );
     s.save(&path).unwrap();
     #[cfg(unix)]
     {
@@ -89,6 +96,7 @@ fn a_stored_key_is_kept_per_network_and_private_to_its_owner() {
     assert_eq!(back.key.id(), s.key.id());
     assert_eq!((back.ts, back.by.as_str()), (5, "nodeA"));
     assert_eq!(back.recovery, p.recovery().public());
+    assert_eq!(back.net_sig, [3; 64]);
     assert_eq!(back.key.id(), p.master_key().id());
     // Another network: the key is not for it and is gone.
     assert!(Stored::load(&path, "net2").unwrap().is_none());
@@ -102,6 +110,7 @@ fn a_later_key_wins_and_forgetting_removes_the_file() {
     let a = Stored::new(
         Phrase::generate().unwrap().master_seed(),
         [9; 32],
+        [3; 64],
         "n",
         5,
         "a",
@@ -109,6 +118,7 @@ fn a_later_key_wins_and_forgetting_removes_the_file() {
     let b = Stored::new(
         Phrase::generate().unwrap().master_seed(),
         [9; 32],
+        [3; 64],
         "n",
         7,
         "b",
@@ -118,6 +128,7 @@ fn a_later_key_wins_and_forgetting_removes_the_file() {
     let tie = Stored::new(
         Phrase::generate().unwrap().master_seed(),
         [9; 32],
+        [3; 64],
         "n",
         7,
         "c",
@@ -135,7 +146,8 @@ fn a_later_key_wins_and_forgetting_removes_the_file() {
 fn a_key_dated_far_in_the_future_is_refused() {
     let phrase = Phrase::generate().unwrap();
     let now = 1_000_000_000_000;
-    let ahead = |ts| Stored::new(phrase.master_seed(), [9; 32], "n", ts, "a").from_the_future(now);
+    let ahead =
+        |ts| Stored::new(phrase.master_seed(), [9; 32], [3; 64], "n", ts, "a").from_the_future(now);
     assert!(!ahead(now));
     assert!(!ahead(now + 60_000));
     assert!(ahead(now + 2 * 24 * 3600 * 1000));

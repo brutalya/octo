@@ -3570,3 +3570,168 @@ async fn a_restore_refuses_what_the_store_changed() {
     assert_eq!(v, json!({"restored": 0, "skipped": 0, "failed": 2}));
     assert!(b.hub.files().list(Space::Private).unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------- recovery join
+
+/// A fresh device that only knows the relay: it gives up a recovery after 3 s here.
+async fn start_recovering(url: &str) -> N {
+    let opts = NodeOpts {
+        pair_grace: PAIR_GRACE,
+        recover_wait: Duration::from_secs(3),
+        ..Default::default()
+    };
+    start_opts(url, "delta", None, None, opts).await
+}
+
+async fn join_by_phrase(n: &N, url: &str, words: &str) -> (StatusCode, Value) {
+    n.json(
+        "POST",
+        "/api/recovery/join",
+        Some(json!({"relay_url": url, "words": words, "name": "delta"})),
+    )
+    .await
+}
+
+/// Polls until `n` answers for the network's recovery phrase (`want`) or not.
+async fn wait_listens(n: &N, want: bool) {
+    for _ in 0..150 {
+        let (_, v) = n.json("GET", "/api/recovery", None).await;
+        if v["listens"] == json!(want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("listens never became {want}");
+}
+
+fn ids(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["node_id"].as_str().unwrap().to_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_device_gets_back_in_with_the_phrase_through_a_full_member() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let (id_a, id_b) = (a.id().await, b.id().await);
+    wait_online(&a, &id_b).await;
+    println!("[Step 1/4] a makes the phrase; both full devices answer for it");
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    wait_listens(&a, true).await;
+    wait_listens(&b, true).await;
+    println!("[Step 2/4] a fresh device types the words and gets in");
+    let d = start_recovering(&url).await;
+    let id_d = d.id().await;
+    let (s, v) = join_by_phrase(&d, &url, &words.join(" ")).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    // The key from the words is dated as the phrase was made, so no older key outranks it.
+    let (_, held_a) = a.json("GET", "/api/recovery", None).await;
+    let (_, held_d) = d.json("GET", "/api/recovery", None).await;
+    assert_eq!(held_d["key"], held_a["key"]);
+    println!("[Step 3/4] both members see it as full, it sees both");
+    wait_private(&a, &id_d, "full").await;
+    wait_private(&b, &id_d, "full").await;
+    let (_, nodes) = d.json("GET", "/api/nodes", None).await;
+    let mut want = vec![id_a.clone(), id_b.clone(), id_d.clone()];
+    want.sort();
+    assert_eq!(ids(&nodes), want);
+    println!("[Step 4/4] it holds the master key and knows the recovery key");
+    wait_master(&d, &id).await;
+    assert_eq!(recovery_at(&d).await, recovery_of(&words));
+    wait_listens(&d, true).await;
+}
+
+#[tokio::test]
+async fn a_device_gets_back_in_through_a_store_while_no_full_device_is_online() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    pair_nodes(&a, &c, Some(false)).await;
+    let id_c = c.id().await;
+    wait_online(&a, &id_c).await;
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_private(&a, &id_c, "stores").await;
+    println!("[Step 1/4] a makes the phrase; the store c answers for it too");
+    let (words, id) = new_phrase(&a).await;
+    wait_recovery(&c, &recovery_of(&words)).await;
+    wait_listens(&c, true).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+    println!("[Step 2/4] a is gone; a fresh device gets in through c");
+    let dir_a = take_offline(a);
+    let d = start_recovering(&url).await;
+    let id_d = d.id().await;
+    let (s, v) = join_by_phrase(&d, &url, &words.join(" ")).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    // A guest lists every member without Private: c only shows that d is in.
+    let (_, nodes) = c.json("GET", "/api/nodes", None).await;
+    assert!(ids(&nodes).contains(&id_d), "{nodes}");
+    println!("[Step 3/4] the master key comes from the words themselves");
+    assert_eq!(master_at(&d).await, id);
+    assert_eq!(recovery_at(&d).await, recovery_of(&words));
+    println!("[Step 4/4] a, back, learns the device from c");
+    let a = restart(dir_a).await;
+    wait_private(&a, &id_d, "full").await;
+}
+
+#[tokio::test]
+async fn a_guest_does_not_answer_for_the_phrase() {
+    let (a, _b, c, _id_b, _id_c) = trio_with_guest().await;
+    let (words, _) = new_phrase(&a).await;
+    wait_recovery(&c, &recovery_of(&words)).await;
+    wait_listens(&a, true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    wait_listens(&c, false).await;
+}
+
+#[tokio::test]
+async fn other_words_get_nowhere_and_leave_the_device_alone() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    new_phrase(&a).await;
+    wait_listens(&a, true).await;
+    let d = start_recovering(&url).await;
+    println!("[Step 1/3] words that are no phrase");
+    let (s, _) = join_by_phrase(&d, &url, "not a phrase at all").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    println!("[Step 2/3] another network's phrase: nobody answers");
+    let other = octo_core::recovery::Phrase::generate().unwrap();
+    let (s, v) = join_by_phrase(&d, &url, &other.words().join(" ")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (_, nodes) = d.json("GET", "/api/nodes", None).await;
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert_eq!(recovery_at(&d).await, Value::Null);
+    println!("[Step 3/3] a device in a network does not recover into another");
+    let (s, _) = join_by_phrase(&b, &url, &other.words().join(" ")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn the_old_words_get_nowhere_after_a_new_phrase() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let (old, _) = new_phrase(&a).await;
+    let (_, id) = replace_phrase(&a).await;
+    wait_master(&b, &id).await;
+    wait_listens(&a, true).await;
+    wait_listens(&b, true).await;
+    let d = start_recovering(&url).await;
+    let (s, v) = join_by_phrase(&d, &url, &old.join(" ")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(recovery_at(&d).await, Value::Null);
+}

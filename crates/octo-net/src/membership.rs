@@ -299,13 +299,17 @@ impl Change {
 }
 
 /// The public recovery key of the network (network v2): derived from the recovery phrase, known
-/// to every member so any of them can check a device that proves the phrase. `ts` and `by` are
-/// the master key's decision; a later one wins, on equal `ts` the larger `by` (as text), the
-/// same order the master key follows.
+/// to every member so any of them can check a device that proves the phrase. `net_sig` is the
+/// key's own signature naming this network (`admission::net_message`): a member answering a
+/// recovering device shows it, so a device that was removed cannot pass a network it made up
+/// as this one. `ts` and `by` are the master key's decision; a later one wins, on equal `ts`
+/// the larger `by` (as text), the same order the master key follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recovery {
     #[serde(with = "hex32")]
     pub key: [u8; 32],
+    #[serde(with = "crate::admission::hex64")]
+    pub net_sig: [u8; 64],
     pub ts: u64,
     pub by: NodeId,
 }
@@ -315,9 +319,9 @@ impl Recovery {
         (self.ts, self.by.to_string()) > (other.ts, other.by.to_string())
     }
 
-    /// A real ed25519 public key: on the curve and not of small order.
-    fn valid(&self) -> bool {
-        ed25519_dalek::VerifyingKey::from_bytes(&self.key).is_ok_and(|k| !k.is_weak())
+    /// A real ed25519 public key (on the curve, not of small order) that named `network_id`.
+    fn valid(&self, network_id: &[u8; 32]) -> bool {
+        crate::admission::verify_net(&self.key, network_id, &self.net_sig)
     }
 }
 
@@ -348,7 +352,16 @@ struct Stored {
     /// The network's public recovery key, once a recovery phrase was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Recovery>,
+    /// Admissions taken here, passed on to every member (see [`Membership::admissions`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admissions: Vec<Admission>,
+    /// This device's member certificate, as a full member issued it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert: Option<Cert>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Cert(#[serde(with = "crate::admission::hex64")] [u8; 64]);
 
 #[derive(Clone)]
 pub struct Membership {
@@ -362,6 +375,10 @@ pub struct Membership {
     /// The latest decision about this device (a full member made it public, or full again).
     own_state: Option<Change>,
     recovery: Option<Recovery>,
+    /// The latest admission taken per device (one entry per public key).
+    admissions: Vec<Admission>,
+    /// This device's member certificate (see [`Membership::set_cert`]).
+    cert: Option<[u8; 64]>,
     /// This device's node id (not stored): decisions about it are its own state.
     me: Option<NodeId>,
 }
@@ -395,6 +412,8 @@ impl Membership {
             own_name: None,
             own_state: None,
             recovery: None,
+            admissions: Vec::new(),
+            cert: None,
             me: None,
         }
     }
@@ -452,6 +471,8 @@ impl Membership {
                     own_name: s.own_name.map(|n| (n, s.own_name_ts)),
                     own_state: s.own_state,
                     recovery: s.recovery,
+                    admissions: s.admissions,
+                    cert: s.cert.map(|c| c.0),
                     me: None,
                 };
                 let repaired = legacy && m.repair_old_guest();
@@ -488,6 +509,8 @@ impl Membership {
             own_name_ts: next.own_name.as_ref().map_or(0, |(_, t)| *t),
             own_state: next.own_state.clone(),
             recovery: next.recovery.clone(),
+            admissions: next.admissions.clone(),
+            cert: next.cert.map(Cert),
         };
         let json = Zeroizing::new(serde_json::to_vec_pretty(&stored)?);
         // Write a private temp file, then rename over the target: atomic and never world-readable.
@@ -756,6 +779,12 @@ impl Membership {
             return Ok(false);
         }
         let c = c.filter(|c| c.node_id == m.node_id && c.state != MemberState::Removed);
+        // A device that let itself in (recovery) is believed only from its admission, checked
+        // here against the phrase (`admit`): a member that took an admission of old words
+        // (it missed a new phrase) cannot pass it on as a decision.
+        if c.is_some_and(|c| c.by == c.node_id) {
+            return Ok(false);
+        }
         let recorded = self.change_of(&m.node_id).map(Change::order);
         match (c, recorded) {
             (None, Some(_)) => return Ok(false),
@@ -891,6 +920,8 @@ impl Membership {
             own_name: self.own_name.clone(),
             own_state,
             recovery: None,
+            admissions: Vec::new(),
+            cert: None,
             me: self.me,
         })
     }
@@ -905,9 +936,10 @@ impl Membership {
     /// Takes the recovery key `r`. From this device itself (`from` is `None`: the key of the
     /// master key it holds) always, as the master key decides. From a member that may manage
     /// (guests take it too) only if later than the one on record; a device that holds the
-    /// master key does not ask here. Only a valid key. Returns whether it changed.
+    /// master key does not ask here. Only a valid key that named this network. Returns whether
+    /// it changed.
     pub fn apply_recovery(&mut self, from: Option<&NodeId>, r: Recovery) -> Result<bool> {
-        if !r.valid() || self.recovery.as_ref() == Some(&r) {
+        if !r.valid(&self.network_id()) || self.recovery.as_ref() == Some(&r) {
             return Ok(false);
         }
         if let Some(f) = from
@@ -963,8 +995,46 @@ impl Membership {
         if let Some(m) = next.members.iter_mut().find(|m| m.node_id == id) {
             m.manages = true;
         }
+        next.admissions.retain(|k| k.pubkey != a.pubkey);
+        next.admissions.push(a.clone());
+        let live: Vec<Admission> = next.admissions().into_iter().cloned().collect();
+        next.admissions = live;
         self.commit(next)?;
         Ok(true)
+    }
+
+    /// This device's member certificate: lets it answer for the recovery phrase (a device
+    /// that types only the words tells a member from a stranger by it).
+    pub fn cert(&self) -> Option<&[u8; 64]> {
+        self.cert.as_ref()
+    }
+
+    /// Takes this device's member certificate from `from`, a member that may manage (one that
+    /// holds the master key; a device without it cannot check the certificate). A wrong one
+    /// only makes recovering devices pass this one over. Returns whether it changed.
+    pub fn set_cert(&mut self, from: &NodeId, cert: [u8; 64]) -> Result<bool> {
+        if self.cert == Some(cert) || !self.may(from, Action::Manage) {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        next.cert = Some(cert);
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    /// The admissions taken here that still decide their device (the decision on record is
+    /// still theirs): every member is sent them, since a member does not take a device's
+    /// raise of itself from the decision log. A later decision (a removal, a change of access)
+    /// ends one: that decision travels in the log instead.
+    pub fn admissions(&self) -> Vec<&Admission> {
+        self.admissions
+            .iter()
+            .filter(|a| {
+                let id = NodeId::from_pubkey(&a.pubkey);
+                self.change_of(&id)
+                    .is_some_and(|c| c.state == MemberState::Full && c.ts == a.ts && c.by == id)
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------ display names

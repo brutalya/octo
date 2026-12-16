@@ -125,7 +125,7 @@ mod hex32 {
     }
 }
 
-mod hex64 {
+pub(crate) mod hex64 {
     use data_encoding::HEXLOWER;
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(v: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {

@@ -6,6 +6,7 @@ mod liveness;
 mod master;
 mod pairing_flow;
 mod pull;
+mod recover;
 mod restore;
 mod shares;
 mod sync;
@@ -107,6 +108,8 @@ pub struct NodeOpts {
     pub vault_every: Duration,
     /// How soon a push that failed (a store offline or not yet aware it stores) is tried again.
     pub vault_retry: Duration,
+    /// How long getting back in with the recovery phrase waits for a member to answer.
+    pub recover_wait: Duration,
 }
 
 impl Default for NodeOpts {
@@ -118,6 +121,7 @@ impl Default for NodeOpts {
             answer_timeout: HEAD_TIMEOUT,
             vault_every: VAULT_EVERY,
             vault_retry: VAULT_RETRY,
+            recover_wait: Duration::from_secs(20),
         }
     }
 }
@@ -163,6 +167,12 @@ pub enum NodeError {
     NoVault,
     #[error("That vault does not open with this network's recovery phrase")]
     VaultSealed,
+    #[error("Those are not the words of a recovery phrase")]
+    BadPhrase,
+    #[error("No device of the network answered for this recovery phrase")]
+    NoAnswer,
+    #[error("The network did not take this recovery phrase")]
+    Refused,
     #[error("the relay code must be a ws:// or wss:// address")]
     BadRelay,
     #[error("invalid path")]
@@ -195,8 +205,9 @@ enum Cmd {
     Reset(NodeId, Option<Link>),
     Reconfigure,
     Control(NodeId, Vec<u8>),
-    /// Send the master key to the peer if it is in Private at send time; never queued (a
-    /// session open sends it anyway), so a key cannot outlive a later downgrade in a queue.
+    /// Send the master key to the peer if it is in Private at send time, or its member
+    /// certificate if it stores Private; never queued (a session open sends it anyway), so a
+    /// key cannot outlive a later downgrade in a queue.
     Master(NodeId),
     /// Send the network's public recovery key to the peer (any member: guests and stores
     /// devices check a recovering device with it).
@@ -284,6 +295,10 @@ struct Shared {
     vault_root: std::path::PathBuf,
     /// Wakes the vault pusher (a device was made a store).
     vault_wake: tokio::sync::Notify,
+    /// Whether this device answers for the recovery phrase on its recovery address.
+    listens: std::sync::atomic::AtomicBool,
+    /// A recovery with the phrase is running here.
+    recovering: std::sync::atomic::AtomicBool,
 }
 
 /// At most one share pull per peer; `dirty` requests another run after the current one.
@@ -557,6 +572,8 @@ impl Node {
             master_lock: Mutex::new(()),
             vault_root: data_dir.join("vault"),
             vault_wake: tokio::sync::Notify::new(),
+            listens: std::sync::atomic::AtomicBool::new(false),
+            recovering: std::sync::atomic::AtomicBool::new(false),
         });
         // A device that held the master key before the recovery key existed learns it here.
         sh.sync_recovery();
@@ -574,6 +591,7 @@ impl Node {
         sh.spawn(shares::share_worker(sh.clone(), share_rx));
         sh.spawn(liveness(sh.clone()));
         sh.spawn(vault::vault_loop(sh.clone()));
+        sh.spawn(recover::listen_loop(sh.clone()));
         Ok(Arc::new(Self {
             sh,
             task,
@@ -780,6 +798,10 @@ impl Node {
         } else {
             let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
+            if level == PrivateLevel::Stores {
+                // A store answers for the phrase with the certificate this gives it.
+                self.send_master(peer).await;
+            }
         }
         if level == PrivateLevel::Stores {
             self.sh.vault_wake.notify_one();
@@ -981,6 +1003,9 @@ fn member_catch_up(m: &Membership, peer: &NodeId) -> Vec<Vec<u8>> {
     m.members()
         .iter()
         .filter(|x| x.node_id != *peer)
+        // A device that let itself in spreads by its admission only (checked against the
+        // phrase by each member), never as this device's word.
+        .filter(|x| m.change_of(&x.node_id).is_none_or(|c| c.by != x.node_id))
         .filter_map(|x| pairing::announcement_with(x, m.change_of(&x.node_id)).ok())
         .collect()
 }

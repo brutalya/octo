@@ -909,9 +909,11 @@ impl IntoResponse for NodeError {
             return r;
         }
         let status = match &self {
-            NodeError::NoRelay | NodeError::BadCode | NodeError::BadPath | NodeError::BadRelay => {
-                StatusCode::BAD_REQUEST
-            }
+            NodeError::NoRelay
+            | NodeError::BadCode
+            | NodeError::BadPath
+            | NodeError::BadRelay
+            | NodeError::BadPhrase => StatusCode::BAD_REQUEST,
             NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             NodeError::Busy
             | NodeError::InNetwork
@@ -921,12 +923,14 @@ impl IntoResponse for NodeError {
             NodeError::NoPending
             | NodeError::UnknownNode
             | NodeError::UnknownTransfer
-            | NodeError::NoVault => StatusCode::NOT_FOUND,
+            | NodeError::NoVault
+            | NodeError::NoAnswer => StatusCode::NOT_FOUND,
             NodeError::Guest
             | NodeError::GuestDecides
             | NodeError::NotInPrivate
             | NodeError::NotMine
-            | NodeError::VaultRefused => StatusCode::FORBIDDEN,
+            | NodeError::VaultRefused
+            | NodeError::Refused => StatusCode::FORBIDDEN,
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
             NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             NodeError::Share(e) => shares_api::status(e),
@@ -982,17 +986,36 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/recovery", get(recovery_view))
         .route("/recovery/phrase", post(recovery_phrase))
         .route("/recovery/phrase/replace", post(replace_phrase))
+        .route("/recovery/join", post(recovery_join))
         .route("/vault/{keeper}", get(vault_owners))
         .route("/vault/{keeper}/restore", post(vault_restore))
         .with_state(node)
 }
 
-/// The master key this device holds (its public id only), or `null`, and the network's public
-/// recovery key (hex), or `null`.
+/// The master key this device holds (its public id only), or `null`, the network's public
+/// recovery key (hex), or `null`, and whether this device answers for the phrase.
 async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
     Ok(Json(
-        json!({ "key": n.master()?, "recovery": n.recovery_key() }),
+        json!({ "key": n.master()?, "recovery": n.recovery_key(), "listens": n.listens() }),
     ))
+}
+
+#[derive(Deserialize)]
+struct RecoverBody {
+    relay_url: String,
+    words: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// Gets this device, in no network, back into the network of the recovery phrase through a
+/// member answering on the relay.
+async fn recovery_join(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<RecoverBody>,
+) -> Result<StatusCode, NodeError> {
+    n.recover(&b.relay_url, &b.words, &b.name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Makes the network's recovery phrase and master key. The words are in this answer only.
