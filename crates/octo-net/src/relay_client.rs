@@ -3,10 +3,10 @@
 use crate::NOISE_MAX;
 use crate::error::{NetError, Result};
 use crate::identity::{NodeId, NodeKey};
-pub use crate::relay::{ERR_BUSY, ERR_PEER_UNAVAILABLE};
+pub use crate::relay::{ERR_BUSY, ERR_NO_LISTENER, ERR_PEER_UNAVAILABLE};
 use crate::relay::{
-    KEEPALIVE_EVERY, Link, MAX_PAYLOAD, RELAY_PARAMS, RELAY_PROLOGUE, RELAY_VERSION, SharedLink,
-    T_DELIVER, T_ERROR, T_KEEPALIVE, T_READY, T_SEND, lock_link,
+    FLAG_LISTEN, KEEPALIVE_EVERY, Link, MAX_PAYLOAD, RELAY_PARAMS, RELAY_PROLOGUE, RELAY_VERSION,
+    SharedLink, T_DELIVER, T_ERROR, T_KEEPALIVE, T_READY, T_SEND, lock_link,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -37,6 +37,9 @@ pub struct RelayClientConfig {
     pub network_id: [u8; 32],
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// Also take frames sent to [`NodeId::ANY`] on this network (a recovery address). Needs a
+    /// relay that knows listeners; an older one closes the link.
+    pub listen: bool,
 }
 
 /// Events are best-effort: `Connected`, `Disconnected` and `RelayError` are sent with `try_send`
@@ -116,6 +119,7 @@ pub async fn probe(relay_url: &str, timeout: Duration) -> Result<()> {
         network_id,
         backoff_base: timeout,
         backoff_max: timeout,
+        listen: false,
     });
     let st = h.status();
     let mut on = h.online.clone();
@@ -409,14 +413,25 @@ async fn session(
         .await
         .map_err(|_| NetError::Timeout)??;
     hs.read_message(&m2, &mut buf)?;
-    let n = hs.write_message(&cfg.network_id, &mut buf)?;
+    let mut hello = cfg.network_id.to_vec();
+    if cfg.listen {
+        hello.push(FLAG_LISTEN);
+    }
+    let n = hs.write_message(&hello, &mut buf)?;
     ws.send(Message::Binary(buf[..n].to_vec().into()))
         .await
         .map_err(werr)?;
     let link: SharedLink = Arc::new(Mutex::new(Link(hs.into_transport_mode()?)));
     let first = tokio::time::timeout(to, recv_bin(&mut ws))
         .await
-        .map_err(|_| NetError::Timeout)??;
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|e| match e {
+            // A relay from before listening refuses the flag by closing the link.
+            NetError::Closed if cfg.listen => {
+                NetError::Relay("the relay is too old to listen for recovery: update it".into())
+            }
+            e => e,
+        })?;
     if lock_link(&link).open(&first)? != [T_READY] {
         return Err(NetError::Relay("expected READY".into()));
     }

@@ -14,6 +14,10 @@ pub const NODE_ID_LEN: usize = 16;
 pub struct NodeId([u8; NODE_ID_LEN]);
 
 impl NodeId {
+    /// Not a node: a frame sent to it goes to any device listening on the address (see
+    /// `relay`). No key hashes to it in practice.
+    pub const ANY: NodeId = NodeId([0; NODE_ID_LEN]);
+
     pub fn from_pubkey(pk: &[u8; 32]) -> Self {
         let h = Blake2s256::digest(pk);
         let mut b = [0u8; NODE_ID_LEN];

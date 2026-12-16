@@ -4,12 +4,17 @@
 //! Link protocol (all WebSocket binary messages):
 //! 1. C->R `[RELAY_VERSION=1] || noise_xx_msg1`
 //! 2. R->C `noise_xx_msg2`
-//! 3. C->R `noise_xx_msg3` with payload = `network_id` (32 bytes)
+//! 3. C->R `noise_xx_msg3` with payload = `network_id` (32 bytes), optionally followed by one
+//!    flags byte: `0x01` = listen (take frames sent to `ANY`). Relays before it refuse the
+//!    flags byte (the link closes before READY).
 //!    (`Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"octo-relay-v1"`). The relay's fresh
 //!    ephemeral is the challenge; msg3 proves possession of the client static key, which
 //!    fixes the node id. After that every message is one Noise transport message:
 //! - C->R `0x10 || to(16) || payload`  (SEND)
 //! - R->C `0x11 || from(16) || payload` (DELIVER; `from` is the authenticated sender)
+//! - `to` = `ANY` (16 zero bytes): delivered to one device listening on the sender's network,
+//!   not the sender; `ERR_NO_LISTENER` when there is none. Relays before it answer
+//!   `ERR_PEER_UNAVAILABLE`.
 //! - R->C `0x12 || code` (ERROR), R->C `0x13` (READY, sent once after auth)
 //! - C->R `0x14` (KEEPALIVE): no payload, never forwarded. Clients send one every 30 s so an
 //!   authenticated connection that stays silent for `idle_timeout` (120 s) can be closed.
@@ -50,6 +55,10 @@ pub(crate) const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
 
 pub const ERR_PEER_UNAVAILABLE: u8 = 1;
 pub const ERR_BUSY: u8 = 3;
+/// A frame to `ANY`: no other device listens on this network.
+pub const ERR_NO_LISTENER: u8 = 4;
+/// msg3 flag: this connection takes frames sent to `ANY`.
+pub(crate) const FLAG_LISTEN: u8 = 0x01;
 
 /// Noise transport state of the node<->relay link.
 pub(crate) struct Link(pub TransportState);
@@ -165,6 +174,7 @@ impl TokenBucket {
 struct Peer {
     conn: u64,
     tx: mpsc::Sender<Vec<u8>>,
+    listens: bool,
 }
 
 struct Inner {
@@ -221,9 +231,33 @@ impl Relay {
         }
     }
 
-    /// Only peers registered under the *sender's* network are visible.
-    fn lookup(&self, net: &[u8; 32], node: &NodeId) -> Option<mpsc::Sender<Vec<u8>>> {
-        self.nets().get(net)?.get(node).map(|p| p.tx.clone())
+    /// Only peers registered under the *sender's* network are visible. `ANY`: a random
+    /// listener other than `me`.
+    fn lookup(
+        &self,
+        net: &[u8; 32],
+        node: &NodeId,
+        me: &NodeId,
+    ) -> std::result::Result<mpsc::Sender<Vec<u8>>, u8> {
+        let nets = self.nets();
+        let peers = nets.get(net);
+        if *node != NodeId::ANY {
+            return peers
+                .and_then(|n| n.get(node))
+                .map(|p| p.tx.clone())
+                .ok_or(ERR_PEER_UNAVAILABLE);
+        }
+        let listeners: Vec<&Peer> = peers
+            .into_iter()
+            .flat_map(|n| n.iter())
+            .filter(|(id, p)| p.listens && *id != me)
+            .map(|(_, p)| p)
+            .collect();
+        if listeners.is_empty() {
+            return Err(ERR_NO_LISTENER);
+        }
+        let pick = rand::random::<u64>() as usize % listeners.len();
+        Ok(listeners[pick].tx.clone())
     }
 }
 
@@ -268,7 +302,7 @@ async fn ws_handler(
         })
 }
 
-async fn handshake(relay: &Relay, ws: &mut WebSocket) -> Option<(Link, NodeId, [u8; 32])> {
+async fn handshake(relay: &Relay, ws: &mut WebSocket) -> Option<(Link, NodeId, [u8; 32], bool)> {
     let m1 = recv_bin_stream(ws).await?;
     let (ver, m1) = m1.split_first()?;
     if *ver != RELAY_VERSION {
@@ -289,22 +323,28 @@ async fn handshake(relay: &Relay, ws: &mut WebSocket) -> Option<(Link, NodeId, [
         .ok()?;
     let m3 = recv_bin_stream(ws).await?;
     let n = hs.read_message(&m3, &mut buf).ok()?;
-    let net: [u8; 32] = buf[..n].try_into().ok()?;
+    let (net, listens) = match &buf[..n] {
+        [net @ .., flags] if net.len() == 32 && *flags & !FLAG_LISTEN == 0 => {
+            (net, *flags == FLAG_LISTEN)
+        }
+        net => (net, false),
+    };
+    let net: [u8; 32] = net.try_into().ok()?;
     let pk: [u8; 32] = hs.get_remote_static()?.try_into().ok()?;
     let link = Link(hs.into_transport_mode().ok()?);
-    Some((link, NodeId::from_pubkey(&pk), net))
+    Some((link, NodeId::from_pubkey(&pk), net, listens))
 }
 
 async fn handle_socket(relay: &Relay, mut ws: WebSocket) {
     let hs =
         tokio::time::timeout(relay.0.limits.handshake_timeout, handshake(relay, &mut ws)).await;
-    let Ok(Some((link, me, net))) = hs else {
+    let Ok(Some((link, me, net, listens))) = hs else {
         return;
     };
     let link: SharedLink = Arc::new(Mutex::new(link));
     let (tx, rx) = mpsc::channel::<Vec<u8>>(relay.0.limits.queue);
     let conn = relay.0.next_conn.fetch_add(1, Ordering::Relaxed);
-    relay.register(net, me, Peer { conn, tx });
+    relay.register(net, me, Peer { conn, tx, listens });
     run_connection(relay, ws, link, rx, me, net).await;
     relay.unregister(net, me, conn);
 }
@@ -405,9 +445,9 @@ async fn read_loop(
         let Ok(to) = <[u8; 16]>::try_from(&pt[1..17]) else {
             return;
         };
-        let code = match relay.lookup(&net, &NodeId::from_bytes(to)) {
-            None => Some(ERR_PEER_UNAVAILABLE),
-            Some(tx) => {
+        let code = match relay.lookup(&net, &NodeId::from_bytes(to), &me) {
+            Err(c) => Some(c),
+            Ok(tx) => {
                 let mut m = Vec::with_capacity(17 + payload.len());
                 m.push(T_DELIVER);
                 m.extend_from_slice(me.as_bytes());

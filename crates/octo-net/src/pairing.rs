@@ -268,6 +268,7 @@ fn relay_cfg(url: &str, key: &NodeKey, token: &PairingToken) -> RelayClientConfi
         network_id: token.network_id(),
         backoff_base: Duration::from_millis(250),
         backoff_max: Duration::from_secs(5),
+        listen: false,
     }
 }
 
