@@ -3176,6 +3176,26 @@ async fn a_phrase_replaced_on_another_device_is_followed_there_too() {
 }
 
 #[tokio::test]
+async fn a_member_offline_while_the_phrase_is_replaced_catches_up() {
+    let (a, b, c, id_b, _id_c) = trio_with_guest().await;
+    let (_, old_id) = new_phrase(&a).await;
+    wait_master(&b, &old_id).await;
+    println!("[Step 1/2] b is offline while a replaces the phrase");
+    let dir_b = take_offline(b);
+    let (words, id) = replace_phrase(&a).await;
+    wait_recovery(&c, &recovery_of(&words)).await;
+    println!("[Step 2/2] b comes back with the old key and takes the new one");
+    let b = restart(dir_b).await;
+    wait_online(&a, &id_b).await;
+    wait_master(&b, &id).await;
+    wait_recovery(&b, &recovery_of(&words)).await;
+    println!("[Final] b's old key did not come back to a or c");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(master_at(&a).await, id);
+    assert_eq!(recovery_at(&c).await, recovery_of(&words));
+}
+
+#[tokio::test]
 async fn the_vault_is_sealed_again_under_a_new_phrase() {
     use octo_core::storage::Space;
     let (a, b, c, _id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
