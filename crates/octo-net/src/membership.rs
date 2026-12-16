@@ -299,13 +299,17 @@ impl Change {
 }
 
 /// The public recovery key of the network (network v2): derived from the recovery phrase, known
-/// to every member so any of them can check a device that proves the phrase. `ts` and `by` are
-/// the master key's decision; a later one wins, on equal `ts` the larger `by` (as text), the
-/// same order the master key follows.
+/// to every member so any of them can check a device that proves the phrase. `net_sig` is the
+/// key's own signature naming this network (`admission::net_message`): a member answering a
+/// recovering device shows it, so a device that was removed cannot pass a network it made up
+/// as this one. `ts` and `by` are the master key's decision; a later one wins, on equal `ts`
+/// the larger `by` (as text), the same order the master key follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recovery {
     #[serde(with = "hex32")]
     pub key: [u8; 32],
+    #[serde(with = "crate::admission::hex64")]
+    pub net_sig: [u8; 64],
     pub ts: u64,
     pub by: NodeId,
 }
@@ -315,9 +319,9 @@ impl Recovery {
         (self.ts, self.by.to_string()) > (other.ts, other.by.to_string())
     }
 
-    /// A real ed25519 public key: on the curve and not of small order.
-    fn valid(&self) -> bool {
-        ed25519_dalek::VerifyingKey::from_bytes(&self.key).is_ok_and(|k| !k.is_weak())
+    /// A real ed25519 public key (on the curve, not of small order) that named `network_id`.
+    fn valid(&self, network_id: &[u8; 32]) -> bool {
+        crate::admission::verify_net(&self.key, network_id, &self.net_sig)
     }
 }
 
@@ -905,9 +909,10 @@ impl Membership {
     /// Takes the recovery key `r`. From this device itself (`from` is `None`: the key of the
     /// master key it holds) always, as the master key decides. From a member that may manage
     /// (guests take it too) only if later than the one on record; a device that holds the
-    /// master key does not ask here. Only a valid key. Returns whether it changed.
+    /// master key does not ask here. Only a valid key that named this network. Returns whether
+    /// it changed.
     pub fn apply_recovery(&mut self, from: Option<&NodeId>, r: Recovery) -> Result<bool> {
-        if !r.valid() || self.recovery.as_ref() == Some(&r) {
+        if !r.valid(&self.network_id()) || self.recovery.as_ref() == Some(&r) {
             return Ok(false);
         }
         if let Some(f) = from

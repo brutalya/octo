@@ -80,6 +80,7 @@ fn network(p: &Phrase) -> (Membership, NodeKey, NodeKey) {
     m.set_me(me.node_id());
     let rec = Recovery {
         key: p.recovery_pub(),
+        net_sig: p.name_net(&m.network_id()),
         ts: 10,
         by: owner.node_id(),
     };

@@ -6,9 +6,11 @@
 //! The public half of the recovery key (from the phrase itself, not from the master key; it
 //! travels with the master key) goes to every member (`recovery_key`
 //! control message), guests and stores devices too: any of them can check a device that
-//! proves the phrase. It follows the master key's decision (`ts`, `by`).
+//! proves the phrase. It follows the master key's decision (`ts`, `by`). Both carry the
+//! recovery key's `net_sig` naming this network; a key without a valid one is not taken.
 use super::*;
 use octo_core::recovery::{MasterSeed, Phrase, RecoveryError, Stored};
+use octo_net::admission::{net_message, verify_net};
 use octo_net::membership::Recovery;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,8 @@ struct Msg {
     seed: String,
     /// Public recovery key of the phrase the master key came from.
     recovery: String,
+    /// The recovery key's signature naming this network.
+    net_sig: String,
     ts: u64,
     by: String,
 }
@@ -35,6 +39,7 @@ impl From<RecoveryError> for NodeError {
 struct RecoveryMsg {
     t: String,
     key: String,
+    net_sig: String,
     ts: u64,
     by: NodeId,
 }
@@ -43,11 +48,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.is_ascii() {
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.is_ascii() {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     for (i, b) in out.iter_mut().enumerate() {
         *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
     }
@@ -85,6 +90,7 @@ impl Shared {
             t: "master_key".into(),
             seed: s.seed.to_hex(),
             recovery: hex(&s.recovery),
+            net_sig: hex(&s.net_sig),
             ts: s.ts,
             by: s.by,
         })
@@ -97,8 +103,11 @@ impl Shared {
         let Ok(m) = serde_json::from_slice::<Msg>(bytes) else {
             return;
         };
-        let (Ok(seed), Some(recovery)) = (MasterSeed::from_hex(&m.seed), unhex32(&m.recovery))
-        else {
+        let (Ok(seed), Some(recovery), Some(net_sig)) = (
+            MasterSeed::from_hex(&m.seed),
+            unhex(&m.recovery),
+            unhex(&m.net_sig),
+        ) else {
             return;
         };
         // One spelling of the maker, so the master key and its recovery key order alike.
@@ -108,12 +117,17 @@ impl Shared {
         let _l = self.master_lock.lock().unwrap_or_else(|e| e.into_inner());
         let network = {
             let g = self.members.read().unwrap_or_else(|e| e.into_inner());
-            if g.is_guest() || !g.may(from, Action::Manage) {
+            // A key that does not name this network is not its key (nor would its recovery
+            // key be taken from it).
+            if g.is_guest()
+                || !g.may(from, Action::Manage)
+                || !verify_net(&recovery, &g.network_id(), &net_sig)
+            {
                 return;
             }
             network_of(&g)
         };
-        let incoming = Stored::new(seed, recovery, &network, m.ts, &by.to_string());
+        let incoming = Stored::new(seed, recovery, net_sig, &network, m.ts, &by.to_string());
         if incoming.from_the_future(now_ms()) {
             return eprintln!("octo: master key from {from} refused: dated ahead of this clock");
         }
@@ -156,6 +170,7 @@ impl Shared {
         };
         let r = Recovery {
             key: held.recovery,
+            net_sig: held.net_sig,
             ts: held.ts,
             by,
         };
@@ -189,6 +204,7 @@ impl Shared {
         serde_json::to_vec(&RecoveryMsg {
             t: "recovery_key".into(),
             key: hex(&r.key),
+            net_sig: hex(&r.net_sig),
             ts: r.ts,
             by: r.by,
         })
@@ -202,7 +218,7 @@ impl Shared {
         let Ok(m) = serde_json::from_slice::<RecoveryMsg>(bytes) else {
             return;
         };
-        let Some(key) = unhex32(&m.key) else {
+        let (Some(key), Some(net_sig)) = (unhex(&m.key), unhex(&m.net_sig)) else {
             return;
         };
         if m.ts > now_ms().saturating_add(octo_net::membership::MAX_AHEAD_MS) {
@@ -210,6 +226,7 @@ impl Shared {
         }
         let r = Recovery {
             key,
+            net_sig,
             ts: m.ts,
             by: m.by,
         };
@@ -278,12 +295,13 @@ impl Node {
                 .master_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let network = {
+            let (network, net_sig) = {
                 let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
                 if g.is_guest() {
                     return Err(NodeError::GuestDecides);
                 }
-                network_of(&g)
+                let sig = phrase.recovery().sign(&net_message(&g.network_id()));
+                (network_of(&g), sig)
             };
             // Dated after the key held (a clock behind its maker's, or two in the same
             // millisecond), or the other members would keep the old one.
@@ -296,6 +314,7 @@ impl Node {
             let s = Stored::new(
                 phrase.master_seed(),
                 phrase.recovery().public(),
+                net_sig,
                 &network,
                 ts,
                 &self.node_id().to_string(),

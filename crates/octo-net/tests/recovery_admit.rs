@@ -3,7 +3,7 @@
 //! this network, so a recovering device can tell a real member from a stranger) and the
 //! admission of the recovering device itself (it holds the phrase, so it is full and manages).
 use octo_net::access::PrivateAccess;
-use octo_net::admission::{Admission, cert_message, verify_cert};
+use octo_net::admission::{Admission, cert_message, net_message, verify_cert};
 use octo_net::identity::NodeKey;
 use octo_net::membership::{Change, Member, MemberState, Membership, NetworkKey, Recovery};
 
@@ -48,6 +48,7 @@ fn network() -> (Membership, NodeKey, NodeKey) {
     assert!(m.apply_own(&host.node_id(), &own).unwrap());
     let rec = Recovery {
         key: phrase_key(7).verifying_key().to_bytes(),
+        net_sig: sign(&phrase_key(7), &net_message(&m.network_id())),
         ts: 10,
         by: host.node_id(),
     };
@@ -172,6 +173,7 @@ fn after_a_new_phrase_the_old_one_admits_nobody() {
     let (mut m, _me, host) = network();
     let rec = Recovery {
         key: phrase_key(8).verifying_key().to_bytes(),
+        net_sig: sign(&phrase_key(8), &net_message(&m.network_id())),
         ts: 11,
         by: host.node_id(),
     };

@@ -221,6 +221,8 @@ pub struct Stored {
     pub seed: MasterSeed,
     /// Public recovery key of the phrase (the master key cannot give it: it travels with it).
     pub recovery: [u8; 32],
+    /// The recovery key's signature naming the network (checked by the network crate).
+    pub net_sig: [u8; 64],
     pub network: String,
     pub ts: u64,
     pub by: String,
@@ -231,16 +233,25 @@ struct File {
     network: String,
     seed: String,
     recovery: String,
+    net_sig: String,
     ts: u64,
     by: String,
 }
 
 impl Stored {
-    pub fn new(seed: MasterSeed, recovery: [u8; 32], network: &str, ts: u64, by: &str) -> Self {
+    pub fn new(
+        seed: MasterSeed,
+        recovery: [u8; 32],
+        net_sig: [u8; 64],
+        network: &str,
+        ts: u64,
+        by: &str,
+    ) -> Self {
         Self {
             key: MasterKey::bound(&seed, &recovery),
             seed,
             recovery,
+            net_sig,
             network: network.to_owned(),
             ts,
             by: by.to_owned(),
@@ -275,6 +286,7 @@ impl Stored {
             key: MasterKey::bound(&MasterSeed::from_hex(&f.seed)?, &unhex32(&f.recovery)?),
             seed: MasterSeed::from_hex(&f.seed)?,
             recovery: unhex32(&f.recovery)?,
+            net_sig: unhex(&f.net_sig)?,
             network: f.network.clone(),
             ts: f.ts,
             by: f.by.clone(),
@@ -291,6 +303,7 @@ impl Stored {
                 network: self.network.clone(),
                 seed: self.seed.to_hex(),
                 recovery: hex(&self.recovery),
+                net_sig: hex(&self.net_sig),
                 ts: self.ts,
                 by: self.by.clone(),
             })
@@ -319,10 +332,14 @@ impl Stored {
 }
 
 fn unhex32(s: &str) -> Result<[u8; 32], RecoveryError> {
-    if s.len() != 64 || !s.is_ascii() {
+    unhex(s)
+}
+
+fn unhex<const N: usize>(s: &str) -> Result<[u8; N], RecoveryError> {
+    if s.len() != 2 * N || !s.is_ascii() {
         return Err(RecoveryError::BadKey);
     }
-    let mut b = [0u8; 32];
+    let mut b = [0u8; N];
     for (i, out) in b.iter_mut().enumerate() {
         *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| RecoveryError::BadKey)?;
     }
