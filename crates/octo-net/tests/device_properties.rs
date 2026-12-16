@@ -278,3 +278,64 @@ fn a_guest_still_hears_what_private_it_holds() {
     assert!(m.takes_private_ctl_from(&host.node_id()));
     assert!(!m.takes_private_ctl_from(&guest.node_id()));
 }
+
+/// A network seen from `me`, with one full member `host`.
+fn with_full_host() -> (Membership, NodeKey, NodeKey) {
+    let mut m = Membership::ephemeral(NetworkKey::generate());
+    let (me, host) = (NodeKey::generate(), NodeKey::generate());
+    let mut h = Member::new(host.public(), "host");
+    h.private = PrivateAccess::Full;
+    m.add(h).unwrap();
+    m.set_me(me.node_id());
+    (m, me, host)
+}
+
+#[test]
+fn stores_is_a_network_wide_decision_that_gives_no_plaintext_private() {
+    let (mut m, _me, host) = with_full_host();
+    let vps = NodeKey::generate();
+    m.add(Member::new(vps.public(), "vps")).unwrap();
+    println!("[Step 1/3] the host decides the vps stores Private");
+    let c = Change {
+        node_id: vps.node_id(),
+        state: MemberState::Stores,
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(m.apply_change(&host.node_id(), &c).unwrap());
+    let member = m.get(&vps.node_id()).unwrap();
+    assert_eq!(member.private, PrivateAccess::Stores);
+    println!("[Step 2/3] it is not in Private and reads none, older nodes see it as public");
+    assert!(!m.in_private(&vps.node_id()));
+    assert!(!m.may(&vps.node_id(), Action::ReadPrivate));
+    assert_eq!(member.trust(), Trust::Public);
+    println!("[Step 3/3] the decision travels as `stores`");
+    assert_eq!(serde_json::to_value(&c).unwrap()["state"], json!("stores"));
+}
+
+#[test]
+fn a_storing_device_decides_nothing_and_cannot_raise_itself() {
+    let (mut m, me, host) = with_full_host();
+    println!("[Step 1/2] the host makes this device a store: it acts as a guest");
+    let own = Change {
+        node_id: me.node_id(),
+        state: MemberState::Stores,
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(m.apply_own(&host.node_id(), &own).unwrap());
+    assert!(m.is_guest());
+    assert!(!m.may(&host.node_id(), Action::ReadPrivate));
+    assert!(m.may(&host.node_id(), Action::Manage));
+    println!("[Step 2/2] nobody gives itself `stores`");
+    let (mut m, _me, host) = with_full_host();
+    let other = NodeKey::generate();
+    m.add(Member::new(other.public(), "other")).unwrap();
+    let selfish = Change {
+        node_id: other.node_id(),
+        state: MemberState::Stores,
+        ts: 10,
+        by: other.node_id(),
+    };
+    assert!(!m.apply_change(&host.node_id(), &selfish).unwrap());
+}

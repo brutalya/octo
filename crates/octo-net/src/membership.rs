@@ -218,6 +218,8 @@ mod hex32 {
 #[serde(rename_all = "snake_case")]
 pub enum MemberState {
     Full,
+    /// Holds sealed copies of Private without the keys (network v2 "stores encrypted").
+    Stores,
     Public,
     Removed,
 }
@@ -300,10 +302,10 @@ fn decode_key(s: &str) -> Result<[u8; 32]> {
 
 /// Private access a decision grants (a removal leaves none).
 fn access_for(state: MemberState) -> PrivateAccess {
-    if state == MemberState::Full {
-        PrivateAccess::Full
-    } else {
-        PrivateAccess::None
+    match state {
+        MemberState::Full => PrivateAccess::Full,
+        MemberState::Stores => PrivateAccess::Stores,
+        MemberState::Public | MemberState::Removed => PrivateAccess::None,
     }
 }
 
@@ -610,7 +612,8 @@ impl Membership {
         if !self.may(from, Action::Manage) || !self.accepts(c) {
             return Ok(false);
         }
-        if c.state == MemberState::Full && (c.node_id == *from || c.node_id == c.by) {
+        let raises = matches!(c.state, MemberState::Full | MemberState::Stores);
+        if raises && (c.node_id == *from || c.node_id == c.by) {
             return Ok(false);
         }
         let mut next = self.clone();
@@ -698,12 +701,12 @@ impl Membership {
         self.own_state.as_ref()
     }
 
-    /// This device is a guest (`public`) in the network as far as it knows: it may not add
-    /// devices.
+    /// This device is a guest (`public` or `stores`: no plaintext Private) in the network as
+    /// far as it knows: it decides nothing and may not add devices.
     pub fn is_guest(&self) -> bool {
         self.own_state
             .as_ref()
-            .is_some_and(|c| c.state == MemberState::Public)
+            .is_some_and(|c| matches!(c.state, MemberState::Public | MemberState::Stores))
     }
 
     /// A decision about this device received from member `from` over its session. Taken only

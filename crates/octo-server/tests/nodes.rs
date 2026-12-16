@@ -2972,3 +2972,61 @@ async fn a_device_paired_after_the_phrase_gets_the_key_only_when_full() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(master_at(&c).await, Value::Null);
 }
+
+async fn set_private(n: &N, id: &str, private: &str) -> StatusCode {
+    let (s, _) = n
+        .json(
+            "PATCH",
+            &format!("/api/nodes/{id}/private"),
+            Some(json!({"private": private})),
+        )
+        .await;
+    s
+}
+
+/// Polls until `n` lists member `id` with Private access `want`.
+async fn wait_private(n: &N, id: &str, want: &str) {
+    for _ in 0..100 {
+        let (_, v) = n.json("GET", "/api/nodes", None).await;
+        let found = v
+            .as_array()
+            .and_then(|l| l.iter().find(|x| x["node_id"] == id))
+            .map(|x| x["private"].clone());
+        if found == Some(json!(want)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{id} never became `{want}` Private");
+}
+
+#[tokio::test]
+async fn a_storing_device_is_set_network_wide_and_gets_no_key() {
+    let (a, b, c, id_b, id_c) = trio_with_guest().await;
+    let (_, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    println!("[Step 1/4] a makes c a store; every full device sees it");
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_private(&a, &id_c, "stores").await;
+    wait_private(&b, &id_c, "stores").await;
+    println!("[Step 2/4] c is a guest and holds no key");
+    let (_, net) = c.json("GET", "/api/network", None).await;
+    assert_eq!(net["guest"], json!(true), "{net}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+    println!("[Step 3/4] a store decides nothing");
+    assert_eq!(set_private(&c, &id_b, "none").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        set_private(&a, &id_b, "everything").await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    println!("[Step 4/4] a full device made a store forgets the key");
+    assert_eq!(
+        set_private(&a, &id_b, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_master(&b, &Value::Null).await;
+}

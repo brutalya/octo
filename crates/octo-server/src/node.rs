@@ -30,7 +30,7 @@ use octo_core::Hub;
 use octo_core::files::FilesError;
 use octo_core::nodes::{
     AccessView, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingStage, PairingState,
-    RelayCheck, RelayStatus, TrustLevel, distinct_names,
+    PrivateLevel, RelayCheck, RelayStatus, TrustLevel, distinct_names,
 };
 use octo_core::settings::NetSettings;
 use octo_core::shares::ShareError;
@@ -561,6 +561,7 @@ impl Node {
             online: true,
             trust: None,
             agents: None,
+            private: None,
         }];
         // Answers from the last ping result (unknown = offline) and probes in the background:
         // the next call sees the outcome. A silent peer never delays the list.
@@ -583,6 +584,12 @@ impl Node {
                     _ => TrustLevel::Public,
                 }),
                 agents: Some(mem.agents),
+                // A guest lists every member without Private, as it lists their trust.
+                private: Some(match mem.private {
+                    access::PrivateAccess::Full if !m.is_guest() => PrivateLevel::Full,
+                    access::PrivateAccess::Stores if !m.is_guest() => PrivateLevel::Stores,
+                    _ => PrivateLevel::None,
+                }),
             });
         }
         // Two devices with one name stay apart: each such entry gets its short id.
@@ -692,19 +699,33 @@ impl Node {
     /// apply it too, and to the member itself (it keeps its own state: a guest cannot add
     /// devices). Taking a device out of Private also takes it out of every share unit.
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
+        let level = match trust {
+            Trust::Full => PrivateLevel::Full,
+            Trust::Public => PrivateLevel::None,
+        };
+        self.set_private(id, level).await
+    }
+
+    /// Changes a member's network-wide Private access (none, stores, full), as `set_trust`.
+    pub async fn set_private(&self, id: &str, level: PrivateLevel) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
+        let (state, access) = match level {
+            PrivateLevel::Full => (MemberState::Full, access::PrivateAccess::Full),
+            PrivateLevel::Stores => (MemberState::Stores, access::PrivateAccess::Stores),
+            PrivateLevel::None => (MemberState::Public, access::PrivateAccess::None),
+        };
         let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
             if g.is_guest() {
                 return Err(NodeError::GuestDecides);
             }
-            let old = g.trust_of(&peer).ok_or(NodeError::UnknownNode)?;
-            if old == trust {
+            let old = g.get(&peer).ok_or(NodeError::UnknownNode)?.private;
+            if old == access {
                 return Ok(());
             }
             let change = g
-                .record_local(me, &peer, trust.into(), now_ms())?
+                .record_local(me, &peer, state, now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
             let mut to: Vec<NodeId> = managing_members(&g)
                 .into_iter()
@@ -714,10 +735,9 @@ impl Node {
             (change, to)
         };
         self.announce_change(&change, &to).await;
-        if trust == Trust::Full {
+        if level == PrivateLevel::Full {
             self.send_master(peer).await;
-        }
-        if trust == Trust::Public {
+        } else {
             let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
         }
