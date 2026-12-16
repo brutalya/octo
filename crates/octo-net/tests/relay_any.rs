@@ -1,6 +1,6 @@
 //! "Deliver to any listener": a device that does not know anyone's node id yet (recovery with
-//! the phrase) sends to `NodeId::ANY` on an address and the relay hands the frame to one of
-//! the devices listening there; the conversation then goes on by node id.
+//! the phrase) sends to `NodeId::ANY` on an address and the relay hands the frame to the
+//! devices listening there (at most `MAX_ANY_LISTENERS`, picked at random); the conversation then goes on by node id.
 mod common;
 use common::*;
 
@@ -31,7 +31,7 @@ async fn next(h: &mut RelayHandle) -> Option<Event> {
 }
 
 #[tokio::test]
-async fn a_frame_to_any_reaches_one_listener_and_the_answer_comes_back() {
+async fn a_frame_to_any_reaches_every_listener_and_the_answers_come_back() {
     let (addr, _s) = spawn_relay(RelayLimits::default()).await;
     let (kl1, kl2, kq, ks) = (
         NodeKey::generate(),
@@ -43,38 +43,77 @@ async fn a_frame_to_any_reaches_one_listener_and_the_answer_comes_back() {
     let mut l2 = listening(addr, &kl2, NET).await;
     let mut quiet = online(addr, &kq, NET).await;
     let mut seeker = online(addr, &ks, NET).await;
-    for round in 0..8 {
-        println!("[Round {}/8] the seeker sends to any listener", round + 1);
+    for round in 0..4 {
+        println!("[Round {}/4] the seeker sends to any listener", round + 1);
         seeker.send(NodeId::ANY, b"hello".to_vec()).await.unwrap();
-        let (got1, got2) = (next(&mut l1).await, next(&mut l2).await);
-        let (listener, key) = match (got1, got2) {
-            (Some(e), None) => (e, &kl1),
-            (None, Some(e)) => (e, &kl2),
-            other => panic!("expected exactly one listener to get it: {other:?}"),
-        };
-        assert_eq!(
-            listener,
-            Event::Frame {
-                from: ks.node_id(),
-                payload: b"hello".to_vec()
-            }
-        );
-        let back = if key.node_id() == kl1.node_id() {
-            &l1
-        } else {
-            &l2
-        };
-        back.send(ks.node_id(), b"welcome".to_vec()).await.unwrap();
-        assert_eq!(
-            next(&mut seeker).await,
+        let hello = Some(Event::Frame {
+            from: ks.node_id(),
+            payload: b"hello".to_vec(),
+        });
+        assert_eq!(next(&mut l1).await, hello);
+        assert_eq!(next(&mut l2).await, hello);
+        l1.send(ks.node_id(), b"one".to_vec()).await.unwrap();
+        l2.send(ks.node_id(), b"two".to_vec()).await.unwrap();
+        let mut answers = vec![next(&mut seeker).await, next(&mut seeker).await];
+        answers.sort_by_key(|e| format!("{e:?}"));
+        let mut want = vec![
             Some(Event::Frame {
-                from: key.node_id(),
-                payload: b"welcome".to_vec()
-            })
-        );
+                from: kl1.node_id(),
+                payload: b"one".to_vec(),
+            }),
+            Some(Event::Frame {
+                from: kl2.node_id(),
+                payload: b"two".to_vec(),
+            }),
+        ];
+        want.sort_by_key(|e| format!("{e:?}"));
+        assert_eq!(answers, want);
     }
     println!("[Final] a member that does not listen never gets a frame to any");
     assert_eq!(next(&mut quiet).await, None);
+}
+
+#[tokio::test]
+async fn a_frame_to_any_reaches_at_most_eight_listeners() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let ks = NodeKey::generate();
+    let mut listeners = Vec::new();
+    for _ in 0..11 {
+        listeners.push(listening(addr, &NodeKey::generate(), NET).await);
+    }
+    let seeker = online(addr, &ks, NET).await;
+    seeker.send(NodeId::ANY, b"hi".to_vec()).await.unwrap();
+    let mut got = 0;
+    for l in listeners.iter_mut() {
+        if next(l).await.is_some() {
+            got += 1;
+        }
+    }
+    assert_eq!(got, octo_net::relay::MAX_ANY_LISTENERS);
+}
+
+#[tokio::test]
+async fn a_listener_that_leaves_or_stops_listening_is_not_reached() {
+    let (addr, _s) = spawn_relay(RelayLimits::default()).await;
+    let (kl, ks) = (NodeKey::generate(), NodeKey::generate());
+    let mut seeker = online(addr, &ks, NET).await;
+    println!("[Step 1/2] the only listener disconnects");
+    let l = listening(addr, &kl, NET).await;
+    drop(l);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    seeker.send(NodeId::ANY, b"x".to_vec()).await.unwrap();
+    assert_eq!(
+        next(&mut seeker).await,
+        Some(Event::RelayError(ERR_NO_LISTENER))
+    );
+    println!("[Step 2/2] it comes back without listening");
+    let mut back = online(addr, &kl, NET).await;
+    seeker.send(NodeId::ANY, b"x".to_vec()).await.unwrap();
+    assert_eq!(
+        next(&mut seeker).await,
+        Some(Event::RelayError(ERR_NO_LISTENER))
+    );
+    assert_eq!(next(&mut back).await, None);
 }
 
 #[tokio::test]

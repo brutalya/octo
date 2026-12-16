@@ -428,7 +428,7 @@ async fn session(
         .map_err(|e| match e {
             // A relay from before listening refuses the flag by closing the link.
             NetError::Closed if cfg.listen => {
-                NetError::Relay("the relay is too old to listen for recovery: update it".into())
+                NetError::Relay("the relay closed the link before it was ready: it may be too old to listen for recovery".into())
             }
             e => e,
         })?;

@@ -12,9 +12,10 @@
 //!    fixes the node id. After that every message is one Noise transport message:
 //! - C->R `0x10 || to(16) || payload`  (SEND)
 //! - R->C `0x11 || from(16) || payload` (DELIVER; `from` is the authenticated sender)
-//! - `to` = `ANY` (16 zero bytes): delivered to one device listening on the sender's network,
-//!   not the sender; `ERR_NO_LISTENER` when there is none. Relays before it answer
-//!   `ERR_PEER_UNAVAILABLE`.
+//! - `to` = `ANY` (16 zero bytes): delivered to every device listening on the sender's
+//!   network but the sender (at most `MAX_ANY_LISTENERS`, picked at random), so one listener
+//!   that drops frames cannot keep the sender from the others; `ERR_NO_LISTENER` when none
+//!   took it. Relays before it answer `ERR_PEER_UNAVAILABLE`.
 //! - R->C `0x12 || code` (ERROR), R->C `0x13` (READY, sent once after auth)
 //! - C->R `0x14` (KEEPALIVE): no payload, never forwarded. Clients send one every 30 s so an
 //!   authenticated connection that stays silent for `idle_timeout` (120 s) can be closed.
@@ -57,6 +58,8 @@ pub const ERR_PEER_UNAVAILABLE: u8 = 1;
 pub const ERR_BUSY: u8 = 3;
 /// A frame to `ANY`: no other device listens on this network.
 pub const ERR_NO_LISTENER: u8 = 4;
+/// A frame to `ANY` goes to at most this many listeners.
+pub const MAX_ANY_LISTENERS: usize = 8;
 /// msg3 flag: this connection takes frames sent to `ANY`.
 pub(crate) const FLAG_LISTEN: u8 = 0x01;
 
@@ -231,33 +234,40 @@ impl Relay {
         }
     }
 
-    /// Only peers registered under the *sender's* network are visible. `ANY`: a random
-    /// listener other than `me`.
+    /// Only peers registered under the *sender's* network are visible. `ANY`: up to
+    /// `MAX_ANY_LISTENERS` listeners other than `me`, picked at random.
     fn lookup(
         &self,
         net: &[u8; 32],
         node: &NodeId,
         me: &NodeId,
-    ) -> std::result::Result<mpsc::Sender<Vec<u8>>, u8> {
+    ) -> std::result::Result<Vec<mpsc::Sender<Vec<u8>>>, u8> {
         let nets = self.nets();
         let peers = nets.get(net);
         if *node != NodeId::ANY {
             return peers
                 .and_then(|n| n.get(node))
-                .map(|p| p.tx.clone())
+                .map(|p| vec![p.tx.clone()])
                 .ok_or(ERR_PEER_UNAVAILABLE);
         }
-        let listeners: Vec<&Peer> = peers
+        let mut listeners: Vec<mpsc::Sender<Vec<u8>>> = peers
             .into_iter()
             .flat_map(|n| n.iter())
             .filter(|(id, p)| p.listens && *id != me)
-            .map(|(_, p)| p)
+            .map(|(_, p)| p.tx.clone())
             .collect();
+        drop(nets);
         if listeners.is_empty() {
             return Err(ERR_NO_LISTENER);
         }
-        let pick = rand::random::<u64>() as usize % listeners.len();
-        Ok(listeners[pick].tx.clone())
+        // Partial Fisher-Yates: the first `MAX_ANY_LISTENERS` become a uniform random pick.
+        let take = listeners.len().min(MAX_ANY_LISTENERS);
+        for i in 0..take {
+            let j = i + rand::random::<u64>() as usize % (listeners.len() - i);
+            listeners.swap(i, j);
+        }
+        listeners.truncate(take);
+        Ok(listeners)
     }
 }
 
@@ -447,7 +457,7 @@ async fn read_loop(
         };
         let code = match relay.lookup(&net, &NodeId::from_bytes(to), &me) {
             Err(c) => Some(c),
-            Ok(tx) => {
+            Ok(txs) => {
                 let mut m = Vec::with_capacity(17 + payload.len());
                 m.push(T_DELIVER);
                 m.extend_from_slice(me.as_bytes());
@@ -455,10 +465,27 @@ async fn read_loop(
                 // Backpressure again: a full queue stops reading this connection until the
                 // receiver takes frames, never drops one. A receiver stuck longer than a write
                 // may take is closed by its own writer; the frame is then refused as busy.
-                match tokio::time::timeout(l.write_timeout, tx.send(m)).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(_)) => Some(ERR_PEER_UNAVAILABLE),
-                    Err(_) => Some(ERR_BUSY),
+                // Several listeners (`ANY`) are written to at once; one taking it is delivery.
+                let sends = txs.iter().map(|tx| {
+                    let m = m.clone();
+                    async move {
+                        match tokio::time::timeout(l.write_timeout, tx.send(m)).await {
+                            Ok(Ok(())) => None,
+                            Ok(Err(_)) => Some(ERR_PEER_UNAVAILABLE),
+                            Err(_) => Some(ERR_BUSY),
+                        }
+                    }
+                });
+                let codes = futures_util::future::join_all(sends).await;
+                if codes.iter().any(Option::is_none) {
+                    None
+                } else if codes.contains(&Some(ERR_BUSY)) {
+                    Some(ERR_BUSY)
+                } else if NodeId::from_bytes(to) == NodeId::ANY {
+                    // Every picked listener left meanwhile.
+                    Some(ERR_NO_LISTENER)
+                } else {
+                    Some(ERR_PEER_UNAVAILABLE)
                 }
             }
         };
