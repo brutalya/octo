@@ -249,3 +249,35 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         })
         .collect()
 }
+
+#[test]
+fn the_store_lists_the_owners_it_holds_an_index_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = VaultStore::new(&dir.path().join("vault"));
+    let k = keys();
+    println!("[Step 1/3] nothing held: no owners, no index");
+    assert!(store.owners().unwrap().is_empty());
+    assert!(matches!(store.open_index(OWNER), Err(VaultError::NotFound)));
+    println!("[Step 2/3] only owners with an index are listed, sorted");
+    let other = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    let blobs_only = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    store.put_index(other, &mut &b"two"[..], 3).unwrap();
+    store.put_index(OWNER, &mut &b"one"[..], 3).unwrap();
+    let a = k.blob_id(&hash_of(b"a"));
+    let sealed = seal(&k, &a, b"a");
+    store
+        .put_blob(blobs_only, &a, &mut &sealed[..], sealed.len() as u64)
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("vault/NOT-AN-OWNER")).unwrap();
+    std::fs::write(dir.path().join("vault/NOT-AN-OWNER/index"), b"x").unwrap();
+    assert_eq!(
+        store.owners().unwrap(),
+        vec![OWNER.to_string(), other.to_string()]
+    );
+    println!("[Step 3/3] an index opens as a file; a bad owner is refused");
+    let (size, mut f) = store.open_index(OWNER).unwrap();
+    let mut back = Vec::new();
+    f.read_to_end(&mut back).unwrap();
+    assert_eq!((size, back), (3, b"one".to_vec()));
+    assert!(matches!(store.open_index("../x"), Err(VaultError::BadId)));
+}

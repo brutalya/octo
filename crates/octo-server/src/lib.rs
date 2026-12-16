@@ -913,13 +913,20 @@ impl IntoResponse for NodeError {
                 StatusCode::BAD_REQUEST
             }
             NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            NodeError::Busy | NodeError::InNetwork | NodeError::HasPhrase => StatusCode::CONFLICT,
-            NodeError::NoPending | NodeError::UnknownNode | NodeError::UnknownTransfer => {
-                StatusCode::NOT_FOUND
-            }
-            NodeError::Guest | NodeError::GuestDecides | NodeError::NotInPrivate => {
-                StatusCode::FORBIDDEN
-            }
+            NodeError::Busy
+            | NodeError::InNetwork
+            | NodeError::HasPhrase
+            | NodeError::NoPhrase
+            | NodeError::VaultSealed => StatusCode::CONFLICT,
+            NodeError::NoPending
+            | NodeError::UnknownNode
+            | NodeError::UnknownTransfer
+            | NodeError::NoVault => StatusCode::NOT_FOUND,
+            NodeError::Guest
+            | NodeError::GuestDecides
+            | NodeError::NotInPrivate
+            | NodeError::NotMine
+            | NodeError::VaultRefused => StatusCode::FORBIDDEN,
             NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
             NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             NodeError::Share(e) => shares_api::status(e),
@@ -974,6 +981,8 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/network/dismiss", post(network_dismiss))
         .route("/recovery", get(recovery_view))
         .route("/recovery/phrase", post(recovery_phrase))
+        .route("/vault/{keeper}", get(vault_owners))
+        .route("/vault/{keeper}/restore", post(vault_restore))
         .with_state(node)
 }
 
@@ -986,6 +995,28 @@ async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Va
 async fn recovery_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
     let (words, id) = n.new_phrase().await?;
     Ok(Json(json!({ "words": words, "id": id })))
+}
+
+/// The vaults a store keeps that open with this network's key.
+async fn vault_owners(
+    State(n): State<Arc<Node>>,
+    Path(keeper): Path<String>,
+) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(json!({ "owners": n.vault_owners(&keeper).await? })))
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    owner: String,
+}
+
+/// Copies a vault a store keeps into this device's Private; existing paths are kept.
+async fn vault_restore(
+    State(n): State<Arc<Node>>,
+    Path(keeper): Path<String>,
+    Json(b): Json<RestoreBody>,
+) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(json!(n.vault_restore(&keeper, &b.owner).await?)))
 }
 
 #[derive(Deserialize)]

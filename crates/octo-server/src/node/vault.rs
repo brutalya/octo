@@ -5,7 +5,9 @@
 //! it lacks (`POST missing`), each missing blob sealed as it streams (`PUT blob/<id>`), the
 //! sealed index (`PUT index`), then the blobs no longer listed go (`POST retain`). The keeper
 //! takes these only from a member with full access that manages, only while it stores
-//! encrypted itself, and only into the caller's own vault.
+//! encrypted itself, and only into the caller's own vault. Such a member may also read any
+//! vault kept here (`GET owners`, `GET index`, `GET blob/<id>`, `?owner=`, default its own):
+//! it holds the key every vault is sealed with, so a device restores another one's Private.
 use super::*;
 use octo_core::crypto::stream::encrypted_len;
 use octo_core::files::FileKind;
@@ -17,7 +19,7 @@ use std::collections::HashSet;
 
 pub(super) const VAULT_PREFIX: &str = "/api/sync/vault/";
 /// Largest sealed index a keeper takes.
-const MAX_INDEX: u64 = 256 << 20;
+pub(super) const MAX_INDEX: u64 = 256 << 20;
 /// Blob ids per `missing` request (well under the buffered body limit).
 const BATCH: usize = 50_000;
 
@@ -33,6 +35,11 @@ pub(super) fn streams(head: &ReqHead) -> bool {
 #[derive(Serialize, Deserialize)]
 struct Blobs {
     blobs: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Owners {
+    pub owners: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,11 +99,25 @@ fn vault_reply(e: VaultError) -> Response<Body> {
     }
 }
 
-fn size_of(uri: &str) -> Option<u64> {
+/// The value of `key` in the query of `uri`.
+pub(super) fn query(uri: &str, key: &str) -> Option<String> {
     let (_, q) = uri.split_once('?')?;
-    q.split('&')
-        .find_map(|kv| kv.strip_prefix("size="))
-        .and_then(|v| v.parse().ok())
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn size_of(uri: &str) -> Option<u64> {
+    query(uri, "size").and_then(|v| v.parse().ok())
+}
+
+/// A sealed file of the vault, streamed.
+fn file_reply(size: u64, f: std::fs::File) -> Response<Body> {
+    Response::builder()
+        .header("content-type", "application/octet-stream")
+        .header("content-length", size)
+        .body(crate::bridge::reader_body(f))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 async fn json_body<T: serde::de::DeserializeOwned>(body: Body) -> Option<T> {
@@ -139,6 +160,30 @@ pub(super) async fn serve_vault(
             let keep: HashSet<String> = b.blobs.into_iter().collect();
             match blocking_vault(move || store.retain(&owner, &keep)).await {
                 Ok(_) => no_content(),
+                Err(e) => vault_reply(e),
+            }
+        }
+        ("GET", ["owners"]) => match blocking_vault(move || store.owners()).await {
+            Ok(owners) => json_reply(&Owners { owners }),
+            Err(e) => vault_reply(e),
+        },
+        ("GET", ["index"]) => {
+            let owner = query(&head.uri, "owner").unwrap_or(owner);
+            match blocking_vault(move || store.open_index(&owner)).await {
+                Ok((size, f)) => file_reply(size, f),
+                Err(e) => vault_reply(e),
+            }
+        }
+        ("GET", ["blob", id]) => {
+            let owner = query(&head.uri, "owner").unwrap_or(owner);
+            let id = id.to_string();
+            let opened = blocking_vault(move || {
+                let f = store.open_blob(&owner, &id)?;
+                Ok((f.metadata()?.len(), f))
+            })
+            .await;
+            match opened {
+                Ok((size, f)) => file_reply(size, f),
                 Err(e) => vault_reply(e),
             }
         }

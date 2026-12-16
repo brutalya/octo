@@ -203,6 +203,34 @@ impl VaultStore {
         }
     }
 
+    /// The sealed index of `owner` as a file, with its size.
+    pub fn open_index(&self, owner: &str) -> Result<(u64, std::fs::File), VaultError> {
+        let f = match std::fs::File::open(self.owner_dir(owner)?.join("index")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VaultError::NotFound),
+            Err(e) => return Err(e.into()),
+        };
+        Ok((f.metadata()?.len(), f))
+    }
+
+    /// The owners whose index is kept here, sorted.
+    pub fn owners(&self) -> Result<Vec<String>, VaultError> {
+        let rd = match std::fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for e in rd {
+            let name = e?.file_name().to_string_lossy().into_owned();
+            if valid_owner(&name) && self.root.join(&name).join("index").is_file() {
+                out.push(name);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     pub fn open_blob(&self, owner: &str, id: &str) -> Result<std::fs::File, VaultError> {
         match std::fs::File::open(self.blob_path(owner, id)?) {
             Ok(f) => Ok(f),

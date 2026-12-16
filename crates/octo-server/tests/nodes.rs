@@ -3257,3 +3257,109 @@ async fn only_managing_full_devices_fill_a_vault() {
     }
     panic!("the store kept taking vault requests from a public device");
 }
+
+#[tokio::test]
+async fn a_full_device_restores_private_from_a_store() {
+    use octo_core::storage::Space;
+    let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_millis(300)).await;
+    let id_a = a.id().await;
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let fa = a.hub.files();
+    fa.write(Space::Private, "diary/secret.txt", b"TOP-SECRET-RESTORE")
+        .unwrap();
+    fa.write(Space::Private, "big.bin", &big).unwrap();
+    fa.write(Space::Private, "mine.txt", b"from a").unwrap();
+    fa.mkdir(Space::Private, "empty").unwrap();
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 5).await;
+
+    println!("[Step 1/5] b lists the vaults c keeps, opened with the network's key");
+    let (s, v) = b.json("GET", &format!("/api/vault/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let owners = v["owners"].as_array().unwrap();
+    let of_a = owners.iter().find(|o| o["owner"] == json!(id_a)).unwrap();
+    assert_eq!(of_a["name"], json!("alpha"));
+    assert_eq!(of_a["files"], json!(3));
+    assert_eq!(of_a["bytes"], json!(big.len() + 18 + 6));
+
+    println!("[Step 2/5] b restores a's Private; its own file at the same path is kept");
+    let fb = b.hub.files();
+    fb.write(Space::Private, "mine.txt", b"b's own").unwrap();
+    let uri = format!("/api/vault/{id_c}/restore");
+    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"restored": 2, "skipped": 1, "failed": 0}));
+    assert_eq!(
+        fb.read(Space::Private, "diary/secret.txt").unwrap(),
+        b"TOP-SECRET-RESTORE"
+    );
+    assert_eq!(fb.read(Space::Private, "big.bin").unwrap(), big);
+    assert_eq!(fb.read(Space::Private, "mine.txt").unwrap(), b"b's own");
+    let listed = fb.list(Space::Private).unwrap();
+    assert!(listed.iter().any(|e| e.path == "empty"));
+
+    println!("[Step 3/5] restoring again changes nothing");
+    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"restored": 0, "skipped": 3, "failed": 0}));
+
+    println!("[Step 4/5] an owner c keeps nothing for, and a device that is no store");
+    // (b is full too, so c keeps b's own, empty vault: ask for a device that is nowhere.)
+    let nobody = "a".repeat(26);
+    let (s, _) = b.json("POST", &uri, Some(json!({"owner": nobody}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = b.json("GET", &format!("/api/vault/{id_a}"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    println!("[Step 5/5] the store itself, and b taken out of Private, may not restore");
+    let (s, _) = c.json("GET", &format!("/api/vault/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(set_private(&a, &id_b, "none").await, StatusCode::NO_CONTENT);
+    let mut refused = false;
+    for _ in 0..100 {
+        let (s, _) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+        if s == StatusCode::FORBIDDEN {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refused, "b restored after it left Private");
+}
+
+#[tokio::test]
+async fn a_restore_refuses_what_the_store_changed() {
+    use octo_core::storage::Space;
+    let (a, b, c, _id_b, id_c) = trio_with_vaults(Duration::from_millis(300)).await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    fa.write(Space::Private, "one.txt", b"first file").unwrap();
+    fa.write(Space::Private, "two.txt", b"second file").unwrap();
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
+    println!("[Step 1/2] c flips a byte of one blob and swaps the other for a copy of the first");
+    let blobs = c.dir.path().join("vault").join(&id_a).join("blobs");
+    let (one, two) = (&idx.entries[0].blob, &idx.entries[1].blob);
+    let mut bytes = std::fs::read(blobs.join(one)).unwrap();
+    let copy = bytes.clone();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(blobs.join(one), &bytes).unwrap();
+    std::fs::write(blobs.join(two), &copy).unwrap();
+    println!("[Step 2/2] b restores neither, and keeps no partial file");
+    let uri = format!("/api/vault/{id_c}/restore");
+    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"restored": 0, "skipped": 0, "failed": 2}));
+    assert!(b.hub.files().list(Space::Private).unwrap().is_empty());
+}
