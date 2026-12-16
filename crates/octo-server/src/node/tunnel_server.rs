@@ -190,12 +190,17 @@ pub(super) async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) 
         }
         return;
     }
-    if policy::is_upload(&head.method, &head.uri) && !shares::is_share_route(&head.uri) {
+    if (policy::is_upload(&head.method, &head.uri) && !shares::is_share_route(&head.uri))
+        || vault::streams(&head)
+    {
         // The body streams into the handler while it arrives; the answer may go out first.
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
         let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
         let w = f.writer();
         let pump = async {
+            // Owns the sender, so the body ends when the member's request does (a vault upload
+            // reads to the end; a multipart upload knows its end from the body itself).
+            let tx = tx;
             loop {
                 match f.next_body().await {
                     Ok(Some(c)) => {
@@ -256,7 +261,9 @@ async fn respond(
         Caller::Member { access, .. } if access::authorize(access, Action::ReadPrivate)
     );
     let (method, uri) = (head.method.clone(), head.uri.clone());
-    let resp = if shares::is_share_route(&head.uri) {
+    let resp = if vault::is_vault_route(&head.uri) {
+        vault::serve_vault(sh, peer, &head, body).await
+    } else if shares::is_share_route(&head.uri) {
         shares::serve_share(sh, peer, &head).await
     } else {
         dispatch(sh, caller, head, body).await

@@ -432,6 +432,10 @@ impl Actor {
                 if applied.own_changed {
                     // Taken out of Private: the master key goes now (`master` forgets it).
                     let _ = self.sh.master();
+                    // No longer a store: the vaults kept here go.
+                    let sh = self.sh.clone();
+                    self.sh
+                        .spawn(async move { sh.drop_vault_unless_kept().await });
                 }
                 self.on_changes(&applied.changed);
             }
@@ -502,6 +506,9 @@ impl Actor {
                 MemberState::Public | MemberState::Stores => {
                     self.ctl.clear_shares(id);
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
+                    if *state == MemberState::Stores {
+                        self.sh.vault_wake.notify_one();
+                    }
                 }
                 MemberState::Removed => {
                     self.ctl.clear(id);

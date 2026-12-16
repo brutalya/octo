@@ -179,3 +179,17 @@ fn old_tombstones_are_dropped_and_delete_removes_the_entry() {
     let paths: Vec<String> = s.list().unwrap().into_iter().map(|e| e.path).collect();
     assert_eq!(paths, vec!["dir"]);
 }
+
+#[test]
+fn hashed_entries_carry_the_content_hash_of_files() {
+    let d = tempfile::tempdir().unwrap();
+    let s = PrivateFiles::open(d.path(), key()).unwrap();
+    s.write("notes/a.txt", b"alpha").unwrap();
+    println!("[Step 1/1] a file has the hash of its plaintext, a directory none");
+    let list = s.hashed().unwrap();
+    let file = list.iter().find(|e| e.entry.path == "notes/a.txt").unwrap();
+    assert_eq!(file.hash, octo_core::files::private::content_hash(b"alpha"));
+    assert_eq!(file.entry.size, 5);
+    let dir = list.iter().find(|e| e.entry.path == "notes").unwrap();
+    assert_eq!(dir.hash, "");
+}

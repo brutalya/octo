@@ -100,6 +100,16 @@ impl MasterKey {
         hex(&self.0)
     }
 
+    /// A 32-byte subkey for one purpose, named by `label` (fixed forever once used).
+    pub(crate) fn derive(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        let mut h = Blake2s256::new();
+        h.update(b"octo-master-derive-v1");
+        h.update((label.len() as u64).to_le_bytes());
+        h.update(label);
+        h.update(self.0);
+        Zeroizing::new(h.finalize().into())
+    }
+
     pub fn from_hex(s: &str) -> Result<Self, RecoveryError> {
         if s.len() != 64 || !s.is_ascii() {
             return Err(RecoveryError::BadKey);

@@ -18,6 +18,7 @@ pub mod run;
 pub mod settings;
 pub mod shares;
 pub mod storage;
+pub mod vault;
 
 pub use config::Config;
 pub use error::CoreError;
