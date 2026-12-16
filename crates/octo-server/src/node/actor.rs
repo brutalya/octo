@@ -316,6 +316,9 @@ impl Actor {
                 if let Some(m) = self.sh.master_message(&peer) {
                     self.send_ctl(peer, &m).await;
                 }
+                if let Some(m) = self.sh.cert_message(&peer) {
+                    self.send_ctl(peer, &m).await;
+                }
             }
             Cmd::Recovery(peer) => {
                 if self.relay.is_none() || !self.sh.is_member(&peer) {
@@ -431,6 +434,8 @@ impl Actor {
             }
             Some("master_key") => self.sh.on_master_message(&from, bytes),
             Some("recovery_key") => self.sh.on_recovery_message(&from, bytes),
+            Some("member_cert") => self.sh.on_cert_message(&from, bytes),
+            Some("admission") => self.sh.on_admission_message(&from, bytes),
             _ => {
                 let applied = {
                     let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
@@ -521,6 +526,7 @@ impl Actor {
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                     if *state == MemberState::Stores {
                         self.sh.vault_wake.notify_one();
+                        let _ = self.sh.cmd.try_send(Cmd::Master(*id));
                     }
                 }
                 MemberState::Removed => {
@@ -643,7 +649,14 @@ impl Actor {
             self.send_ctl(peer, &c).await;
         }
         // After the decision log, so the peer knows it is in Private when the key comes.
+        // Devices let in with the phrase here, for a peer that has not heard of them.
+        for m in self.sh.admission_messages() {
+            self.send_ctl(peer, &m).await;
+        }
         if let Some(m) = self.sh.master_message(&peer) {
+            self.send_ctl(peer, &m).await;
+        }
+        if let Some(m) = self.sh.cert_message(&peer) {
             self.send_ctl(peer, &m).await;
         }
         if let Some(m) = self.sh.recovery_message() {

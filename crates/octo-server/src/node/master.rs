@@ -44,11 +44,11 @@ struct RecoveryMsg {
     by: NodeId,
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+pub(super) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != 2 * N || !s.is_ascii() {
         return None;
     }
@@ -327,7 +327,15 @@ impl Node {
         }
         // Stores get the vault sealed under this key now, not a round later.
         self.sh.vault_wake.notify_one();
-        let to: Vec<NodeId> = self.sh.membership().private_members().copied().collect();
+        // Devices in Private take the key, stores their certificate under it.
+        let to: Vec<NodeId> = self
+            .sh
+            .membership()
+            .members()
+            .iter()
+            .filter(|m| m.private != octo_net::access::PrivateAccess::None)
+            .map(|m| m.node_id)
+            .collect();
         for p in to {
             self.send_master(p).await;
         }

@@ -379,3 +379,46 @@ fn an_admission_with_a_bad_name_is_refused() {
     };
     assert!(!m.admit(&a, NOW).unwrap());
 }
+
+#[test]
+fn an_admission_taken_is_kept_to_pass_on_until_a_later_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("membership.json");
+    let (me, host) = (NodeKey::generate(), NodeKey::generate());
+    let mut m = Membership::load_or_create(&path).unwrap();
+    let mut h = Member::new(host.public(), "host");
+    h.private = PrivateAccess::Full;
+    m.add(h).unwrap();
+    m.set_me(me.node_id());
+    let rec = Recovery {
+        key: phrase_key(7).verifying_key().to_bytes(),
+        net_sig: sign(&phrase_key(7), &net_message(&m.network_id())),
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(m.apply_recovery(Some(&host.node_id()), rec).unwrap());
+    let dev = NodeKey::generate();
+    let a = admission(&phrase_key(7), &m.network_id(), &dev, 20);
+    assert!(m.admissions().is_empty());
+    assert!(m.admit(&a, NOW).unwrap());
+    println!("[Step 1/3] the admission is kept, on disk too");
+    assert_eq!(m.admissions(), vec![&a]);
+    let mut again = Membership::load_or_create(&path).unwrap();
+    again.set_me(me.node_id());
+    assert_eq!(again.admissions(), vec![&a]);
+    println!("[Step 2/3] a later admission of the same device replaces it");
+    let later = admission(&phrase_key(7), &m.network_id(), &dev, 25);
+    assert!(m.admit(&later, NOW).unwrap());
+    assert_eq!(m.admissions(), vec![&later]);
+    println!("[Step 3/3] a later removal ends it");
+    let removal = Change {
+        node_id: dev.node_id(),
+        state: MemberState::Removed,
+        ts: 30,
+        by: host.node_id(),
+    };
+    assert!(m.apply_change(&host.node_id(), &removal).unwrap());
+    assert!(m.admissions().is_empty());
+    m.reset().unwrap();
+    assert!(m.admissions().is_empty());
+}

@@ -375,7 +375,7 @@ pub async fn seek<F>(
     wait: Duration,
 ) -> Result<Recovered>
 where
-    F: Fn(&[u8; 32]) -> Admission,
+    F: Fn(&[u8; 32]) -> Admission + Sync,
 {
     let deadline = Instant::now() + wait;
     let mut relay = RelayHandle::connect(RelayClientConfig {
@@ -396,7 +396,7 @@ async fn seek_on(
     key: &NodeKey,
     recovery: &[u8; 32],
     cert_key: &[u8; 32],
-    admission: &dyn Fn(&[u8; 32]) -> Admission,
+    admission: &(dyn Fn(&[u8; 32]) -> Admission + Sync),
     deadline: Instant,
 ) -> Result<Recovered> {
     // Attempts per listener so far; `MAX_TRIES` once it is not to be tried again.
@@ -472,7 +472,7 @@ async fn attempt(
     key: &NodeKey,
     recovery: &[u8; 32],
     cert_key: &[u8; 32],
-    admission: &dyn Fn(&[u8; 32]) -> Admission,
+    admission: &(dyn Fn(&[u8; 32]) -> Admission + Sync),
     peer: NodeId,
     deadline: Instant,
 ) -> Attempt {
@@ -490,7 +490,7 @@ async fn exchange(
     key: &NodeKey,
     recovery: &[u8; 32],
     cert_key: &[u8; 32],
-    admission: &dyn Fn(&[u8; 32]) -> Admission,
+    admission: &(dyn Fn(&[u8; 32]) -> Admission + Sync),
     peer: NodeId,
     deadline: Instant,
 ) -> Result<Option<Recovered>> {

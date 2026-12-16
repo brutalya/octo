@@ -203,3 +203,30 @@ fn a_key_that_does_not_name_this_network_is_refused() {
             .unwrap()
     );
 }
+
+#[test]
+fn a_member_certificate_is_taken_from_a_managing_member_and_dropped_with_the_network() {
+    let (mut m, _me, host, other) = network();
+    assert!(m.cert().is_none());
+    assert!(!m.set_cert(&other.node_id(), [1; 64]).unwrap());
+    assert!(m.set_cert(&host.node_id(), [2; 64]).unwrap());
+    assert!(!m.set_cert(&host.node_id(), [2; 64]).unwrap());
+    assert_eq!(m.cert(), Some(&[2; 64]));
+    m.reset().unwrap();
+    assert!(m.cert().is_none());
+}
+
+#[test]
+fn a_member_certificate_is_kept_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("membership.json");
+    let host = NodeKey::generate();
+    let mut m = Membership::load_or_create(&path).unwrap();
+    let mut h = Member::new(host.public(), "host");
+    h.private = PrivateAccess::Full;
+    m.add(h).unwrap();
+    m.set_me(NodeKey::generate().node_id());
+    assert!(m.set_cert(&host.node_id(), [3; 64]).unwrap());
+    let again = Membership::load_or_create(&path).unwrap();
+    assert_eq!(again.cert(), Some(&[3; 64]));
+}
