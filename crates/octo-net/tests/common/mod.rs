@@ -55,6 +55,7 @@ pub fn fast_cfg(addr: SocketAddr, key: &NodeKey, network_id: [u8; 32]) -> RelayC
         network_id,
         backoff_base: Duration::from_millis(20),
         backoff_max: Duration::from_millis(200),
+        listen: false,
     }
 }
 

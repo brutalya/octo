@@ -184,6 +184,7 @@ impl Actor {
                 network_id,
                 backoff_base: Duration::from_millis(250),
                 backoff_max: Duration::from_secs(10),
+                listen: false,
             }));
         }
         *self.sh.link.lock().unwrap_or_else(|e| e.into_inner()) =

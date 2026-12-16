@@ -4,12 +4,18 @@
 //! Link protocol (all WebSocket binary messages):
 //! 1. C->R `[RELAY_VERSION=1] || noise_xx_msg1`
 //! 2. R->C `noise_xx_msg2`
-//! 3. C->R `noise_xx_msg3` with payload = `network_id` (32 bytes)
+//! 3. C->R `noise_xx_msg3` with payload = `network_id` (32 bytes), optionally followed by one
+//!    flags byte: `0x01` = listen (take frames sent to `ANY`). Relays before it refuse the
+//!    flags byte (the link closes before READY).
 //!    (`Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"octo-relay-v1"`). The relay's fresh
 //!    ephemeral is the challenge; msg3 proves possession of the client static key, which
 //!    fixes the node id. After that every message is one Noise transport message:
 //! - C->R `0x10 || to(16) || payload`  (SEND)
 //! - R->C `0x11 || from(16) || payload` (DELIVER; `from` is the authenticated sender)
+//! - `to` = `ANY` (16 zero bytes): delivered to every device listening on the sender's
+//!   network but the sender (at most `MAX_ANY_LISTENERS`, picked at random), so one listener
+//!   that drops frames cannot keep the sender from the others; `ERR_NO_LISTENER` when none
+//!   took it. Relays before it answer `ERR_PEER_UNAVAILABLE`.
 //! - R->C `0x12 || code` (ERROR), R->C `0x13` (READY, sent once after auth)
 //! - C->R `0x14` (KEEPALIVE): no payload, never forwarded. Clients send one every 30 s so an
 //!   authenticated connection that stays silent for `idle_timeout` (120 s) can be closed.
@@ -50,6 +56,12 @@ pub(crate) const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
 
 pub const ERR_PEER_UNAVAILABLE: u8 = 1;
 pub const ERR_BUSY: u8 = 3;
+/// A frame to `ANY`: no other device listens on this network.
+pub const ERR_NO_LISTENER: u8 = 4;
+/// A frame to `ANY` goes to at most this many listeners.
+pub const MAX_ANY_LISTENERS: usize = 8;
+/// msg3 flag: this connection takes frames sent to `ANY`.
+pub(crate) const FLAG_LISTEN: u8 = 0x01;
 
 /// Noise transport state of the node<->relay link.
 pub(crate) struct Link(pub TransportState);
@@ -165,6 +177,7 @@ impl TokenBucket {
 struct Peer {
     conn: u64,
     tx: mpsc::Sender<Vec<u8>>,
+    listens: bool,
 }
 
 struct Inner {
@@ -221,9 +234,40 @@ impl Relay {
         }
     }
 
-    /// Only peers registered under the *sender's* network are visible.
-    fn lookup(&self, net: &[u8; 32], node: &NodeId) -> Option<mpsc::Sender<Vec<u8>>> {
-        self.nets().get(net)?.get(node).map(|p| p.tx.clone())
+    /// Only peers registered under the *sender's* network are visible. `ANY`: up to
+    /// `MAX_ANY_LISTENERS` listeners other than `me`, picked at random.
+    fn lookup(
+        &self,
+        net: &[u8; 32],
+        node: &NodeId,
+        me: &NodeId,
+    ) -> std::result::Result<Vec<mpsc::Sender<Vec<u8>>>, u8> {
+        let nets = self.nets();
+        let peers = nets.get(net);
+        if *node != NodeId::ANY {
+            return peers
+                .and_then(|n| n.get(node))
+                .map(|p| vec![p.tx.clone()])
+                .ok_or(ERR_PEER_UNAVAILABLE);
+        }
+        let mut listeners: Vec<mpsc::Sender<Vec<u8>>> = peers
+            .into_iter()
+            .flat_map(|n| n.iter())
+            .filter(|(id, p)| p.listens && *id != me)
+            .map(|(_, p)| p.tx.clone())
+            .collect();
+        drop(nets);
+        if listeners.is_empty() {
+            return Err(ERR_NO_LISTENER);
+        }
+        // Partial Fisher-Yates: the first `MAX_ANY_LISTENERS` become a uniform random pick.
+        let take = listeners.len().min(MAX_ANY_LISTENERS);
+        for i in 0..take {
+            let j = i + rand::random::<u64>() as usize % (listeners.len() - i);
+            listeners.swap(i, j);
+        }
+        listeners.truncate(take);
+        Ok(listeners)
     }
 }
 
@@ -268,7 +312,7 @@ async fn ws_handler(
         })
 }
 
-async fn handshake(relay: &Relay, ws: &mut WebSocket) -> Option<(Link, NodeId, [u8; 32])> {
+async fn handshake(relay: &Relay, ws: &mut WebSocket) -> Option<(Link, NodeId, [u8; 32], bool)> {
     let m1 = recv_bin_stream(ws).await?;
     let (ver, m1) = m1.split_first()?;
     if *ver != RELAY_VERSION {
@@ -289,22 +333,28 @@ async fn handshake(relay: &Relay, ws: &mut WebSocket) -> Option<(Link, NodeId, [
         .ok()?;
     let m3 = recv_bin_stream(ws).await?;
     let n = hs.read_message(&m3, &mut buf).ok()?;
-    let net: [u8; 32] = buf[..n].try_into().ok()?;
+    let (net, listens) = match &buf[..n] {
+        [net @ .., flags] if net.len() == 32 && *flags & !FLAG_LISTEN == 0 => {
+            (net, *flags == FLAG_LISTEN)
+        }
+        net => (net, false),
+    };
+    let net: [u8; 32] = net.try_into().ok()?;
     let pk: [u8; 32] = hs.get_remote_static()?.try_into().ok()?;
     let link = Link(hs.into_transport_mode().ok()?);
-    Some((link, NodeId::from_pubkey(&pk), net))
+    Some((link, NodeId::from_pubkey(&pk), net, listens))
 }
 
 async fn handle_socket(relay: &Relay, mut ws: WebSocket) {
     let hs =
         tokio::time::timeout(relay.0.limits.handshake_timeout, handshake(relay, &mut ws)).await;
-    let Ok(Some((link, me, net))) = hs else {
+    let Ok(Some((link, me, net, listens))) = hs else {
         return;
     };
     let link: SharedLink = Arc::new(Mutex::new(link));
     let (tx, rx) = mpsc::channel::<Vec<u8>>(relay.0.limits.queue);
     let conn = relay.0.next_conn.fetch_add(1, Ordering::Relaxed);
-    relay.register(net, me, Peer { conn, tx });
+    relay.register(net, me, Peer { conn, tx, listens });
     run_connection(relay, ws, link, rx, me, net).await;
     relay.unregister(net, me, conn);
 }
@@ -405,9 +455,9 @@ async fn read_loop(
         let Ok(to) = <[u8; 16]>::try_from(&pt[1..17]) else {
             return;
         };
-        let code = match relay.lookup(&net, &NodeId::from_bytes(to)) {
-            None => Some(ERR_PEER_UNAVAILABLE),
-            Some(tx) => {
+        let code = match relay.lookup(&net, &NodeId::from_bytes(to), &me) {
+            Err(c) => Some(c),
+            Ok(txs) => {
                 let mut m = Vec::with_capacity(17 + payload.len());
                 m.push(T_DELIVER);
                 m.extend_from_slice(me.as_bytes());
@@ -415,10 +465,27 @@ async fn read_loop(
                 // Backpressure again: a full queue stops reading this connection until the
                 // receiver takes frames, never drops one. A receiver stuck longer than a write
                 // may take is closed by its own writer; the frame is then refused as busy.
-                match tokio::time::timeout(l.write_timeout, tx.send(m)).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(_)) => Some(ERR_PEER_UNAVAILABLE),
-                    Err(_) => Some(ERR_BUSY),
+                // Several listeners (`ANY`) are written to at once; one taking it is delivery.
+                let sends = txs.iter().map(|tx| {
+                    let m = m.clone();
+                    async move {
+                        match tokio::time::timeout(l.write_timeout, tx.send(m)).await {
+                            Ok(Ok(())) => None,
+                            Ok(Err(_)) => Some(ERR_PEER_UNAVAILABLE),
+                            Err(_) => Some(ERR_BUSY),
+                        }
+                    }
+                });
+                let codes = futures_util::future::join_all(sends).await;
+                if codes.iter().any(Option::is_none) {
+                    None
+                } else if codes.contains(&Some(ERR_BUSY)) {
+                    Some(ERR_BUSY)
+                } else if NodeId::from_bytes(to) == NodeId::ANY {
+                    // Every picked listener left meanwhile.
+                    Some(ERR_NO_LISTENER)
+                } else {
+                    Some(ERR_PEER_UNAVAILABLE)
                 }
             }
         };
