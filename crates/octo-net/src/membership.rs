@@ -310,9 +310,9 @@ impl Recovery {
         (self.ts, self.by.to_string()) > (other.ts, other.by.to_string())
     }
 
-    /// A real ed25519 public key (on the curve).
+    /// A real ed25519 public key: on the curve and not of small order.
     fn valid(&self) -> bool {
-        ed25519_dalek::VerifyingKey::from_bytes(&self.key).is_ok()
+        ed25519_dalek::VerifyingKey::from_bytes(&self.key).is_ok_and(|k| !k.is_weak())
     }
 }
 
@@ -891,14 +891,18 @@ impl Membership {
         self.recovery.as_ref()
     }
 
-    /// Takes the recovery key `r`: from this device itself (`from` is `None`, it holds the
-    /// master key) or from a member that may manage, guests included. Only a valid key, and
-    /// only if later than the one on record. Returns whether it was taken.
+    /// Takes the recovery key `r`. From this device itself (`from` is `None`: the key of the
+    /// master key it holds) always, as the master key decides. From a member that may manage
+    /// (guests take it too) only if later than the one on record; a device that holds the
+    /// master key does not ask here. Only a valid key. Returns whether it changed.
     pub fn apply_recovery(&mut self, from: Option<&NodeId>, r: Recovery) -> Result<bool> {
-        if from.is_some_and(|f| !self.may(f, Action::Manage)) || !r.valid() {
+        if !r.valid() || self.recovery.as_ref() == Some(&r) {
             return Ok(false);
         }
-        if self.recovery.as_ref().is_some_and(|h| !r.newer_than(h)) {
+        if let Some(f) = from
+            && (!self.may(f, Action::Manage)
+                || self.recovery.as_ref().is_some_and(|h| !r.newer_than(h)))
+        {
             return Ok(false);
         }
         let mut next = self.clone();

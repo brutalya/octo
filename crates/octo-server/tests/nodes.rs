@@ -3068,23 +3068,21 @@ fn recovery_of(words: &[String]) -> Value {
 #[tokio::test]
 async fn every_member_learns_the_recovery_key_and_only_full_ones_the_master_key() {
     let (a, b, c, _id_b, id_c) = trio_with_guest().await;
-    assert_eq!(recovery_at(&c).await, Value::Null);
-    println!("[Step 1/3] a makes the phrase: its recovery key is the phrase's");
-    let (words, id) = new_phrase(&a).await;
-    let want = recovery_of(&words);
-    assert_eq!(recovery_at(&a).await, want);
-    println!("[Step 2/3] the full device b and the guest c learn it, c gets no master key");
-    wait_recovery(&b, &want).await;
-    wait_recovery(&c, &want).await;
-    wait_master(&b, &id).await;
-    assert_eq!(master_at(&c).await, Value::Null);
-    println!("[Step 3/3] a store learns it too");
+    println!("[Step 1/3] c stores Private before there is a phrase");
     assert_eq!(
         set_private(&a, &id_c, "stores").await,
         StatusCode::NO_CONTENT
     );
     wait_private(&b, &id_c, "stores").await;
-    assert_eq!(recovery_at(&c).await, want);
+    assert_eq!(recovery_at(&c).await, Value::Null);
+    println!("[Step 2/3] a makes the phrase: its recovery key is the phrase's");
+    let (words, id) = new_phrase(&a).await;
+    let want = recovery_of(&words);
+    assert_eq!(recovery_at(&a).await, want);
+    println!("[Step 3/3] the full device b and the store c learn it, c gets no master key");
+    wait_recovery(&b, &want).await;
+    wait_recovery(&c, &want).await;
+    wait_master(&b, &id).await;
     assert_eq!(master_at(&c).await, Value::Null);
 }
 

@@ -142,3 +142,32 @@ fn the_recovery_key_is_kept_on_disk_and_dropped_with_the_network() {
             .is_none()
     );
 }
+
+#[test]
+fn a_weak_key_is_refused() {
+    let (mut m, _me, host, _) = network();
+    // The identity point: every signature check against it would fail.
+    let mut weak = [0u8; 32];
+    weak[0] = 1;
+    let r = Recovery {
+        key: weak,
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(!m.apply_recovery(Some(&host.node_id()), r).unwrap());
+    assert!(m.recovery().is_none());
+}
+
+#[test]
+fn the_key_of_the_master_key_held_here_wins_over_a_later_one() {
+    let (mut m, me, host, _) = network();
+    println!("[Step 1/2] a managing member sends a key dated later");
+    assert!(
+        m.apply_recovery(Some(&host.node_id()), rec(5, 100, &host))
+            .unwrap()
+    );
+    println!("[Step 2/2] this device holds the master key: its own key replaces it");
+    assert!(m.apply_recovery(None, rec(6, 50, &me)).unwrap());
+    assert_eq!(m.recovery().unwrap().key, pubkey(6));
+    assert!(!m.apply_recovery(None, rec(6, 50, &me)).unwrap());
+}
