@@ -236,6 +236,7 @@ impl From<Trust> for MemberState {
 /// One decision about a member's trust or membership. The latest per member wins, ordered by
 /// `(ts, by)`: an older or replayed decision changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "ChangeWire", from = "ChangeWire")]
 pub struct Change {
     pub node_id: NodeId,
     pub state: MemberState,
@@ -243,6 +244,47 @@ pub struct Change {
     pub ts: u64,
     /// The device that made it.
     pub by: NodeId,
+}
+
+/// `Change` on the wire and on disk: `stores` goes as `state: public` plus `stores: true`, so a
+/// node from before the stores level reads it as a guest (and keeps parsing the rest of the
+/// log) instead of dropping it and keeping the device in Private.
+#[derive(Serialize, Deserialize)]
+struct ChangeWire {
+    node_id: NodeId,
+    state: MemberState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stores: bool,
+    ts: u64,
+    by: NodeId,
+}
+
+impl From<Change> for ChangeWire {
+    fn from(c: Change) -> Self {
+        let stores = c.state == MemberState::Stores;
+        ChangeWire {
+            node_id: c.node_id,
+            state: if stores { MemberState::Public } else { c.state },
+            stores,
+            ts: c.ts,
+            by: c.by,
+        }
+    }
+}
+
+impl From<ChangeWire> for Change {
+    fn from(w: ChangeWire) -> Self {
+        let state = match w.state {
+            MemberState::Public if w.stores => MemberState::Stores,
+            s => s,
+        };
+        Change {
+            node_id: w.node_id,
+            state,
+            ts: w.ts,
+            by: w.by,
+        }
+    }
 }
 
 impl Change {
@@ -612,7 +654,15 @@ impl Membership {
         if !self.may(from, Action::Manage) || !self.accepts(c) {
             return Ok(false);
         }
-        let raises = matches!(c.state, MemberState::Full | MemberState::Stores);
+        // `stores` raises only a device without Private; from `full` it is a demotion, which
+        // the demoted device may pass on.
+        let raises = match c.state {
+            MemberState::Full => true,
+            MemberState::Stores => self
+                .get(&c.node_id)
+                .is_none_or(|m| m.private == PrivateAccess::None),
+            MemberState::Public | MemberState::Removed => false,
+        };
         if raises && (c.node_id == *from || c.node_id == c.by) {
             return Ok(false);
         }

@@ -309,8 +309,64 @@ fn stores_is_a_network_wide_decision_that_gives_no_plaintext_private() {
     assert!(!m.in_private(&vps.node_id()));
     assert!(!m.may(&vps.node_id(), Action::ReadPrivate));
     assert_eq!(member.trust(), Trust::Public);
-    println!("[Step 3/3] the decision travels as `stores`");
-    assert_eq!(serde_json::to_value(&c).unwrap()["state"], json!("stores"));
+    println!("[Step 3/3] it travels as `public` plus `stores`, so older nodes take a guest");
+    let wire = serde_json::to_value(&c).unwrap();
+    assert_eq!(wire["state"], json!("public"));
+    assert_eq!(wire["stores"], json!(true));
+    let back: Change = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, c);
+}
+
+/// `Change` as nodes before the stores level parse it (no unknown-field check).
+#[derive(serde::Deserialize, Debug)]
+struct OldChange {
+    state: OldState,
+}
+
+#[derive(serde::Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum OldState {
+    Full,
+    Public,
+    Removed,
+}
+
+#[test]
+fn an_older_node_reads_a_stores_decision_as_a_guest() {
+    let (host, vps) = (NodeKey::generate(), NodeKey::generate());
+    let mk = |state| Change {
+        node_id: vps.node_id(),
+        state,
+        ts: 10,
+        by: host.node_id(),
+    };
+    let read = |c: &Change| {
+        let old: OldChange = serde_json::from_value(serde_json::to_value(c).unwrap()).unwrap();
+        old.state
+    };
+    assert_eq!(read(&mk(MemberState::Stores)), OldState::Public);
+    assert_eq!(read(&mk(MemberState::Full)), OldState::Full);
+    assert_eq!(read(&mk(MemberState::Public)), OldState::Public);
+    assert_eq!(read(&mk(MemberState::Removed)), OldState::Removed);
+    let plain = serde_json::to_value(mk(MemberState::Public)).unwrap();
+    assert!(plain.get("stores").is_none(), "nothing new on other states");
+}
+
+#[test]
+fn a_demoted_device_may_pass_on_its_own_demotion() {
+    let (mut m, _me, host) = with_full_host();
+    let b = NodeKey::generate();
+    let mut mb = Member::new(b.public(), "b");
+    mb.private = PrivateAccess::Full;
+    m.add(mb).unwrap();
+    let demoted = Change {
+        node_id: b.node_id(),
+        state: MemberState::Stores,
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(m.apply_change(&b.node_id(), &demoted).unwrap());
+    assert_eq!(m.get(&b.node_id()).unwrap().private, PrivateAccess::Stores);
 }
 
 #[test]
