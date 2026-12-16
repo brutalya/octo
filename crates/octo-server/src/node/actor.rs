@@ -499,7 +499,7 @@ impl Actor {
         let mut removed = false;
         for (id, state) in changed {
             match state {
-                MemberState::Public => {
+                MemberState::Public | MemberState::Stores => {
                     self.ctl.clear_shares(id);
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                 }

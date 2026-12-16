@@ -952,6 +952,10 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/nodes", get(list_nodes))
         .route("/nodes/{id}", axum::routing::delete(remove_node))
         .route("/nodes/{id}/trust", axum::routing::patch(set_node_trust))
+        .route(
+            "/nodes/{id}/private",
+            axum::routing::patch(set_node_private),
+        )
         .route("/nodes/{id}/agents", axum::routing::patch(set_node_agents))
         .route("/nodes/{id}/{*rest}", any(forward_to_node))
         .route("/relay", get(relay_status))
@@ -1129,6 +1133,20 @@ async fn set_node_trust(
     Json(b): Json<TrustBody>,
 ) -> Result<StatusCode, NodeError> {
     n.set_trust(&id, b.trust).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PrivateBody {
+    private: octo_core::nodes::PrivateLevel,
+}
+
+async fn set_node_private(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+    Json(b): Json<PrivateBody>,
+) -> Result<StatusCode, NodeError> {
+    n.set_private(&id, b.private).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

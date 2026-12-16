@@ -12,6 +12,17 @@ pub enum TrustLevel {
     Public,
 }
 
+/// A member's network-wide access to Private: `stores` devices hold sealed copies without
+/// the keys to read them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PrivateLevel {
+    None,
+    Stores,
+    Full,
+}
+
 /// The first characters of a node id: enough to tell two devices with one name apart.
 pub fn short_id(node_id: &str) -> &str {
     node_id.get(..4).unwrap_or(node_id)
@@ -45,6 +56,10 @@ pub struct NodeInfo {
     pub trust: Option<TrustLevel>,
     /// Whether this node lets the member run CLI agents here; `null` for the node itself.
     pub agents: Option<bool>,
+    /// Network-wide Private access of the member; absent for the node itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub private: Option<PrivateLevel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
