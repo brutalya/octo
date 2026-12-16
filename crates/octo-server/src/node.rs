@@ -3,6 +3,7 @@
 //! talk to it through commands. Tunneled requests are dispatched into the local router in-process.
 mod actor;
 mod liveness;
+mod master;
 mod pairing_flow;
 mod pull;
 mod shares;
@@ -136,6 +137,8 @@ pub enum NodeError {
         "Only a device marked Mine can change other devices; this one is a guest in the network"
     )]
     GuestDecides,
+    #[error("This network already has a recovery phrase")]
+    HasPhrase,
     #[error("the relay code must be a ws:// or wss:// address")]
     BadRelay,
     #[error("invalid path")]
@@ -168,6 +171,9 @@ enum Cmd {
     Reset(NodeId, Option<Link>),
     Reconfigure,
     Control(NodeId, Vec<u8>),
+    /// Send the master key to the peer if it is in Private at send time; never queued (a
+    /// session open sends it anyway), so a key cannot outlive a later downgrade in a queue.
+    Master(NodeId),
     /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
     Removed(NodeId),
     /// The peer was taken out of Private here: drop share messages queued for it.
@@ -243,6 +249,10 @@ struct Shared {
     link: Mutex<Option<LinkStatus>>,
     /// File transfers to this device ("Get here", "Move to Private").
     transfers: transfers::Registry,
+    /// `keys/master.key`: the master key of Private while this device is in Private.
+    master_path: std::path::PathBuf,
+    /// Serializes reads and writes of the master key file.
+    master_lock: Mutex<()>,
 }
 
 /// At most one share pull per peer; `dirty` requests another run after the current one.
@@ -433,6 +443,10 @@ impl Shared {
             }
             ids
         };
+        // The master key belonged to the network left: deleted now (it no longer matches).
+        if let Err(e) = self.master() {
+            eprintln!("octo: forgetting the master key: {e}");
+        }
         // Out of the network, out of every unit: the files held here stay as Private files.
         match self.shares() {
             Ok(s) => s.depart_all(),
@@ -504,6 +518,8 @@ impl Node {
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),
             transfers: transfers::Registry::default(),
+            master_path: data_dir.join("keys").join("master.key"),
+            master_lock: Mutex::new(()),
         });
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
         let task = actor.abort_handle();
@@ -698,6 +714,9 @@ impl Node {
             (change, to)
         };
         self.announce_change(&change, &to).await;
+        if trust == Trust::Full {
+            self.send_master(peer).await;
+        }
         if trust == Trust::Public {
             let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));

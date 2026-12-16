@@ -305,6 +305,17 @@ impl Actor {
                     self.maybe_connect(peer).await;
                 }
             }
+            Cmd::Master(peer) => {
+                if self.relay.is_none() || !self.sh.is_member(&peer) {
+                    return;
+                }
+                if !self.sessions.is_established(&peer) {
+                    return self.maybe_connect(peer).await;
+                }
+                if let Some(m) = self.sh.master_message(&peer) {
+                    self.send_ctl(peer, &m).await;
+                }
+            }
         }
     }
 
@@ -406,6 +417,7 @@ impl Actor {
             Some("share_log" | "share_key") => {
                 let _ = self.sh.share_tx.send(ShareMsg::Ctl(from, bytes.to_vec()));
             }
+            Some("master_key") => self.sh.on_master_message(&from, bytes),
             _ => {
                 let applied = {
                     let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
@@ -416,6 +428,10 @@ impl Actor {
                 };
                 if let Some(by) = applied.removed_by {
                     return self.on_removed(from, by);
+                }
+                if applied.own_changed {
+                    // Taken out of Private: the master key goes now (`master` forgets it).
+                    let _ = self.sh.master();
                 }
                 self.on_changes(&applied.changed);
             }
@@ -493,7 +509,11 @@ impl Actor {
                     removed = true;
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                 }
-                MemberState::Full => trigger_sync(&self.sh, *id),
+                MemberState::Full => {
+                    trigger_sync(&self.sh, *id);
+                    // Whoever decided may not hold the key; every holder hands it over.
+                    let _ = self.sh.cmd.try_send(Cmd::Master(*id));
+                }
             }
         }
         if removed {
@@ -601,6 +621,10 @@ impl Actor {
         }
         for c in self.ctl.take(&peer) {
             self.send_ctl(peer, &c).await;
+        }
+        // After the decision log, so the peer knows it is in Private when the key comes.
+        if let Some(m) = self.sh.master_message(&peer) {
+            self.send_ctl(peer, &m).await;
         }
         // Share units: logs the peer has a record in, then the keys it should hold.
         for m in shares::catch_up(&self.sh, &peer) {
