@@ -3157,6 +3157,43 @@ async fn a_storing_device_keeps_sealed_copies_of_private() {
     panic!("c kept its vault after leaving `stores`");
 }
 
+#[tokio::test]
+async fn a_store_made_again_gets_its_vault_back_at_once() {
+    use octo_core::storage::Space;
+    // Pushes only when woken: the interval never comes in this test.
+    let (a, b, c, _id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "kept.txt", b"kept")
+        .unwrap();
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    println!("[Step 1/3] c made a store gets the vault at once");
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    println!("[Step 2/3] c no longer a store drops it");
+    assert_eq!(set_private(&a, &id_c, "none").await, StatusCode::NO_CONTENT);
+    let mut gone = false;
+    for _ in 0..100 {
+        if !c.dir.path().join("vault").exists() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "c kept its vault after leaving `stores`");
+    println!("[Step 3/3] c made a store again gets it back, though nothing changed on a");
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+}
+
 /// `n` asks device `at` which blobs it lacks; the status.
 async fn vault_missing(n: &N, at: &str) -> StatusCode {
     let uri = format!("/api/nodes/{at}/sync/vault/missing");

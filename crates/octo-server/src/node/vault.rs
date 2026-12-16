@@ -196,7 +196,8 @@ async fn take(
     put: impl FnOnce(&mut dyn std::io::Read) -> Result<(), VaultError> + Send + 'static,
 ) -> Response<Body> {
     let files = sh.hub.files().clone();
-    match tokio::task::spawn_blocking(move || files.ensure_space(Space::Private, size)).await {
+    // `size` is already sealed: no overhead to add, as for a Public file.
+    match tokio::task::spawn_blocking(move || files.ensure_space(Space::Public, size)).await {
         Ok(Ok(())) => {}
         Ok(Err(FilesError::NoSpace { .. })) => {
             return reply(StatusCode::INSUFFICIENT_STORAGE, "not enough space");
@@ -224,7 +225,13 @@ async fn take(
             }
         }
     }
-    match writer.await {
+    let done = writer.await;
+    // Stopped storing while this was written (the drop may have run before it landed).
+    if !sh.keeps_vault() {
+        sh.drop_vault_unless_kept().await;
+        return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
+    }
+    match done {
         Ok(Ok(())) => no_content(),
         Ok(Err(e)) => vault_reply(e),
         Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
@@ -240,7 +247,9 @@ pub(super) async fn vault_loop(sh: Arc<Shared>) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(sh.opts.vault_every) => {}
-            _ = sh.vault_wake.notified() => {}
+            // Woken when a device becomes a store: it may have dropped what it held before,
+            // so what each store got last says nothing any more.
+            _ = sh.vault_wake.notified() => pushed.clear(),
         }
         push_all(&sh, &mut pushed).await;
     }
@@ -363,9 +372,15 @@ async fn push_to(
         let m: Missing = serde_json::from_slice(&got).map_err(|_| NodeError::Internal)?;
         missing.extend(m.missing);
     }
+    let by_blob: HashMap<&str, &VaultEntry> = idx
+        .entries
+        .iter()
+        .filter(|e| !e.blob.is_empty())
+        .map(|e| (e.blob.as_str(), e))
+        .collect();
     let mut changed = false;
     for id in missing {
-        let Some(e) = idx.entries.iter().find(|e| e.blob == id) else {
+        let Some(&e) = by_blob.get(id.as_str()) else {
             continue; // not asked for: a keeper answering with others is ignored
         };
         match push_blob(sh, keys, peer, e).await {
@@ -431,10 +446,13 @@ async fn push_blob(
     });
     let uri = format!("blob/{}?size={}", e.blob, encrypted_len(size));
     let sent = call(sh, peer, "PUT", &uri, body).await;
-    if !sealing.await.unwrap_or(false) {
+    let sealed = sealing.await.unwrap_or(false);
+    // A refusal stops the body early: it is the answer, not a changed file.
+    sent?;
+    if !sealed {
         return Err(PushError::Changed);
     }
-    sent.map(|_| ())
+    Ok(())
 }
 
 /// One vault request to `peer`; the answer's body when it is a success.
@@ -454,7 +472,12 @@ async fn call(
     let resp = match early {
         Some(h) => h,
         None => {
-            match tokio::time::timeout(UPLOAD_ANSWER_TIMEOUT, f.read_head::<RespHead>()).await {
+            // An upload is answered once stored; the small POSTs at once.
+            let wait = match method {
+                "PUT" => UPLOAD_ANSWER_TIMEOUT,
+                _ => sh.opts.answer_timeout,
+            };
+            match tokio::time::timeout(wait, f.read_head::<RespHead>()).await {
                 Ok(Ok(h)) => h,
                 _ => return Err(NodeError::Unreachable.into()),
             }
