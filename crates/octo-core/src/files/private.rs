@@ -318,13 +318,24 @@ impl PrivateFiles {
 
     /// Streams `src` into a new blob, then points `path` at it (replacing an older version).
     pub fn write_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
-        self.write_from_mode(path, src, false)
+        self.write_from_mode(path, src, false, None)
     }
 
     /// As [`Self::write_from`], but fails with `Exists` (and keeps nothing) when `path`
     /// exists by the time the blob is written: a pull never replaces a file put here meanwhile.
     pub fn write_new_from(&self, path: &str, src: &mut dyn Read) -> Result<FileEntry, FilesError> {
-        self.write_from_mode(path, src, true)
+        self.write_from_mode(path, src, true, None)
+    }
+
+    /// As [`Self::write_new_from`], but keeps nothing (`HashMismatch`) unless the content
+    /// hashes to `hash`: the file never shows up in the index with other content.
+    pub fn write_new_checked(
+        &self,
+        path: &str,
+        src: &mut dyn Read,
+        hash: &str,
+    ) -> Result<FileEntry, FilesError> {
+        self.write_from_mode(path, src, true, Some(hash))
     }
 
     fn write_from_mode(
@@ -332,6 +343,7 @@ impl PrivateFiles {
         path: &str,
         src: &mut dyn Read,
         create_only: bool,
+        expect: Option<&str>,
     ) -> Result<FileEntry, FilesError> {
         let path = non_root(path)?;
         let check = |index: &Index| -> Result<(), FilesError> {
@@ -348,6 +360,10 @@ impl PrivateFiles {
         // Fail early, before streaming; checked again once the blob is written.
         check(&self.lock())?;
         let (id, hash, size) = self.store_blob(src)?;
+        if expect.is_some_and(|h| h != hash) {
+            self.remove_blob(&id);
+            return Err(FilesError::HashMismatch);
+        }
         let mut index = self.lock();
         if let Err(e) = check(&index) {
             self.remove_blob(&id);

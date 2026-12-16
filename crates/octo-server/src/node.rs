@@ -6,6 +6,7 @@ mod liveness;
 mod master;
 mod pairing_flow;
 mod pull;
+mod restore;
 mod shares;
 mod sync;
 mod transfers;
@@ -152,6 +153,16 @@ pub enum NodeError {
     GuestDecides,
     #[error("This network already has a recovery phrase")]
     HasPhrase,
+    #[error("This network has no recovery phrase yet")]
+    NoPhrase,
+    #[error("Only a device marked Mine can restore Private")]
+    NotMine,
+    #[error("That device keeps no vaults for this one")]
+    VaultRefused,
+    #[error("No such vault on that device")]
+    NoVault,
+    #[error("That vault does not open with this network's recovery phrase")]
+    VaultSealed,
     #[error("the relay code must be a ws:// or wss:// address")]
     BadRelay,
     #[error("invalid path")]

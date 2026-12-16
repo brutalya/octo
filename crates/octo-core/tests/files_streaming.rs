@@ -333,3 +333,27 @@ fn private_create_only_leaves_no_orphan_blob() {
     assert!(matches!(r, Err(FilesError::Exists)), "{r:?}");
     assert_eq!(blob_files(&dir.path().join("private")), before);
 }
+
+#[test]
+fn private_checked_write_keeps_nothing_on_a_wrong_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::open(dir.path(), "n1").unwrap();
+    files.write(Space::Private, "keep.bin", b"one").unwrap();
+    let before = blob_files(&dir.path().join("private"));
+    let wrong = content_hash(b"other");
+    let r = files.write_private_checked("x.bin", &mut &b"two"[..], &wrong);
+    assert!(matches!(r, Err(FilesError::HashMismatch)), "{r:?}");
+    assert!(matches!(
+        files.size(Space::Private, "x.bin"),
+        Err(FilesError::NotFound)
+    ));
+    assert_eq!(blob_files(&dir.path().join("private")), before);
+    // The right hash lands, create-only.
+    let right = content_hash(b"two");
+    let e = files
+        .write_private_checked("x.bin", &mut &b"two"[..], &right)
+        .unwrap();
+    assert_eq!(e.size, 3);
+    let r = files.write_private_checked("x.bin", &mut &b"two"[..], &right);
+    assert!(matches!(r, Err(FilesError::Exists)), "{r:?}");
+}
