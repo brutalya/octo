@@ -293,6 +293,29 @@ impl Change {
     }
 }
 
+/// The public recovery key of the network (network v2): derived from the recovery phrase, known
+/// to every member so any of them can check a device that proves the phrase. `ts` and `by` are
+/// the master key's decision; a later one wins, on equal `ts` the larger `by` (as text), the
+/// same order the master key follows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    #[serde(with = "hex32")]
+    pub key: [u8; 32],
+    pub ts: u64,
+    pub by: NodeId,
+}
+
+impl Recovery {
+    fn newer_than(&self, other: &Recovery) -> bool {
+        (self.ts, self.by.to_string()) > (other.ts, other.by.to_string())
+    }
+
+    /// A real ed25519 public key (on the curve).
+    fn valid(&self) -> bool {
+        ed25519_dalek::VerifyingKey::from_bytes(&self.key).is_ok()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     network_key: String,
@@ -317,6 +340,9 @@ struct Stored {
     /// The latest decision about this device itself, as a full member told it.
     #[serde(default)]
     own_state: Option<Change>,
+    /// The network's public recovery key, once a recovery phrase was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
 }
 
 #[derive(Clone)]
@@ -330,6 +356,7 @@ pub struct Membership {
     own_name: Option<(String, u64)>,
     /// The latest decision about this device (a full member made it public, or full again).
     own_state: Option<Change>,
+    recovery: Option<Recovery>,
     /// This device's node id (not stored): decisions about it are its own state.
     me: Option<NodeId>,
 }
@@ -362,6 +389,7 @@ impl Membership {
             removed_by: None,
             own_name: None,
             own_state: None,
+            recovery: None,
             me: None,
         }
     }
@@ -418,6 +446,7 @@ impl Membership {
                     removed_by: s.removed_by,
                     own_name: s.own_name.map(|n| (n, s.own_name_ts)),
                     own_state: s.own_state,
+                    recovery: s.recovery,
                     me: None,
                 };
                 let repaired = legacy && m.repair_old_guest();
@@ -453,6 +482,7 @@ impl Membership {
             own_name: next.own_name.as_ref().map(|(n, _)| n.clone()),
             own_name_ts: next.own_name.as_ref().map_or(0, |(_, t)| *t),
             own_state: next.own_state.clone(),
+            recovery: next.recovery.clone(),
         };
         let json = Zeroizing::new(serde_json::to_vec_pretty(&stored)?);
         // Write a private temp file, then rename over the target: atomic and never world-readable.
@@ -849,8 +879,32 @@ impl Membership {
             removed_by: None,
             own_name: self.own_name.clone(),
             own_state,
+            recovery: None,
             me: self.me,
         })
+    }
+
+    // ------------------------------------------------------------ recovery key
+
+    /// The network's public recovery key, if a recovery phrase was made.
+    pub fn recovery(&self) -> Option<&Recovery> {
+        self.recovery.as_ref()
+    }
+
+    /// Takes the recovery key `r`: from this device itself (`from` is `None`, it holds the
+    /// master key) or from a member that may manage, guests included. Only a valid key, and
+    /// only if later than the one on record. Returns whether it was taken.
+    pub fn apply_recovery(&mut self, from: Option<&NodeId>, r: Recovery) -> Result<bool> {
+        if from.is_some_and(|f| !self.may(f, Action::Manage)) || !r.valid() {
+            return Ok(false);
+        }
+        if self.recovery.as_ref().is_some_and(|h| !r.newer_than(h)) {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        next.recovery = Some(r);
+        self.commit(next)?;
+        Ok(true)
     }
 
     // ------------------------------------------------------------ display names

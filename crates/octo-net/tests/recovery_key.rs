@@ -1,0 +1,144 @@
+//! Network v2 recovery key: the public half of the key derived from the recovery phrase is
+//! known to every member, stores devices and guests too, so any of them can later check a
+//! device that proves the phrase. Only a managing member may set it; a later key wins.
+use octo_net::access::PrivateAccess;
+use octo_net::identity::NodeKey;
+use octo_net::membership::{Change, Member, MemberState, Membership, NetworkKey, Recovery};
+
+/// A valid ed25519 public key that is not the identity point.
+fn pubkey(seed: u8) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes()
+}
+
+fn rec(seed: u8, ts: u64, by: &NodeKey) -> Recovery {
+    Recovery {
+        key: pubkey(seed),
+        ts,
+        by: by.node_id(),
+    }
+}
+
+/// `me` sees a managing full `host` and a member `other` that does not manage.
+fn network() -> (Membership, NodeKey, NodeKey, NodeKey) {
+    let mut m = Membership::ephemeral(NetworkKey::generate());
+    let (me, host, other) = (
+        NodeKey::generate(),
+        NodeKey::generate(),
+        NodeKey::generate(),
+    );
+    let mut h = Member::new(host.public(), "host");
+    h.private = PrivateAccess::Full;
+    h.manages = true;
+    m.add(h).unwrap();
+    let mut o = Member::new(other.public(), "other");
+    o.private = PrivateAccess::Stores;
+    o.manages = false;
+    m.add(o).unwrap();
+    m.set_me(me.node_id());
+    (m, me, host, other)
+}
+
+#[test]
+fn only_a_managing_member_sets_the_recovery_key() {
+    let (mut m, me, host, other) = network();
+    assert!(m.recovery().is_none());
+    println!("[Step 1/3] a member that does not manage is refused");
+    assert!(
+        !m.apply_recovery(Some(&other.node_id()), rec(1, 10, &other))
+            .unwrap()
+    );
+    assert!(m.recovery().is_none());
+    println!("[Step 2/3] a stranger is refused");
+    let stranger = NodeKey::generate();
+    assert!(
+        !m.apply_recovery(Some(&stranger.node_id()), rec(1, 10, &stranger))
+            .unwrap()
+    );
+    println!("[Step 3/3] the managing host and this device itself are taken");
+    assert!(
+        m.apply_recovery(Some(&host.node_id()), rec(1, 10, &host))
+            .unwrap()
+    );
+    assert_eq!(m.recovery().unwrap().key, pubkey(1));
+    assert!(m.apply_recovery(None, rec(2, 11, &me)).unwrap());
+    assert_eq!(m.recovery().unwrap().key, pubkey(2));
+}
+
+#[test]
+fn a_storing_device_still_takes_the_recovery_key() {
+    let (mut m, me, host, _) = network();
+    let own = Change {
+        node_id: me.node_id(),
+        state: MemberState::Stores,
+        ts: 5,
+        by: host.node_id(),
+    };
+    assert!(m.apply_own(&host.node_id(), &own).unwrap());
+    assert!(m.is_guest());
+    assert!(
+        m.apply_recovery(Some(&host.node_id()), rec(1, 10, &host))
+            .unwrap()
+    );
+    assert_eq!(m.recovery().unwrap().key, pubkey(1));
+}
+
+#[test]
+fn a_later_key_wins_and_an_older_one_is_ignored() {
+    let (mut m, _me, host, _) = network();
+    assert!(
+        m.apply_recovery(Some(&host.node_id()), rec(1, 20, &host))
+            .unwrap()
+    );
+    assert!(
+        !m.apply_recovery(Some(&host.node_id()), rec(2, 19, &host))
+            .unwrap()
+    );
+    assert!(
+        !m.apply_recovery(Some(&host.node_id()), rec(1, 20, &host))
+            .unwrap()
+    );
+    assert_eq!(m.recovery().unwrap().key, pubkey(1));
+    assert!(
+        m.apply_recovery(Some(&host.node_id()), rec(3, 21, &host))
+            .unwrap()
+    );
+    assert_eq!(m.recovery().unwrap().key, pubkey(3));
+}
+
+#[test]
+fn a_key_that_is_no_public_key_is_refused() {
+    let (mut m, _me, host, _) = network();
+    // y = 2 is not on the curve.
+    let mut bad = [0u8; 32];
+    bad[0] = 2;
+    let r = Recovery {
+        key: bad,
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(!m.apply_recovery(Some(&host.node_id()), r).unwrap());
+    assert!(m.recovery().is_none());
+}
+
+#[test]
+fn the_recovery_key_is_kept_on_disk_and_dropped_with_the_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("membership.json");
+    let me = NodeKey::generate();
+    let mut m = Membership::load_or_create(&path).unwrap();
+    m.set_me(me.node_id());
+    assert!(m.apply_recovery(None, rec(4, 10, &me)).unwrap());
+    let again = Membership::load_or_create(&path).unwrap();
+    assert_eq!(again.recovery().unwrap().key, pubkey(4));
+    assert_eq!(again.recovery().unwrap().by, me.node_id());
+    m.reset().unwrap();
+    assert!(m.recovery().is_none());
+    assert!(
+        Membership::load_or_create(&path)
+            .unwrap()
+            .recovery()
+            .is_none()
+    );
+}

@@ -110,6 +110,14 @@ impl MasterKey {
         Zeroizing::new(h.finalize().into())
     }
 
+    /// The recovery signing key of this network (label `recovery-sign-v1`, fixed forever). Its
+    /// public half goes to every member; a device that types the phrase proves it by signing.
+    pub fn recovery(&self) -> RecoverySigner {
+        RecoverySigner(ed25519_dalek::SigningKey::from_bytes(
+            &self.derive(b"recovery-sign-v1"),
+        ))
+    }
+
     pub fn from_hex(s: &str) -> Result<Self, RecoveryError> {
         if s.len() != 64 || !s.is_ascii() {
             return Err(RecoveryError::BadKey);
@@ -121,6 +129,37 @@ impl MasterKey {
         }
         Ok(Self(b))
     }
+}
+
+/// Signs with the recovery key (ed25519). `Debug` shows only the public key; the secret is
+/// zeroized on drop.
+pub struct RecoverySigner(ed25519_dalek::SigningKey);
+
+impl std::fmt::Debug for RecoverySigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RecoverySigner({})", hex(&self.public()))
+    }
+}
+
+impl RecoverySigner {
+    pub fn public(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer;
+        self.0.sign(msg).to_bytes()
+    }
+}
+
+/// Whether `sig` is a signature of `msg` by the recovery key `public` (strict: no malleable or
+/// weak keys).
+pub fn verify_recovery(public: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    let Ok(k) = ed25519_dalek::VerifyingKey::from_bytes(public) else {
+        return false;
+    };
+    k.verify_strict(msg, &ed25519_dalek::Signature::from_bytes(sig))
+        .is_ok()
 }
 
 fn hex(b: &[u8]) -> String {
