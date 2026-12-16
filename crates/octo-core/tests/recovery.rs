@@ -110,3 +110,14 @@ fn a_later_key_wins_and_forgetting_removes_the_file() {
     assert!(!path.exists());
     Stored::forget(&path).unwrap();
 }
+
+#[test]
+fn a_key_dated_far_in_the_future_is_refused() {
+    let phrase = Phrase::generate().unwrap();
+    let now = 1_000_000_000_000;
+    let ahead = |ts| Stored::new(phrase.master_key(), "n", ts, "a").from_the_future(now);
+    assert!(!ahead(now));
+    assert!(!ahead(now + 60_000));
+    assert!(ahead(now + 2 * 24 * 3600 * 1000));
+    assert!(ahead(u64::MAX));
+}

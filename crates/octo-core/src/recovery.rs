@@ -13,6 +13,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 const WORDS: usize = 12;
 
+/// How far ahead of this device's clock a received key may be dated.
+const MAX_CLOCK_SKEW_MS: u64 = 24 * 3600 * 1000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     #[error("the recovery phrase is not valid: check every word")]
@@ -145,6 +148,12 @@ impl Stored {
 
     pub fn newer_than(&self, other: &Stored) -> bool {
         (self.ts, self.by.as_str()) > (other.ts, other.by.as_str())
+    }
+
+    /// Dated more than a day past `now_ms`: such a key would outrank every honest key for
+    /// good, so it is refused.
+    pub fn from_the_future(&self, now_ms: u64) -> bool {
+        self.ts > now_ms.saturating_add(MAX_CLOCK_SKEW_MS)
     }
 
     /// The key held for `network`. A key for another network (this device left it) is

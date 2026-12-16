@@ -75,6 +75,9 @@ impl Shared {
             network_of(&g)
         };
         let incoming = Stored::new(key, &network, m.ts, &m.by);
+        if incoming.from_the_future(now_ms()) {
+            return;
+        }
         let held = match Stored::load(&self.master_path, &network) {
             Ok(h) => h,
             Err(e) => return eprintln!("octo: master key: {e}"),
