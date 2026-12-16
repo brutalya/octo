@@ -322,6 +322,30 @@ impl Membership {
         }
     }
 
+    /// A guest that joined before device properties stored every member as public, so it would
+    /// take decisions about itself from nobody. The device that let it in counts as full again,
+    /// as a joiner stores it now. Only when no member is full. Returns whether it changed.
+    fn repair_old_guest(&mut self) -> bool {
+        let Some(by) = self
+            .own_state
+            .as_ref()
+            .filter(|c| c.state == MemberState::Public)
+            .map(|c| c.by)
+        else {
+            return false;
+        };
+        if self.members.iter().any(Member::in_private) {
+            return false;
+        }
+        match self.members.iter_mut().find(|m| m.node_id == by) {
+            Some(host) => {
+                host.private = PrivateAccess::Full;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// In-memory store (tests, joiners before persistence is wired).
     pub fn ephemeral(key: NetworkKey) -> Self {
         Self::fresh(None, key)
@@ -337,7 +361,11 @@ impl Membership {
                 for m in s.members.iter().chain(&s.removed) {
                     m.validate()?;
                 }
-                let m = Self {
+                let legacy = serde_json::from_slice::<serde_json::Value>(&b)
+                    .ok()
+                    .and_then(|v| v.get("members")?.as_array().cloned())
+                    .is_some_and(|a| a.iter().any(|m| m.get("private").is_none()));
+                let mut m = Self {
                     path: Some(path.to_owned()),
                     key: NetworkKey::from_bytes(k),
                     members: s.members,
@@ -348,7 +376,8 @@ impl Membership {
                     own_state: s.own_state,
                     me: None,
                 };
-                if s.private_key.is_some() {
+                let repaired = legacy && m.repair_old_guest();
+                if s.private_key.is_some() || repaired {
                     m.write(&m)?;
                 }
                 Ok(m)
@@ -446,8 +475,16 @@ impl Membership {
         !self.is_guest() && self.get(id).is_some_and(Member::in_private)
     }
 
-    /// May member `id` do `action` (decided by [`authorize`]; agents count as not allowed,
-    /// that permission is kept by each device for itself)? False for a non-member.
+    /// Members this device sends Private to and takes it from (share logs, keys, pulls,
+    /// transfers): those in Private, none on a guest ([`Self::in_private`]).
+    pub fn private_members(&self) -> impl Iterator<Item = &NodeId> {
+        let guest = self.is_guest();
+        self.members
+            .iter()
+            .filter(move |m| !guest && m.in_private())
+            .map(|m| &m.node_id)
+    }
+
     /// May member `id` tell this device what Private it holds (share logs and keys)? Taken by
     /// the member's properties also on a guest, so a device taken out of Private still hears
     /// that it left its units; serving and sending Private follow [`Self::may`].
@@ -456,8 +493,10 @@ impl Membership {
             .is_some_and(|m| authorize(m.caller(false), Action::ChangePrivate))
     }
 
-    /// On a guest no member reaches Private ([`Self::in_private`]); decisions still follow the
-    /// member's properties.
+    /// May member `id` do `action` (decided by [`authorize`]; agents count as not allowed,
+    /// that permission is kept by each device for itself)? False for a non-member. On a guest
+    /// no member reaches Private ([`Self::in_private`]); decisions still follow the member's
+    /// properties.
     pub fn may(&self, id: &NodeId, action: Action) -> bool {
         if self.is_guest() && matches!(action, Action::ReadPrivate | Action::ChangePrivate) {
             return false;
@@ -630,6 +669,8 @@ impl Membership {
             _ => {}
         }
         let mut m = m;
+        // Management is not the announcer's opinion: a new member manages.
+        m.manages = true;
         let mut next = self.clone();
         next.removed.retain(|x| x.node_id != m.node_id);
         if let Some(c) = c {

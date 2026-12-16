@@ -132,6 +132,10 @@ pub enum NodeError {
     InNetwork,
     #[error("Only a device marked Mine can add devices; this one is a guest in the network")]
     Guest,
+    #[error(
+        "Only a device marked Mine can change other devices; this one is a guest in the network"
+    )]
+    GuestDecides,
     #[error("the relay code must be a ws:// or wss:// address")]
     BadRelay,
     #[error("invalid path")]
@@ -676,6 +680,9 @@ impl Node {
         let me = self.node_id();
         let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+            if g.is_guest() {
+                return Err(NodeError::GuestDecides);
+            }
             let old = g.trust_of(&peer).ok_or(NodeError::UnknownNode)?;
             if old == trust {
                 return Ok(());
@@ -728,6 +735,9 @@ impl Node {
         let me = self.node_id();
         let (change, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
+            if g.is_guest() {
+                return Err(NodeError::GuestDecides);
+            }
             let change = g
                 .record_local(me, &peer, MemberState::Removed, now_ms())?
                 .ok_or(NodeError::UnknownNode)?;
@@ -860,7 +870,6 @@ impl Node {
     }
 }
 
-/// Members that take part in management decisions (they get every decision).
 /// Members that hear every membership decision: all that manage (network v2: managing
 /// devices see everything, managed ones nothing). Each takes a decision only from a member it
 /// has as full and managing.
@@ -872,6 +881,7 @@ fn managing_members(m: &Membership) -> Vec<NodeId> {
         .collect()
 }
 
+/// Members this device takes management decisions from (full and managing).
 fn full_members(m: &Membership) -> Vec<NodeId> {
     m.members()
         .iter()

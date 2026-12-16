@@ -3,7 +3,7 @@
 //! written now still carry `trust` for nodes that only know that.
 use octo_net::access::{Action, Caller, PrivateAccess};
 use octo_net::identity::NodeKey;
-use octo_net::membership::{Member, Membership, NetworkKey, Trust};
+use octo_net::membership::{Change, Member, MemberState, Membership, NetworkKey, Trust};
 use serde_json::{Value, json};
 
 /// A member record as a node before device properties wrote it.
@@ -93,6 +93,97 @@ fn a_legacy_membership_file_migrates_on_the_next_write() {
     assert_eq!(file["members"][1]["private"], json!("none"));
 }
 
+/// A membership file as a guest joiner before device properties stored it: every member
+/// with the legacy `trust` only, and its own state `public`, decided by `host`.
+fn old_guest_file(p: &std::path::Path, me: &NodeKey, members: &[(&NodeKey, &str)], host: &NodeKey) {
+    {
+        let mut m = Membership::load_or_create(p).unwrap();
+        for (k, _) in members {
+            m.add(Member::new(k.public(), "m")).unwrap();
+        }
+    }
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    for (i, (_, t)) in members.iter().enumerate() {
+        let o = file["members"][i].as_object_mut().unwrap();
+        o.remove("private");
+        o.remove("manages");
+        o.insert("trust".into(), json!(t));
+    }
+    let joined = Change {
+        node_id: me.node_id(),
+        state: MemberState::Public,
+        ts: 0,
+        by: host.node_id(),
+    };
+    file["own_state"] = serde_json::to_value(&joined).unwrap();
+    std::fs::write(p, serde_json::to_string(&file).unwrap()).unwrap();
+}
+
+#[test]
+fn a_guest_paired_before_properties_still_hears_its_host() {
+    // Before device properties a guest joiner stored every member as public, so it would have
+    // no member to take decisions about itself from. On load the device that let it in counts
+    // as full again, as a joiner stores it now.
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let (me, host, other) = (
+        NodeKey::generate(),
+        NodeKey::generate(),
+        NodeKey::generate(),
+    );
+    old_guest_file(&p, &me, &[(&host, "public"), (&other, "public")], &host);
+    println!("[Step 1/2] it loads as a guest whose host manages");
+    let mut m = Membership::load_or_create(&p).unwrap();
+    m.set_me(me.node_id());
+    assert!(m.is_guest());
+    assert!(m.may(&host.node_id(), Action::Manage));
+    assert!(!m.may(&other.node_id(), Action::Manage));
+    println!("[Step 2/2] the host takes it back into Private");
+    let up = Change {
+        node_id: me.node_id(),
+        state: MemberState::Full,
+        ts: 5,
+        by: host.node_id(),
+    };
+    assert!(m.apply_own(&host.node_id(), &up).unwrap());
+    assert!(!m.is_guest());
+}
+
+#[test]
+fn a_legacy_guest_with_a_full_member_keeps_its_labels() {
+    // The repair is only for a file with no full member at all.
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let (me, host, other) = (
+        NodeKey::generate(),
+        NodeKey::generate(),
+        NodeKey::generate(),
+    );
+    old_guest_file(&p, &me, &[(&host, "public"), (&other, "full")], &host);
+    let m = Membership::load_or_create(&p).unwrap();
+    assert!(!m.may(&host.node_id(), Action::Manage));
+    assert!(m.may(&other.node_id(), Action::Manage));
+}
+
+#[test]
+fn an_announcement_without_a_decision_sets_no_management() {
+    // Management is no announcer's opinion: an announced member manages, as any new member.
+    let mut m = Membership::ephemeral(NetworkKey::generate());
+    let (me, host, n) = (
+        NodeKey::generate(),
+        NodeKey::generate(),
+        NodeKey::generate(),
+    );
+    let mut h = Member::new(host.public(), "host");
+    h.private = PrivateAccess::Full;
+    m.add(h).unwrap();
+    m.set_me(me.node_id());
+    let mut announced = Member::new(n.public(), "n");
+    announced.manages = false;
+    assert!(m.add_announced(&host.node_id(), announced, None).unwrap());
+    assert!(m.get(&n.node_id()).unwrap().manages);
+}
+
 #[test]
 fn authorization_follows_the_member_properties() {
     let mut m = Membership::ephemeral(NetworkKey::generate());
@@ -143,6 +234,7 @@ fn a_guest_serves_no_private_but_follows_who_manages() {
     m.set_me(me.node_id());
     let id = host.node_id();
     assert!(m.may(&id, Action::ReadPrivate) && m.in_private(&id));
+    assert_eq!(m.private_members().collect::<Vec<_>>(), vec![&id]);
     println!("[Step 1/2] the host makes this device a guest");
     let down = octo_net::membership::Change {
         node_id: me.node_id(),
@@ -154,6 +246,11 @@ fn a_guest_serves_no_private_but_follows_who_manages() {
     println!("[Step 2/2] no Private either way; the host still manages");
     assert!(!m.may(&id, Action::ReadPrivate) && !m.may(&id, Action::ChangePrivate));
     assert!(!m.in_private(&id));
+    assert_eq!(
+        m.private_members().count(),
+        0,
+        "a guest sends no share logs or keys"
+    );
     assert!(m.may(&id, Action::Manage) && m.may(&id, Action::ReadPublic));
 }
 

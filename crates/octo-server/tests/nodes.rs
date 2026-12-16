@@ -2491,10 +2491,24 @@ async fn trio_with_guest() -> (N, N, N, String, String) {
 async fn public_device_cannot_change_anyones_trust() {
     let (a, b, c, id_b, id_c) = trio_with_guest().await;
     let id_a = a.id().await;
-    println!("[Step 1/3] c marks a and b as full on its own side, then downgrades b");
-    set_trust(&c, &id_a, "full").await;
-    set_trust(&c, &id_b, "full").await;
-    set_trust(&c, &id_b, "public").await;
+    // A guest is refused (403) before anything is recorded, also on its own side.
+    let refused = |id: String, trust: &'static str| {
+        let c = &c;
+        async move {
+            let (s, _) = c
+                .json(
+                    "PATCH",
+                    &format!("/api/nodes/{id}/trust"),
+                    Some(json!({"trust": trust})),
+                )
+                .await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+        }
+    };
+    println!("[Step 1/3] c tries to mark a and b as full, then to downgrade b");
+    refused(id_a.clone(), "full").await;
+    refused(id_b.clone(), "full").await;
+    refused(id_b.clone(), "public").await;
     wait_online(&c, &id_a).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     println!("[Step 2/3] nobody else follows c");
@@ -2502,25 +2516,19 @@ async fn public_device_cannot_change_anyones_trust() {
     assert_eq!(trust_at(&a, &id_c).await, "public");
     assert_eq!(trust_at(&b, &id_c).await, "public");
     assert_no_private_key(&a);
-    println!("[Step 3/3] no device can raise itself: there is no own entry to change");
-    let (s, _) = c
-        .json(
-            "PATCH",
-            &format!("/api/nodes/{id_c}/trust"),
-            Some(json!({"trust": "full"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    println!("[Step 3/3] no device can raise itself");
+    refused(id_c.clone(), "full").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(trust_at(&a, &id_c).await, "public");
     assert_eq!(trust_at(&b, &id_c).await, "public");
 }
 
 #[tokio::test]
-async fn a_guest_knows_who_manages_and_cannot_make_anyone_a_guest() {
-    // #162 (network v2 rule 5): a guest's decision about another device changes nothing there,
-    // and a guest follows the managing devices' decisions, so one that is raised by a device
-    // it saw taken out of Private and back still takes it.
+async fn a_guest_knows_who_manages_and_changes_no_one() {
+    // #162 (network v2 rule 5): a guest decides nothing about other devices (not even in its
+    // own copy, where it would stop hearing the device it demoted), and it follows the managing
+    // devices' decisions, so one that is raised by a device it saw taken out of Private and
+    // back still takes it.
     let (a, b, c, id_b, id_c) = trio_with_guest().await;
     let id_a = a.id().await;
     wait_online(&c, &id_a).await;
@@ -2539,9 +2547,24 @@ async fn a_guest_knows_who_manages_and_cannot_make_anyone_a_guest() {
     println!("[Step 3/4] a makes c a guest again");
     set_trust(&a, &id_c, "public").await;
     assert!(guest_within(&c, true, Duration::from_secs(5)).await);
-    println!("[Step 4/4] c marks b as public: b is no guest");
-    set_trust(&c, &id_b, "public").await;
+    println!("[Step 4/4] c may neither mark a or b as public nor remove them");
+    for id in [&id_a, &id_b] {
+        let (s, _) = c
+            .json(
+                "PATCH",
+                &format!("/api/nodes/{id}/trust"),
+                Some(json!({"trust": "public"})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = c.json("DELETE", &format!("/api/nodes/{id}"), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
     assert!(!guest_within(&b, true, Duration::from_secs(3)).await);
+    assert_eq!(trust_at(&a, &id_b).await, "full");
+    let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_removed(&c, "alpha").await;
 }
 
 #[tokio::test]

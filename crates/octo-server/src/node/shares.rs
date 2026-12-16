@@ -29,8 +29,25 @@ const SHARES_PREFIX: &str = "/api/sync/shares/";
 const ONE_SHOT_MAX: u64 = 50 * 1024 * 1024;
 
 impl Shared {
-    /// This device's view of the network for share decisions.
+    /// This device's view of the network for share decisions: the members it shares Private
+    /// with (none on a guest).
     pub(super) fn peers(&self) -> Peers {
+        self.peers_by(|g| g.private_members().map(ToString::to_string).collect())
+    }
+
+    /// The view for share control a member sent: its authors count by their properties also on
+    /// a guest, so a device taken out of Private still applies that it left its units.
+    fn ctl_peers(&self) -> Peers {
+        self.peers_by(|g| {
+            g.members()
+                .iter()
+                .filter(|m| m.in_private())
+                .map(|m| m.node_id.to_string())
+                .collect()
+        })
+    }
+
+    fn peers_by(&self, full: impl Fn(&Membership) -> HashSet<String>) -> Peers {
         let me = self.key.node_id().to_string();
         let online = self
             .pings
@@ -41,13 +58,10 @@ impl Shared {
             .map(|(id, _)| id.to_string())
             .collect();
         let g = self.members.read().unwrap_or_else(|e| e.into_inner());
-        let mut full = HashSet::new();
+        let full = full(&g);
         let mut names = HashMap::new();
         for m in g.members() {
             names.insert(m.node_id.to_string(), m.name.clone());
-            if m.in_private() {
-                full.insert(m.node_id.to_string());
-            }
         }
         drop(g);
         names.insert(me.clone(), self.name());
@@ -166,7 +180,7 @@ async fn on_share_ctl(sh: &Arc<Shared>, from: NodeId, bytes: &[u8]) -> Result<()
         return Ok(());
     };
     let shares = sh.shares()?;
-    let p = sh.peers();
+    let p = sh.ctl_peers();
     let f = from.to_string();
     match msg {
         ShareCtl::ShareLog { log } => {
