@@ -2867,3 +2867,108 @@ async fn a_member_offline_while_another_device_joined_learns_it_on_reconnect() {
     wait_trust(&b, &id_c, json!("full")).await;
     drop(c);
 }
+
+// ---------------------------------------------------------------- recovery phrase, master key
+
+/// The id of the master key `n` holds, or `Null`.
+async fn master_at(n: &N) -> Value {
+    let (s, v) = n.json("GET", "/api/recovery", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["key"]["id"].clone()
+}
+
+/// Polls until `n` holds the master key `want` (`Null` = none).
+async fn wait_master(n: &N, want: &Value) {
+    for _ in 0..150 {
+        if master_at(n).await == *want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("master key: expected {want}, got {}", master_at(n).await);
+}
+
+async fn new_phrase(n: &N) -> (Vec<String>, Value) {
+    let (s, v) = n.json("POST", "/api/recovery/phrase", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let words: Vec<String> = v["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(words.len(), 12);
+    (words, v["id"].clone())
+}
+
+/// Whether any file under `dir` contains `needle`.
+fn any_file_contains(dir: &std::path::Path, needle: &[u8]) -> bool {
+    std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            any_file_contains(&p, needle)
+        } else {
+            std::fs::read(&p)
+                .map(|b| b.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_new_phrase_gives_the_master_key_to_full_devices_only() {
+    let (a, b, c, _id_b, _id_c) = trio_with_guest().await;
+    println!("[Step 1/4] a makes the recovery phrase, once");
+    assert_eq!(master_at(&a).await, Value::Null);
+    let (words, id) = new_phrase(&a).await;
+    assert_eq!(master_at(&a).await, id);
+    let (s, _) = a.json("POST", "/api/recovery/phrase", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    println!("[Step 2/4] the phrase is nowhere on disk");
+    let three = words[..3].join(" ");
+    assert!(!any_file_contains(a.dir.path(), three.as_bytes()));
+    println!("[Step 3/4] the full device b gets the key, the guest c does not");
+    wait_master(&b, &id).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+    println!("[Step 4/4] a guest makes no phrase");
+    let (s, _) = c.json("POST", "/api/recovery/phrase", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn the_master_key_follows_access_to_private() {
+    let (a, b, c, id_b, id_c) = trio_with_guest().await;
+    let (_, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    println!("[Step 1/3] c is raised to full and gets the key");
+    set_trust(&a, &id_c, "full").await;
+    wait_master(&c, &id).await;
+    println!("[Step 2/3] b is taken out of Private and forgets it");
+    set_trust(&a, &id_b, "public").await;
+    wait_master(&b, &Value::Null).await;
+    println!("[Step 3/3] c is removed from the network and forgets it");
+    let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_c}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    wait_removed(&c, "alpha").await;
+    assert_eq!(master_at(&c).await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_device_paired_after_the_phrase_gets_the_key_only_when_full() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    let c = start(&url, "gamma", None, None).await;
+    println!("[Step 1/2] a device alone makes the phrase");
+    let (_, id) = new_phrase(&a).await;
+    println!("[Step 2/2] b joins as full, c as a guest");
+    pair_nodes(&a, &b, Some(true)).await;
+    wait_online(&a, &b.id().await).await;
+    pair_nodes(&a, &c, Some(false)).await;
+    wait_master(&b, &id).await;
+    let id_c = c.id().await;
+    wait_online(&a, &id_c).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+}

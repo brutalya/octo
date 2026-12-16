@@ -12,6 +12,7 @@ pub mod nodes;
 pub mod policy;
 mod procgroup;
 pub mod providers;
+pub mod recovery;
 pub mod registry;
 pub mod run;
 pub mod settings;

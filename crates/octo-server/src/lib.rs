@@ -913,7 +913,7 @@ impl IntoResponse for NodeError {
                 StatusCode::BAD_REQUEST
             }
             NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            NodeError::Busy | NodeError::InNetwork => StatusCode::CONFLICT,
+            NodeError::Busy | NodeError::InNetwork | NodeError::HasPhrase => StatusCode::CONFLICT,
             NodeError::NoPending | NodeError::UnknownNode | NodeError::UnknownTransfer => {
                 StatusCode::NOT_FOUND
             }
@@ -968,7 +968,20 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/network/leave", post(network_leave))
         .route("/network/wake", post(network_wake))
         .route("/network/dismiss", post(network_dismiss))
+        .route("/recovery", get(recovery_view))
+        .route("/recovery/phrase", post(recovery_phrase))
         .with_state(node)
+}
+
+/// The master key this device holds (its public id only), or `null`.
+async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(json!({ "key": n.master()? })))
+}
+
+/// Makes the network's recovery phrase and master key. The words are in this answer only.
+async fn recovery_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
+    let (words, id) = n.new_phrase().await?;
+    Ok(Json(json!({ "words": words, "id": id })))
 }
 
 #[derive(Deserialize)]

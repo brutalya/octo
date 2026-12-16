@@ -406,6 +406,7 @@ impl Actor {
             Some("share_log" | "share_key") => {
                 let _ = self.sh.share_tx.send(ShareMsg::Ctl(from, bytes.to_vec()));
             }
+            Some("master_key") => self.sh.on_master_message(&from, bytes),
             _ => {
                 let applied = {
                     let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
@@ -416,6 +417,10 @@ impl Actor {
                 };
                 if let Some(by) = applied.removed_by {
                     return self.on_removed(from, by);
+                }
+                if applied.own_changed {
+                    // Taken out of Private: the master key goes now (`master` forgets it).
+                    let _ = self.sh.master();
                 }
                 self.on_changes(&applied.changed);
             }
@@ -601,6 +606,10 @@ impl Actor {
         }
         for c in self.ctl.take(&peer) {
             self.send_ctl(peer, &c).await;
+        }
+        // After the decision log, so the peer knows it is in Private when the key comes.
+        if let Some(m) = self.sh.master_message(&peer) {
+            self.send_ctl(peer, &m).await;
         }
         // Share units: logs the peer has a record in, then the keys it should hold.
         for m in shares::catch_up(&self.sh, &peer) {
