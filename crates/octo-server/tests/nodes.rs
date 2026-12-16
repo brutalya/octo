@@ -3113,6 +3113,108 @@ async fn a_device_with_an_older_master_key_knows_its_recovery_key_after_a_restar
     assert_eq!(recovery_at(&a).await, recovery_of(&words));
 }
 
+async fn replace_phrase(n: &N) -> (Vec<String>, Value) {
+    let (s, v) = n.json("POST", "/api/recovery/phrase/replace", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let words: Vec<String> = v["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(words.len(), 12);
+    (words, v["id"].clone())
+}
+
+/// The master key id the phrase `words` gives.
+fn master_of(words: &[String]) -> Value {
+    let p = octo_core::recovery::Phrase::parse(&words.join(" ")).unwrap();
+    json!(p.master_key().id())
+}
+
+#[tokio::test]
+async fn a_new_phrase_replaces_the_old_one_on_every_member() {
+    let (a, b, c, _id_b, _id_c) = trio_with_guest().await;
+    println!("[Step 1/5] nothing to replace before there is a phrase");
+    let (s, _) = a.json("POST", "/api/recovery/phrase/replace", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (old_words, old_id) = new_phrase(&a).await;
+    wait_master(&b, &old_id).await;
+    wait_recovery(&c, &recovery_of(&old_words)).await;
+    println!("[Step 2/5] a replaces it: new words, new key, new recovery key");
+    let (words, id) = replace_phrase(&a).await;
+    assert_ne!(words, old_words);
+    assert_ne!(id, old_id);
+    assert_eq!(id, master_of(&words));
+    assert_eq!(master_at(&a).await, id);
+    assert_eq!(recovery_at(&a).await, recovery_of(&words));
+    println!("[Step 3/5] the full device b and the guest c follow");
+    wait_master(&b, &id).await;
+    wait_recovery(&b, &recovery_of(&words)).await;
+    wait_recovery(&c, &recovery_of(&words)).await;
+    assert_eq!(master_at(&c).await, Value::Null);
+    println!("[Step 4/5] replaced twice in a row, the last one wins everywhere");
+    let (_, _) = replace_phrase(&a).await;
+    let (last_words, last_id) = replace_phrase(&a).await;
+    wait_master(&b, &last_id).await;
+    wait_recovery(&c, &recovery_of(&last_words)).await;
+    assert_eq!(master_at(&a).await, last_id);
+    println!("[Step 5/5] a guest replaces nothing");
+    let (s, _) = c.json("POST", "/api/recovery/phrase/replace", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_phrase_replaced_on_another_device_is_followed_there_too() {
+    let (a, b, _c, _id_b, _id_c) = trio_with_guest().await;
+    let (_, old_id) = new_phrase(&a).await;
+    wait_master(&b, &old_id).await;
+    println!("[Step 1/1] b replaces the phrase a made: a takes b's key");
+    let (words, id) = replace_phrase(&b).await;
+    wait_master(&a, &id).await;
+    wait_recovery(&a, &recovery_of(&words)).await;
+}
+
+#[tokio::test]
+async fn the_vault_is_sealed_again_under_a_new_phrase() {
+    use octo_core::storage::Space;
+    let (a, b, c, _id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "note.txt", b"VAULT-AFTER-ROTATION")
+        .unwrap();
+    let (old_words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_vault(&c, &id_a, &old_words, |i| i.entries.len() == 1).await;
+    println!("[Step 1/1] after a new phrase the vault opens with it, without waiting a round");
+    let (words, _) = replace_phrase(&a).await;
+    let keys = octo_core::vault::VaultKeys::from_master(
+        &octo_core::recovery::Phrase::parse(&words.join(" "))
+            .unwrap()
+            .master_key(),
+    );
+    let store = octo_core::vault::VaultStore::new(&c.dir.path().join("vault"));
+    for _ in 0..150 {
+        if let Ok(Some(sealed)) = store.index(&id_a)
+            && let Ok(idx) = keys.open_index(&id_a, &sealed)
+        {
+            let e = &idx.entries[0];
+            assert_eq!(
+                vault_plain(&c, &id_a, &words, &e.blob),
+                b"VAULT-AFTER-ROTATION"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the vault on c never opened with the new phrase");
+}
+
 /// a and b full, c public; every device pushes its vault every `vault_every`.
 async fn trio_with_vaults(vault_every: Duration) -> (N, N, N, String, String) {
     let url = relay().await;

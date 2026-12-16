@@ -124,6 +124,7 @@ impl Shared {
         if self.sync_recovery() {
             self.announce_recovery();
         }
+        self.vault_wake.notify_one();
     }
 
     /// Records the recovery key of the master key this device holds: that key decides, over
@@ -242,6 +243,18 @@ impl Node {
     /// the key to every device in Private. Returns the words (shown once, stored nowhere) and
     /// the key's id. A network that has a key keeps it.
     pub async fn new_phrase(&self) -> Result<(Vec<&'static str>, String), NodeError> {
+        self.make_phrase(false).await
+    }
+
+    /// Replaces the network's recovery phrase: a new master key, dated after the one held, so
+    /// every member takes it over the old one, and with it a new recovery key. The old words
+    /// open nothing made from now on (a removed device that held the old key cannot recover
+    /// with it); vaults are sealed again under the new key. Needs a phrase to replace.
+    pub async fn replace_phrase(&self) -> Result<(Vec<&'static str>, String), NodeError> {
+        self.make_phrase(true).await
+    }
+
+    async fn make_phrase(&self, replace: bool) -> Result<(Vec<&'static str>, String), NodeError> {
         if self
             .sh
             .members
@@ -265,13 +278,18 @@ impl Node {
                 }
                 network_of(&g)
             };
-            if Stored::load(&self.sh.master_path, &network)?.is_some() {
-                return Err(NodeError::HasPhrase);
-            }
+            // Dated after the key held (a clock behind its maker's, or two in the same
+            // millisecond), or the other members would keep the old one.
+            let ts = match (Stored::load(&self.sh.master_path, &network)?, replace) {
+                (Some(_), false) => return Err(NodeError::HasPhrase),
+                (None, true) => return Err(NodeError::NoPhrase),
+                (Some(held), true) => now_ms().max(held.ts.saturating_add(1)),
+                (None, false) => now_ms(),
+            };
             let s = Stored::new(
                 phrase.master_key(),
                 &network,
-                now_ms(),
+                ts,
                 &self.node_id().to_string(),
             );
             s.save(&self.sh.master_path)?;
@@ -280,6 +298,8 @@ impl Node {
         if self.sh.sync_recovery() {
             self.sh.announce_recovery();
         }
+        // Stores get the vault sealed under this key now, not a round later.
+        self.sh.vault_wake.notify_one();
         let to: Vec<NodeId> = self.sh.membership().private_members().copied().collect();
         for p in to {
             self.send_master(p).await;
