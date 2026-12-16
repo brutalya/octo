@@ -3056,7 +3056,6 @@ async fn wait_recovery(n: &N, want: &Value) {
 fn recovery_of(words: &[String]) -> Value {
     let p = octo_core::recovery::Phrase::parse(&words.join(" ")).unwrap();
     let hex: String = p
-        .master_key()
         .recovery()
         .public()
         .iter()

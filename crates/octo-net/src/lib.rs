@@ -1,5 +1,6 @@
 //! Octo network layer: node identity, membership, pairing, relay, E2EE sessions, stream mux.
 pub mod access;
+pub mod admission;
 pub mod error;
 pub mod identity;
 pub mod membership;

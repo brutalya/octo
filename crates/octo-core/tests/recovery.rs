@@ -1,4 +1,4 @@
-use octo_core::recovery::{MasterKey, Phrase, RecoveryError, Stored};
+use octo_core::recovery::{MasterKey, MasterSeed, Phrase, RecoveryError, Stored};
 
 #[test]
 fn a_new_phrase_has_twelve_words_and_gives_the_same_key_when_typed_back() {
@@ -50,7 +50,7 @@ fn the_key_from_a_phrase_never_changes() {
     assert_eq!(p.master_key().id(), PINNED_ID);
 }
 
-const PINNED_ID: &str = "3d3e6612ef9b9a88";
+const PINNED_ID: &str = "6e5d29e091f802ae";
 
 #[test]
 fn secrets_never_show_in_debug_output() {
@@ -76,8 +76,8 @@ fn a_stored_key_is_kept_per_network_and_private_to_its_owner() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys").join("master.key");
     assert!(Stored::load(&path, "net1").unwrap().is_none());
-    let k = Phrase::generate().unwrap().master_key();
-    let s = Stored::new(k, "net1", 5, "nodeA");
+    let p = Phrase::generate().unwrap();
+    let s = Stored::new(p.master_seed(), p.recovery().public(), "net1", 5, "nodeA");
     s.save(&path).unwrap();
     #[cfg(unix)]
     {
@@ -88,6 +88,8 @@ fn a_stored_key_is_kept_per_network_and_private_to_its_owner() {
     let back = Stored::load(&path, "net1").unwrap().unwrap();
     assert_eq!(back.key.id(), s.key.id());
     assert_eq!((back.ts, back.by.as_str()), (5, "nodeA"));
+    assert_eq!(back.recovery, p.recovery().public());
+    assert_eq!(back.key.id(), p.master_key().id());
     // Another network: the key is not for it and is gone.
     assert!(Stored::load(&path, "net2").unwrap().is_none());
     assert!(!path.exists());
@@ -97,11 +99,29 @@ fn a_stored_key_is_kept_per_network_and_private_to_its_owner() {
 fn a_later_key_wins_and_forgetting_removes_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("master.key");
-    let a = Stored::new(Phrase::generate().unwrap().master_key(), "n", 5, "a");
-    let b = Stored::new(Phrase::generate().unwrap().master_key(), "n", 7, "b");
+    let a = Stored::new(
+        Phrase::generate().unwrap().master_seed(),
+        [9; 32],
+        "n",
+        5,
+        "a",
+    );
+    let b = Stored::new(
+        Phrase::generate().unwrap().master_seed(),
+        [9; 32],
+        "n",
+        7,
+        "b",
+    );
     assert!(b.newer_than(&a));
     assert!(!a.newer_than(&b));
-    let tie = Stored::new(Phrase::generate().unwrap().master_key(), "n", 7, "c");
+    let tie = Stored::new(
+        Phrase::generate().unwrap().master_seed(),
+        [9; 32],
+        "n",
+        7,
+        "c",
+    );
     assert!(tie.newer_than(&b));
     a.save(&path).unwrap();
     b.save(&path).unwrap();
@@ -115,7 +135,7 @@ fn a_later_key_wins_and_forgetting_removes_the_file() {
 fn a_key_dated_far_in_the_future_is_refused() {
     let phrase = Phrase::generate().unwrap();
     let now = 1_000_000_000_000;
-    let ahead = |ts| Stored::new(phrase.master_key(), "n", ts, "a").from_the_future(now);
+    let ahead = |ts| Stored::new(phrase.master_seed(), [9; 32], "n", ts, "a").from_the_future(now);
     assert!(!ahead(now));
     assert!(!ahead(now + 60_000));
     assert!(ahead(now + 2 * 24 * 3600 * 1000));
@@ -127,10 +147,10 @@ fn the_recovery_key_comes_from_the_phrase_and_signs() {
     use octo_core::recovery::verify_recovery;
     let p = Phrase::generate().unwrap();
     let typed = Phrase::parse(&p.words().join(" ")).unwrap();
-    let a = p.master_key().recovery();
+    let a = p.recovery();
     println!("[Step 1/3] the same phrase gives the same public key, another phrase another");
-    assert_eq!(a.public(), typed.master_key().recovery().public());
-    let other = Phrase::generate().unwrap().master_key().recovery();
+    assert_eq!(a.public(), typed.recovery().public());
+    let other = Phrase::generate().unwrap().recovery();
     assert_ne!(a.public(), other.public());
     println!("[Step 2/3] a signature checks only for its message and key");
     let sig = a.sign(b"join");
@@ -150,7 +170,6 @@ fn the_recovery_key_never_changes() {
     )
     .unwrap();
     let hex: String = p
-        .master_key()
         .recovery()
         .public()
         .iter()
@@ -158,6 +177,74 @@ fn the_recovery_key_never_changes() {
         .collect();
     assert_eq!(
         hex,
-        "4953eba2164b4a011a69eceddf9169e0709ad756a11930a11693a65f44c9dfa1"
+        "0ee9e4ebfff8a5dcd8ccb8d97a0f9580d314391289490359079091051719346a"
     );
+}
+
+#[test]
+fn the_master_key_alone_cannot_sign_as_the_phrase() {
+    // The master key is on every full device; a stolen or removed one must not be able to
+    // admit itself again. Only the typed phrase gives the recovery signer. The master key gives
+    // the member certificate signer, a different key.
+    let p = Phrase::generate().unwrap();
+    let cert = p.master_key().cert_signer();
+    assert_ne!(cert.public(), p.recovery().public());
+    assert_eq!(
+        cert.public(),
+        Phrase::parse(&p.words().join(" "))
+            .unwrap()
+            .master_key()
+            .cert_signer()
+            .public()
+    );
+    assert_ne!(
+        cert.public(),
+        Phrase::generate()
+            .unwrap()
+            .master_key()
+            .cert_signer()
+            .public()
+    );
+}
+
+#[test]
+fn the_certificate_key_never_changes() {
+    let p = Phrase::parse(
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    )
+    .unwrap();
+    let hex: String = p
+        .master_key()
+        .cert_signer()
+        .public()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "50ad475d7e24807a3b8a531a242b1cee30b34f4f5e9ced9cbd47cc4103a3654b"
+    );
+}
+
+#[test]
+fn the_master_key_is_bound_to_its_recovery_key() {
+    // The master key travels as its seed and the public recovery key, and is derived from both
+    // on arrival: a device that swaps in a recovery key of its own gets another master key
+    // (another id), never the same key with a different recovery key.
+    let p = Phrase::generate().unwrap();
+    let k = MasterKey::bound(&p.master_seed(), &p.recovery().public());
+    assert_eq!(k.id(), p.master_key().id());
+    let other = Phrase::generate().unwrap().recovery().public();
+    assert_ne!(
+        MasterKey::bound(&p.master_seed(), &other).id(),
+        p.master_key().id()
+    );
+    let back = MasterSeed::from_hex(&p.master_seed().to_hex()).unwrap();
+    assert_eq!(
+        MasterKey::bound(&back, &p.recovery().public()).id(),
+        p.master_key().id()
+    );
+    assert!(MasterSeed::from_hex("zz").is_err());
+    let shown = format!("{:?}", p.master_seed());
+    assert!(!shown.contains(&p.master_seed().to_hex()[..16]));
 }
