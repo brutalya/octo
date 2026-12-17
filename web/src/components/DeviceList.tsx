@@ -4,7 +4,7 @@ import { Archive, ChevronDown, ChevronRight, Lock, SquareTerminal } from 'lucide
 import { api } from '../api/client';
 import type { NodeInfo, PrivateLevel } from '../api/types';
 import { Permission } from './Permission';
-import { fmtBytes } from './Transfers';
+import { StoreCopies } from './StoreCopies';
 
 type Ask = 'private' | 'agents' | 'remove';
 type Act = (f: () => Promise<void>) => Promise<void>;
@@ -86,48 +86,13 @@ const levelDetail = (name: string, level: PrivateLevel) =>
 
 const levelOf = (n: NodeInfo): PrivateLevel => n.private ?? (n.trust === 'full' ? 'full' : 'none');
 
-/** `4 min ago`, `3 h ago`, `2 days ago`. */
-function ago(ts: number, now = Date.now()): string {
-  const min = Math.floor(Math.max(0, now - ts) / 60_000);
-  if (min < 1) return 'just now';
-  if (min < 60) return `${min} min ago`;
-  const h = Math.floor(min / 60);
-  if (h < 48) return `${h} h ago`;
-  return `${Math.floor(h / 24)} days ago`;
-}
-
-/** What a store holds, in one line; null while unknown or out of reach. `key` names one
- * opening of the row, so a reopened row never shows the line of an earlier fetch. */
-function useHoldings(keeper: string | null, key: string): string | null {
-  const [line, setLine] = useState<{ key: string; text: string } | null>(null);
-  useEffect(() => {
-    if (!keeper) return;
-    let live = true;
-    api
-      .vaultOwners(keeper)
-      .then((owners) => {
-        if (!live) return;
-        const bytes = owners.reduce((a, o) => a + o.bytes, 0);
-        const last = Math.max(0, ...owners.map((o) => o.ts));
-        const text = owners.length === 0 ? 'Holds nothing yet' : `Holds ${fmtBytes(bytes)} · last copy ${ago(last)}`;
-        setLine({ key, text });
-      })
-      .catch(() => {
-        if (live) setLine(null);
-      });
-    return () => {
-      live = false;
-    };
-  }, [keeper, key]);
-  return keeper && line?.key === key ? line.text : null;
-}
-
 /** Other devices of the network, one line each; a tap opens what it may do. A guest changes
  * only its own choice (agents here). */
 export function DeviceList({
-  members, selfName, guest, act,
+  members, selfId, selfName, guest, act,
 }: {
   members: NodeInfo[];
+  selfId: string;
   selfName: string;
   guest: boolean;
   act: Act;
@@ -135,8 +100,6 @@ export function DeviceList({
   const [open, setOpen] = useState<string | null>(null);
   const [opened, setOpened] = useState(0);
   const [ask, setAsk] = useState<Ask | null>(null);
-  const openStore = members.find((m) => m.node_id === open && levelOf(m) === 'stores');
-  const holds = useHoldings(!guest && openStore ? openStore.node_id : null, `${open}:${opened}`);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
   const base = useId();
   const cid = (node: string, what: Ask | 'row') => `${base}-${node}-${what}`;
@@ -259,7 +222,10 @@ export function DeviceList({
                       ))}
                     </div>
                     <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>
-                    {level === 'stores' && holds && <span className="text-xs text-slate-600">{holds}</span>}
+                    {level === 'stores' && (
+                      // Keyed per opening: a reopened row never shows what an earlier fetch found.
+                      <StoreCopies key={`${n.node_id}:${opened}`} keeper={n.node_id} keeperName={n.name} selfId={selfId} />
+                    )}
                   </div>
                 )}
                 {ask === 'agents' ? (

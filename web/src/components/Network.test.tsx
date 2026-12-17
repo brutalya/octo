@@ -53,6 +53,7 @@ beforeEach(() => {
     if (url === '/api/relay') return json(relayStatus);
     if (url === '/api/recovery') return json({ key: null, recovery: null, listens: false });
     if (url === '/api/vault/box') return vault ?? json({ owners: [] });
+    if (url === '/api/vault/restore') return json(null);
     if (url === '/api/relay/check') return json(relayCheck);
     if (url.startsWith('/api/pairing/') || url.startsWith('/api/nodes/')) return json({}, 204);
     return json({}, 404);
@@ -338,7 +339,7 @@ describe('Network: in a network', () => {
     expect(JSON.parse((set[1] as RequestInit).body as string)).toEqual({ private: 'stores' });
   });
 
-  it('a store says what it holds and when it last got a copy', async () => {
+  it('a store lists the copies it keeps', async () => {
     const now = Date.now();
     vault = json({
       owners: [
@@ -350,7 +351,10 @@ describe('Network: in a network', () => {
     await userEvent.click(await screen.findByRole('button', { name: /^Box/ }));
     expect(screen.getByRole('radio', { name: 'Keeps encrypted copies' })).toBeChecked();
     expect(screen.getByText(/^Box keeps sealed copies of the Private files of your devices/)).toBeInTheDocument();
-    expect(await screen.findByText('Holds 1.5 GB · last copy 4 min ago')).toBeInTheDocument();
+    expect(await screen.findByText('Copies on Box')).toBeInTheDocument();
+    expect(screen.getByText('1.0 GB · 4 min ago')).toBeInTheDocument();
+    expect(screen.getByText('This device')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
   });
 
   it('a store that holds nothing yet says so; one out of reach says nothing', async () => {
@@ -361,10 +365,10 @@ describe('Network: in a network', () => {
     vault = json({ error: 'node unreachable' }, 502);
     await userEvent.click(screen.getByRole('button', { name: /^Box/ }));
     // The line of the first opening is gone at once, not when the second fetch fails.
-    expect(screen.queryByText(/^Holds/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Holds|^Copies on/)).not.toBeInTheDocument();
     await waitFor(() => expect(calls('GET', '/api/vault/box')).toHaveLength(2));
     await act(async () => {});
-    expect(screen.queryByText(/^Holds/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Holds|^Copies on/)).not.toBeInTheDocument();
   });
 
   it('a guest sees no Private levels and cannot remove devices', async () => {

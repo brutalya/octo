@@ -10,6 +10,20 @@ import type { FetchRequest, TransferView } from './transfers';
 /** One vault a store keeps, as its index says (`ts` in ms). */
 export type RecoveryKey = { id: string; by: string; ts: number };
 export type PhraseMade = { by: string; ts: number };
+export type RestoreStatus = {
+  keeper: string;
+  owner: string;
+  state: 'running' | 'done' | 'cancelled' | 'failed';
+  files: number;
+  bytes: number;
+  files_done: number;
+  bytes_done: number;
+  restored: number;
+  skipped: number;
+  failed: number;
+  error: string | null;
+  status: number | null;
+};
 export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
 
 const LOCAL = '/api';
@@ -237,6 +251,14 @@ export const api = {
   },
   savePhrase: async (words: string, replace: boolean): Promise<void> => {
     await request(replace ? '/recovery/phrase/replace' : '/recovery/phrase', jsonInit('POST', { words }), true);
+  },
+  /** Copies `owner`'s vault on store `keeper` into Private here; runs in the background. */
+  restoreVault: async (keeper: string, owner: string): Promise<RestoreStatus> =>
+    (await request(`/vault/${encodeURIComponent(keeper)}/restore`, jsonInit('POST', { owner }), true)).json(),
+  /** The restore running here, or the last one; null before the first. */
+  restoreStatus: async (): Promise<RestoreStatus | null> => (await request('/vault/restore', undefined, true)).json(),
+  cancelRestore: async (): Promise<void> => {
+    await request('/vault/restore', { method: 'DELETE' }, true);
   },
   removeNode: async (id: string): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);
