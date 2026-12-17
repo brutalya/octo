@@ -203,10 +203,12 @@ impl Actor {
         }
     }
 
+    /// Dials `peer`: a handshake still pending is resent as is (its answer may only be slow),
+    /// otherwise a fresh one starts.
     async fn start_connect(&mut self, peer: NodeId) {
         let connect = {
             let m = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
-            self.sessions.connect(&m, peer)
+            self.sessions.dial(&m, peer)
         };
         if let Ok(f) = connect {
             self.connecting.insert(peer, Instant::now());
@@ -409,7 +411,7 @@ impl Actor {
                 _ => {}
             },
             Ok(Handled::Ignored) => {}
-            // Our msg1 may have been lost; the peer is reachable now, so dial it again.
+            // Our msg1 may have been lost; the peer is reachable now, so send it again.
             Ok(Handled::Redial(f)) => {
                 self.connecting.insert(from, Instant::now());
                 self.send(from, f).await;

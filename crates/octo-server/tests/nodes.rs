@@ -4083,3 +4083,103 @@ async fn the_old_words_get_nowhere_after_a_new_phrase() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     assert_eq!(recovery_at(&d).await, Value::Null);
 }
+
+/// A TCP proxy in front of the relay that holds everything the relay sends to a device for
+/// `delay` (order kept): a slow relay path.
+async fn slow_relay(relay_url: &str, delay: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target: std::net::SocketAddr = relay_url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/relay")
+        .parse()
+        .unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let Ok(out) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let (mut ci, mut co) = inbound.into_split();
+                let (mut ri, mut ro) = out.into_split();
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                let down_read = async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    while let Ok(n @ 1..) = ri.read(&mut buf).await {
+                        let due = tokio::time::Instant::now() + delay;
+                        if tx.send((due, buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                };
+                let down_write = async move {
+                    while let Some((due, b)) = rx.recv().await {
+                        tokio::time::sleep_until(due).await;
+                        if co.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                let up = async move {
+                    let _ = tokio::io::copy(&mut ci, &mut ro).await;
+                };
+                tokio::select! {
+                    _ = async { tokio::join!(down_read, down_write) } => {}
+                    _ = up => {}
+                }
+            });
+        }
+    });
+    format!("ws://{addr}/relay")
+}
+
+async fn threads_of(n: &N, peer: &str) -> StatusCode {
+    n.json("GET", &format!("/api/nodes/{peer}/threads"), None)
+        .await
+        .0
+}
+
+/// Asks `peer` for its threads again and again until it answers or `deadline` passes.
+async fn asks_until_ok(n: &N, peer: &str, deadline: tokio::time::Instant) -> bool {
+    while tokio::time::Instant::now() < deadline {
+        if threads_of(n, peer).await == StatusCode::OK {
+            return true;
+        }
+    }
+    false
+}
+
+/// Both devices want a session at once over a relay so slow that the answer to a msg1 comes
+/// back after the dialler's retry timer fired (one way 2.2 s: past the 2 s crossing window,
+/// a round trip past the 3 s retry, still under the 5 s liveness ping). The retries resend the
+/// pending msg1 instead of replacing it, so one session forms with matching keys and requests
+/// go through both ways.
+#[tokio::test]
+async fn crossing_dials_over_a_slow_relay_end_in_one_working_session() {
+    let (a, b, id_b) = paired(None, None).await;
+    let id_a = a.id().await;
+    allow_agents(&a, &b).await;
+    allow_agents(&b, &a).await;
+    let slow = slow_relay(&relay_of(&a).await, Duration::from_millis(2200)).await;
+    for n in [&a, &b] {
+        let r = n
+            .call("PATCH", "/api/settings", Some(json!({"relay_url": slow})))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    // Each side keeps asking until it gets through, so each keeps dialling: the dials cross.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (ok_a, ok_b) = tokio::join!(
+        asks_until_ok(&a, &id_b, deadline),
+        asks_until_ok(&b, &id_a, deadline)
+    );
+    assert!(
+        ok_a && ok_b,
+        "no working session over the slow relay (a->b {ok_a}, b->a {ok_b})"
+    );
+    // Once up, it stays up: requests both ways succeed again.
+    let (sa, sb) = tokio::join!(threads_of(&a, &id_b), threads_of(&b, &id_a));
+    assert_eq!((sa, sb), (StatusCode::OK, StatusCode::OK));
+}
