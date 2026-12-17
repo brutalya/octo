@@ -3651,6 +3651,71 @@ async fn a_device_gets_back_in_with_the_phrase_through_a_full_member() {
 }
 
 #[tokio::test]
+async fn the_name_given_with_the_words_is_the_device_name() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    let (words, _) = new_phrase(&a).await;
+    wait_listens(&a, true).await;
+    // The fresh device was named "delta" before; the join names it "echo".
+    let d = start_recovering(&url).await;
+    let id_d = d.id().await;
+    let (s, v) = d
+        .json(
+            "POST",
+            "/api/recovery/join",
+            Some(json!({"relay_url": url, "words": words.join(" "), "name": "echo"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, set) = d.json("GET", "/api/settings", None).await;
+    assert_eq!(set["node_name"], json!("echo"));
+    wait_private(&a, &id_d, "full").await;
+    wait_online(&a, &id_d).await;
+    // Once sessions are open the device announces its own name: it must stay "echo".
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (_, nodes) = a.json("GET", "/api/nodes", None).await;
+    let name = nodes
+        .as_array()
+        .and_then(|l| l.iter().find(|x| x["node_id"] == id_d.as_str()))
+        .map(|x| x["name"].clone());
+    assert_eq!(name, Some(json!("echo")), "{nodes}");
+}
+
+#[tokio::test]
+async fn without_a_name_an_unnamed_device_takes_its_suggested_name() {
+    let url = relay().await;
+    let a = start(&url, "alpha", None, None).await;
+    let b = start(&url, "beta", None, None).await;
+    pair_nodes(&a, &b, Some(true)).await;
+    let (words, _) = new_phrase(&a).await;
+    wait_listens(&a, true).await;
+    let opts = NodeOpts {
+        pair_grace: PAIR_GRACE,
+        recover_wait: Duration::from_secs(3),
+        ..Default::default()
+    };
+    // Never named: the UI would prefill the suggestion.
+    let d = start_opts(&url, "", None, None, opts).await;
+    let (_, set) = d.json("GET", "/api/settings", None).await;
+    assert_eq!(set["node_name"], Value::Null);
+    let suggested = set["suggested_name"].clone();
+    let (s, v) = d
+        .json(
+            "POST",
+            "/api/recovery/join",
+            Some(json!({"relay_url": url, "words": words.join(" ")})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, set) = d.json("GET", "/api/settings", None).await;
+    assert_eq!(set["node_name"], suggested);
+}
+
+#[tokio::test]
 async fn a_device_gets_back_in_through_a_store_while_no_full_device_is_online() {
     let url = relay().await;
     let a = start(&url, "alpha", None, None).await;

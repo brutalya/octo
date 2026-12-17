@@ -247,8 +247,10 @@ impl Node {
         }
         let phrase = Phrase::parse(words).map_err(|_| NodeError::BadPhrase)?;
         let name: String = name.trim().chars().take(64).collect();
+        // No name given: the device's own, or the suggestion the UI would prefill.
         let name = if name.is_empty() {
-            self.sh.name()
+            let s = self.sh.hub.settings();
+            s.node_name.unwrap_or(s.suggested_name)
         } else {
             name
         };
@@ -285,10 +287,12 @@ impl Node {
         })?;
         let net = found.network_id();
         let (made_ts, made_by) = found.phrase_made;
-        // The relay first: a device in the network without it could reach nobody.
+        // The relay first: a device in the network without it could reach nobody. The name
+        // goes in too, or the next announcement would replace the one the admission carried.
         let patch = octo_core::settings::SettingsPatch {
             relay_url: Some(url.to_owned()),
             network_name: found.network_name.clone(),
+            node_name: Some(name.clone()),
             ..Default::default()
         };
         self.sh.hub.update_settings(patch).map_err(|e| match e {
