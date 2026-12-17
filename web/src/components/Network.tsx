@@ -799,7 +799,7 @@ export function Network() {
         )}
         {!pairingCard && net?.guest && (
           <span id={guestNote} className="text-sm text-slate-500">
-            Only a device marked Mine can add devices
+            Only a device with full access to Private can add devices
           </span>
         )}
         {errorLine}

@@ -142,7 +142,7 @@ describe('Network: in a network', () => {
     render(<Network />);
     await screen.findByLabelText('Node name');
     expect(screen.getByRole('button', { name: 'Add device' })).toBeDisabled();
-    expect(screen.getByText('Only a device marked Mine can add devices')).toBeInTheDocument();
+    expect(screen.getByText('Only a device with full access to Private can add devices')).toBeInTheDocument();
   });
 
   it('add device shows code with countdown, then SAS and confirm', async () => {
