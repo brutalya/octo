@@ -255,6 +255,15 @@ impl Node {
         self.sh.membership().recovery().map(|r| hex(&r.key))
     }
 
+    /// Who made the network's recovery phrase and when, as every member knows it; also on a
+    /// device the master key has not reached.
+    pub fn phrase_made(&self) -> Option<serde_json::Value> {
+        self.sh
+            .membership()
+            .recovery()
+            .map(|r| serde_json::json!({ "by": r.by.to_string(), "ts": r.ts }))
+    }
+
     pub fn master(&self) -> Result<Option<MasterView>, NodeError> {
         Ok(self.sh.master()?.map(|s| MasterView {
             id: s.key.id(),
@@ -324,13 +333,13 @@ impl Node {
                 .master_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let (network, net_sig) = {
+            let (network, net_sig, on_record) = {
                 let g = self.sh.members.read().unwrap_or_else(|e| e.into_inner());
                 if g.is_guest() {
                     return Err(NodeError::GuestDecides);
                 }
                 let sig = phrase.recovery().sign(&net_message(&g.network_id()));
-                (network_of(&g), sig)
+                (network_of(&g), sig, g.recovery().is_some())
             };
             // Dated after the key held (a clock behind its maker's, or two in the same
             // millisecond), or the other members would keep the old one.
@@ -347,6 +356,9 @@ impl Node {
             }
             let ts = match (held, replace) {
                 (Some(_), false) => return Err(NodeError::HasPhrase),
+                // The network has a phrase whose key has not reached this device (yet): a new
+                // one here would void the words written down, on every member.
+                (None, false) if on_record => return Err(NodeError::HasPhrase),
                 (None, true) => return Err(NodeError::NoPhrase),
                 (Some(held), true) => now_ms().max(held.ts.saturating_add(1)),
                 (None, false) => now_ms(),

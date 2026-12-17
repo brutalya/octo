@@ -9,6 +9,7 @@ import type { FetchRequest, TransferView } from './transfers';
 
 /** One vault a store keeps, as its index says (`ts` in ms). */
 export type RecoveryKey = { id: string; by: string; ts: number };
+export type PhraseMade = { by: string; ts: number };
 export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
 
 const LOCAL = '/api';
@@ -226,8 +227,9 @@ export const api = {
     };
     return v.owners ?? [];
   },
-  /** The network's recovery key (who made it, when), or null when none is made yet. */
-  recovery: async (): Promise<{ key: RecoveryKey | null }> => (await request('/recovery', undefined, true)).json(),
+  /** `key`: the master key this device holds; `made`: who made the network's phrase and when,
+   * known to every member, also before the key reaches this device. */
+  recovery: async (): Promise<{ key: RecoveryKey | null; made: PhraseMade | null }> => (await request('/recovery', undefined, true)).json(),
   /** New words for the recovery phrase; nothing is saved until they come back to savePhrase. */
   draftPhrase: async (): Promise<string[]> => {
     const r = (await (await request('/recovery/phrase/draft', { method: 'POST' }, true)).json()) as { words: string[] };

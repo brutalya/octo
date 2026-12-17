@@ -13,6 +13,7 @@ const nodes: NodeInfo[] = [
 ];
 const MADE = new Date(2026, 11, 16, 12).getTime();
 let key: unknown;
+let made: unknown;
 let saveStatus: number;
 let drafts: string[][];
 let f: ReturnType<typeof vi.fn>;
@@ -22,10 +23,11 @@ const body = (c: unknown[]) => JSON.parse((c[1] as RequestInit).body as string);
 
 beforeEach(() => {
   key = null;
+  made = undefined;
   saveStatus = 200;
   drafts = [WORDS, NEXT];
   f = vi.fn(async (url: string) => {
-    if (url === '/api/recovery') return json({ key, recovery: null, listens: false });
+    if (url === '/api/recovery') return json({ key, made: made === undefined ? (key ? { by: (key as { by: string }).by, ts: MADE } : null) : made, recovery: null, listens: false });
     if (url === '/api/recovery/phrase/draft') return json({ words: drafts.shift() });
     if (url === '/api/recovery/phrase' || url === '/api/recovery/phrase/replace') {
       if (saveStatus !== 200) return json({ error: 'These are not the words shown last: create the phrase again' }, saveStatus);
@@ -108,6 +110,31 @@ describe('RecoveryPhrase', () => {
     key = { id: 'k0', by: 'pc', ts: MADE };
     render(<RecoveryPhrase nodes={nodes} selfName="Home" />);
     expect(await screen.findByText('Made 16 Dec on Pc. Gets you back in if every device is lost.')).toBeInTheDocument();
+  });
+
+  it('a phrase made elsewhere whose key has not come yet: no Create, no Replace', async () => {
+    made = { by: 'pc', ts: MADE };
+    render(<RecoveryPhrase nodes={nodes} selfName="Home" />);
+    expect(await screen.findByText('Made 16 Dec on Pc. Gets you back in if every device is lost.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create...' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Replace...' })).not.toBeInTheDocument();
+  });
+
+  it('a second click while the words are on their way asks for them once', async () => {
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((r) => (release = r));
+    const inner = f.getMockImplementation() as (u: string) => Promise<Response>;
+    f.mockImplementation(async (u: string) => {
+      if (u === '/api/recovery/phrase/draft') await slow;
+      return inner(u);
+    });
+    render(<RecoveryPhrase nodes={nodes} selfName="Home" />);
+    const create = await screen.findByRole('button', { name: 'Create...' });
+    await userEvent.click(create);
+    await userEvent.click(create);
+    release();
+    expect(await screen.findByText('Write these words down')).toBeInTheDocument();
+    expect(calls('POST', '/api/recovery/phrase/draft')).toHaveLength(1);
   });
 
   it('replace asks first, then goes the same two steps', async () => {

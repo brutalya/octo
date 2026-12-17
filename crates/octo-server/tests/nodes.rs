@@ -2959,6 +2959,33 @@ async fn a_new_phrase_gives_the_master_key_to_full_devices_only() {
 }
 
 #[tokio::test]
+async fn a_full_device_without_the_key_yet_cannot_make_a_second_phrase() {
+    let (a, b, _c, _id_b, _id_c) = trio_with_guest().await;
+    let (_, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    let want = recovery_at(&b).await;
+    let a_id = a.id().await;
+    println!("[Step 1/2] b, alone, knows of the phrase but has lost the key it got");
+    let _a = take_offline(a);
+    let dir = take_offline(b);
+    std::fs::remove_file(dir.path().join("keys").join("master.key")).unwrap();
+    let b = restart(dir).await;
+    assert_eq!(master_at(&b).await, Value::Null);
+    assert_eq!(recovery_at(&b).await, want);
+    let (_, v) = b.json("GET", "/api/recovery", None).await;
+    assert_eq!(v["made"]["by"], json!(a_id), "{v}");
+    assert!(v["made"]["ts"].as_u64().is_some(), "{v}");
+    println!("[Step 2/2] a new phrase there would void the words written down: refused");
+    let words = draft(&b).await;
+    let (s, v) = b
+        .json("POST", "/api/recovery/phrase", Some(words_body(&words)))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(master_at(&b).await, Value::Null);
+    assert_eq!(recovery_at(&b).await, want);
+}
+
+#[tokio::test]
 async fn a_phrase_is_saved_only_when_the_words_shown_last_come_back() {
     let (a, b, _c, _id_b, _id_c) = trio_with_guest().await;
     println!("[Step 1/5] words alone save nothing and are nowhere on disk");

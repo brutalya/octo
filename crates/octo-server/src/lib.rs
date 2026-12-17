@@ -1010,7 +1010,7 @@ fn node_routes(node: Arc<Node>) -> Router {
 /// recovery key (hex), or `null`, and whether this device answers for the phrase.
 async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
     Ok(Json(
-        json!({ "key": n.master()?, "recovery": n.recovery_key(), "listens": n.listens() }),
+        json!({ "key": n.master()?, "made": n.phrase_made(), "recovery": n.recovery_key(), "listens": n.listens() }),
     ))
 }
 

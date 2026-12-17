@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Copy, KeyRound } from 'lucide-react';
 import { api } from '../api/client';
 import type { NodeInfo } from '../api/types';
+import type { PhraseMade } from '../api/client';
 import { errMsg } from '../lib/format';
 import { Confirm } from './DeviceList';
 
@@ -33,28 +34,38 @@ function pick(): number[] {
 /** The network's recovery phrase: made in two steps (write the words down, type three back),
  * saved only then; replaced the same way. For a device with full access to Private. */
 export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfName: string }) {
-  const [key, setKey] = useState<{ by: string; ts: number } | null | undefined>(undefined);
+  // `made`: the network's phrase (who, when); `held`: whether this device has its key.
+  const [state, setState] = useState<{ made: PhraseMade | null; held: boolean } | undefined>(undefined);
   const [step, setStep] = useState<Step>({ kind: 'idle' });
   const [typed, setTyped] = useState<string[]>(['', '', '']);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const drafting = useRef(false);
 
   const load = () =>
     api
       .recovery()
-      .then((r) => setKey(r.key))
-      .catch(() => setKey(undefined));
+      .then((r) => setState({ made: r.made ?? r.key, held: r.key !== null }))
+      .catch(() => setState(undefined));
   useEffect(() => {
     void load();
   }, []);
 
+  // One request for words at a time: the server keeps only the last, so words from an earlier
+  // answer arriving late could never be saved.
   const start = async (replace: boolean) => {
+    if (drafting.current) return;
+    drafting.current = true;
+    setBusy(true);
     setError(null);
     try {
       setStep({ kind: 'words', words: await api.draftPhrase(), replace });
     } catch (e) {
       setStep({ kind: 'idle' });
       setError(errMsg(e));
+    } finally {
+      drafting.current = false;
+      setBusy(false);
     }
   };
   const save = async (words: string[], replace: boolean) => {
@@ -72,7 +83,8 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
   };
 
   // Unknown (not loaded or refused): nothing to show.
-  if (key === undefined) return null;
+  if (state === undefined) return null;
+  const { made, held } = state;
   const errorLine = error && <span className="text-sm text-red-500">{error}</span>;
 
   if (step.kind === 'words') {
@@ -91,7 +103,7 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
           ))}
         </ol>
         <div className="flex flex-wrap items-center gap-2">
-          <button onClick={() => void navigator.clipboard?.writeText(step.words.join(' '))} className={btn}>
+          <button onClick={() => void navigator.clipboard?.writeText(step.words.join(' ')).catch(() => undefined)} className={btn}>
             <Copy size={14} />
             Copy
           </button>
@@ -171,8 +183,8 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
     );
   }
 
-  const maker = key && (nodes.find((n) => n.node_id === key.by && !n.is_self)?.name ?? selfName);
-  const made = key && new Date(key.ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  const maker = made && (nodes.find((n) => n.node_id === made.by && !n.is_self)?.name ?? selfName);
+  const date = made && new Date(made.ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3.5">
@@ -180,12 +192,19 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className={title}>Recovery phrase</span>
           <span className={note}>
-            {key ? `Made ${made} on ${maker}. ${why}` : '12 words that get you back in if every device is lost.'}
+            {made ? `Made ${date} on ${maker}. ${why}` : '12 words that get you back in if every device is lost.'}
           </span>
         </span>
-        <button onClick={() => (key ? setStep({ kind: 'ask' }) : void start(false))} className={btn}>
-          {key ? 'Replace...' : 'Create...'}
-        </button>
+        {/* A phrase made elsewhere is replaced only once its key is here. */}
+        {(held || !made) && (
+          <button
+            disabled={busy}
+            onClick={() => (held ? setStep({ kind: 'ask' }) : void start(false))}
+            className={btn}
+          >
+            {held ? 'Replace...' : 'Create...'}
+          </button>
+        )}
       </div>
       {errorLine}
     </div>
