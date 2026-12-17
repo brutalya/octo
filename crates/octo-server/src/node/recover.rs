@@ -247,8 +247,10 @@ impl Node {
         }
         let phrase = Phrase::parse(words).map_err(|_| NodeError::BadPhrase)?;
         let name: String = name.trim().chars().take(64).collect();
+        // No name given: the device's own, or the suggestion the UI would prefill.
         let name = if name.is_empty() {
-            self.sh.name()
+            let s = self.sh.hub.settings();
+            s.node_name.unwrap_or(s.suggested_name)
         } else {
             name
         };
