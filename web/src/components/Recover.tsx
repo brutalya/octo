@@ -5,8 +5,7 @@ import { classifyCode, relayFromCode } from '../lib/relay';
 import { errMsg } from '../lib/format';
 
 const COUNT = 12;
-const box =
-  'h-10 w-full min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2 text-sm text-slate-800 outline-none focus:border-indigo-500';
+const box = 'h-10 w-full min-w-0 rounded-lg border bg-slate-50 px-2 text-sm text-slate-800 outline-none';
 const input =
   'h-10 w-full min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-500';
 const primary =
@@ -16,7 +15,7 @@ const card = 'rounded-xl border border-slate-200 bg-white';
 type Problem = { title: string; detail: string };
 
 /** Joins this device to its network with the 12 recovery words, through the relay given. */
-export function Recover({ relay: known, onJoined }: { relay: string; onJoined: () => void }) {
+export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (via: string) => void }) {
   const [words, setWords] = useState<string[]>(() => Array<string>(COUNT).fill(''));
   const [relay, setRelay] = useState(known);
   const [looking, setLooking] = useState(false);
@@ -43,8 +42,7 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
     setLooking(true);
     setFailed(null);
     try {
-      await api.recoveryJoin(relayFromCode(relay), words.join(' '));
-      onJoined();
+      onJoined(await api.recoveryJoin(relayFromCode(relay), words.join(' ')));
     } catch (e) {
       setFailed(
         e instanceof ApiError && e.status === 404
@@ -81,7 +79,8 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
                 e.preventDefault();
                 put(i, e.clipboardData.getData('text'));
               }}
-              className={`${box} ${i === unknown ? 'border-red-500' : ''}`}
+              aria-invalid={i === unknown || undefined}
+              className={`${box} ${i === unknown ? 'border-red-500' : 'border-slate-200 focus:border-indigo-500'}`}
             />
           </label>
         ))}

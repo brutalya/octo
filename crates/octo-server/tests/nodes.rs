@@ -3902,7 +3902,7 @@ async fn a_device_gets_back_in_with_the_phrase_through_a_full_member() {
     let d = start_recovering(&url).await;
     let id_d = d.id().await;
     let (s, v) = join_by_phrase(&d, &url, &words.join(" ")).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(s, StatusCode::OK, "{v}");
     // The key from the words is dated as the phrase was made, so no older key outranks it.
     let (_, held_a) = a.json("GET", "/api/recovery", None).await;
     let (_, held_d) = d.json("GET", "/api/recovery", None).await;
@@ -3940,7 +3940,7 @@ async fn the_name_given_with_the_words_is_the_device_name() {
             Some(json!({"relay_url": url, "words": words.join(" "), "name": "echo"})),
         )
         .await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (_, set) = d.json("GET", "/api/settings", None).await;
     assert_eq!(set["node_name"], json!("echo"));
     wait_private(&a, &id_d, "full").await;
@@ -3980,7 +3980,7 @@ async fn without_a_name_an_unnamed_device_takes_its_suggested_name() {
             Some(json!({"relay_url": url, "words": words.join(" ")})),
         )
         .await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (_, set) = d.json("GET", "/api/settings", None).await;
     assert_eq!(set["node_name"], suggested);
 }
@@ -4008,7 +4008,20 @@ async fn a_device_gets_back_in_through_a_store_while_no_full_device_is_online() 
     let d = start_recovering(&url).await;
     let id_d = d.id().await;
     let (s, v) = join_by_phrase(&d, &url, &words.join(" ")).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // The answer names the device it came in through: the store, still a guest to d, whose
+    // copies d may list (and restore) before any full device says what c is.
+    assert_eq!(v["via"], json!(id_c), "{v}");
+    // Asked the way the UI asks: until the session to c is up.
+    let mut got = (StatusCode::BAD_GATEWAY, Value::Null);
+    for _ in 0..300 {
+        got = d.json("GET", &format!("/api/vault/{id_c}"), None).await;
+        if got.0 == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     // A guest lists every member without Private: c only shows that d is in.
     let (_, nodes) = c.json("GET", "/api/nodes", None).await;
     assert!(ids(&nodes).contains(&id_d), "{nodes}");

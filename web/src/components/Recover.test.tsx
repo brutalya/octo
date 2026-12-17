@@ -6,13 +6,13 @@ import { Recover } from './Recover';
 const PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 let answer: () => Promise<Response>;
 let f: ReturnType<typeof vi.fn>;
-let joined: Mock<() => void>;
+let joined: Mock<(via: string) => void>;
 
 beforeEach(() => {
-  answer = async () => new Response(null, { status: 204 });
+  answer = async () => new Response(JSON.stringify({ via: 'box' }), { status: 200 });
   f = vi.fn(async (url: string) => (url === '/api/recovery/join' ? answer() : new Response('{}', { status: 404 })));
   vi.stubGlobal('fetch', f);
-  joined = vi.fn<() => void>();
+  joined = vi.fn<(via: string) => void>();
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -45,6 +45,9 @@ describe('Recover', () => {
     paste(1, PHRASE.replace(/^((?:\S+ ){5})\S+/, '$1mangoo'));
     expect(screen.getByText('These are not 12 recovery words')).toBeInTheDocument();
     expect(screen.getByText('Word 6 is not in the word list.')).toBeInTheDocument();
+    expect(word(6)).toHaveAttribute('aria-invalid', 'true');
+    expect(word(6).className).not.toMatch(/border-slate-200|focus:border-indigo/);
+    expect(word(5)).not.toHaveAttribute('aria-invalid');
     expect(go()).toBeDisabled();
     await userEvent.clear(word(6));
     await userEvent.type(word(6), 'abandon');
@@ -59,8 +62,8 @@ describe('Recover', () => {
     await userEvent.click(go());
     expect(screen.getByText('Looking for a device of your network...')).toBeInTheDocument();
     expect(JSON.parse(sent()[0][1].body as string)).toEqual({ relay_url: 'wss://relay.example.com/relay?key=abc', words: PHRASE });
-    done(new Response(null, { status: 204 }));
-    await waitFor(() => expect(joined).toHaveBeenCalledTimes(1));
+    done(new Response(JSON.stringify({ via: 'box' }), { status: 200 }));
+    await waitFor(() => expect(joined).toHaveBeenCalledWith('box'));
   });
 
   it('no device answered: says what to check, and the words stay', async () => {

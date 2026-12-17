@@ -20,6 +20,8 @@ let relayCheck: unknown;
 let pairing: unknown;
 let network: unknown;
 let unnamed = false;
+let via = 'box';
+let viaVault: unknown;
 const joined = { joined: true, name: 'Home net', relay_host: 'r', devices: 3 };
 const alone = { joined: false, name: null, relay_host: null, devices: 1, removed_by: null };
 const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: 'ws://r/relay', node_name: 'Home' as string | null, network_name: null, suggested_name: 'devbox' };
@@ -38,11 +40,14 @@ beforeEach(() => {
   pairing = { stage: 'idle', invite: null };
   network = joined;
   vault = null;
+  via = 'box';
+  viaVault = { owners: [] };
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/network') return json(network);
     if (url === '/api/network/create') return json((network = joined));
     if (url === '/api/network/leave') { network = alone; return new Response(null, { status: 204 }); }
-    if (url === '/api/recovery/join') { network = joined; return new Response(null, { status: 204 }); }
+    if (url === '/api/recovery/join') { network = joined; return json({ via }); }
+    if (url === '/api/vault/vps') return json(viaVault);
     if (url === '/api/network/dismiss') return new Response(null, { status: 204 });
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(unnamed ? { ...settings, node_name: null } : settings);
@@ -664,6 +669,34 @@ describe('Network: not in a network', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Restore from Box' }));
     expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
     expect(screen.queryByText('You are back in Home net')).toBeNull();
+  });
+
+  it('back in through a device not yet known as a store: offered when it holds copies, and its row lists them', async () => {
+    via = 'vps';
+    viaVault = { owners: [{ owner: 'old', name: 'Old pc', ts: Date.now() - 4 * MIN, files: 3, bytes: 1e6 }] };
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(await screen.findByText('Vps keeps encrypted copies of your Private files.')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Restore from Vps' }));
+    expect(await screen.findByText('Copies on Vps')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore Old pc here' })).toBeInTheDocument();
+  });
+
+  it('back in through a device that holds no copies: it is not offered', async () => {
+    via = 'vps';
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(await screen.findByText('Box keeps encrypted copies of your Private files.')).toBeInTheDocument();
+    await waitFor(() => expect(calls('GET', '/api/vault/vps')).toHaveLength(1));
+    expect(screen.queryByRole('button', { name: 'Restore from Vps' })).toBeNull();
   });
 
   it('back in: Later puts the note away', async () => {

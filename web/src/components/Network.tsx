@@ -54,6 +54,9 @@ export function Network() {
   const [view, setView] = useState<View>('choose');
   // Just got back in with the recovery phrase: offer the stores to restore from.
   const [backIn, setBackIn] = useState(false);
+  // The device it came in through, once it is seen to hold copies: a store whose level no
+  // full device has told this one yet (it may be the only one online).
+  const [keeper, setKeeper] = useState<string | null>(null);
   const [show, setShow] = useState<{ id: string } | null>(null);
   const [address, setAddress] = useState('');
   const [relayKey, setRelayKey] = useState('');
@@ -238,6 +241,18 @@ export function Network() {
     }
   };
 
+  // Its copies list may fail while the way in is still connecting: try for a while.
+  const findCopies = async (via: string) => {
+    for (let i = 0; i < 15; i++) {
+      try {
+        if ((await api.vaultOwners(via)).length > 0) setKeeper(via);
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  };
+
   const create = async () => {
     const url = relayFromCode(relayCode);
     setCreating(true);
@@ -322,7 +337,7 @@ export function Network() {
   const self = nodes.find((n) => n.is_self);
   const selfName = settings?.node_name || self?.name || 'this device';
   const members = nodes.filter((n) => !n.is_self);
-  const stores = members.filter((n) => n.private === 'stores');
+  const stores = members.filter((n) => n.private === 'stores' || n.node_id === keeper);
   const peer = pending?.peer_name || 'The new device';
   const named = settings?.node_name != null;
   const deviceCard = settings && (
@@ -521,9 +536,10 @@ export function Network() {
           </h2>
           <Recover
             relay={settings?.relay_url ?? ''}
-            onJoined={() => {
+            onJoined={(via) => {
               setView('choose');
               setBackIn(true);
+              void findCopies(via);
               setError(null);
               void loadNet();
               void loadSettings();
@@ -854,7 +870,7 @@ export function Network() {
           </div>
         )}
 
-        {members.length > 0 && <DeviceList members={members} selfId={self?.node_id ?? ''} selfName={selfName} guest={net?.guest === true} act={act} show={show} />}
+        {members.length > 0 && <DeviceList members={members} selfId={self?.node_id ?? ''} selfName={selfName} guest={net?.guest === true} act={act} show={show} keeper={keeper} />}
 
         {pairingCard ?? (
           <button
