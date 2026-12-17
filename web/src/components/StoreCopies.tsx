@@ -20,6 +20,14 @@ export function ago(ts: number, now = Date.now()): string {
   return `${Math.floor(h / 24)} days ago`;
 }
 
+/** What a finished restore did: `190 files restored, 10 already here, 14 failed`. */
+function done(s: RestoreStatus): string {
+  const parts = [`${s.restored} files restored`];
+  if (s.skipped > 0) parts.push(`${s.skipped} already here`);
+  if (s.failed > 0) parts.push(`${s.failed} failed`);
+  return parts.join(', ');
+}
+
 /** Why a restore stopped, in words for this screen. */
 function why(s: RestoreStatus, keeperName: string): string {
   if (s.status === 502) return `${keeperName} went offline.`;
@@ -37,6 +45,8 @@ export function StoreCopies({ keeper, keeperName, selfId }: { keeper: string; ke
   // The restore watched here: started from this list, or running when it opened.
   const [run, setRun] = useState<RestoreStatus | null>(null);
   const [refused, setRefused] = useState<{ owner: string; text: string } | null>(null);
+  // A start on its way: one at a time, every Restore waits for it.
+  const [starting, setStarting] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -60,18 +70,23 @@ export function StoreCopies({ keeper, keeperName, selfId }: { keeper: string; ke
     const t = setInterval(() => {
       api
         .restoreStatus()
-        .then((s) => s && s.keeper === keeper && s.owner === watched && setRun(s))
+        // Gone (the server restarted) or replaced by another restore: this one is over.
+        .then((s) => setRun(s && s.keeper === keeper && s.owner === watched ? s : null))
         .catch(() => undefined);
     }, POLL_MS);
     return () => clearInterval(t);
   }, [running, watched, keeper]);
 
   const start = async (owner: string) => {
+    if (starting) return;
+    setStarting(true);
     setRefused(null);
     try {
       setRun(await api.restoreVault(keeper, owner));
     } catch (e) {
       setRefused({ owner, text: errMsg(e) });
+    } finally {
+      setStarting(false);
     }
   };
   const cancel = async () => {
@@ -126,14 +141,19 @@ export function StoreCopies({ keeper, keeperName, selfId }: { keeper: string; ke
                 </>
               ) : s?.state === 'done' ? (
                 <span className="flex items-center gap-2 text-sm text-slate-800">
-                  <Check size={14} className="text-emerald-500" />
-                  {name}: {s.restored} files restored
+                  {s.failed === 0 && <Check size={14} className="text-emerald-500" />}
+                  {name}: {done(s)}
+                  {s.failed > 0 && (
+                    <button disabled={starting} onClick={() => void start(o.owner)} className={`ml-auto ${smallBtn}`}>
+                      Try again
+                    </button>
+                  )}
                 </span>
               ) : s ? (
                 <>
                   <span className="flex items-center gap-2 text-sm text-slate-800">
                     {s.files_done > 0 ? `${name}: ${s.restored} of ${s.files} files restored` : `${name}: not restored`}
-                    <button onClick={() => void start(o.owner)} className={`ml-auto ${smallBtn}`}>
+                    <button disabled={starting} onClick={() => void start(o.owner)} className={`ml-auto ${smallBtn}`}>
                       Try again
                     </button>
                   </span>
@@ -150,7 +170,7 @@ export function StoreCopies({ keeper, keeperName, selfId }: { keeper: string; ke
                   ) : (
                     <button
                       aria-label={`Restore ${name} here`}
-                      disabled={running}
+                      disabled={running || starting}
                       onClick={() => void start(o.owner)}
                       className={`ml-auto ${smallBtn}`}
                     >

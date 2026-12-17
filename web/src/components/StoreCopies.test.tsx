@@ -95,6 +95,43 @@ describe('StoreCopies', () => {
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
   });
 
+  it('a finished restore says what failed and what was already here, without the check', async () => {
+    show();
+    await userEvent.click(await screen.findByRole('button', { name: 'Restore Pc here' }));
+    restore = status({ state: 'done', files_done: 214, restored: 190, skipped: 10, failed: 14 });
+    expect(await screen.findByText('Pc: 190 files restored, 10 already here, 14 failed')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
+  it('a restore that vanished (the server restarted) stops showing progress', async () => {
+    show();
+    await userEvent.click(await screen.findByRole('button', { name: 'Restore Pc here' }));
+    await screen.findByRole('progressbar');
+    restore = null;
+    await waitFor(() => expect(screen.queryByRole('progressbar')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Restore Pc here' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Restore Removed device here' })).toBeEnabled();
+  });
+
+  it('a second click while the start is on its way sends one request', async () => {
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((r) => (release = r));
+    const inner = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (u: string, i?: RequestInit) => {
+      if (u === '/api/vault/box/restore') await slow;
+      return inner(u, i);
+    });
+    show();
+    const btn = await screen.findByRole('button', { name: 'Restore Pc here' });
+    await userEvent.click(btn);
+    expect(btn).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Restore Removed device here' })).toBeDisabled();
+    await userEvent.click(btn);
+    release();
+    await screen.findByRole('progressbar');
+    expect(calls('POST', '/api/vault/box/restore')).toHaveLength(1);
+  });
+
   it('a restore that was running when the row opened shows its progress', async () => {
     restore = status({ files_done: 10, bytes_done: 31 * MB });
     show();
