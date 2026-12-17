@@ -6,6 +6,7 @@ import { NameForm } from './DeviceName';
 import { DeviceList } from './DeviceList';
 import { Permission } from './Permission';
 import { errMsg } from '../lib/format';
+import { RecoveryPhrase } from './RecoveryPhrase';
 import { classifyCode, codeHost, joinRelay, relayFromCode, splitRelay } from '../lib/relay';
 import { useClickOutside } from '../lib/useClickOutside';
 import type { NetworkView, PairingPending, RelayStatus, SettingsView } from '../api/types';
@@ -803,6 +804,7 @@ export function Network() {
           </span>
         )}
         {errorLine}
+        {net && !net.guest && <RecoveryPhrase nodes={nodes} selfName={selfName} />}
       </section>
     </>
   );
