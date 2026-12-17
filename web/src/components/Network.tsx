@@ -785,7 +785,7 @@ export function Network() {
 
         {deviceCard}
 
-        {members.length > 0 && <DeviceList members={members} selfName={selfName} guest={net?.guest === true} act={act} />}
+        {members.length > 0 && <DeviceList members={members} selfId={self?.node_id ?? ''} selfName={selfName} guest={net?.guest === true} act={act} />}
 
         {pairingCard ?? (
           <button
