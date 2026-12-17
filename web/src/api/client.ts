@@ -2,10 +2,13 @@ import { readAgentEvents } from './sse';
 import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
-  SessionSummary, SettingsView, SettingsPatch, Space, Thread, TrustLevel,
+  SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
+
+/** One vault a store keeps, as its index says (`ts` in ms). */
+export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
 
 const LOCAL = '/api';
 let base = LOCAL;
@@ -212,8 +215,15 @@ export const api = {
   setNodeAgents: async (id: string, agents: boolean): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}/agents`, jsonInit('PATCH', { agents }), true);
   },
-  setNodeTrust: async (id: string, trust: TrustLevel): Promise<void> => {
-    await request(`/nodes/${encodeURIComponent(id)}/trust`, jsonInit('PATCH', { trust }), true);
+  setNodePrivate: async (id: string, level: PrivateLevel): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/private`, jsonInit('PATCH', { private: level }), true);
+  },
+  /** The vaults store `keeper` holds that open with this network's key. */
+  vaultOwners: async (keeper: string): Promise<VaultSummary[]> => {
+    const v = (await (await request(`/vault/${encodeURIComponent(keeper)}`, undefined, true)).json()) as {
+      owners?: VaultSummary[];
+    };
+    return v.owners ?? [];
   },
   removeNode: async (id: string): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);

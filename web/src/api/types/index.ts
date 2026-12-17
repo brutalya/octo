@@ -21,6 +21,7 @@ export type { PairingInvite } from './PairingInvite';
 export type { PairingPending } from './PairingPending';
 export type { PairingStage } from './PairingStage';
 export type { PairingState } from './PairingState';
+export type { PrivateLevel } from './PrivateLevel';
 export type { TrustLevel } from './TrustLevel';
 export type { RelayStatus } from './RelayStatus';
 export type { RelayCheck } from './RelayCheck';
