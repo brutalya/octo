@@ -346,6 +346,33 @@ fn stale_init_does_not_wedge_tie_break_and_forget_clears_state() {
     ));
 }
 
+/// A msg1 the relay refused (the peer was not on it yet) must not keep the smaller id from
+/// answering the peer for long: the peer redials every 3 s, and its next msg1 is answered,
+/// while the msg2 of a slow answer to ours would still be taken (`INIT_TTL`).
+#[test]
+fn a_lost_msg1_yields_to_the_peers_redial() {
+    let ((ka, ma), (kb, mb)) = two_nodes();
+    let (ida, idb) = (ka.node_id(), kb.node_id());
+    let (small, big) = if ida < idb {
+        ((ka, ma, ida), (kb, mb, idb))
+    } else {
+        ((kb, mb, idb), (ka, ma, ida))
+    };
+    let (mut s, mut g) = (Sessions::new(small.0), Sessions::new(big.0));
+    let _lost = s.connect(&small.1, big.2).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let hs1 = g.connect(&big.1, small.2).unwrap();
+    let Handled::Reply(hs2) = s.handle(&small.1, big.2, &hs1).unwrap() else {
+        panic!("a msg1 sent 3 s ago that got no answer was lost: answer the peer")
+    };
+    assert!(matches!(
+        g.handle(&big.1, small.2, &hs2).unwrap(),
+        Handled::Established
+    ));
+    let f = s.encrypt(big.2, b"hi").unwrap();
+    assert!(matches!(g.handle(&big.1, small.2, &f).unwrap(), Handled::Data(d) if d == b"hi"));
+}
+
 /// The session survives a lost frame, but says so: whatever was carried on top (the stream
 /// multiplexer) has a hole and must start over.
 #[test]

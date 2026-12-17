@@ -28,6 +28,11 @@ use crate::NOISE_MAX;
 /// An unanswered outgoing handshake older than this is treated as absent, so a lost msg1
 /// cannot wedge the simultaneous-connect tie-break.
 const INIT_TTL: Duration = Duration::from_secs(10);
+/// How long an unanswered outgoing handshake wins the simultaneous-connect tie-break. Two
+/// msg1 cross only within a round trip; a peer msg1 that comes later means ours never reached
+/// it (the relay refuses a frame for a peer that is not on it yet), so we answer instead of
+/// waiting out `INIT_TTL` while the peer redials.
+const CROSS_WINDOW: Duration = Duration::from_secs(2);
 
 /// Consecutive AEAD failures from an established peer before we re-handshake.
 pub const MAX_AEAD_FAILURES: u32 = 16;
@@ -175,6 +180,12 @@ impl Sessions {
         matches!(self.slots.get(peer), Some(Slot::Init(_, at)) if at.elapsed() < self.init_ttl)
     }
 
+    /// An outgoing handshake recent enough that a msg1 from `peer` may have crossed it.
+    fn init_crossing(&self, peer: &NodeId) -> bool {
+        let window = self.init_ttl.min(CROSS_WINDOW);
+        matches!(self.slots.get(peer), Some(Slot::Init(_, at)) if at.elapsed() < window)
+    }
+
     /// Like `new`, but persists the per-peer msg1 timestamps in `path` (JSON, 0600) so a
     /// replayed msg1 is rejected after a restart.
     pub fn with_store(key: NodeKey, path: &std::path::Path) -> Result<Self> {
@@ -272,7 +283,7 @@ impl Sessions {
     fn on_hs1(&mut self, m: &Membership, from: NodeId, body: &[u8]) -> Result<Handled> {
         let pubkey = m.session_key(&from).ok_or(NetError::NotMember)?;
         // Simultaneous connect: the smaller node id stays initiator, the other one yields.
-        if self.init_pending(&from) && self.key.node_id() < from {
+        if self.init_crossing(&from) && self.key.node_id() < from {
             return Ok(Handled::Ignored);
         }
         let pro = prologue(m);
