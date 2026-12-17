@@ -784,7 +784,7 @@ export function Network() {
 
         {deviceCard}
 
-        {members.length > 0 && <DeviceList members={members} selfName={selfName} act={act} />}
+        {members.length > 0 && <DeviceList members={members} selfName={selfName} guest={net?.guest === true} act={act} />}
 
         {pairingCard ?? (
           <button
@@ -799,7 +799,7 @@ export function Network() {
         )}
         {!pairingCard && net?.guest && (
           <span id={guestNote} className="text-sm text-slate-500">
-            Only a device marked Mine can add devices
+            Only a device with full access to Private can add devices
           </span>
         )}
         {errorLine}

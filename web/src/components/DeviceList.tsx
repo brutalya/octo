@@ -1,9 +1,10 @@
 import type React from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Lock, SquareTerminal } from 'lucide-react';
+import { Archive, ChevronDown, ChevronRight, Lock, SquareTerminal } from 'lucide-react';
 import { api } from '../api/client';
-import type { NodeInfo } from '../api/types';
+import type { NodeInfo, PrivateLevel } from '../api/types';
 import { Permission } from './Permission';
+import { fmtBytes } from './Transfers';
 
 type Ask = 'private' | 'agents' | 'remove';
 type Act = (f: () => Promise<void>) => Promise<void>;
@@ -70,10 +71,72 @@ function Flag({ on, label, children }: { on: boolean; label: string; children: R
   );
 }
 
-/** Other devices of the network, one line each; a tap opens what it may do. */
-export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; selfName: string; act: Act }) {
+const levels: { level: PrivateLevel; label: string }[] = [
+  { level: 'none', label: 'No access' },
+  { level: 'stores', label: 'Keeps encrypted copies' },
+  { level: 'full', label: 'Full access' },
+];
+
+const levelDetail = (name: string, level: PrivateLevel) =>
+  ({
+    none: `${name} sees Public only.`,
+    stores: `${name} keeps sealed copies of the Private files of your devices, to restore them later. It cannot open them and sees no names. Applies on every device.`,
+    full: `${name} sees Private chats and files on all your devices, holds the Private key, and can add, remove and trust devices. Applies on every device.`,
+  })[level];
+
+const levelOf = (n: NodeInfo): PrivateLevel => n.private ?? (n.trust === 'full' ? 'full' : 'none');
+
+/** `4 min ago`, `3 h ago`, `2 days ago`. */
+function ago(ts: number, now = Date.now()): string {
+  const min = Math.floor(Math.max(0, now - ts) / 60_000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  const h = Math.floor(min / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.floor(h / 24)} days ago`;
+}
+
+/** What a store holds, in one line; null while unknown or out of reach. `key` names one
+ * opening of the row, so a reopened row never shows the line of an earlier fetch. */
+function useHoldings(keeper: string | null, key: string): string | null {
+  const [line, setLine] = useState<{ key: string; text: string } | null>(null);
+  useEffect(() => {
+    if (!keeper) return;
+    let live = true;
+    api
+      .vaultOwners(keeper)
+      .then((owners) => {
+        if (!live) return;
+        const bytes = owners.reduce((a, o) => a + o.bytes, 0);
+        const last = Math.max(0, ...owners.map((o) => o.ts));
+        const text = owners.length === 0 ? 'Holds nothing yet' : `Holds ${fmtBytes(bytes)} · last copy ${ago(last)}`;
+        setLine({ key, text });
+      })
+      .catch(() => {
+        if (live) setLine(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [keeper, key]);
+  return keeper && line?.key === key ? line.text : null;
+}
+
+/** Other devices of the network, one line each; a tap opens what it may do. A guest changes
+ * only its own choice (agents here). */
+export function DeviceList({
+  members, selfName, guest, act,
+}: {
+  members: NodeInfo[];
+  selfName: string;
+  guest: boolean;
+  act: Act;
+}) {
   const [open, setOpen] = useState<string | null>(null);
+  const [opened, setOpened] = useState(0);
   const [ask, setAsk] = useState<Ask | null>(null);
+  const openStore = members.find((m) => m.node_id === open && levelOf(m) === 'stores');
+  const holds = useHoldings(!guest && openStore ? openStore.node_id : null, `${open}:${opened}`);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
   const base = useId();
   const cid = (node: string, what: Ask | 'row') => `${base}-${node}-${what}`;
@@ -86,6 +149,7 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
   });
   const toggle = (id: string) => {
     setOpen((o) => (o === id ? null : id));
+    setOpened((c) => c + 1);
     setAsk(null);
   };
   const close = (node: string, what: Ask | 'row' = ask ?? 'row') => {
@@ -100,7 +164,8 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
   return (
     <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
       {members.map((n) => {
-        const full = n.trust === 'full';
+        const level = levelOf(n);
+        const full = level === 'full';
         const agents = n.agents === true;
         const isOpen = open === n.node_id;
         return (
@@ -124,9 +189,15 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                 )}
               </span>
               <span className="flex items-center gap-2.5">
-                <Flag on={full} label={full ? 'Private access' : 'No Private access'}>
-                  <Lock size={16} className={full ? 'text-violet-300' : undefined} />
-                </Flag>
+                {level === 'stores' ? (
+                  <Flag on label="Keeps encrypted copies">
+                    <Archive size={16} className="text-violet-300" />
+                  </Flag>
+                ) : (
+                  <Flag on={full} label={full ? 'Private access' : 'No Private access'}>
+                    <Lock size={16} className={full ? 'text-violet-300' : undefined} />
+                  </Flag>
+                )}
                 <Flag on={agents} label={agents ? 'Can run agents here' : 'Cannot run agents here'}>
                   <SquareTerminal size={16} className={agents ? 'text-indigo-500' : undefined} />
                 </Flag>
@@ -146,7 +217,7 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                     title={`Give ${n.name} access to Private?`}
                     yes="Give access"
                     onNo={() => close(n.node_id)}
-                    onYes={() => confirm(n.node_id, () => api.setNodeTrust(n.node_id, 'full'))}
+                    onYes={() => confirm(n.node_id, () => api.setNodePrivate(n.node_id, 'full'))}
                   >
                     <ul className={list}>
                       <li>Sees your Private chats and files on all your devices</li>
@@ -157,17 +228,39 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                       Only for a device you own. Applies on every device in the network.
                     </span>
                   </Confirm>
-                ) : (
-                  <Permission
-                    icon={<Lock size={14} className="text-violet-300" />}
-                    title="Access to Private"
-                    detail={`${n.name} sees Private chats and files on all your devices, holds the Private key, and can add, remove and trust devices. Applies on every device.`}
-                    id={cid(n.node_id, 'private')}
-                    label={`Access to Private for ${n.name}`}
-                    checked={full}
-                    disabled={ask !== null}
-                    onChange={(on) => (on ? setAsk('private') : void act(() => api.setNodeTrust(n.node_id, 'public')))}
-                  />
+                ) : guest ? null : (
+                  <div role="radiogroup" aria-label={`Private for ${n.name}`} className="flex flex-col gap-2.5 rounded-lg bg-slate-100/50 p-3">
+                    <span className="flex items-center gap-1.5 text-sm font-medium text-slate-800">
+                      <Lock size={14} className="text-violet-300" />
+                      Private
+                    </span>
+                    <div className="grid grid-cols-1 gap-1 rounded-lg border border-slate-200 bg-white p-1 sm:grid-cols-3">
+                      {levels.map((l) => (
+                        // Buttons, not native radios: arrow keys must not change a device's
+                        // network-wide access on their own; a level applies on click, Enter or Space.
+                        <button
+                          key={l.level}
+                          type="button"
+                          role="radio"
+                          aria-checked={level === l.level}
+                          id={l.level === 'full' ? cid(n.node_id, 'private') : undefined}
+                          disabled={ask !== null}
+                          onClick={() => {
+                            if (level === l.level) return;
+                            if (l.level === 'full') setAsk('private');
+                            else void act(() => api.setNodePrivate(n.node_id, l.level));
+                          }}
+                          className={`flex h-8 items-center justify-center rounded-md px-2 text-center text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 disabled:opacity-40 max-md:h-11 ${
+                            level === l.level ? 'bg-slate-200 font-semibold text-slate-800' : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {l.label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>
+                    {level === 'stores' && holds && <span className="text-xs text-slate-600">{holds}</span>}
+                  </div>
                 )}
                 {ask === 'agents' ? (
                   <Confirm
@@ -218,6 +311,10 @@ export function DeviceList({ members, selfName, act }: { members: NodeInfo[]; se
                       back you pair it again.
                     </span>
                   </Confirm>
+                ) : guest ? (
+                  <span className="text-xs text-slate-500">
+                    Only a device with full access to Private can change access or remove devices
+                  </span>
                 ) : (
                   <button
                     id={cid(n.node_id, 'remove')}
