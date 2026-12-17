@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { api, ApiError } from '../api/client';
 import { WORDS } from '../lib/bip39';
 import { classifyCode, relayFromCode } from '../lib/relay';
@@ -21,7 +21,6 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
   const [relay, setRelay] = useState(known);
   const [looking, setLooking] = useState(false);
   const [failed, setFailed] = useState<Problem | null>(null);
-  const stop = useRef<AbortController | null>(null);
 
   // Several words at once (a paste, or typed with spaces) spread from this box on.
   const put = (at: number, text: string) => {
@@ -41,15 +40,12 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
   const ready = words.every((w) => w !== '') && unknown < 0 && classifyCode(relay) === 'relay';
 
   const go = async () => {
-    const ctl = new AbortController();
-    stop.current = ctl;
     setLooking(true);
     setFailed(null);
     try {
-      await api.recoveryJoin(relayFromCode(relay), words.join(' '), ctl.signal);
+      await api.recoveryJoin(relayFromCode(relay), words.join(' '));
       onJoined();
     } catch (e) {
-      if (ctl.signal.aborted) return;
       setFailed(
         e instanceof ApiError && e.status === 404
           ? {
@@ -61,16 +57,8 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
             : { title: 'Could not get back in', detail: errMsg(e) },
       );
     } finally {
-      if (stop.current === ctl) {
-        stop.current = null;
-        setLooking(false);
-      }
+      setLooking(false);
     }
-  };
-  const cancel = () => {
-    stop.current?.abort();
-    stop.current = null;
-    setLooking(false);
   };
 
   return (
@@ -115,9 +103,6 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
       {looking ? (
         <div className={`${card} flex items-center gap-3 p-3 text-sm text-slate-600`}>
           <span className="min-w-0 flex-1">Looking for a device of your network...</span>
-          <button onClick={cancel} className="flex h-8 items-center rounded px-2 text-xs text-slate-500 hover:text-slate-800">
-            Cancel
-          </button>
         </div>
       ) : (
         <button disabled={!ready} onClick={() => void go()} className={primary}>

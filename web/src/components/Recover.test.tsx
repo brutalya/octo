@@ -84,21 +84,14 @@ describe('Recover', () => {
     expect(screen.getByText('A word is wrong or out of order.')).toBeInTheDocument();
   });
 
-  it('Cancel stops looking and goes back to the words, with no error', async () => {
+  it('while it looks there is nothing to press: the server ends the wait itself', async () => {
     answer = () => new Promise<Response>(() => undefined);
-    f.mockImplementation(async (_: string, init?: RequestInit) =>
-      new Promise<Response>((_, reject) =>
-        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))),
-      ),
-    );
     show();
     paste(1, PHRASE);
     await userEvent.click(go());
-    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByText('Looking for a device of your network...')).toBeNull();
-    expect(go()).toBeEnabled();
-    expect(screen.queryByRole('alert')).toBeNull();
-    expect(joined).not.toHaveBeenCalled();
+    expect(screen.getByText('Looking for a device of your network...')).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(word(1)).toBeDisabled();
   });
 
   it('a relay that is not a relay address keeps the button off', async () => {
