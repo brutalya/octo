@@ -409,6 +409,11 @@ impl Actor {
                 _ => {}
             },
             Ok(Handled::Ignored) => {}
+            // Our msg1 may have been lost; the peer is reachable now, so dial it again.
+            Ok(Handled::Redial(f)) => {
+                self.connecting.insert(from, Instant::now());
+                self.send(from, f).await;
+            }
             Ok(Handled::Rehandshake(f)) => {
                 if let Some(p) = self.peers.remove(&from) {
                     p.task.abort();

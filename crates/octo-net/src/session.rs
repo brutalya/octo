@@ -28,10 +28,11 @@ use crate::NOISE_MAX;
 /// An unanswered outgoing handshake older than this is treated as absent, so a lost msg1
 /// cannot wedge the simultaneous-connect tie-break.
 const INIT_TTL: Duration = Duration::from_secs(10);
-/// How long an unanswered outgoing handshake wins the simultaneous-connect tie-break. Two
-/// msg1 cross only within a round trip; a peer msg1 that comes later means ours never reached
-/// it (the relay refuses a frame for a peer that is not on it yet), so we answer instead of
-/// waiting out `INIT_TTL` while the peer redials.
+/// Age past which the smaller id, holding an unanswered outgoing handshake, answers the peer's
+/// msg1 with a fresh msg1 of its own: ours may have been lost (the relay refuses a frame for a
+/// peer that is not on it yet), and the peer is evidently reachable now. Only an efficiency
+/// knob: the tie-break itself holds for the whole `INIT_TTL`, so a slow relay never makes both
+/// sides answer.
 const CROSS_WINDOW: Duration = Duration::from_secs(2);
 
 /// Consecutive AEAD failures from an established peer before we re-handshake.
@@ -129,6 +130,9 @@ pub enum Handled {
     Ignored,
     /// Too many consecutive AEAD failures: the session was reset; send this msg1 to re-handshake.
     Rehandshake(Vec<u8>),
+    /// Simultaneous connect: we keep the initiator role, but our earlier msg1 may have been
+    /// lost; send this fresh msg1 (it replaced the pending handshake).
+    Redial(Vec<u8>),
 }
 
 pub struct Sessions {
@@ -180,8 +184,8 @@ impl Sessions {
         matches!(self.slots.get(peer), Some(Slot::Init(_, at)) if at.elapsed() < self.init_ttl)
     }
 
-    /// An outgoing handshake recent enough that a msg1 from `peer` may have crossed it.
-    fn init_crossing(&self, peer: &NodeId) -> bool {
+    /// A pending outgoing handshake recent enough that its msg1 is likely still on the way.
+    fn init_recent(&self, peer: &NodeId) -> bool {
         let window = self.init_ttl.min(CROSS_WINDOW);
         matches!(self.slots.get(peer), Some(Slot::Init(_, at)) if at.elapsed() < window)
     }
@@ -282,10 +286,6 @@ impl Sessions {
 
     fn on_hs1(&mut self, m: &Membership, from: NodeId, body: &[u8]) -> Result<Handled> {
         let pubkey = m.session_key(&from).ok_or(NetError::NotMember)?;
-        // Simultaneous connect: the smaller node id stays initiator, the other one yields.
-        if self.init_crossing(&from) && self.key.node_id() < from {
-            return Ok(Handled::Ignored);
-        }
         let pro = prologue(m);
         let mut hs = Builder::new(IK_PARAMS.parse()?)
             .local_private_key(self.key.secret())?
@@ -301,6 +301,15 @@ impl Sessions {
         if self.last_ts_in.get(&from).is_some_and(|last| ts <= *last) {
             return Err(NetError::Replay);
         }
+        // Simultaneous connect: while its handshake is pending, the smaller node id stays the
+        // initiator and the other one yields. If ours is old enough to have been lost, the
+        // peer (whose msg1 just authenticated) is reachable now: send a fresh msg1.
+        if self.init_pending(&from) && self.key.node_id() < from {
+            if self.init_recent(&from) {
+                return Ok(Handled::Ignored);
+            }
+            return Ok(Handled::Redial(self.connect(m, from)?));
+        }
         let mut out = vec![0u8; NOISE_MAX];
         let n = hs.write_message(&[], &mut out)?;
         let prev = self.last_ts_in.insert(from, ts);
@@ -315,9 +324,10 @@ impl Sessions {
         Ok(Handled::Reply(frame(K_HS2, &out[..n])))
     }
 
+    /// A msg2 that does not answer the pending handshake (none, expired, or one we replaced)
+    /// is rejected and leaves the slot alone: a stray msg2 must not tear down a session.
     fn on_hs2(&mut self, from: NodeId, body: &[u8]) -> Result<Handled> {
         if !self.init_pending(&from) {
-            self.slots.remove(&from);
             return Err(NetError::NoSession);
         }
         let Some(Slot::Init(hs, _)) = self.slots.get_mut(&from) else {

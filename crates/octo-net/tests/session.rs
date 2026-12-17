@@ -346,31 +346,99 @@ fn stale_init_does_not_wedge_tie_break_and_forget_clears_state() {
     ));
 }
 
-/// A msg1 the relay refused (the peer was not on it yet) must not keep the smaller id from
-/// answering the peer for long: the peer redials every 3 s, and its next msg1 is answered,
-/// while the msg2 of a slow answer to ours would still be taken (`INIT_TTL`).
-#[test]
-fn a_lost_msg1_yields_to_the_peers_redial() {
+fn small_and_big() -> (
+    (
+        Sessions,
+        octo_net::membership::Membership,
+        octo_net::identity::NodeId,
+    ),
+    (
+        Sessions,
+        octo_net::membership::Membership,
+        octo_net::identity::NodeId,
+    ),
+) {
     let ((ka, ma), (kb, mb)) = two_nodes();
     let (ida, idb) = (ka.node_id(), kb.node_id());
-    let (small, big) = if ida < idb {
-        ((ka, ma, ida), (kb, mb, idb))
+    let (a, b) = (Sessions::new(ka), Sessions::new(kb));
+    if ida < idb {
+        ((a, ma, ida), (b, mb, idb))
     } else {
-        ((kb, mb, idb), (ka, ma, ida))
-    };
-    let (mut s, mut g) = (Sessions::new(small.0), Sessions::new(big.0));
-    let _lost = s.connect(&small.1, big.2).unwrap();
+        ((b, mb, idb), (a, ma, ida))
+    }
+}
+
+/// A msg1 the relay refused (the peer was not on it yet) must not keep the smaller id from
+/// reaching the peer for long: when the peer's redial comes in, the smaller id keeps its role
+/// but sends a fresh msg1 right away, since the peer is evidently on the relay now.
+#[test]
+fn a_lost_msg1_yields_to_the_peers_redial() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let _lost = s.connect(&ms, idg).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let hs1 = g.connect(&big.1, small.2).unwrap();
-    let Handled::Reply(hs2) = s.handle(&small.1, big.2, &hs1).unwrap() else {
-        panic!("a msg1 sent 3 s ago that got no answer was lost: answer the peer")
+    let hs1 = g.connect(&mg, ids).unwrap();
+    let Handled::Redial(again) = s.handle(&ms, idg, &hs1).unwrap() else {
+        panic!("a msg1 sent 3 s ago that got no answer may be lost: send a fresh one")
+    };
+    let Handled::Reply(hs2) = g.handle(&mg, ids, &again).unwrap() else {
+        panic!("the bigger id answers")
     };
     assert!(matches!(
-        g.handle(&big.1, small.2, &hs2).unwrap(),
+        s.handle(&ms, idg, &hs2).unwrap(),
         Handled::Established
     ));
-    let f = s.encrypt(big.2, b"hi").unwrap();
-    assert!(matches!(g.handle(&big.1, small.2, &f).unwrap(), Handled::Data(d) if d == b"hi"));
+    let f = s.encrypt(idg, b"hi").unwrap();
+    assert!(matches!(g.handle(&mg, ids, &f).unwrap(), Handled::Data(d) if d == b"hi"));
+    let f = g.encrypt(ids, b"ho").unwrap();
+    assert!(matches!(s.handle(&ms, idg, &f).unwrap(), Handled::Data(d) if d == b"ho"));
+}
+
+/// Two msg1 that genuinely cross on a slow relay (each delivered after more than 2 s) end in
+/// exactly one session with matching keys, and a stale msg2 never tears it down.
+#[test]
+fn slow_crossing_msg1_end_in_one_session() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let from_s = s.connect(&ms, idg).unwrap();
+    let from_g = g.connect(&mg, ids).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    // Both arrive late. The smaller id never answers a crossing msg1; it sends a fresh one.
+    let Handled::Redial(again) = s.handle(&ms, idg, &from_g).unwrap() else {
+        panic!("the smaller id keeps its role")
+    };
+    let Handled::Reply(stale_hs2) = g.handle(&mg, ids, &from_s).unwrap() else {
+        panic!("the bigger id answers")
+    };
+    // The answer to the first msg1 is for an ephemeral the smaller id dropped.
+    assert!(s.handle(&ms, idg, &stale_hs2).is_err());
+    assert!(!s.is_established(&idg));
+    let Handled::Reply(hs2) = g.handle(&mg, ids, &again).unwrap() else {
+        panic!("the bigger id answers the fresh msg1 too")
+    };
+    assert!(matches!(
+        s.handle(&ms, idg, &hs2).unwrap(),
+        Handled::Established
+    ));
+    // Stray msg2 (stale or repeated) leave the established session alone.
+    assert!(s.handle(&ms, idg, &stale_hs2).is_err());
+    assert!(s.handle(&ms, idg, &hs2).is_err());
+    assert!(g.handle(&mg, ids, &hs2).is_err());
+    assert!(s.is_established(&idg) && g.is_established(&ids));
+    let f = s.encrypt(idg, b"one").unwrap();
+    assert!(matches!(g.handle(&mg, ids, &f).unwrap(), Handled::Data(d) if d == b"one"));
+    let f = g.encrypt(ids, b"two").unwrap();
+    assert!(matches!(s.handle(&ms, idg, &f).unwrap(), Handled::Data(d) if d == b"two"));
+}
+
+/// A msg1 that does not authenticate as the member never makes the smaller id redial.
+#[test]
+fn a_forged_crossing_msg1_does_not_trigger_a_redial() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let _pending = s.connect(&ms, idg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let mut hs1 = g.connect(&mg, ids).unwrap();
+    let last = hs1.len() - 1;
+    hs1[last] ^= 1;
+    assert!(s.handle(&ms, idg, &hs1).is_err());
 }
 
 /// The session survives a lost frame, but says so: whatever was carried on top (the stream
