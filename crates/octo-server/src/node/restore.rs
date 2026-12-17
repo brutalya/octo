@@ -99,7 +99,7 @@ impl Node {
         owner: &str,
     ) -> Result<RestoreStatus, NodeError> {
         if self.sh.restore_running() {
-            return Err(NodeError::Busy);
+            return Err(NodeError::RestoreBusy);
         }
         let (peer, keys) = self.sh.restore_from(keeper)?;
         let idx = fetch_index(&self.sh, peer, &keys, owner).await?;
@@ -125,7 +125,7 @@ impl Node {
             if g.as_ref()
                 .is_some_and(|j| j.status.state == RestoreState::Running)
             {
-                return Err(NodeError::Busy);
+                return Err(NodeError::RestoreBusy);
             }
             *g = Some(RestoreJob {
                 status: status.clone(),

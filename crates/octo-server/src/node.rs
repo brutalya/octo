@@ -141,6 +141,10 @@ pub enum NodeError {
     NoRelay,
     #[error("a pairing is already in progress")]
     Busy,
+    #[error("a restore is already running")]
+    RestoreBusy,
+    #[error("a recovery is already running")]
+    RecoveryBusy,
     #[error("no pairing awaiting confirmation")]
     NoPending,
     #[error("invalid pairing code")]

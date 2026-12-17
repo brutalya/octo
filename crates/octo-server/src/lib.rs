@@ -923,6 +923,8 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
         | NodeError::BadPhrase => StatusCode::BAD_REQUEST,
         NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         NodeError::Busy
+        | NodeError::RestoreBusy
+        | NodeError::RecoveryBusy
         | NodeError::InNetwork
         | NodeError::HasPhrase
         | NodeError::NoPhrase

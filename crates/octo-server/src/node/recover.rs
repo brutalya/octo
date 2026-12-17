@@ -255,7 +255,7 @@ impl Node {
             name
         };
         if self.sh.recovering.swap(true, Ordering::Relaxed) {
-            return Err(NodeError::Busy);
+            return Err(NodeError::RecoveryBusy);
         }
         let _flag = Recovering(&self.sh.recovering);
         let signer = phrase.recovery();

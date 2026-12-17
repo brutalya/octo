@@ -3634,8 +3634,9 @@ async fn a_restore_reports_progress_and_can_be_cancelled() {
     assert_eq!(v["owner"], json!(id_a));
     assert_eq!(v["files"], json!(30));
     assert_eq!(v["bytes"], json!(30 * 400_000));
-    let (s, _) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
     assert_eq!(s, StatusCode::CONFLICT, "a second restore while one runs");
+    assert_eq!(v["error"], json!("a restore is already running"));
 
     let mut moving = false;
     for _ in 0..200 {
