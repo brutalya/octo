@@ -263,22 +263,43 @@ impl Node {
         }))
     }
 
-    /// Makes the recovery phrase and master key of the network on this full device and sends
-    /// the key to every device in Private. Returns the words (shown once, stored nowhere) and
-    /// the key's id. A network that has a key keeps it.
-    pub async fn new_phrase(&self) -> Result<(Vec<&'static str>, String), NodeError> {
-        self.make_phrase(false).await
+    /// New words for the network's recovery phrase, to be written down. Nothing is saved:
+    /// `save_phrase` takes them back (only the words shown last), so a lost answer or a second
+    /// click never leaves a phrase nobody wrote down. Kept in memory until then.
+    pub fn draft_phrase(&self) -> Result<Vec<&'static str>, NodeError> {
+        self.not_guest()?;
+        let phrase = Phrase::generate()?;
+        let words = phrase.words();
+        *self.sh.draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(phrase);
+        Ok(words)
     }
 
-    /// Replaces the network's recovery phrase: a new master key, dated after the one held, so
-    /// every member takes it over the old one, and with it a new recovery key. The old words
-    /// open nothing made from now on (a removed device that held the old key cannot recover
-    /// with it); vaults are sealed again under the new key. Needs a phrase to replace.
-    pub async fn replace_phrase(&self) -> Result<(Vec<&'static str>, String), NodeError> {
-        self.make_phrase(true).await
+    /// Makes the recovery phrase and master key of the network from the words `draft_phrase`
+    /// showed last, on this full device, and sends the key to every device in Private; returns
+    /// the key's id. A network that has a key keeps it, unless `replace`: then the new master
+    /// key is dated after the one held, so every member takes it over the old one, and with it
+    /// a new recovery key; the old words open nothing made from then on (a removed device that
+    /// held the old key cannot recover with it) and vaults are sealed again under the new key.
+    /// Words whose key is already held answer its id again (an answer that was lost).
+    pub async fn save_phrase(&self, words: &str, replace: bool) -> Result<String, NodeError> {
+        self.not_guest()?;
+        let phrase = Phrase::parse(words).map_err(|_| NodeError::BadPhrase)?;
+        let shown = self
+            .sh
+            .draft
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|d| d.words() == phrase.words());
+        let id = self.make_phrase(phrase, replace, shown).await?;
+        let mut d = self.sh.draft.lock().unwrap_or_else(|e| e.into_inner());
+        if d.as_ref().is_some_and(|d| d.master_key().id() == id) {
+            *d = None;
+        }
+        Ok(id)
     }
 
-    async fn make_phrase(&self, replace: bool) -> Result<(Vec<&'static str>, String), NodeError> {
+    fn not_guest(&self) -> Result<(), NodeError> {
         if self
             .sh
             .members
@@ -288,7 +309,15 @@ impl Node {
         {
             return Err(NodeError::GuestDecides);
         }
-        let phrase = Phrase::generate()?;
+        Ok(())
+    }
+
+    async fn make_phrase(
+        &self,
+        phrase: Phrase,
+        replace: bool,
+        shown: bool,
+    ) -> Result<String, NodeError> {
         let id = {
             let _l = self
                 .sh
@@ -305,7 +334,18 @@ impl Node {
             };
             // Dated after the key held (a clock behind its maker's, or two in the same
             // millisecond), or the other members would keep the old one.
-            let ts = match (Stored::load(&self.sh.master_path, &network)?, replace) {
+            let held = Stored::load(&self.sh.master_path, &network)?;
+            // The key of these words is the one held: an answer that was lost.
+            if let Some(h) = held
+                .as_ref()
+                .filter(|h| h.key.id() == phrase.master_key().id())
+            {
+                return Ok(h.key.id());
+            }
+            if !shown {
+                return Err(NodeError::NotDrafted);
+            }
+            let ts = match (held, replace) {
                 (Some(_), false) => return Err(NodeError::HasPhrase),
                 (None, true) => return Err(NodeError::NoPhrase),
                 (Some(held), true) => now_ms().max(held.ts.saturating_add(1)),
@@ -339,7 +379,7 @@ impl Node {
         for p in to {
             self.send_master(p).await;
         }
-        Ok((phrase.words(), id))
+        Ok(id)
     }
 
     /// Sends the master key to `peer` if it is in Private; while it is offline, the next
