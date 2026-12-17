@@ -96,9 +96,10 @@ function ago(ts: number, now = Date.now()): string {
   return `${Math.floor(h / 24)} days ago`;
 }
 
-/** What a store holds, in one line; null while unknown or out of reach. */
-function useHoldings(keeper: string | null): string | null {
-  const [line, setLine] = useState<{ keeper: string; text: string } | null>(null);
+/** What a store holds, in one line; null while unknown or out of reach. `key` names one
+ * opening of the row, so a reopened row never shows the line of an earlier fetch. */
+function useHoldings(keeper: string | null, key: string): string | null {
+  const [line, setLine] = useState<{ key: string; text: string } | null>(null);
   useEffect(() => {
     if (!keeper) return;
     let live = true;
@@ -109,7 +110,7 @@ function useHoldings(keeper: string | null): string | null {
         const bytes = owners.reduce((a, o) => a + o.bytes, 0);
         const last = Math.max(0, ...owners.map((o) => o.ts));
         const text = owners.length === 0 ? 'Holds nothing yet' : `Holds ${fmtBytes(bytes)} · last copy ${ago(last)}`;
-        setLine({ keeper, text });
+        setLine({ key, text });
       })
       .catch(() => {
         if (live) setLine(null);
@@ -117,8 +118,8 @@ function useHoldings(keeper: string | null): string | null {
     return () => {
       live = false;
     };
-  }, [keeper]);
-  return keeper && line?.keeper === keeper ? line.text : null;
+  }, [keeper, key]);
+  return keeper && line?.key === key ? line.text : null;
 }
 
 /** Other devices of the network, one line each; a tap opens what it may do. A guest changes
@@ -132,9 +133,10 @@ export function DeviceList({
   act: Act;
 }) {
   const [open, setOpen] = useState<string | null>(null);
+  const [opened, setOpened] = useState(0);
   const [ask, setAsk] = useState<Ask | null>(null);
   const openStore = members.find((m) => m.node_id === open && levelOf(m) === 'stores');
-  const holds = useHoldings(!guest && openStore ? openStore.node_id : null);
+  const holds = useHoldings(!guest && openStore ? openStore.node_id : null, `${open}:${opened}`);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
   const base = useId();
   const cid = (node: string, what: Ask | 'row') => `${base}-${node}-${what}`;
@@ -147,6 +149,7 @@ export function DeviceList({
   });
   const toggle = (id: string) => {
     setOpen((o) => (o === id ? null : id));
+    setOpened((c) => c + 1);
     setAsk(null);
   };
   const close = (node: string, what: Ask | 'row' = ask ?? 'row') => {
@@ -233,22 +236,26 @@ export function DeviceList({
                     </span>
                     <div className="grid grid-cols-1 gap-1 rounded-lg border border-slate-200 bg-white p-1 sm:grid-cols-3">
                       {levels.map((l) => (
-                        <label key={l.level} className={ask !== null ? 'opacity-40' : 'cursor-pointer'}>
-                          <input
-                            type="radio"
-                            name={`${base}-${n.node_id}-private`}
-                            id={l.level === 'full' ? cid(n.node_id, 'private') : undefined}
-                            checked={level === l.level}
-                            disabled={ask !== null}
-                            onChange={() =>
-                              l.level === 'full' ? setAsk('private') : void act(() => api.setNodePrivate(n.node_id, l.level))
-                            }
-                            className="peer sr-only"
-                          />
-                          <span className="flex h-8 items-center justify-center rounded-md px-2 text-center text-[13px] text-slate-600 peer-checked:bg-slate-200 peer-checked:font-semibold peer-checked:text-slate-800 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-300 max-md:h-11">
-                            {l.label}
-                          </span>
-                        </label>
+                        // Buttons, not native radios: arrow keys must not change a device's
+                        // network-wide access on their own; a level applies on click, Enter or Space.
+                        <button
+                          key={l.level}
+                          type="button"
+                          role="radio"
+                          aria-checked={level === l.level}
+                          id={l.level === 'full' ? cid(n.node_id, 'private') : undefined}
+                          disabled={ask !== null}
+                          onClick={() => {
+                            if (level === l.level) return;
+                            if (l.level === 'full') setAsk('private');
+                            else void act(() => api.setNodePrivate(n.node_id, l.level));
+                          }}
+                          className={`flex h-8 items-center justify-center rounded-md px-2 text-center text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 disabled:opacity-40 max-md:h-11 ${
+                            level === l.level ? 'bg-slate-200 font-semibold text-slate-800' : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {l.label}
+                        </button>
                       ))}
                     </div>
                     <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>

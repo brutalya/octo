@@ -310,6 +310,16 @@ describe('Network: in a network', () => {
     expect(JSON.parse((down[1] as RequestInit).body as string)).toEqual({ private: 'none' });
   });
 
+  it('arrow keys move nothing: a level applies only when chosen', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));
+    screen.getByRole('radio', { name: 'Full access' }).focus();
+    await userEvent.keyboard('{ArrowLeft}{ArrowRight}{ArrowUp}{ArrowDown}');
+    expect(calls('PATCH', '/api/nodes/pc/private')).toHaveLength(0);
+    expect(screen.getByRole('radio', { name: 'Full access' })).toBeChecked();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
   it('keeping encrypted copies is one tap: the device cannot open them', async () => {
     render(<Network />);
     await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
@@ -342,7 +352,10 @@ describe('Network: in a network', () => {
     await userEvent.click(screen.getByRole('button', { name: /^Box/ }));
     vault = json({ error: 'node unreachable' }, 502);
     await userEvent.click(screen.getByRole('button', { name: /^Box/ }));
+    // The line of the first opening is gone at once, not when the second fetch fails.
+    expect(screen.queryByText(/^Holds/)).not.toBeInTheDocument();
     await waitFor(() => expect(calls('GET', '/api/vault/box')).toHaveLength(2));
+    await act(async () => {});
     expect(screen.queryByText(/^Holds/)).not.toBeInTheDocument();
   });
 
