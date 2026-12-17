@@ -1027,9 +1027,9 @@ struct RecoverBody {
 async fn recovery_join(
     State(n): State<Arc<Node>>,
     Json(b): Json<RecoverBody>,
-) -> Result<StatusCode, NodeError> {
-    n.recover(&b.relay_url, &b.words, &b.name).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Json<serde_json::Value>, NodeError> {
+    let via = n.recover(&b.relay_url, &b.words, &b.name).await?;
+    Ok(Json(json!({ "via": via.to_string() })))
 }
 
 /// New words for the recovery phrase, to write down; nothing is saved until they come back.

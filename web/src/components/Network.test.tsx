@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, act, waitFor } from '@testing-library/react';
+import { render, screen, act, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Network } from './Network';
 import { useNodesStore } from '../stores/nodes';
@@ -20,6 +20,9 @@ let relayCheck: unknown;
 let pairing: unknown;
 let network: unknown;
 let unnamed = false;
+let via = 'box';
+let viaVault: unknown;
+let vaultFails: number[];
 const joined = { joined: true, name: 'Home net', relay_host: 'r', devices: 3 };
 const alone = { joined: false, name: null, relay_host: null, devices: 1, removed_by: null };
 const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: 'ws://r/relay', node_name: 'Home' as string | null, network_name: null, suggested_name: 'devbox' };
@@ -38,10 +41,15 @@ beforeEach(() => {
   pairing = { stage: 'idle', invite: null };
   network = joined;
   vault = null;
+  via = 'box';
+  viaVault = { owners: [] };
+  vaultFails = [];
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/network') return json(network);
     if (url === '/api/network/create') return json((network = joined));
     if (url === '/api/network/leave') { network = alone; return new Response(null, { status: 204 }); }
+    if (url === '/api/recovery/join') { network = joined; return json({ via }); }
+    if (url === '/api/vault/vps') { const st = vaultFails.shift(); return st ? json({ error: 'no' }, st) : json(viaVault); }
     if (url === '/api/network/dismiss') return new Response(null, { status: 204 });
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(unnamed ? { ...settings, node_name: null } : settings);
@@ -639,8 +647,98 @@ describe('Network: not in a network', () => {
     const join = await screen.findByRole('button', { name: 'Join a network' });
     const create = screen.getByRole('button', { name: 'Create a network' });
     expect(join.compareDocumentPosition(create) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const phrase = screen.getByRole('button', { name: 'Use the recovery phrase' });
+    expect(create.compareDocumentPosition(phrase) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Add device' })).toBeNull();
     expect(screen.getByLabelText('Node name')).toHaveValue('Home');
+  });
+
+  it('gets back in with the recovery phrase through the relay it knew, then offers the stores to restore from', async () => {
+    console.log('[Step 1/3] open the recovery phrase');
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    expect(screen.getByRole('heading', { name: 'Get back in' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Relay')).toHaveValue('ws://r/relay');
+    console.log('[Step 2/3] paste the words and get back in');
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(JSON.parse((calls('POST', '/api/recovery/join')[0][1] as RequestInit).body as string).relay_url).toBe('ws://r/relay');
+    console.log('[Step 3/3] back in: restore from the store');
+    expect(await screen.findByText('You are back in Home net')).toBeInTheDocument();
+    expect(screen.getByText('Box keeps encrypted copies of your Private files.')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Restore from Box' }));
+    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
+    expect(screen.queryByText('You are back in Home net')).toBeNull();
+  });
+
+  it('back in through a device not yet known as a store: offered when it holds copies, and its row lists them', async () => {
+    via = 'vps';
+    viaVault = { owners: [{ owner: 'old', name: 'Old pc', ts: Date.now() - 4 * MIN, files: 3, bytes: 1e6 }] };
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(await screen.findByText('Vps keeps encrypted copies of your Private files.')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Restore from Vps' }));
+    expect(await screen.findByText('Copies on Vps')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore Old pc here' })).toBeInTheDocument();
+  });
+
+  it('back in while the way in still connects: its copies are offered once it answers', async () => {
+    via = 'vps';
+    vaultFails = [502, 502];
+    viaVault = { owners: [{ owner: 'old', name: 'Old pc', ts: Date.now() - 4 * MIN, files: 3, bytes: 1e6 }] };
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(await screen.findByText('Vps keeps encrypted copies of your Private files.', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(calls('GET', '/api/vault/vps')).toHaveLength(3);
+  });
+
+  it('back in through a device that refuses its copies list: asked once', async () => {
+    via = 'vps';
+    vaultFails = [403];
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    await waitFor(() => expect(calls('GET', '/api/vault/vps')).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(calls('GET', '/api/vault/vps')).toHaveLength(1);
+  });
+
+  it('back in through a device that holds no copies: it is not offered', async () => {
+    via = 'vps';
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(await screen.findByText('Box keeps encrypted copies of your Private files.')).toBeInTheDocument();
+    await waitFor(() => expect(calls('GET', '/api/vault/vps')).toHaveLength(1));
+    expect(screen.queryByRole('button', { name: 'Restore from Vps' })).toBeNull();
+  });
+
+  it('back in: Later puts the note away', async () => {
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Later' }));
+    expect(screen.queryByText('You are back in Home net')).toBeNull();
+    expect(screen.queryByText('Holds nothing yet')).toBeNull();
   });
 
   it('without a chosen name the name comes first: prefilled, and Join and Create wait for it', async () => {

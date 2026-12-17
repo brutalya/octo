@@ -26,8 +26,15 @@ const K_DATA: u8 = 3;
 pub const MAX_PLAINTEXT: usize = 65_000;
 use crate::NOISE_MAX;
 /// An unanswered outgoing handshake older than this is treated as absent, so a lost msg1
-/// cannot wedge the simultaneous-connect tie-break.
+/// cannot wedge the simultaneous-connect tie-break. Until then a retry (`dial`) resends the
+/// same msg1, so an answer that is merely slow (a round trip up to this long) still matches.
 const INIT_TTL: Duration = Duration::from_secs(10);
+/// Age past which the smaller id, holding an unanswered outgoing handshake, answers the peer's
+/// msg1 by sending its own pending msg1 again: ours may have been lost (the relay refuses a
+/// frame for a peer that is not on it yet), and the peer is evidently reachable now. Only an
+/// efficiency knob: the tie-break itself holds for the whole `INIT_TTL`, so a slow relay never
+/// makes both sides answer.
+const CROSS_WINDOW: Duration = Duration::from_secs(2);
 
 /// Consecutive AEAD failures from an established peer before we re-handshake.
 pub const MAX_AEAD_FAILURES: u32 = 16;
@@ -98,8 +105,18 @@ struct Ready {
     gap: bool,
 }
 
+/// An outgoing handshake waiting for its msg2.
+struct Init {
+    hs: HandshakeState,
+    at: Instant,
+    /// The msg1 frame, resent as is by `dial` while the handshake is pending.
+    msg1: Vec<u8>,
+    /// The peer's static key it was made for: a changed key needs a fresh handshake.
+    remote: Vec<u8>,
+}
+
 enum Slot {
-    Init(Box<HandshakeState>, Instant),
+    Init(Box<Init>),
     Ready(Box<Ready>),
 }
 
@@ -124,6 +141,9 @@ pub enum Handled {
     Ignored,
     /// Too many consecutive AEAD failures: the session was reset; send this msg1 to re-handshake.
     Rehandshake(Vec<u8>),
+    /// Simultaneous connect: we keep the initiator role, but our earlier msg1 may have been
+    /// lost; send this copy of it again (the pending handshake is kept).
+    Redial(Vec<u8>),
 }
 
 pub struct Sessions {
@@ -171,8 +191,36 @@ impl Sessions {
         self.init_ttl = ttl;
     }
 
+    /// The pending outgoing handshake to `peer`, if it is younger than the init TTL.
+    fn pending(&self, peer: &NodeId) -> Option<&Init> {
+        match self.slots.get(peer) {
+            Some(Slot::Init(i)) if i.at.elapsed() < self.init_ttl => Some(i),
+            _ => None,
+        }
+    }
+
     fn init_pending(&self, peer: &NodeId) -> bool {
-        matches!(self.slots.get(peer), Some(Slot::Init(_, at)) if at.elapsed() < self.init_ttl)
+        self.pending(peer).is_some()
+    }
+
+    /// A pending outgoing handshake recent enough that its msg1 is likely still on the way.
+    fn init_recent(&self, peer: &NodeId) -> bool {
+        let window = self.init_ttl.min(CROSS_WINDOW);
+        self.pending(peer).is_some_and(|i| i.at.elapsed() < window)
+    }
+
+    /// Records the authenticated msg1 timestamp of `from` (persisted first: on a failed write
+    /// the previous value stays).
+    fn note_ts(&mut self, from: NodeId, ts: u64) -> Result<()> {
+        let prev = self.last_ts_in.insert(from, ts);
+        if let Err(e) = self.persist() {
+            match prev {
+                Some(p) => self.last_ts_in.insert(from, p),
+                None => self.last_ts_in.remove(&from),
+            };
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Like `new`, but persists the per-peer msg1 timestamps in `path` (JSON, 0600) so a
@@ -235,7 +283,22 @@ impl Sessions {
         Ok(())
     }
 
-    /// Starts a handshake to a member (or a removed member, to tell it); returns the frame.
+    /// Dials a member: while a handshake to it is pending (younger than the init TTL, made for
+    /// its current key) returns that msg1 again, otherwise starts a fresh one (`connect`).
+    /// Retries go through here: a fresh msg1 would drop the pending ephemeral, and the answer
+    /// to the earlier msg1, if it is only slow, could then never complete the session.
+    pub fn dial(&mut self, m: &Membership, peer: NodeId) -> Result<Vec<u8>> {
+        let key = m.session_key(&peer).ok_or(NetError::NotMember)?;
+        if let Some(i) = self.pending(&peer)
+            && i.remote == key.as_slice()
+        {
+            return Ok(i.msg1.clone());
+        }
+        self.connect(m, peer)
+    }
+
+    /// Starts a fresh handshake to a member (or a removed member, to tell it), replacing any
+    /// pending one; returns the frame. For new keys (a failed session); retries use `dial`.
     pub fn connect(&mut self, m: &Membership, peer: NodeId) -> Result<Vec<u8>> {
         let pubkey = m.session_key(&peer).ok_or(NetError::NotMember)?;
         let pro = prologue(m);
@@ -247,9 +310,15 @@ impl Sessions {
         self.last_ts_out = now_ms().max(self.last_ts_out + 1);
         let mut buf = vec![0u8; NOISE_MAX];
         let n = hs.write_message(&self.last_ts_out.to_be_bytes(), &mut buf)?;
-        self.slots
-            .insert(peer, Slot::Init(Box::new(hs), Instant::now()));
-        Ok(frame(K_HS1, &buf[..n]))
+        let msg1 = frame(K_HS1, &buf[..n]);
+        let init = Init {
+            hs,
+            at: Instant::now(),
+            msg1: msg1.clone(),
+            remote: pubkey.to_vec(),
+        };
+        self.slots.insert(peer, Slot::Init(Box::new(init)));
+        Ok(msg1)
     }
 
     /// Processes a frame received from `from` (the relay-reported sender; untrusted until
@@ -271,10 +340,6 @@ impl Sessions {
 
     fn on_hs1(&mut self, m: &Membership, from: NodeId, body: &[u8]) -> Result<Handled> {
         let pubkey = m.session_key(&from).ok_or(NetError::NotMember)?;
-        // Simultaneous connect: the smaller node id stays initiator, the other one yields.
-        if self.init_pending(&from) && self.key.node_id() < from {
-            return Ok(Handled::Ignored);
-        }
         let pro = prologue(m);
         let mut hs = Builder::new(IK_PARAMS.parse()?)
             .local_private_key(self.key.secret())?
@@ -287,38 +352,48 @@ impl Sessions {
         if hs.get_remote_static() != Some(pubkey.as_slice()) {
             return Err(NetError::NotMember);
         }
-        if self.last_ts_in.get(&from).is_some_and(|last| ts <= *last) {
+        let fresh = self.last_ts_in.get(&from).is_none_or(|last| ts > *last);
+        // Simultaneous connect: while its handshake is pending, the smaller node id stays the
+        // initiator and the other one yields: it never answers, so this is safe for a copy too
+        // (the peer's retry resends the msg1 we ignored: it still waits for ours). If ours is
+        // old enough to have been lost, the peer is reachable now: send ours again. A fresh
+        // msg1 authenticated, so its timestamp is recorded: once nothing is pending here a
+        // relay cannot replay it (the peer's next fresh msg1 carries a larger timestamp).
+        if self.init_pending(&from) && self.key.node_id() < from {
+            if fresh {
+                self.note_ts(from, ts)?;
+            }
+            if self.init_recent(&from) {
+                return Ok(Handled::Ignored);
+            }
+            return Ok(Handled::Redial(self.dial(m, from)?));
+        }
+        if !fresh {
             return Err(NetError::Replay);
         }
         let mut out = vec![0u8; NOISE_MAX];
         let n = hs.write_message(&[], &mut out)?;
-        let prev = self.last_ts_in.insert(from, ts);
-        if let Err(e) = self.persist() {
-            match prev {
-                Some(p) => self.last_ts_in.insert(from, p),
-                None => self.last_ts_in.remove(&from),
-            };
-            return Err(e);
-        }
+        self.note_ts(from, ts)?;
         self.slots.insert(from, ready(hs)?);
         Ok(Handled::Reply(frame(K_HS2, &out[..n])))
     }
 
+    /// A msg2 that does not answer the pending handshake (none, expired, or one we replaced)
+    /// is rejected and leaves the slot alone: a stray msg2 must not tear down a session.
     fn on_hs2(&mut self, from: NodeId, body: &[u8]) -> Result<Handled> {
         if !self.init_pending(&from) {
-            self.slots.remove(&from);
             return Err(NetError::NoSession);
         }
-        let Some(Slot::Init(hs, _)) = self.slots.get_mut(&from) else {
+        let Some(Slot::Init(i)) = self.slots.get_mut(&from) else {
             return Err(NetError::NoSession);
         };
         // A bad msg2 must not destroy the pending handshake: remove the slot only on success.
         let mut pl = vec![0u8; body.len()];
-        hs.read_message(body, &mut pl)?;
-        let Some(Slot::Init(hs, _)) = self.slots.remove(&from) else {
+        i.hs.read_message(body, &mut pl)?;
+        let Some(Slot::Init(i)) = self.slots.remove(&from) else {
             return Err(NetError::NoSession);
         };
-        self.slots.insert(from, ready(*hs)?);
+        self.slots.insert(from, ready(i.hs)?);
         Ok(Handled::Established)
     }
 

@@ -333,6 +333,12 @@ fn stale_init_does_not_wedge_tie_break_and_forget_clears_state() {
         Handled::Ignored
     ));
     std::thread::sleep(std::time::Duration::from_millis(80));
+    // The ignored msg1 was authenticated and its timestamp recorded: it cannot come back.
+    assert!(matches!(
+        s.handle(&small.1, big.2, &hs1),
+        Err(NetError::Replay)
+    ));
+    let hs1 = g.connect(&big.1, small.2).unwrap();
     let Handled::Reply(_) = s.handle(&small.1, big.2, &hs1).unwrap() else {
         panic!("stale init must not block the responder role")
     };
@@ -344,6 +350,209 @@ fn stale_init_does_not_wedge_tie_break_and_forget_clears_state() {
         s.handle(&small.1, big.2, &hs1).unwrap(),
         Handled::Reply(_)
     ));
+}
+
+fn small_and_big() -> (
+    (
+        Sessions,
+        octo_net::membership::Membership,
+        octo_net::identity::NodeId,
+    ),
+    (
+        Sessions,
+        octo_net::membership::Membership,
+        octo_net::identity::NodeId,
+    ),
+) {
+    let ((ka, ma), (kb, mb)) = two_nodes();
+    let (ida, idb) = (ka.node_id(), kb.node_id());
+    let (a, b) = (Sessions::new(ka), Sessions::new(kb));
+    if ida < idb {
+        ((a, ma, ida), (b, mb, idb))
+    } else {
+        ((b, mb, idb), (a, ma, ida))
+    }
+}
+
+/// A msg1 the relay refused (the peer was not on it yet) must not keep the smaller id from
+/// reaching the peer for long: when the peer's redial comes in, the smaller id keeps its role
+/// but sends a fresh msg1 right away, since the peer is evidently on the relay now.
+#[test]
+fn a_lost_msg1_yields_to_the_peers_redial() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let _lost = s.connect(&ms, idg).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let hs1 = g.connect(&mg, ids).unwrap();
+    let Handled::Redial(again) = s.handle(&ms, idg, &hs1).unwrap() else {
+        panic!("a msg1 sent 3 s ago that got no answer may be lost: send a fresh one")
+    };
+    let Handled::Reply(hs2) = g.handle(&mg, ids, &again).unwrap() else {
+        panic!("the bigger id answers")
+    };
+    assert!(matches!(
+        s.handle(&ms, idg, &hs2).unwrap(),
+        Handled::Established
+    ));
+    let f = s.encrypt(idg, b"hi").unwrap();
+    assert!(matches!(g.handle(&mg, ids, &f).unwrap(), Handled::Data(d) if d == b"hi"));
+    let f = g.encrypt(ids, b"ho").unwrap();
+    assert!(matches!(s.handle(&ms, idg, &f).unwrap(), Handled::Data(d) if d == b"ho"));
+}
+
+/// Two msg1 that genuinely cross on a slow relay (each delivered after more than 2 s) end in
+/// exactly one session with matching keys. The smaller id keeps its pending handshake: its
+/// redial and its retry timer resend the same msg1, so the answer to the first one, however
+/// late, still completes the session, and the copies are refused by the peer as replays
+/// without touching its session.
+#[test]
+fn slow_crossing_msg1_end_in_one_session() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let from_s = s.connect(&ms, idg).unwrap();
+    let from_g = g.connect(&mg, ids).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    // Both arrive late. The smaller id never answers a crossing msg1; it sends its msg1 again.
+    let Handled::Redial(again) = s.handle(&ms, idg, &from_g).unwrap() else {
+        panic!("the smaller id keeps its role")
+    };
+    assert_eq!(again, from_s, "a redial resends the pending msg1");
+    let Handled::Reply(hs2) = g.handle(&mg, ids, &from_s).unwrap() else {
+        panic!("the bigger id answers")
+    };
+    // The smaller id's retry timer fires before that answer arrives: the same msg1 again.
+    let retry = s.dial(&ms, idg).unwrap();
+    assert_eq!(retry, from_s, "a retry resends the pending msg1");
+    // Both copies reach the bigger id: replays, refused, its session untouched.
+    assert!(matches!(g.handle(&mg, ids, &again), Err(NetError::Replay)));
+    assert!(matches!(g.handle(&mg, ids, &retry), Err(NetError::Replay)));
+    assert!(g.is_established(&ids));
+    // The slow answer still matches the pending handshake.
+    assert!(matches!(
+        s.handle(&ms, idg, &hs2).unwrap(),
+        Handled::Established
+    ));
+    // Stray msg2 (repeated) leave the established session alone.
+    assert!(s.handle(&ms, idg, &hs2).is_err());
+    assert!(g.handle(&mg, ids, &hs2).is_err());
+    assert!(s.is_established(&idg) && g.is_established(&ids));
+    let f = s.encrypt(idg, b"one").unwrap();
+    assert!(matches!(g.handle(&mg, ids, &f).unwrap(), Handled::Data(d) if d == b"one"));
+    let f = g.encrypt(ids, b"two").unwrap();
+    assert!(matches!(s.handle(&ms, idg, &f).unwrap(), Handled::Data(d) if d == b"two"));
+}
+
+/// `dial` resends a pending msg1 only while it is younger than the init TTL; after that, or
+/// after `reset`, it starts a fresh handshake (new ephemeral, new timestamp) that the peer
+/// answers. `connect` always starts a fresh one.
+#[test]
+fn dial_starts_afresh_once_the_pending_handshake_is_stale() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    s.set_init_ttl(std::time::Duration::from_millis(50));
+    let first = s.dial(&ms, idg).unwrap();
+    assert_eq!(s.dial(&ms, idg).unwrap(), first);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let second = s.dial(&ms, idg).unwrap();
+    assert_ne!(second, first, "a stale handshake is replaced");
+    s.reset(&idg);
+    let third = s.dial(&ms, idg).unwrap();
+    assert_ne!(third, second, "reset drops the pending handshake");
+    let fourth = s.connect(&ms, idg).unwrap();
+    assert_ne!(fourth, third, "connect always starts afresh");
+    let Handled::Reply(hs2) = g.handle(&mg, ids, &fourth).unwrap() else {
+        panic!("the peer answers the fresh msg1")
+    };
+    assert!(matches!(
+        s.handle(&ms, idg, &hs2).unwrap(),
+        Handled::Established
+    ));
+}
+
+/// A crossing msg1 the smaller id ignored (or answered with a redial) authenticated: its
+/// timestamp is recorded and persisted, so a relay cannot replay it later, not even after a
+/// restart, while the peer's next msg1 (a larger timestamp) is answered.
+#[test]
+fn an_ignored_msg1_cannot_be_replayed_later() {
+    let ((ka, ma), (kb, mb)) = two_nodes();
+    let (ida, idb) = (ka.node_id(), kb.node_id());
+    let ((ks, ms, ids), (kg, mg, idg)) = if ida < idb {
+        ((ka, ma, ida), (kb, mb, idb))
+    } else {
+        ((kb, mb, idb), (ka, ma, ida))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ts.json");
+    let mut s = Sessions::with_store(ks.clone(), &path).unwrap();
+    let mut g = Sessions::new(kg);
+    let _pending = s.connect(&ms, idg).unwrap();
+    let hs1 = g.connect(&mg, ids).unwrap();
+    assert!(matches!(
+        s.handle(&ms, idg, &hs1).unwrap(),
+        Handled::Ignored
+    ));
+    s.reset(&idg);
+    assert!(matches!(s.handle(&ms, idg, &hs1), Err(NetError::Replay)));
+    drop(s);
+    let mut s = Sessions::with_store(ks.clone(), &path).unwrap();
+    assert!(matches!(s.handle(&ms, idg, &hs1), Err(NetError::Replay)));
+    // The redial path records it too.
+    let _pending = s.connect(&ms, idg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let hs1 = g.connect(&mg, ids).unwrap();
+    assert!(matches!(
+        s.handle(&ms, idg, &hs1).unwrap(),
+        Handled::Redial(_)
+    ));
+    drop(s);
+    let mut s = Sessions::with_store(ks, &path).unwrap();
+    assert!(matches!(s.handle(&ms, idg, &hs1), Err(NetError::Replay)));
+    // The peer's next msg1 carries a larger timestamp and is answered.
+    let hs1 = g.connect(&mg, ids).unwrap();
+    assert!(matches!(
+        s.handle(&ms, idg, &hs1).unwrap(),
+        Handled::Reply(_)
+    ));
+}
+
+/// The smaller id ignored the peer's msg1 while its own was on the way, and its own was lost.
+/// The peer's retry resends that same msg1: a copy of one already ignored, so never answered,
+/// but it still tells the smaller id that the peer waits for it, and it sends its msg1 again.
+#[test]
+fn a_retried_copy_of_an_ignored_msg1_still_brings_a_redial() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let lost = s.connect(&ms, idg).unwrap();
+    let hs1 = g.connect(&mg, ids).unwrap();
+    assert!(matches!(
+        s.handle(&ms, idg, &hs1).unwrap(),
+        Handled::Ignored
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let retry = g.dial(&mg, ids).unwrap();
+    assert_eq!(retry, hs1);
+    let Handled::Redial(again) = s.handle(&ms, idg, &retry).unwrap() else {
+        panic!("the peer still waits: send ours again")
+    };
+    assert_eq!(again, lost);
+    let Handled::Reply(hs2) = g.handle(&mg, ids, &again).unwrap() else {
+        panic!("the bigger id answers")
+    };
+    assert!(matches!(
+        s.handle(&ms, idg, &hs2).unwrap(),
+        Handled::Established
+    ));
+    // Once nothing is pending, the copy is a plain replay.
+    assert!(matches!(s.handle(&ms, idg, &retry), Err(NetError::Replay)));
+    assert!(s.is_established(&idg));
+}
+
+/// A msg1 that does not authenticate as the member never makes the smaller id redial.
+#[test]
+fn a_forged_crossing_msg1_does_not_trigger_a_redial() {
+    let ((mut s, ms, ids), (mut g, mg, idg)) = small_and_big();
+    let _pending = s.connect(&ms, idg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let mut hs1 = g.connect(&mg, ids).unwrap();
+    let last = hs1.len() - 1;
+    hs1[last] ^= 1;
+    assert!(s.handle(&ms, idg, &hs1).is_err());
 }
 
 /// The session survives a lost frame, but says so: whatever was carried on top (the stream

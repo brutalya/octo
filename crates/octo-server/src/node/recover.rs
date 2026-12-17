@@ -237,7 +237,13 @@ impl Node {
     /// Gets this device, not in a network, back into the network of the recovery phrase
     /// `words` through a member listening on `relay_url`: it is let in as full and managing,
     /// holds the master key the words give, and keeps the relay.
-    pub async fn recover(&self, relay_url: &str, words: &str, name: &str) -> Result<(), NodeError> {
+    /// Returns the member it came in through (as a guest; it may still restore from it).
+    pub async fn recover(
+        &self,
+        relay_url: &str,
+        words: &str,
+        name: &str,
+    ) -> Result<NodeId, NodeError> {
         if !self.sh.membership().members().is_empty() {
             return Err(NodeError::InNetwork);
         }
@@ -286,6 +292,7 @@ impl Node {
             e => NodeError::Net(e),
         })?;
         let net = found.network_id();
+        let via = found.listener;
         let (made_ts, made_by) = found.phrase_made;
         // The relay first: a device in the network without it could reach nobody. The name
         // goes in too, or the next announcement would replace the one the admission carried.
@@ -338,6 +345,6 @@ impl Node {
         self.sh.sync_recovery();
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
         self.sh.vault_wake.notify_one();
-        Ok(())
+        Ok(via)
     }
 }

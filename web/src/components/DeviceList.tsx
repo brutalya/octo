@@ -89,16 +89,28 @@ const levelOf = (n: NodeInfo): PrivateLevel => n.private ?? (n.trust === 'full' 
 /** Other devices of the network, one line each; a tap opens what it may do. A guest changes
  * only its own choice (agents here). */
 export function DeviceList({
-  members, selfId, selfName, guest, act,
+  members, selfId, selfName, guest, act, show, keeper,
 }: {
   members: NodeInfo[];
   selfId: string;
   selfName: string;
   guest: boolean;
   act: Act;
+  /** A row to open from outside (a new object each time it is asked for). */
+  show?: { id: string } | null;
+  /** A device seen to hold copies, though not (yet) known here as a store. */
+  keeper?: string | null;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   const [opened, setOpened] = useState(0);
+  const [shown, setShown] = useState(show);
+  if (show !== shown) {
+    setShown(show);
+    if (show) {
+      setOpen(show.id);
+      setOpened((c) => c + 1);
+    }
+  }
   const [ask, setAsk] = useState<Ask | null>(null);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
   const base = useId();
@@ -222,7 +234,7 @@ export function DeviceList({
                       ))}
                     </div>
                     <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>
-                    {level === 'stores' && (
+                    {(level === 'stores' || n.node_id === keeper) && (
                       // Keyed per opening: a reopened row never shows what an earlier fetch found.
                       <StoreCopies key={`${n.node_id}:${opened}`} keeper={n.node_id} keeperName={n.name} selfId={selfId} selfName={selfName} />
                     )}
