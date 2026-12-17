@@ -24,13 +24,44 @@ pub struct VaultSummary {
     pub bytes: u64,
 }
 
-/// What a restore did, per file.
-#[derive(Serialize, Default)]
-pub struct Restored {
+/// Where a restore stands.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum RestoreState {
+    Running,
+    Done,
+    Cancelled,
+    /// Stopped early: `error` and `status` say why.
+    Failed,
+}
+
+/// The restore running here, or the last one: what it does and how far it got.
+#[derive(Serialize, Clone)]
+pub struct RestoreStatus {
+    pub keeper: String,
+    pub owner: String,
+    pub state: RestoreState,
+    /// Files in the vault and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    /// Files dealt with so far (restored, skipped or failed) and their bytes.
+    pub files_done: u64,
+    pub bytes_done: u64,
     pub restored: u64,
     /// Already at that path here: kept as it is.
     pub skipped: u64,
     pub failed: u64,
+    /// Why it stopped, with the HTTP status the same error gets (failed only).
+    pub error: Option<String>,
+    pub status: Option<u16>,
+}
+
+pub(super) struct RestoreJob {
+    status: RestoreStatus,
+    /// The file being pulled now: its progress and size.
+    current: Arc<Progress>,
+    current_size: u64,
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl Node {
@@ -60,46 +91,198 @@ impl Node {
         Ok(out)
     }
 
-    /// Copies the Private of `owner`, as `keeper` keeps it, into this device's Private.
-    pub async fn vault_restore(&self, keeper: &str, owner: &str) -> Result<Restored, NodeError> {
+    /// Starts copying the Private of `owner`, as `keeper` keeps it, into this device's
+    /// Private, and returns at once; `vault_restore_status` follows it. One at a time.
+    pub async fn vault_restore(
+        &self,
+        keeper: &str,
+        owner: &str,
+    ) -> Result<RestoreStatus, NodeError> {
+        if self.sh.restore_running() {
+            return Err(NodeError::Busy);
+        }
         let (peer, keys) = self.sh.restore_from(keeper)?;
         let idx = fetch_index(&self.sh, peer, &keys, owner).await?;
-        let files = self.sh.hub.files().clone();
-        let mut done = Restored::default();
-        // Sorted by path: a folder comes before what is in it.
-        for e in idx.entries {
-            // Taken out of Private, or the store left, meanwhile: stop.
-            self.sh.may_restore(peer)?;
-            match e.kind {
-                FileKind::Dir => {
-                    let (f, p) = (files.clone(), e.path.clone());
-                    let r = tokio::task::spawn_blocking(move || f.mkdir(Space::Private, &p)).await;
-                    match r {
-                        Ok(Ok(())) | Ok(Err(FilesError::Exists)) => {}
-                        Ok(Err(err)) => {
-                            eprintln!("octo: restoring a folder: {err:?}");
-                            done.failed += 1;
-                        }
-                        Err(_) => return Err(NodeError::Internal),
-                    }
-                }
-                FileKind::File if !valid_blob_id(&e.blob) || e.hash.is_empty() => done.failed += 1,
-                FileKind::File => match restore_file(&self.sh, peer, &keys, owner, &e).await {
-                    Ok(true) => done.restored += 1,
-                    Ok(false) => done.skipped += 1,
-                    Err(err) if stops_restore(&err) => return Err(pull_error(err)),
-                    Err(err) => {
-                        eprintln!("octo: restoring a file from {peer}: {err:?}");
-                        done.failed += 1;
-                    }
-                },
+        let files = idx.entries.iter().filter(|e| e.kind == FileKind::File);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let status = RestoreStatus {
+            keeper: keeper.to_owned(),
+            owner: owner.to_owned(),
+            state: RestoreState::Running,
+            files: files.clone().count() as u64,
+            bytes: files.map(|e| e.size).sum(),
+            files_done: 0,
+            bytes_done: 0,
+            restored: 0,
+            skipped: 0,
+            failed: 0,
+            error: None,
+            status: None,
+        };
+        {
+            let mut g = self.sh.restore.lock().unwrap_or_else(|e| e.into_inner());
+            // Another one started while the index was read.
+            if g.as_ref()
+                .is_some_and(|j| j.status.state == RestoreState::Running)
+            {
+                return Err(NodeError::Busy);
             }
+            *g = Some(RestoreJob {
+                status: status.clone(),
+                current: Arc::new(Progress::default()),
+                current_size: 0,
+                cancel,
+            });
         }
-        Ok(done)
+        let (sh, owner) = (self.sh.clone(), owner.to_owned());
+        // Owned by the node (aborted with it); the guard ends the job even on a panic or abort.
+        self.sh.spawn(async move {
+            let mut end = EndRestore {
+                sh: sh.clone(),
+                cancelled: cancelled.clone(),
+                end: None,
+            };
+            end.end = Some(run_restore(&sh, peer, &keys, &owner, idx.entries, cancelled).await);
+        });
+        Ok(status)
+    }
+
+    /// The restore running here, or the last one; None before the first.
+    pub fn vault_restore_status(&self) -> Option<RestoreStatus> {
+        let g = self.sh.restore.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|j| {
+            let mut s = j.status.clone();
+            let now = j
+                .current
+                .done
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(j.current_size);
+            s.bytes_done += now;
+            s
+        })
+    }
+
+    /// Stops the running restore; what is restored so far stays. No-op when none runs.
+    pub fn vault_restore_cancel(&self) {
+        let g = self.sh.restore.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = g
+            .as_ref()
+            .filter(|j| j.status.state == RestoreState::Running)
+        {
+            j.cancel.send_replace(true);
+        }
     }
 }
 
+/// Writes how the restore ended when the task does, however it does: without a result (a
+/// panic, or aborted with the node) it is failed, so no job stays running.
+struct EndRestore {
+    sh: Arc<Shared>,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+    end: Option<Result<(), NodeError>>,
+}
+
+impl Drop for EndRestore {
+    fn drop(&mut self) {
+        let mut g = self.sh.restore.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(j) = g.as_mut() else { return };
+        j.current_size = 0;
+        j.status.state = match self.end.take() {
+            Some(Ok(())) => RestoreState::Done,
+            _ if *self.cancelled.borrow() => RestoreState::Cancelled,
+            Some(Err(e)) => {
+                let (status, msg) = crate::node_error_parts(&e);
+                j.status.status = Some(status.as_u16());
+                j.status.error = Some(msg);
+                RestoreState::Failed
+            }
+            None => {
+                j.status.status = Some(500);
+                j.status.error = Some("internal error".into());
+                RestoreState::Failed
+            }
+        };
+    }
+}
+
+/// Copies every entry (sorted by path: a folder comes before what is in it), counting into
+/// the job as it goes. Err when it stops early.
+async fn run_restore(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    keys: &Arc<VaultKeys>,
+    owner: &str,
+    entries: Vec<VaultEntry>,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), NodeError> {
+    let files = sh.hub.files().clone();
+    for e in entries {
+        if *cancelled.borrow() {
+            return Err(NodeError::Internal);
+        }
+        // Taken out of Private, or the store left, meanwhile: stop.
+        sh.may_restore(peer)?;
+        if e.kind == FileKind::Dir {
+            let (f, p) = (files.clone(), e.path.clone());
+            let r = tokio::task::spawn_blocking(move || f.mkdir(Space::Private, &p)).await;
+            match r {
+                Ok(Ok(())) | Ok(Err(FilesError::Exists)) => {}
+                Ok(Err(err)) => {
+                    eprintln!("octo: restoring a folder: {err:?}");
+                    sh.restore_count(None, |s| s.failed += 1);
+                }
+                Err(_) => return Err(NodeError::Internal),
+            }
+            continue;
+        }
+        let progress = Arc::new(Progress::default());
+        sh.restore_start_file(&progress, e.size);
+        let size = Some(e.size);
+        if !valid_blob_id(&e.blob) || e.hash.is_empty() {
+            sh.restore_count(size, |s| s.failed += 1);
+            continue;
+        }
+        match restore_file(sh, peer, keys, owner, &e, &progress, cancelled.clone()).await {
+            Ok(true) => sh.restore_count(size, |s| s.restored += 1),
+            Ok(false) => sh.restore_count(size, |s| s.skipped += 1),
+            Err(err) if stops_restore(&err) => return Err(pull_error(err)),
+            Err(err) => {
+                eprintln!("octo: restoring a file from {peer}: {err:?}");
+                sh.restore_count(size, |s| s.failed += 1);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Shared {
+    fn restore_running(&self) -> bool {
+        let g = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .is_some_and(|j| j.status.state == RestoreState::Running)
+    }
+
+    fn restore_start_file(&self, progress: &Arc<Progress>, size: u64) {
+        let mut g = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = g.as_mut() {
+            j.current = progress.clone();
+            j.current_size = size;
+        }
+    }
+
+    /// Counts one entry as dealt with (`size`: a file of that many bytes).
+    fn restore_count(&self, size: Option<u64>, f: impl FnOnce(&mut RestoreStatus)) {
+        let mut g = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = g.as_mut() {
+            f(&mut j.status);
+            if let Some(n) = size {
+                j.status.files_done += 1;
+                j.status.bytes_done += n;
+                j.current_size = 0;
+            }
+        }
+    }
+
     /// The store to restore from and the vault keys, if this device may restore: it has full
     /// access to Private (so it holds the master key) and `keeper` is a member.
     fn restore_from(&self, keeper: &str) -> Result<(NodeId, Arc<VaultKeys>), NodeError> {
@@ -192,6 +375,8 @@ async fn restore_file(
     keys: &Arc<VaultKeys>,
     owner: &str,
     e: &VaultEntry,
+    progress: &Progress,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool, PullError> {
     let files = sh.hub.files().clone();
     let path = e.path.clone();
@@ -209,7 +394,6 @@ async fn restore_file(
     }
     let q: String = url::form_urlencoded::byte_serialize(owner.as_bytes()).collect();
     let uri = format!("{VAULT_PREFIX}blob/{}?owner={q}", e.blob);
-    let (_cancel, never) = tokio::sync::watch::channel(false);
     let (keys, id, path, hash, size) = (
         keys.clone(),
         e.blob.clone(),
@@ -217,27 +401,20 @@ async fn restore_file(
         e.hash.clone(),
         e.size,
     );
-    pull_stream(
-        sh,
-        peer,
-        &uri,
-        &Progress::default(),
-        never,
-        move |_, reader| {
-            files
-                .ensure_space(Space::Private, size)
-                .map_err(PullError::Files)?;
-            let mut src = keys.open_blob(&id, reader).map_err(|_| PullError::Cut)?;
-            // Opened under this id with this key, so a store cannot swap content; the hash is
-            // checked anyway before the file shows up.
-            match files.write_private_checked(&path, &mut src, &hash) {
-                Ok(_) => Ok(true),
-                // Made here meanwhile: kept.
-                Err(FilesError::Exists) | Err(FilesError::IsDir) => Ok(false),
-                Err(e) => Err(PullError::Files(e)),
-            }
-        },
-    )
+    pull_stream(sh, peer, &uri, progress, cancel, move |_, reader| {
+        files
+            .ensure_space(Space::Private, size)
+            .map_err(PullError::Files)?;
+        let mut src = keys.open_blob(&id, reader).map_err(|_| PullError::Cut)?;
+        // Opened under this id with this key, so a store cannot swap content; the hash is
+        // checked anyway before the file shows up.
+        match files.write_private_checked(&path, &mut src, &hash) {
+            Ok(_) => Ok(true),
+            // Made here meanwhile: kept.
+            Err(FilesError::Exists) | Err(FilesError::IsDir) => Ok(false),
+            Err(e) => Err(PullError::Files(e)),
+        }
+    })
     .await
 }
 

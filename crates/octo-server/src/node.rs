@@ -299,6 +299,8 @@ struct Shared {
     listens: std::sync::atomic::AtomicBool,
     /// A recovery with the phrase is running here.
     recovering: std::sync::atomic::AtomicBool,
+    /// The restore from a vault running here, or the last one (until the next starts).
+    restore: Mutex<Option<restore::RestoreJob>>,
 }
 
 /// At most one share pull per peer; `dirty` requests another run after the current one.
@@ -574,6 +576,7 @@ impl Node {
             vault_wake: tokio::sync::Notify::new(),
             listens: std::sync::atomic::AtomicBool::new(false),
             recovering: std::sync::atomic::AtomicBool::new(false),
+            restore: Mutex::new(None),
         });
         // A device that held the master key before the recovery key existed learns it here.
         sh.sync_recovery();

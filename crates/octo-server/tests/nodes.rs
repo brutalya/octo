@@ -3494,9 +3494,13 @@ async fn a_full_device_restores_private_from_a_store() {
     let fb = b.hub.files();
     fb.write(Space::Private, "mine.txt", b"b's own").unwrap();
     let uri = format!("/api/vault/{id_c}/restore");
-    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"restored": 2, "skipped": 1, "failed": 0}));
+    let v = restore_vault(&b, &id_c, &id_a).await;
+    assert_eq!(counts(&v), (2, 1, 0), "{v}");
+    assert_eq!(
+        (v["files_done"].clone(), v["files"].clone()),
+        (json!(3), json!(3))
+    );
+    assert_eq!(v["bytes_done"], v["bytes"]);
     assert_eq!(
         fb.read(Space::Private, "diary/secret.txt").unwrap(),
         b"TOP-SECRET-RESTORE"
@@ -3507,9 +3511,8 @@ async fn a_full_device_restores_private_from_a_store() {
     assert!(listed.iter().any(|e| e.path == "empty"));
 
     println!("[Step 3/5] restoring again changes nothing");
-    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"restored": 0, "skipped": 3, "failed": 0}));
+    let v = restore_vault(&b, &id_c, &id_a).await;
+    assert_eq!(counts(&v), (0, 3, 0), "{v}");
 
     println!("[Step 4/5] an owner c keeps nothing for, and a device that is no store");
     // (b is full too, so c keeps b's own, empty vault: ask for a device that is nowhere.)
@@ -3564,11 +3567,147 @@ async fn a_restore_refuses_what_the_store_changed() {
     std::fs::write(blobs.join(one), &bytes).unwrap();
     std::fs::write(blobs.join(two), &copy).unwrap();
     println!("[Step 2/2] b restores neither, and keeps no partial file");
+    let v = restore_vault(&b, &id_c, &id_a).await;
+    assert_eq!(counts(&v), (0, 0, 2), "{v}");
+    assert!(b.hub.files().list(Space::Private).unwrap().is_empty());
+}
+
+/// Starts a restore of `owner`'s vault on `keeper` and waits until it ends; its last status.
+async fn restore_vault(n: &N, keeper: &str, owner: &str) -> Value {
+    let uri = format!("/api/vault/{keeper}/restore");
+    let (s, v) = n.json("POST", &uri, Some(json!({"owner": owner}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_restore_ends(n).await
+}
+
+async fn wait_restore_ends(n: &N) -> Value {
+    for _ in 0..300 {
+        let (s, v) = n.json("GET", "/api/vault/restore", None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if v["state"] != json!("running") {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the restore never ended");
+}
+
+fn counts(v: &Value) -> (u64, u64, u64) {
+    let n = |k: &str| v[k].as_u64().unwrap_or(u64::MAX);
+    (n("restored"), n("skipped"), n("failed"))
+}
+
+#[tokio::test]
+async fn a_restore_reports_progress_and_can_be_cancelled() {
+    use octo_core::storage::Space;
+    let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_millis(300)).await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    let body = |i: u32| -> Vec<u8> {
+        (0..400_000u32)
+            .map(|j| ((i * 31 + j) % 251) as u8)
+            .collect()
+    };
+    for i in 0..30 {
+        fa.write(Space::Private, &format!("f{i:02}.bin"), &body(i))
+            .unwrap();
+    }
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 30).await;
+    let _ = id_b;
+
+    println!("[Step 1/4] no restore yet");
+    let (s, v) = b.json("GET", "/api/vault/restore", None).await;
+    assert_eq!((s, v), (StatusCode::OK, Value::Null));
+
+    println!("[Step 2/4] a restore starts at once and tells how much is ahead");
     let uri = format!("/api/vault/{id_c}/restore");
     let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"restored": 0, "skipped": 0, "failed": 2}));
-    assert!(b.hub.files().list(Space::Private).unwrap().is_empty());
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(v["state"], json!("running"));
+    assert_eq!(v["keeper"], json!(id_c));
+    assert_eq!(v["owner"], json!(id_a));
+    assert_eq!(v["files"], json!(30));
+    assert_eq!(v["bytes"], json!(30 * 400_000));
+    let (s, _) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "a second restore while one runs");
+
+    let mut moving = false;
+    for _ in 0..200 {
+        let (_, v) = b.json("GET", "/api/vault/restore", None).await;
+        let done = v["bytes_done"].as_u64().unwrap();
+        if done > 0 {
+            assert!(done < 30 * 400_000, "{v}");
+            moving = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(moving, "bytes_done never moved");
+
+    println!("[Step 3/4] cancelled: it stops, and leaves no partial file");
+    let (s, _) = b.json("DELETE", "/api/vault/restore", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let v = wait_restore_ends(&b).await;
+    assert_eq!(v["state"], json!("cancelled"), "{v}");
+    let (done, _, _) = counts(&v);
+    assert!(done < 30, "{v}");
+    let fb = b.hub.files();
+    let kept = fb.list(Space::Private).unwrap();
+    assert_eq!(kept.len() as u64, done, "{kept:?}");
+    for e in &kept {
+        let i: u32 = e.path[1..3].parse().unwrap();
+        assert_eq!(
+            fb.read(Space::Private, &e.path).unwrap(),
+            body(i),
+            "{}",
+            e.path
+        );
+    }
+
+    println!("[Step 4/4] run again: the rest comes, what is here is kept");
+    let v = restore_vault(&b, &id_c, &id_a).await;
+    assert_eq!(v["state"], json!("done"), "{v}");
+    assert_eq!(counts(&v), (30 - done, done, 0), "{v}");
+    assert_eq!(v["bytes_done"], json!(30 * 400_000));
+    assert_eq!(v["error"], Value::Null);
+    assert_eq!(fb.list(Space::Private).unwrap().len(), 30);
+}
+
+#[tokio::test]
+async fn a_restore_stops_with_the_reason_when_the_device_leaves_private() {
+    use octo_core::storage::Space;
+    let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_millis(300)).await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    let body: Vec<u8> = (0..400_000u32).map(|j| (j % 251) as u8).collect();
+    for i in 0..30 {
+        let mut one = body.clone();
+        one[0] = i as u8;
+        fa.write(Space::Private, &format!("f{i:02}.bin"), &one)
+            .unwrap();
+    }
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    assert_eq!(
+        set_private(&a, &id_c, "stores").await,
+        StatusCode::NO_CONTENT
+    );
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 30).await;
+    let uri = format!("/api/vault/{id_c}/restore");
+    let (s, v) = b.json("POST", &uri, Some(json!({"owner": id_a}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert_eq!(set_private(&a, &id_b, "none").await, StatusCode::NO_CONTENT);
+    let v = wait_restore_ends(&b).await;
+    assert_eq!(v["state"], json!("failed"), "{v}");
+    assert_eq!(v["status"], json!(403), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
+    assert!(v["files_done"].as_u64().unwrap() < 30, "{v}");
 }
 
 // ---------------------------------------------------------------- recovery join
