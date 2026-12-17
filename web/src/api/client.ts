@@ -244,6 +244,10 @@ export const api = {
   /** `key`: the master key this device holds; `made`: who made the network's phrase and when,
    * known to every member, also before the key reaches this device. */
   recovery: async (): Promise<{ key: RecoveryKey | null; made: PhraseMade | null }> => (await request('/recovery', undefined, true)).json(),
+  /** Joins this device to the network the recovery words belong to, through that relay. */
+  recoveryJoin: async (relayUrl: string, words: string, signal?: AbortSignal): Promise<void> => {
+    await request('/recovery/join', { ...jsonInit('POST', { relay_url: relayUrl, words }), signal }, true);
+  },
   /** New words for the recovery phrase; nothing is saved until they come back to savePhrase. */
   draftPhrase: async (): Promise<string[]> => {
     const r = (await (await request('/recovery/phrase/draft', { method: 'POST' }, true)).json()) as { words: string[] };

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, KeyRound, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
@@ -7,6 +7,7 @@ import { DeviceList } from './DeviceList';
 import { Permission } from './Permission';
 import { errMsg } from '../lib/format';
 import { RecoveryPhrase } from './RecoveryPhrase';
+import { Recover } from './Recover';
 import { classifyCode, codeHost, joinRelay, relayFromCode, splitRelay } from '../lib/relay';
 import { useClickOutside } from '../lib/useClickOutside';
 import type { NetworkView, PairingPending, RelayStatus, SettingsView } from '../api/types';
@@ -36,7 +37,7 @@ const area =
 const choice = 'flex min-h-[76px] w-full items-center gap-3.5 rounded-xl border p-3.5 text-left';
 const menuItem = 'flex h-11 w-full items-center rounded-lg px-3 text-left text-sm hover:bg-slate-100';
 
-type View = 'choose' | 'join' | 'create';
+type View = 'choose' | 'join' | 'create' | 'recover';
 
 const privateIcon = <Lock size={13} className="text-violet-300" />;
 const agentsIcon = <SquareTerminal size={13} className="text-indigo-500" />;
@@ -51,6 +52,9 @@ export function Network() {
   const [net, setNet] = useState<NetworkView | null>(null);
   const guestNote = useId();
   const [view, setView] = useState<View>('choose');
+  // Just got back in with the recovery phrase: offer the stores to restore from.
+  const [backIn, setBackIn] = useState(false);
+  const [show, setShow] = useState<{ id: string } | null>(null);
   const [address, setAddress] = useState('');
   const [relayKey, setRelayKey] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -318,6 +322,7 @@ export function Network() {
   const self = nodes.find((n) => n.is_self);
   const selfName = settings?.node_name || self?.name || 'this device';
   const members = nodes.filter((n) => !n.is_self);
+  const stores = members.filter((n) => n.private === 'stores');
   const peer = pending?.peer_name || 'The new device';
   const named = settings?.node_name != null;
   const deviceCard = settings && (
@@ -507,6 +512,27 @@ export function Network() {
         </section>
       );
     }
+    if (view === 'recover') {
+      return (
+        <section aria-labelledby="settings-network" className="flex max-w-xl flex-col gap-4">
+          {back}
+          <h2 id="settings-network" className={h2}>
+            Get back in
+          </h2>
+          <Recover
+            relay={settings?.relay_url ?? ''}
+            onJoined={() => {
+              setView('choose');
+              setBackIn(true);
+              setError(null);
+              void loadNet();
+              void loadSettings();
+              reload();
+            }}
+          />
+        </section>
+      );
+    }
     if (view === 'create') {
       const ok = classifyCode(relayCode) === 'relay';
       return (
@@ -599,6 +625,21 @@ export function Network() {
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="font-semibold text-slate-800">Create a network</span>
             <span className="text-sm text-slate-500">This is your first device and you have a relay</span>
+          </span>
+          <ChevronRight size={16} className="shrink-0 text-slate-400" />
+        </button>
+        <button
+          aria-label="Use the recovery phrase"
+          disabled={!named}
+          onClick={() => setView('recover')}
+          className={`${choice} border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40`}
+        >
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
+            <KeyRound size={19} />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="font-semibold text-slate-800">Use the recovery phrase</span>
+            <span className="text-sm text-slate-500">No other device at hand</span>
           </span>
           <ChevronRight size={16} className="shrink-0 text-slate-400" />
         </button>
@@ -785,7 +826,35 @@ export function Network() {
 
         {deviceCard}
 
-        {members.length > 0 && <DeviceList members={members} selfId={self?.node_id ?? ''} selfName={selfName} guest={net?.guest === true} act={act} />}
+        {backIn && (
+          <div className={`${card} flex flex-col gap-2 p-4`}>
+            <span className="font-semibold text-slate-800">You are back in {net.name}</span>
+            {stores.map((n) => (
+              <span key={n.node_id} className="text-sm text-slate-500">
+                {n.name} keeps encrypted copies of your Private files.
+              </span>
+            ))}
+            <div className="flex flex-wrap justify-end gap-2">
+              <button onClick={() => setBackIn(false)} className={btn}>
+                Later
+              </button>
+              {stores.map((n) => (
+                <button
+                  key={n.node_id}
+                  onClick={() => {
+                    setBackIn(false);
+                    setShow({ id: n.node_id });
+                  }}
+                  className={primary}
+                >
+                  Restore from {n.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {members.length > 0 && <DeviceList members={members} selfId={self?.node_id ?? ''} selfName={selfName} guest={net?.guest === true} act={act} show={show} />}
 
         {pairingCard ?? (
           <button
