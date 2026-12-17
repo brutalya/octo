@@ -8,7 +8,7 @@ import { fmtBytes } from './Transfers';
 const POLL_MS = 500;
 const smallBtn =
   'flex h-8 shrink-0 items-center rounded-lg border border-slate-300 px-3 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40';
-const quiet = 'rounded px-2 py-1 text-xs text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline';
+const quiet = 'flex h-8 items-center rounded px-2 text-xs text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline';
 
 /** `4 min ago`, `3 h ago`, `2 days ago`. */
 export function ago(ts: number, now = Date.now()): string {
@@ -40,7 +40,14 @@ function why(s: RestoreStatus, keeperName: string): string {
 
 /** The copies a store keeps, one line per device, each restorable into Private here; a
  * restore started here (or running when the row opened) shows its progress in its line. */
-export function StoreCopies({ keeper, keeperName, selfId }: { keeper: string; keeperName: string; selfId: string }) {
+export function StoreCopies({
+  keeper, keeperName, selfId, selfName,
+}: {
+  keeper: string;
+  keeperName: string;
+  selfId: string;
+  selfName: string;
+}) {
   const [owners, setOwners] = useState<VaultSummary[] | null>(null);
   // The restore watched here: started from this list, or running when it opened.
   const [run, setRun] = useState<RestoreStatus | null>(null);
@@ -107,7 +114,8 @@ export function StoreCopies({ keeper, keeperName, selfId }: { keeper: string; ke
       <span className="text-xs text-slate-500">Copies on {keeperName}</span>
       <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
         {owners.map((o) => {
-          const name = o.name ?? 'Removed device';
+          // The store names members only; this device is not one of its own members.
+          const name = o.owner === selfId ? selfName : (o.name ?? 'Removed device');
           const s = run?.owner === o.owner ? run : null;
           return (
             <li key={o.owner} className="flex flex-col gap-1.5 rounded-lg bg-slate-50 px-3 py-2">

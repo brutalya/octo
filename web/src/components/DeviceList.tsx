@@ -224,7 +224,7 @@ export function DeviceList({
                     <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>
                     {level === 'stores' && (
                       // Keyed per opening: a reopened row never shows what an earlier fetch found.
-                      <StoreCopies key={`${n.node_id}:${opened}`} keeper={n.node_id} keeperName={n.name} selfId={selfId} />
+                      <StoreCopies key={`${n.node_id}:${opened}`} keeper={n.node_id} keeperName={n.name} selfId={selfId} selfName={selfName} />
                     )}
                   </div>
                 )}

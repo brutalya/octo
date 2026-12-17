@@ -21,7 +21,7 @@ beforeEach(() => {
   const now = Date.now();
   owners = json({
     owners: [
-      { owner: 'me', name: 'Home', ts: now - 4 * MIN, files: 10, bytes: 1200 * MB },
+      { owner: 'me', name: null, ts: now - 4 * MIN, files: 10, bytes: 1200 * MB },
       { owner: 'pc', name: 'Pc', ts: now - 60 * MIN, files: 214, bytes: 310 * MB },
       { owner: 'gone', name: null, ts: now - 3 * 24 * 60 * MIN, files: 3, bytes: 2 * MB },
     ],
@@ -49,7 +49,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const show = () => render(<StoreCopies keeper="box" keeperName="Box" selfId="me" />);
+const show = () => render(<StoreCopies keeper="box" keeperName="Box" selfId="me" selfName="Home" />);
 
 describe('StoreCopies', () => {
   it('lists each copy with its size and age; this device has no restore', async () => {
@@ -59,6 +59,8 @@ describe('StoreCopies', () => {
     expect(screen.getByText('310 MB · 1 h ago')).toBeInTheDocument();
     expect(screen.getByText('Removed device')).toBeInTheDocument();
     expect(screen.getByText('This device')).toBeInTheDocument();
+    expect(screen.getByText('Home')).toBeInTheDocument();
+    expect(screen.getAllByText('Removed device')).toHaveLength(1);
     expect(screen.queryByRole('button', { name: 'Restore Home here' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Restore Removed device here' })).toBeInTheDocument();
