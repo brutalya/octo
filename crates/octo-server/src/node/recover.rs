@@ -285,10 +285,12 @@ impl Node {
         })?;
         let net = found.network_id();
         let (made_ts, made_by) = found.phrase_made;
-        // The relay first: a device in the network without it could reach nobody.
+        // The relay first: a device in the network without it could reach nobody. The name
+        // goes in too, or the next announcement would replace the one the admission carried.
         let patch = octo_core::settings::SettingsPatch {
             relay_url: Some(url.to_owned()),
             network_name: found.network_name.clone(),
+            node_name: Some(name.clone()),
             ..Default::default()
         };
         self.sh.hub.update_settings(patch).map_err(|e| match e {
