@@ -22,6 +22,7 @@ let network: unknown;
 let unnamed = false;
 let via = 'box';
 let viaVault: unknown;
+let vaultFails: number[];
 const joined = { joined: true, name: 'Home net', relay_host: 'r', devices: 3 };
 const alone = { joined: false, name: null, relay_host: null, devices: 1, removed_by: null };
 const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: 'ws://r/relay', node_name: 'Home' as string | null, network_name: null, suggested_name: 'devbox' };
@@ -42,12 +43,13 @@ beforeEach(() => {
   vault = null;
   via = 'box';
   viaVault = { owners: [] };
+  vaultFails = [];
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/network') return json(network);
     if (url === '/api/network/create') return json((network = joined));
     if (url === '/api/network/leave') { network = alone; return new Response(null, { status: 204 }); }
     if (url === '/api/recovery/join') { network = joined; return json({ via }); }
-    if (url === '/api/vault/vps') return json(viaVault);
+    if (url === '/api/vault/vps') { const st = vaultFails.shift(); return st ? json({ error: 'no' }, st) : json(viaVault); }
     if (url === '/api/network/dismiss') return new Response(null, { status: 204 });
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(unnamed ? { ...settings, node_name: null } : settings);
@@ -684,6 +686,34 @@ describe('Network: not in a network', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Restore from Vps' }));
     expect(await screen.findByText('Copies on Vps')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Restore Old pc here' })).toBeInTheDocument();
+  });
+
+  it('back in while the way in still connects: its copies are offered once it answers', async () => {
+    via = 'vps';
+    vaultFails = [502, 502];
+    viaVault = { owners: [{ owner: 'old', name: 'Old pc', ts: Date.now() - 4 * MIN, files: 3, bytes: 1e6 }] };
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    expect(await screen.findByText('Vps keeps encrypted copies of your Private files.', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(calls('GET', '/api/vault/vps')).toHaveLength(3);
+  });
+
+  it('back in through a device that refuses its copies list: asked once', async () => {
+    via = 'vps';
+    vaultFails = [403];
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Use the recovery phrase' }));
+    fireEvent.paste(screen.getByLabelText('Word 1'), {
+      clipboardData: { getData: () => 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
+    await waitFor(() => expect(calls('GET', '/api/vault/vps')).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(calls('GET', '/api/vault/vps')).toHaveLength(1);
   });
 
   it('back in through a device that holds no copies: it is not offered', async () => {

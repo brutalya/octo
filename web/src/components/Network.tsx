@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, KeyRound, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
 import { DeviceList } from './DeviceList';
@@ -241,13 +241,22 @@ export function Network() {
     }
   };
 
-  // Its copies list may fail while the way in is still connecting: try for a while.
+  // Its copies list fails (502) while the session to the way in still comes up: keep asking
+  // for as long as the server may need; any other answer is final.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const findCopies = async (via: string) => {
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 45 && alive.current; i++) {
       try {
-        if ((await api.vaultOwners(via)).length > 0) setKeeper(via);
+        if ((await api.vaultOwners(via)).length > 0 && alive.current) setKeeper(via);
         return;
-      } catch {
+      } catch (e) {
+        if (e instanceof ApiError && e.status !== 502) return;
         await new Promise((r) => setTimeout(r, 1000));
       }
     }
