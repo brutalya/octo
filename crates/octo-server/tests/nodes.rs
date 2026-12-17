@@ -2888,8 +2888,9 @@ async fn wait_master(n: &N, want: &Value) {
     panic!("master key: expected {want}, got {}", master_at(n).await);
 }
 
-async fn new_phrase(n: &N) -> (Vec<String>, Value) {
-    let (s, v) = n.json("POST", "/api/recovery/phrase", None).await;
+/// New words from `n`, saved nowhere yet.
+async fn draft(n: &N) -> Vec<String> {
+    let (s, v) = n.json("POST", "/api/recovery/phrase/draft", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let words: Vec<String> = v["words"]
         .as_array()
@@ -2898,6 +2899,20 @@ async fn new_phrase(n: &N) -> (Vec<String>, Value) {
         .map(|w| w.as_str().unwrap().to_owned())
         .collect();
     assert_eq!(words.len(), 12);
+    words
+}
+
+fn words_body(words: &[String]) -> Value {
+    json!({ "words": words.join(" ") })
+}
+
+/// Makes the phrase in two steps, as the UI does: the words, then saving them.
+async fn new_phrase(n: &N) -> (Vec<String>, Value) {
+    let words = draft(n).await;
+    let (s, v) = n
+        .json("POST", "/api/recovery/phrase", Some(words_body(&words)))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     (words, v["id"].clone())
 }
 
@@ -2922,7 +2937,10 @@ async fn a_new_phrase_gives_the_master_key_to_full_devices_only() {
     assert_eq!(master_at(&a).await, Value::Null);
     let (words, id) = new_phrase(&a).await;
     assert_eq!(master_at(&a).await, id);
-    let (s, _) = a.json("POST", "/api/recovery/phrase", None).await;
+    let other = draft(&a).await;
+    let (s, _) = a
+        .json("POST", "/api/recovery/phrase", Some(words_body(&other)))
+        .await;
     assert_eq!(s, StatusCode::CONFLICT);
     println!("[Step 2/4] the phrase is nowhere on disk");
     let three = words[..3].join(" ");
@@ -2932,8 +2950,107 @@ async fn a_new_phrase_gives_the_master_key_to_full_devices_only() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(master_at(&c).await, Value::Null);
     println!("[Step 4/4] a guest makes no phrase");
-    let (s, _) = c.json("POST", "/api/recovery/phrase", None).await;
+    let (s, _) = c.json("POST", "/api/recovery/phrase/draft", None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = c
+        .json("POST", "/api/recovery/phrase", Some(words_body(&words)))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_full_device_without_the_key_yet_cannot_make_a_second_phrase() {
+    let (a, b, _c, _id_b, _id_c) = trio_with_guest().await;
+    let (_, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    let want = recovery_at(&b).await;
+    let a_id = a.id().await;
+    println!("[Step 1/2] b, alone, knows of the phrase but has lost the key it got");
+    let _a = take_offline(a);
+    let dir = take_offline(b);
+    std::fs::remove_file(dir.path().join("keys").join("master.key")).unwrap();
+    let b = restart(dir).await;
+    assert_eq!(master_at(&b).await, Value::Null);
+    assert_eq!(recovery_at(&b).await, want);
+    let (_, v) = b.json("GET", "/api/recovery", None).await;
+    assert_eq!(v["made"]["by"], json!(a_id), "{v}");
+    assert!(v["made"]["ts"].as_u64().is_some(), "{v}");
+    println!("[Step 2/2] a new phrase there would void the words written down: refused");
+    let words = draft(&b).await;
+    let (s, v) = b
+        .json("POST", "/api/recovery/phrase", Some(words_body(&words)))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(master_at(&b).await, Value::Null);
+    assert_eq!(recovery_at(&b).await, want);
+}
+
+#[tokio::test]
+async fn a_phrase_is_saved_only_when_the_words_shown_last_come_back() {
+    let (a, b, _c, _id_b, _id_c) = trio_with_guest().await;
+    println!("[Step 1/5] words alone save nothing and are nowhere on disk");
+    let first = draft(&a).await;
+    assert_eq!(master_at(&a).await, Value::Null);
+    assert!(!any_file_contains(
+        a.dir.path(),
+        first[..3].join(" ").as_bytes()
+    ));
+    println!("[Step 2/5] only the words shown last are taken");
+    let last = draft(&a).await;
+    let (s, v) = a
+        .json("POST", "/api/recovery/phrase", Some(words_body(&first)))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let chosen = octo_core::recovery::Phrase::generate().unwrap().words();
+    let chosen: Vec<String> = chosen.iter().map(|w| w.to_string()).collect();
+    let (s, _) = a
+        .json("POST", "/api/recovery/phrase", Some(words_body(&chosen)))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = a
+        .json(
+            "POST",
+            "/api/recovery/phrase",
+            Some(json!({ "words": "not a phrase" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(master_at(&a).await, Value::Null);
+    println!("[Step 3/5] the words shown last make the key");
+    let (s, v) = a
+        .json("POST", "/api/recovery/phrase", Some(words_body(&last)))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], master_of(&last));
+    assert_eq!(master_at(&a).await, master_of(&last));
+    wait_master(&b, &master_of(&last)).await;
+    println!("[Step 4/5] sending them again (the answer was lost) changes nothing");
+    let (s, v) = a
+        .json("POST", "/api/recovery/phrase", Some(words_body(&last)))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], master_of(&last));
+    println!("[Step 5/5] a replacement goes the same way and repeats the same way");
+    let next = draft(&a).await;
+    let (s, v) = a
+        .json(
+            "POST",
+            "/api/recovery/phrase/replace",
+            Some(words_body(&next)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], master_of(&next));
+    let (s, v) = a
+        .json(
+            "POST",
+            "/api/recovery/phrase/replace",
+            Some(words_body(&next)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], master_of(&next));
+    wait_master(&b, &master_of(&next)).await;
 }
 
 #[tokio::test]
@@ -3113,15 +3230,15 @@ async fn a_device_with_an_older_master_key_knows_its_recovery_key_after_a_restar
 }
 
 async fn replace_phrase(n: &N) -> (Vec<String>, Value) {
-    let (s, v) = n.json("POST", "/api/recovery/phrase/replace", None).await;
+    let words = draft(n).await;
+    let (s, v) = n
+        .json(
+            "POST",
+            "/api/recovery/phrase/replace",
+            Some(words_body(&words)),
+        )
+        .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let words: Vec<String> = v["words"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|w| w.as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(words.len(), 12);
     (words, v["id"].clone())
 }
 
@@ -3135,7 +3252,14 @@ fn master_of(words: &[String]) -> Value {
 async fn a_new_phrase_replaces_the_old_one_on_every_member() {
     let (a, b, c, _id_b, _id_c) = trio_with_guest().await;
     println!("[Step 1/5] nothing to replace before there is a phrase");
-    let (s, _) = a.json("POST", "/api/recovery/phrase/replace", None).await;
+    let early = draft(&a).await;
+    let (s, _) = a
+        .json(
+            "POST",
+            "/api/recovery/phrase/replace",
+            Some(words_body(&early)),
+        )
+        .await;
     assert_eq!(s, StatusCode::CONFLICT);
     let (old_words, old_id) = new_phrase(&a).await;
     wait_master(&b, &old_id).await;
@@ -3159,7 +3283,13 @@ async fn a_new_phrase_replaces_the_old_one_on_every_member() {
     wait_recovery(&c, &recovery_of(&last_words)).await;
     assert_eq!(master_at(&a).await, last_id);
     println!("[Step 5/5] a guest replaces nothing");
-    let (s, _) = c.json("POST", "/api/recovery/phrase/replace", None).await;
+    let (s, _) = c
+        .json(
+            "POST",
+            "/api/recovery/phrase/replace",
+            Some(words_body(&last_words)),
+        )
+        .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
 

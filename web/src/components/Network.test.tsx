@@ -51,6 +51,7 @@ beforeEach(() => {
     if (url === '/api/pairing/pending') return pending ?? json({}, 404);
     if (url === '/api/pairing/join' && init?.method === 'POST') return json({}, 202);
     if (url === '/api/relay') return json(relayStatus);
+    if (url === '/api/recovery') return json({ key: null, recovery: null, listens: false });
     if (url === '/api/vault/box') return vault ?? json({ owners: [] });
     if (url === '/api/relay/check') return json(relayCheck);
     if (url.startsWith('/api/pairing/') || url.startsWith('/api/nodes/')) return json({}, 204);
@@ -143,6 +144,13 @@ describe('Network: in a network', () => {
     await screen.findByLabelText('Node name');
     expect(screen.getByRole('button', { name: 'Add device' })).toBeDisabled();
     expect(screen.getByText('Only a device with full access to Private can add devices')).toBeInTheDocument();
+    expect(screen.queryByText('Recovery phrase')).not.toBeInTheDocument();
+  });
+
+  it('a member device shows the recovery phrase card', async () => {
+    render(<Network />);
+    expect(await screen.findByText('Recovery phrase')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create...' })).toBeInTheDocument();
   });
 
   it('add device shows code with countdown, then SAS and confirm', async () => {

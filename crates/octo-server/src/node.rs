@@ -163,6 +163,8 @@ pub enum NodeError {
     HasPhrase,
     #[error("This network has no recovery phrase yet")]
     NoPhrase,
+    #[error("These are not the words shown last: create the phrase again")]
+    NotDrafted,
     #[error("Only a device marked Mine can restore Private")]
     NotMine,
     #[error("That device keeps no vaults for this one")]
@@ -295,6 +297,8 @@ struct Shared {
     master_path: std::path::PathBuf,
     /// Serializes reads and writes of the master key file.
     master_lock: Mutex<()>,
+    /// The words shown last for a new phrase, until they are saved (memory only).
+    draft: Mutex<Option<octo_core::recovery::Phrase>>,
     /// `vault/`: the vaults this device keeps while it stores encrypted.
     vault_root: std::path::PathBuf,
     /// Wakes the vault pusher (a device was made a store).
@@ -576,6 +580,7 @@ impl Node {
             transfers: transfers::Registry::default(),
             master_path: data_dir.join("keys").join("master.key"),
             master_lock: Mutex::new(()),
+            draft: Mutex::new(None),
             vault_root: data_dir.join("vault"),
             vault_wake: tokio::sync::Notify::new(),
             listens: std::sync::atomic::AtomicBool::new(false),

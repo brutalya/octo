@@ -17,7 +17,7 @@ const tones = {
 };
 
 /** Inline "are you sure": Cancel takes the focus, so a stray Enter changes nothing. */
-function Confirm({
+export function Confirm({
   tone, icon, title, yes, onYes, onNo, children,
 }: {
   tone: Ask;

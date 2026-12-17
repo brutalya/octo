@@ -928,6 +928,7 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
         | NodeError::InNetwork
         | NodeError::HasPhrase
         | NodeError::NoPhrase
+        | NodeError::NotDrafted
         | NodeError::VaultSealed => StatusCode::CONFLICT,
         NodeError::NoPending
         | NodeError::UnknownNode
@@ -992,6 +993,7 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/network/wake", post(network_wake))
         .route("/network/dismiss", post(network_dismiss))
         .route("/recovery", get(recovery_view))
+        .route("/recovery/phrase/draft", post(draft_phrase))
         .route("/recovery/phrase", post(recovery_phrase))
         .route("/recovery/phrase/replace", post(replace_phrase))
         .route("/recovery/join", post(recovery_join))
@@ -1008,7 +1010,7 @@ fn node_routes(node: Arc<Node>) -> Router {
 /// recovery key (hex), or `null`, and whether this device answers for the phrase.
 async fn recovery_view(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
     Ok(Json(
-        json!({ "key": n.master()?, "recovery": n.recovery_key(), "listens": n.listens() }),
+        json!({ "key": n.master()?, "made": n.phrase_made(), "recovery": n.recovery_key(), "listens": n.listens() }),
     ))
 }
 
@@ -1030,16 +1032,30 @@ async fn recovery_join(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Makes the network's recovery phrase and master key. The words are in this answer only.
-async fn recovery_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
-    let (words, id) = n.new_phrase().await?;
-    Ok(Json(json!({ "words": words, "id": id })))
+/// New words for the recovery phrase, to write down; nothing is saved until they come back.
+async fn draft_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(json!({ "words": n.draft_phrase()? })))
 }
 
-/// Replaces the recovery phrase: new words (in this answer only) and a new master key.
-async fn replace_phrase(State(n): State<Arc<Node>>) -> Result<Json<serde_json::Value>, NodeError> {
-    let (words, id) = n.replace_phrase().await?;
-    Ok(Json(json!({ "words": words, "id": id })))
+#[derive(Deserialize)]
+struct WordsBody {
+    words: String,
+}
+
+/// Makes the network's recovery phrase and master key from the words shown last.
+async fn recovery_phrase(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<WordsBody>,
+) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(json!({ "id": n.save_phrase(&b.words, false).await? })))
+}
+
+/// Replaces the recovery phrase with the words shown last: a new master key.
+async fn replace_phrase(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<WordsBody>,
+) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(json!({ "id": n.save_phrase(&b.words, true).await? })))
 }
 
 /// The vaults a store keeps that open with this network's key.
