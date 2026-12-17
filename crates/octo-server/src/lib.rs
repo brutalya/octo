@@ -908,50 +908,58 @@ impl IntoResponse for NodeError {
         {
             return r;
         }
-        let status = match &self {
-            NodeError::NoRelay
-            | NodeError::BadCode
-            | NodeError::BadPath
-            | NodeError::BadRelay
-            | NodeError::BadPhrase => StatusCode::BAD_REQUEST,
-            NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            NodeError::Busy
-            | NodeError::InNetwork
-            | NodeError::HasPhrase
-            | NodeError::NoPhrase
-            | NodeError::VaultSealed => StatusCode::CONFLICT,
-            NodeError::NoPending
-            | NodeError::UnknownNode
-            | NodeError::UnknownTransfer
-            | NodeError::NoVault
-            | NodeError::NoAnswer => StatusCode::NOT_FOUND,
-            NodeError::Guest
-            | NodeError::GuestDecides
-            | NodeError::NotInPrivate
-            | NodeError::NotMine
-            | NodeError::VaultRefused
-            | NodeError::Refused => StatusCode::FORBIDDEN,
-            NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
-            NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            NodeError::Share(e) => shares_api::status(e),
-            NodeError::Files(e) => shares_api::files_status(e),
-        };
-        let msg = match &self {
-            NodeError::Net(e) => {
-                eprintln!("octo: node error: {e}");
-                "network error".to_string()
-            }
-            NodeError::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
-            // 502: the text says which device or file could not be reached
-            _ if status == StatusCode::BAD_GATEWAY => self.to_string(),
-            _ if status.is_server_error() => {
-                eprintln!("octo: {status}: {self}");
-                "internal error".to_string()
-            }
-            _ => self.to_string(),
-        };
+        let (status, msg) = node_error_parts(&self);
         (status, Json(json!({"error": msg}))).into_response()
     }
+}
+
+/// The status and message an error is answered with (the body of a 507 lacks its sizes).
+pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
+    let status = match e {
+        NodeError::NoRelay
+        | NodeError::BadCode
+        | NodeError::BadPath
+        | NodeError::BadRelay
+        | NodeError::BadPhrase => StatusCode::BAD_REQUEST,
+        NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        NodeError::Busy
+        | NodeError::RestoreBusy
+        | NodeError::RecoveryBusy
+        | NodeError::InNetwork
+        | NodeError::HasPhrase
+        | NodeError::NoPhrase
+        | NodeError::VaultSealed => StatusCode::CONFLICT,
+        NodeError::NoPending
+        | NodeError::UnknownNode
+        | NodeError::UnknownTransfer
+        | NodeError::NoVault
+        | NodeError::NoAnswer => StatusCode::NOT_FOUND,
+        NodeError::Guest
+        | NodeError::GuestDecides
+        | NodeError::NotInPrivate
+        | NodeError::NotMine
+        | NodeError::VaultRefused
+        | NodeError::Refused => StatusCode::FORBIDDEN,
+        NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
+        NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        NodeError::Share(e) => shares_api::status(e),
+        NodeError::Files(e) => shares_api::files_status(e),
+    };
+    let msg = match e {
+        NodeError::Net(e) => {
+            eprintln!("octo: node error: {e}");
+            "network error".to_string()
+        }
+        NodeError::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
+        // 502: the text says which device or file could not be reached
+        _ if status == StatusCode::BAD_GATEWAY => e.to_string(),
+        _ if status.is_server_error() => {
+            eprintln!("octo: {status}: {e}");
+            "internal error".to_string()
+        }
+        _ => e.to_string(),
+    };
+    (status, msg)
 }
 
 fn node_routes(node: Arc<Node>) -> Router {
@@ -987,6 +995,10 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/recovery/phrase", post(recovery_phrase))
         .route("/recovery/phrase/replace", post(replace_phrase))
         .route("/recovery/join", post(recovery_join))
+        .route(
+            "/vault/restore",
+            get(vault_restore_status).delete(vault_restore_cancel),
+        )
         .route("/vault/{keeper}", get(vault_owners))
         .route("/vault/{keeper}/restore", post(vault_restore))
         .with_state(node)
@@ -1043,13 +1055,24 @@ struct RestoreBody {
     owner: String,
 }
 
-/// Copies a vault a store keeps into this device's Private; existing paths are kept.
+/// Starts copying a vault a store keeps into this device's Private; existing paths are kept.
 async fn vault_restore(
     State(n): State<Arc<Node>>,
     Path(keeper): Path<String>,
     Json(b): Json<RestoreBody>,
-) -> Result<Json<serde_json::Value>, NodeError> {
-    Ok(Json(json!(n.vault_restore(&keeper, &b.owner).await?)))
+) -> Result<(StatusCode, Json<serde_json::Value>), NodeError> {
+    let s = n.vault_restore(&keeper, &b.owner).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!(s))))
+}
+
+/// The restore running here, or the last one (null before the first).
+async fn vault_restore_status(State(n): State<Arc<Node>>) -> Json<serde_json::Value> {
+    Json(json!(n.vault_restore_status()))
+}
+
+async fn vault_restore_cancel(State(n): State<Arc<Node>>) -> StatusCode {
+    n.vault_restore_cancel();
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
