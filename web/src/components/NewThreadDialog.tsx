@@ -3,6 +3,7 @@ import { Globe, Lock, X } from 'lucide-react';
 import { api } from '../api/client';
 import { errMsg, relativeTime, shortCwd } from '../lib/format';
 import { useThreadsStore } from '../stores/threads';
+import { useViewStore } from '../stores/view';
 import { useNodesStore } from '../stores/nodes';
 import { useDevicesStore } from '../stores/devices';
 import type { ModelInfo, ProviderKind, ProviderStatus, SessionSummary, Space } from '../api/types';
@@ -234,6 +235,7 @@ function Body({ onClose }: { onClose: () => void }) {
     if (!kind || (needsModel && !model)) return;
     onClose();
     goThere();
+    useViewStore.getState().closePage();
     void useThreadsStore.getState().create(kind, chosenSpace, ask ? 'confirm' : 'auto', model ?? undefined);
   };
 
@@ -350,6 +352,7 @@ function Body({ onClose }: { onClose: () => void }) {
           onPick={(id) => {
             onClose();
             goThere();
+            useViewStore.getState().closePage();
             void useThreadsStore.getState().importSession(kind, id);
           }}
         />

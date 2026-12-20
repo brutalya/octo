@@ -15,6 +15,8 @@ interface DevicesState {
    * offline or failing device keeps its list.
    */
   load: () => Promise<void>;
+  /** Asks one online member again now, its threads and what this device may do there. */
+  refresh: (id: string) => Promise<void>;
 }
 
 const CACHE = 'octo.devices';
@@ -147,6 +149,11 @@ export const useDevicesStore = create<DevicesState>((set, get) => {
       // Unpaired devices go at once, without waiting for any answer.
       apply({});
       await Promise.all([...reachable.map(threadsOf), ...stale.map((n) => accessOf(n.node_id))]);
+    },
+    refresh: async (id) => {
+      const n = useNodesStore.getState().nodes.find((x) => x.node_id === id);
+      if (!n || n.is_self || !n.online) return;
+      await Promise.all([threadsOf(n), accessOf(id)]);
     },
   };
 });

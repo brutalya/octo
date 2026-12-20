@@ -4,7 +4,7 @@ import { api } from '../api/client';
 import type { NodeInfo } from '../api/types';
 import type { PhraseMade } from '../api/client';
 import { errMsg } from '../lib/format';
-import { Confirm } from './DeviceList';
+import { Confirm } from './DeviceControls';
 
 const btn =
   'flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-40';

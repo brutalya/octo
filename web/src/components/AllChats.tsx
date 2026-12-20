@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft, Lock, Pin, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { useThreadsStore } from '../stores/threads';
+import { useViewStore } from '../stores/view';
 import { pinKey, usePinsStore } from '../stores/pins';
 import { useDeviceChats } from '../lib/deviceChats';
 import { shortCwd } from '../lib/format';
@@ -125,11 +126,13 @@ export function AllChats({
   const openChat = (n: NodeInfo | undefined, id: string) => {
     goTo(n);
     useThreadsStore.getState().select(id);
+    useViewStore.getState().closePage();
     onNavigate?.();
   };
   const openSession = (n: NodeInfo, kind: ProviderKind, id: string) => {
     goTo(n);
     void useThreadsStore.getState().importSession(kind, id);
+    useViewStore.getState().closePage();
     onNavigate?.();
   };
 

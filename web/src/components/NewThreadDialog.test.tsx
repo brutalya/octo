@@ -5,6 +5,7 @@ import { NewThreadDialog } from './NewThreadDialog';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useDevicesStore } from '../stores/devices';
+import { useViewStore } from '../stores/view';
 import type { ProviderStatus } from '../api/types';
 
 const providers: ProviderStatus[] = [
@@ -80,6 +81,20 @@ describe('NewThreadDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Start' }));
     expect(create).toHaveBeenCalledWith('antigravity', 'private', 'confirm', undefined);
     expect(useThreadsStore.getState().menuOpen).toBe(false);
+  });
+
+  it('starting or continuing a chat replaces an open device page', async () => {
+    useViewStore.setState({ page: { device: 'me', tab: 'chats', seq: 1 } });
+    const { unmount } = render(<NewThreadDialog />);
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(useViewStore.getState().page).toBeNull();
+    unmount();
+    useViewStore.setState({ page: { device: 'me', tab: 'chats', seq: 1 } });
+    useThreadsStore.setState({ menuOpen: true });
+    render(<NewThreadDialog />);
+    await userEvent.click(screen.getByRole('button', { name: 'Continue a Claude Code session' }));
+    await userEvent.click(await screen.findByRole('option', { name: /Write docs/ }));
+    expect(useViewStore.getState().page).toBeNull();
   });
 
   it('unticking ask before commands starts in auto', async () => {

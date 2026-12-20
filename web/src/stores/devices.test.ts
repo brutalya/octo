@@ -26,6 +26,29 @@ afterEach(() => {
 });
 
 describe('devices store', () => {
+  it('refresh asks one device now, though its answer is fresh', async () => {
+    let agents = false;
+    f.mockImplementation(async (url: string) => {
+      if (url === '/api/nodes/vps/access') return new Response(JSON.stringify({ agents, private_files: false }));
+      return new Response('[]');
+    });
+    useNodesStore.setState({
+      nodes: [
+        { node_id: 'me', name: 'phone', is_self: true, online: true, trust: null, agents: null },
+        { node_id: 'vps', name: 'vps', is_self: false, online: true, trust: 'public', agents: false },
+      ],
+    });
+    await useDevicesStore.getState().load();
+    expect(useDevicesStore.getState().access.vps?.agents).toBe(false);
+    agents = true;
+    await useDevicesStore.getState().load();
+    expect(useDevicesStore.getState().access.vps?.agents).toBe(false);
+    await useDevicesStore.getState().refresh('vps');
+    expect(useDevicesStore.getState().access.vps?.agents).toBe(true);
+    expect(f.mock.calls.filter((c) => c[0] === '/api/nodes/vps/threads').length).toBeGreaterThan(0);
+  });
+
+
   it('loads every reachable device on its own base, whatever device is open', async () => {
     console.log('[Step 1/2] this device, an online pc and an offline laptop; the pc is open');
     useNodesStore.setState({

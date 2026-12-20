@@ -6,6 +6,7 @@ import { useThreadsStore } from './stores/threads';
 import { useNodesStore } from './stores/nodes';
 import { useFilesStore } from './stores/files';
 import { useChatStore } from './stores/chat';
+import { useViewStore } from './stores/view';
 import type { Thread } from './api/types';
 
 const t = (id: string, title: string): Thread => ({
@@ -29,6 +30,7 @@ function mockWidth(width: number) {
 }
 
 beforeEach(() => {
+  useViewStore.setState({ page: null, settings: false });
   vi.spyOn(useNodesStore.getState(), 'load').mockResolvedValue(undefined as never);
   useNodesStore.setState({ load: vi.fn().mockResolvedValue(undefined) } as never);
   useThreadsStore.setState({
@@ -52,24 +54,24 @@ describe('App phone layout', () => {
   it('desktop: sidebar and files panel inline, no menu button', () => {
     mockWidth(1024);
     render(<App />);
-    expect(screen.getByRole('button', { name: 'First' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Devices' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Menu' })).toBeNull();
   });
 
   it('without matchMedia falls back to desktop', () => {
     render(<App />);
-    expect(screen.getByRole('button', { name: 'First' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Devices' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Menu' })).toBeNull();
   });
 
   it('phone: sidebar hidden until menu opens the drawer; close button closes it', async () => {
     mockWidth(375);
     render(<App />);
-    expect(screen.queryByText('Second')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Devices' })).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Menu' }));
-    expect(screen.getByText('Second')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Devices' })).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Close menu' }));
-    expect(screen.queryByText('Second')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Devices' })).toBeNull();
   });
 
   it('phone: the drawer covers the whole screen like the files sheet', async () => {
@@ -81,13 +83,19 @@ describe('App phone layout', () => {
     expect(screen.getAllByRole('button', { name: 'Close menu' })).toHaveLength(1);
   });
 
-  it('phone: selecting a thread closes the drawer', async () => {
+  it('phone: opening a device closes the drawer and shows its page; a chat from it closes the page', async () => {
     mockWidth(375);
+    useNodesStore.setState({ nodes: [{ node_id: 'me', name: 'Home', is_self: true, online: true, trust: null, agents: null }] });
     render(<App />);
     await userEvent.click(screen.getByRole('button', { name: 'Menu' }));
-    await userEvent.click(screen.getByText('Second'));
+    await userEvent.click(screen.getByRole('button', { name: 'Home, this device' }));
+    expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
+    expect(screen.getByRole('banner')).toHaveTextContent('Home');
+    await userEvent.click(screen.getByRole('tab', { name: 'Chats' }));
+    await userEvent.click(within(screen.getByRole('list', { name: 'Chats on Home' })).getByRole('button', { name: 'Second' }));
     expect(useThreadsStore.getState().activeId).toBe('b');
-    expect(screen.queryByText('First')).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'Chats' })).toBeNull();
+    expect(screen.getByRole('banner')).toHaveTextContent('Second');
   });
 
   it('phone: files open as a sheet and close again', async () => {

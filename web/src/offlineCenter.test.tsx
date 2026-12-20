@@ -6,6 +6,7 @@ import { useThreadsStore } from './stores/threads';
 import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
 import { useChatStore } from './stores/chat';
+import { useViewStore } from './stores/view';
 import { ApiError, setNodeBase } from './api/client';
 import { friendlyError } from './lib/deviceError';
 import type { NodeInfo, Thread } from './api/types';
@@ -22,6 +23,7 @@ let nodes: NodeInfo[];
 let remote: Record<string, (url: string, init?: RequestInit) => Response>;
 
 beforeEach(() => {
+  useViewStore.setState({ page: null, settings: false });
   localStorage.clear();
   setNodeBase(null);
   useNodesStore.setState({ nodes: [], selectedId: null, notice: null });
@@ -190,7 +192,7 @@ describe('access revoked while a chat of the device is open', () => {
     expect(localStorage.getItem('octo.node')).toBeNull();
   });
 
-  it('a refused send hides the device and its chats until it answers again', async () => {
+  it('a refused send hides the device chats until it answers again', async () => {
     console.log('[Step 1/3] Vps lets this device in; its chat is open');
     nodes = [node('me', 'Home', true), node('vps', 'Vps', false)];
     let refused = false;
@@ -214,12 +216,14 @@ describe('access revoked while a chat of the device is open', () => {
     refused = true;
     await userEvent.type(box, 'hello{Enter}');
     await waitFor(() => expect(useNodesStore.getState().selectedId).toBeNull());
-    console.log('[Step 3/3] the Vps section and its chat are gone without a reload');
+    console.log('[Step 3/3] its chat is gone without a reload; Vps stays a member, without Chats');
     expect(useDevicesStore.getState().access.vps?.agents).toBe(false);
     await waitFor(() => expect(screen.queryByText('Remote chat')).toBeNull());
-    expect(screen.queryByRole('button', { name: /^Vps/ })).toBeNull();
     // The device is asked again on the next load, not only after the access TTL.
     expect('vps' in useDevicesStore.getState().accessAt).toBe(false);
+    await userEvent.click(screen.getByRole('button', { name: 'Vps, online' }));
+    expect(await screen.findByRole('tab', { name: 'Overview' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Chats' })).toBeNull();
   });
 
   it('the device list saying agents are off leaves the device', async () => {
