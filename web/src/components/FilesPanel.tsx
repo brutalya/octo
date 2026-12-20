@@ -51,7 +51,11 @@ const TABS: { space: Space; label: string }[] = [
   { space: 'public', label: 'Public' },
 ];
 
-export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClose?: () => void } = {}) {
+export function FilesPanel({
+  sheet = false,
+  onClose,
+  onNavigate,
+}: { sheet?: boolean; onClose?: () => void; onNavigate?: () => void } = {}) {
   const threadSpace = useThreadsStore((s) => s.threads.find((t) => t.id === s.activeId)?.space ?? null);
   const preview = useFilesStore((s) => s.preview);
   const filesError = useFilesStore((s) => s.error);
@@ -287,7 +291,7 @@ export function FilesPanel({ sheet = false, onClose }: { sheet?: boolean; onClos
       setReason(failures.join('; '));
     } else {
       setReason(null);
-      if (sheet) onClose?.();
+      if (sheet) (onNavigate ?? onClose)?.();
     }
   };
 

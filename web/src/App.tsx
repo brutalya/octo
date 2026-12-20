@@ -35,34 +35,61 @@ export function App() {
   const vvHeight = useVisualViewportHeight(phone);
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
-  const closeDrawer = () => setDrawer(false);
   /**
    * An open drawer stands on its own history entry, so back (Android's back button goes back in
    * the webview) closes it instead of leaving the app. Closing it any other way pops that entry.
+   * Focus goes back to the drawer's button only when the drawer was dismissed (X or back), not
+   * when a choice in it opened something else.
    */
   const toggle = useRef<HTMLButtonElement | null>(null);
   const menuBtn = useRef<HTMLButtonElement>(null);
   const filesBtn = useRef<HTMLButtonElement>(null);
-  const popping = useRef(false);
+  /** This app pushed the current drawer entry and has not seen it popped. */
+  const pushed = useRef(false);
+  /** A history.back() this app made to pop its entry is still on the way. */
+  const selfPop = useRef(false);
   const openDrawer = (which: 'menu' | 'files') => {
-    if (!popping.current && !isDrawerEntry()) window.history.pushState({ octoDrawer: which }, '');
+    // While a pop of ours is pending, the new entry is pushed once it lands (onPop).
+    if (!pushed.current) {
+      window.history.pushState({ octoDrawer: which }, '');
+      pushed.current = true;
+    }
     toggle.current = which === 'menu' ? menuBtn.current : filesBtn.current;
     if (which === 'menu') setDrawer(true);
     else setSheet(true);
   };
+  const closeDrawer = () => setDrawer(false);
+  const dismiss = () => {
+    setDrawer(false);
+    setSheet(false);
+    toggle.current?.focus();
+  };
+  const open = drawer || sheet;
+  const openRef = useRef(open);
   useEffect(() => {
-    if (!drawer && !sheet && !popping.current && isDrawerEntry()) {
-      popping.current = true;
+    openRef.current = open;
+    if (!open && pushed.current && !selfPop.current) {
+      selfPop.current = true;
       window.history.back();
     }
-  }, [drawer, sheet]);
+  }, [open]);
   useEffect(() => {
     const onPop = () => {
-      popping.current = false;
+      if (selfPop.current) {
+        selfPop.current = false;
+        pushed.current = false;
+        // Reopened while the pop was on the way: it gets its own entry now.
+        if (openRef.current) {
+          window.history.pushState({ octoDrawer: 'open' }, '');
+          pushed.current = true;
+        }
+        return;
+      }
+      pushed.current = false;
+      if (!openRef.current) return;
       setDrawer(false);
       setSheet(false);
       toggle.current?.focus();
-      toggle.current = null;
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -294,14 +321,12 @@ export function App() {
       <main className="flex min-h-0 min-w-0 flex-1 flex-col pb-[env(safe-area-inset-bottom)]">{body}</main>
       {drawer && (
         <div role="dialog" aria-label="Menu" className="fixed inset-0 z-30 flex bg-white pb-[env(safe-area-inset-bottom)]">
-          <Sidebar onNavigate={closeDrawer} onClose={closeDrawer} />
+          <Sidebar onNavigate={closeDrawer} onClose={dismiss} />
         </div>
       )}
-      {sheet && <FilesPanel sheet onClose={() => setSheet(false)} />}
+      {sheet && <FilesPanel sheet onClose={dismiss} onNavigate={() => setSheet(false)} />}
       <NewThreadDialog />
       <NamePrompt />
     </div>
   );
 }
-
-const isDrawerEntry = () => (window.history.state as { octoDrawer?: string } | null)?.octoDrawer !== undefined;
