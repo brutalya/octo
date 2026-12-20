@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Folder, Menu, Plus, ShieldCheck, Zap } from 'lucide-react';
 import { useIsPhone, useVisualViewportHeight } from './lib/viewport';
 import { Sidebar } from './components/Sidebar';
@@ -16,6 +16,7 @@ import { useViewStore } from './stores/view';
 import { DevicePage } from './components/DevicePage';
 import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
+import { deviceLink } from './lib/deviceLink';
 
 export function App() {
   const activeId = useThreadsStore((s) => s.activeId);
@@ -35,6 +36,37 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
   const closeDrawer = () => setDrawer(false);
+  /**
+   * An open drawer stands on its own history entry, so back (Android's back button goes back in
+   * the webview) closes it instead of leaving the app. Closing it any other way pops that entry.
+   */
+  const toggle = useRef<HTMLButtonElement | null>(null);
+  const menuBtn = useRef<HTMLButtonElement>(null);
+  const filesBtn = useRef<HTMLButtonElement>(null);
+  const popping = useRef(false);
+  const openDrawer = (which: 'menu' | 'files') => {
+    if (!popping.current && !isDrawerEntry()) window.history.pushState({ octoDrawer: which }, '');
+    toggle.current = which === 'menu' ? menuBtn.current : filesBtn.current;
+    if (which === 'menu') setDrawer(true);
+    else setSheet(true);
+  };
+  useEffect(() => {
+    if (!drawer && !sheet && !popping.current && isDrawerEntry()) {
+      popping.current = true;
+      window.history.back();
+    }
+  }, [drawer, sheet]);
+  useEffect(() => {
+    const onPop = () => {
+      popping.current = false;
+      setDrawer(false);
+      setSheet(false);
+      toggle.current?.focus();
+      toggle.current = null;
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
   // A page opened from inside the drawer (Settings > a device) is shown at once.
   const [shownPage, setShownPage] = useState(page);
   if (page !== shownPage) {
@@ -230,13 +262,14 @@ export function App() {
       style={vvHeight ? { height: vvHeight } : undefined}
     >
       <header className="flex h-14 shrink-0 items-center gap-1 border-b border-slate-200 bg-white px-1">
-        <button aria-label="Menu" onClick={() => setDrawer(true)} className={iconBtn}>
+        <button ref={menuBtn} aria-label="Menu" onClick={() => openDrawer('menu')} className={iconBtn}>
           <Menu size={20} />
         </button>
         <div className="flex min-w-0 flex-1 flex-col items-center leading-tight">
           <div className="max-w-full truncate text-sm font-semibold text-slate-800">
             {page && pageNode ? pageNode.name : active ? active.title || 'Untitled' : ''}
           </div>
+          {page && pageNode && <div className="max-w-full truncate text-xs text-slate-400">{deviceLink(pageNode)}</div>}
           {!(page && pageNode) && (remote || active) && (
             <div className="flex max-w-full items-center gap-1.5 truncate text-xs text-slate-400">
               {remote && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${offline ? 'bg-slate-300' : 'bg-emerald-500'}`} />}
@@ -254,7 +287,7 @@ export function App() {
             {active.approval === 'auto' ? 'Auto' : 'Ask'}
           </button>
         )}
-        <button aria-label="Files" onClick={() => setSheet(true)} className={iconBtn}>
+        <button ref={filesBtn} aria-label="Files" onClick={() => openDrawer('files')} className={iconBtn}>
           <Folder size={20} />
         </button>
       </header>
@@ -270,3 +303,5 @@ export function App() {
     </div>
   );
 }
+
+const isDrawerEntry = () => (window.history.state as { octoDrawer?: string } | null)?.octoDrawer !== undefined;

@@ -10,6 +10,7 @@ import { useDevicesStore } from '../stores/devices';
 import type { DeviceTab } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { errMsg } from '../lib/format';
+import { deviceLink } from '../lib/deviceLink';
 import { DeviceControls } from './DeviceControls';
 import { NameForm } from './DeviceName';
 import { useChatRow } from './ThreadRow';
@@ -58,21 +59,21 @@ export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: Devi
   }, [n.node_id, n.is_self, n.online, seq]);
   const tabs = tabsOf(n, allowed(n));
   const shown = tabs.includes(tab) ? tab : 'overview';
-  const how = n.is_self ? 'this device' : n.online ? 'relay' : 'relay · offline';
+  const how = deviceLink(n);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-col border-b border-slate-200 bg-white px-4 pt-2 max-md:px-2 max-md:pt-0">
         <h1 className="truncate text-sm font-semibold text-slate-800 max-md:hidden">{n.name}</h1>
         <span className="truncate text-xs text-slate-500 max-md:hidden">{how}</span>
-        <div role="tablist" aria-label={n.name} className="-mb-px mt-1.5 flex gap-1">
+        <div role="tablist" aria-label={n.name} className="-mb-px mt-1.5 flex gap-1 overflow-x-auto [scrollbar-width:none]">
           {tabs.map((t) => (
             <button
               key={t}
               role="tab"
               aria-selected={shown === t}
               onClick={() => useViewStore.getState().setTab(t)}
-              className={`flex h-10 items-center gap-1.5 border-b-2 px-3 text-sm ${
+              className={`flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 text-sm ${
                 shown === t ? 'border-indigo-500 font-medium text-slate-800' : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >

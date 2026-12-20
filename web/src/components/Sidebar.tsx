@@ -152,6 +152,15 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
       }`}
     >
       <div className="flex items-center gap-2">
+        {onClose && (
+          <button
+            aria-label="Close menu"
+            onClick={onClose}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+          >
+            <X size={18} />
+          </button>
+        )}
         <div className="flex min-w-0 flex-1 flex-col pl-1">
           <span className="flex items-center gap-1.5 text-base font-semibold text-slate-800">
             <Logo className="h-4 w-auto shrink-0" />
@@ -173,15 +182,6 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
         >
           <Plus size={18} strokeWidth={2.4} />
         </button>
-        {onClose && (
-          <button
-            aria-label="Close menu"
-            onClick={onClose}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-          >
-            <X size={18} />
-          </button>
-        )}
       </div>
       {all !== undefined ? (
         <AllChats
