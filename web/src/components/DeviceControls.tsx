@@ -121,7 +121,7 @@ export function DeviceControls({
   act: Act;
   /** The device is seen to hold copies, though not (yet) known here as a store. */
   keeper?: boolean;
-  /** Called once removal is confirmed, before the request. */
+  /** Called once the device is removed. */
   onRemove?: () => void;
 }) {
   const [ask, setAsk] = useState<Ask | null>(null);
@@ -242,8 +242,10 @@ export function DeviceControls({
           onNo={close}
           onYes={() => {
             setAsk(null);
-            onRemove?.();
-            void act(() => api.removeNode(n.node_id));
+            void act(async () => {
+              await api.removeNode(n.node_id);
+              onRemove?.();
+            });
           }}
         >
           <span className="text-[13px] leading-relaxed text-slate-700">

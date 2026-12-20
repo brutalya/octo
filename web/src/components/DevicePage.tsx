@@ -3,8 +3,10 @@ import { useEffect, useState } from 'react';
 import { MessageSquare } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
+import { splitRelay } from '../lib/relay';
 import { useThreadsStore } from '../stores/threads';
 import { useViewStore } from '../stores/view';
+import { useDevicesStore } from '../stores/devices';
 import type { DeviceTab } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { errMsg } from '../lib/format';
@@ -31,13 +33,9 @@ function Dot({ on }: { on: boolean }) {
   return <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${on ? 'bg-emerald-500' : 'bg-slate-300'}`} />;
 }
 
-/** The relay's host, without its key. */
+/** The relay's address, without its key or scheme. */
 function relayHost(url: string): string {
-  try {
-    return new URL(url).host || url;
-  } catch {
-    return url.split('?')[0];
-  }
+  return splitRelay(url).address.split('?')[0].replace(/^wss?:\/\//i, '');
 }
 
 /** The tabs a device offers: chats only where this device may run agents. */
@@ -48,7 +46,8 @@ export function tabsOf(n: NodeInfo, allowed: boolean): DeviceTab[] {
 const tabLabel: Record<DeviceTab, string> = { overview: 'Overview', chats: 'Chats' };
 
 /** One device: how it is reached, and a tab per thing it offers. */
-export function DevicePage({ n, tab, keeper }: { n: NodeInfo; tab: DeviceTab; keeper?: boolean }) {
+/** `seq` changes when the page is opened again, so what it shows is fetched afresh. */
+export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: DeviceTab; keeper?: boolean; seq?: number }) {
   const { allowed } = useDeviceChats();
   const tabs = tabsOf(n, allowed(n));
   const shown = tabs.includes(tab) ? tab : 'overview';
@@ -78,7 +77,7 @@ export function DevicePage({ n, tab, keeper }: { n: NodeInfo; tab: DeviceTab; ke
       </div>
       <div role="tabpanel" aria-label={tabLabel[shown]} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-2xl flex-col gap-4 px-6 py-6 max-md:px-3 max-md:py-4">
-          {shown === 'overview' ? <Overview key={n.node_id} n={n} keeper={keeper} /> : <Chats n={n} />}
+          {shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} keeper={keeper} /> : <Chats n={n} />}
         </div>
       </div>
     </div>
@@ -96,7 +95,8 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
   useEffect(() => {
     let live = true;
     api.settings().then((s) => live && setSettings(s)).catch(() => {});
-    api.network().then((v) => live && setGuest(v.guest === true)).catch(() => {});
+    // Unknown: show the controls; the device refuses what this one may not do.
+    api.network().then((v) => live && setGuest(v.guest === true)).catch(() => live && setGuest(false));
     if (n.is_self) api.relayStatus().then((r) => live && setRelay(r)).catch(() => {});
     return () => {
       live = false;
@@ -179,8 +179,15 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
 }
 
 function Chats({ n }: { n: NodeInfo }) {
-  const { listOf, reachable, goTo } = useDeviceChats();
+  const { listOf, reachable, goTo, openId } = useDeviceChats();
+  const known = useDevicesStore((s) => n.node_id === openId || s.lists[n.node_id] !== undefined);
   const row = useChatRow();
+  // The sidebar may be closed (phone drawer): keep the lists fresh while this tab is open.
+  useEffect(() => {
+    void useDevicesStore.getState().load();
+    const tick = setInterval(() => void useDevicesStore.getState().load(), 20_000);
+    return () => clearInterval(tick);
+  }, []);
   const [query, setQuery] = useState('');
   const all = listOf(n.node_id);
   const q = query.trim().toLowerCase();
@@ -215,7 +222,7 @@ function Chats({ n }: { n: NodeInfo }) {
           {chats.map((t) => row(n, t))}
         </ul>
       ) : (
-        online && <span className="text-sm text-slate-500">{q ? 'No chats match' : 'No chats yet'}</span>
+        online && <span className="text-sm text-slate-500">{!known ? 'Loading chats' : q ? 'No chats match' : 'No chats yet'}</span>
       )}
     </>
   );

@@ -37,7 +37,7 @@ const bodyOf = (c: unknown[]) => JSON.parse((c[1] as RequestInit).body as string
 function Harness() {
   const page = useViewStore((s) => s.page);
   const n = useNodesStore((s) => s.nodes.find((x) => x.node_id === page?.device));
-  return page && n ? <DevicePage n={n} tab={page.tab} keeper={page.keeper} /> : <span>no page</span>;
+  return page && n ? <DevicePage n={n} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : <span>no page</span>;
 }
 
 async function open(id: string, tab: 'overview' | 'chats' = 'overview', keeper?: boolean) {
@@ -110,17 +110,47 @@ describe('Device page: header and tabs', () => {
   });
 });
 
+describe('Device page: stays until a chat is opened', () => {
+  it('a chat the store picks by itself does not close the page', async () => {
+    await open('me', 'chats');
+    act(() => useThreadsStore.setState({ activeId: 'zz' }));
+    expect(useViewStore.getState().page).not.toBeNull();
+  });
+
+  it('deleting the open chat of this device keeps the page', async () => {
+    useThreadsStore.setState({ threads: [t('a', 'First'), t('b', 'Second')], activeId: 'a' });
+    await open('me', 'chats');
+    const row = screen.getByRole('button', { name: 'First' }).closest('li') as HTMLElement;
+    await userEvent.click(within(row).getByRole('button', { name: 'Chat actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Confirm delete' }));
+    await waitFor(() => expect(useThreadsStore.getState().activeId).toBe('b'));
+    expect(useViewStore.getState().page).not.toBeNull();
+    expect(screen.getByRole('list', { name: 'Chats on Home' })).toBeInTheDocument();
+  });
+});
+
 describe('Device page: Overview of this device', () => {
   it('shows its name, the relay it uses and the relay link', async () => {
     await open('me');
     const device = screen.getByRole('region', { name: 'Device' });
     expect(within(device).getByText('Home')).toBeInTheDocument();
-    expect(await screen.findByText('relay.example.com')).toBeInTheDocument();
+    expect(await screen.findByText('relay.example.com/relay')).toBeInTheDocument();
     const conn = screen.getByRole('region', { name: 'Connection' });
     expect(await within(conn).findByText('connected')).toBeInTheDocument();
     // No access controls for itself.
     expect(screen.queryByRole('radiogroup')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Remove from network...' })).toBeNull();
+  });
+
+  it('the relay key never shows, also for an address without a scheme', async () => {
+    const plain = { ...settings, relay_url: 'relay.example.com:8443/relay?key=s3cret' };
+    f.mockImplementation(async (url: string) =>
+      url === '/api/settings' ? json(plain) : url === '/api/network' ? json(network) : url === '/api/relay' ? json(relay) : json([]),
+    );
+    await open('me');
+    expect(await screen.findByText('relay.example.com:8443/relay')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('s3cret');
   });
 
   it('renames with Enter; an empty name is refused inline', async () => {
@@ -259,6 +289,34 @@ describe('Device page: Overview of another device', () => {
     expect(bodyOf(calls('PATCH', '/api/nodes/pc/agents')[0])).toEqual({ agents: false });
   });
 
+  it('a removal that fails keeps the page and says why', async () => {
+    const base = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (url: string, init?: RequestInit) =>
+      url === '/api/nodes/vps' && init?.method === 'DELETE' ? json({ error: 'only a full device can remove' }, 403) : base(url, init),
+    );
+    await open('vps');
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove from network...' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    expect(await screen.findByText(/only a full device can remove/)).toBeInTheDocument();
+    expect(useViewStore.getState().page?.device).toBe('vps');
+  });
+
+  it('the controls show though the network state could not be read', async () => {
+    const base = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (url: string, init?: RequestInit) => (url === '/api/network' ? json({ error: 'boom' }, 500) : base(url, init)));
+    await open('vps');
+    expect(await screen.findByRole('radio', { name: 'No access' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).toBeInTheDocument();
+  });
+
+  it('opening a store again fetches its copies again', async () => {
+    await open('box');
+    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
+    vault = json({ owners: [{ owner: 'pc', name: 'Pc', ts: Date.now() - 4 * MIN, files: 5, bytes: 1024 ** 3 }] });
+    act(() => useViewStore.getState().openDevice('box'));
+    expect(await screen.findByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
+  });
+
   it('remove asks first, then closes the page', async () => {
     await open('vps');
     await userEvent.click(await screen.findByRole('button', { name: 'Remove from network...' }));
@@ -367,6 +425,20 @@ describe('Device page: Chats', () => {
     await userEvent.click(screen.getByRole('button', { name: 'New chat on Pc' }));
     expect(select).toHaveBeenCalledWith('pc');
     expect(useThreadsStore.getState().menuOpen).toBe(true);
+  });
+
+  it('the Chats tab loads the device lists while it is open; nothing known yet reads as loading', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const load = vi.fn(async () => {});
+    useDevicesStore.setState({ lists: {}, load });
+    await open('pc', 'chats');
+    expect(screen.getByText('Loading chats')).toBeInTheDocument();
+    expect(screen.queryByText('No chats yet')).toBeNull();
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it('an offline device shows its last known chats and says it is offline; no new chat', async () => {

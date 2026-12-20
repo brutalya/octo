@@ -228,7 +228,7 @@ describe('Network: in a network', () => {
     expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
     useViewStore.setState({ page: null, settings: true });
     await userEvent.click(vps);
-    expect(useViewStore.getState().page).toEqual({ device: 'vps', tab: 'overview', keeper: false });
+    expect(useViewStore.getState().page).toMatchObject({ device: 'vps', tab: 'overview', keeper: false });
     expect(useViewStore.getState().settings).toBe(false);
   });
   it('SAS dialog carries allow_agents for host and joiner', async () => {
@@ -467,7 +467,7 @@ describe('Network: not in a network', () => {
     expect(screen.getByText('Box keeps encrypted copies of your Private files.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Restore from Box' }));
     // Restoring happens on the store's own page.
-    expect(useViewStore.getState().page).toEqual({ device: 'box', tab: 'overview', keeper: false });
+    expect(useViewStore.getState().page).toMatchObject({ device: 'box', tab: 'overview', keeper: false });
     expect(screen.queryByText('You are back in Home net')).toBeNull();
   });
 
@@ -483,7 +483,7 @@ describe('Network: not in a network', () => {
     expect(await screen.findByText('Vps keeps encrypted copies of your Private files.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Restore from Vps' }));
     // Its page lists the copies, though it is not a store yet.
-    expect(useViewStore.getState().page).toEqual({ device: 'vps', tab: 'overview', keeper: true });
+    expect(useViewStore.getState().page).toMatchObject({ device: 'vps', tab: 'overview', keeper: true });
   });
 
   it('back in while the way in still connects: its copies are offered once it answers', async () => {

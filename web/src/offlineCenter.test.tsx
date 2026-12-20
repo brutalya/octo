@@ -6,6 +6,7 @@ import { useThreadsStore } from './stores/threads';
 import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
 import { useChatStore } from './stores/chat';
+import { useViewStore } from './stores/view';
 import { ApiError, setNodeBase } from './api/client';
 import { friendlyError } from './lib/deviceError';
 import type { NodeInfo, Thread } from './api/types';
@@ -22,6 +23,7 @@ let nodes: NodeInfo[];
 let remote: Record<string, (url: string, init?: RequestInit) => Response>;
 
 beforeEach(() => {
+  useViewStore.setState({ page: null, settings: false });
   localStorage.clear();
   setNodeBase(null);
   useNodesStore.setState({ nodes: [], selectedId: null, notice: null });
