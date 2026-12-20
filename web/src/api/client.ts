@@ -3,6 +3,7 @@ import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
+  Window as PinnedWindow,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
@@ -169,6 +170,10 @@ export const api = {
   },
   patchSettings: async (patch: SettingsPatch): Promise<SettingsView> =>
     (await request('/settings', jsonInit('PATCH', patch), true)).json(),
+  /** Windows pinned in this device's UI (local only, like settings). */
+  pins: async (): Promise<PinnedWindow[]> => (await request('/windows/pins', undefined, true)).json(),
+  setPins: async (pins: PinnedWindow[]): Promise<PinnedWindow[]> =>
+    (await request('/windows/pins', jsonInit('PUT', pins), true)).json(),
   /** Where this device keeps Public files (local only, like settings). */
   filesView: async (): Promise<FilesView> => (await request('/settings/files', undefined, true)).json(),
   pickFolder: async (): Promise<PickedFolder> =>

@@ -3,7 +3,7 @@ import { ChevronLeft, Lock, Pin, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { useThreadsStore } from '../stores/threads';
 import { useViewStore } from '../stores/view';
-import { pinKey, usePinsStore } from '../stores/pins';
+import { usePinsStore } from '../stores/pins';
 import { useDeviceChats } from '../lib/deviceChats';
 import { shortCwd } from '../lib/format';
 import type { NodeInfo, ProviderKind, SessionSummary, Thread } from '../api/types';
@@ -58,6 +58,7 @@ export function AllChats({
 }) {
   const { selfId, multi, order, reachable, listOf, goTo } = useDeviceChats();
   const pins = usePinsStore((s) => s.pins);
+  const isPinned = (device: string, id: string) => pins.some((p) => p.device_id === device && p.kind === 'chat' && p.ref === id);
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<string>(device ?? 'all');
   const [found, setFound] = useState<Found>({});
@@ -101,7 +102,7 @@ export function AllChats({
   for (const n of order.filter(inScope)) {
     for (const t of listOf(n.node_id)) {
       if (q && !(t.title || 'untitled').toLowerCase().includes(q)) continue;
-      if (scope === 'pinned' && !pins.includes(pinKey(n.node_id, t.id))) continue;
+      if (scope === 'pinned' && !isPinned(n.node_id, t.id)) continue;
       items.push({ type: 'chat', n, t, at: t.updated_at });
     }
     if (scope !== 'pinned' && reachable(n)) {
@@ -140,7 +141,7 @@ export function AllChats({
     const where = multi && it.n ? `${it.n.name} · ` : '';
     if (it.type === 'chat') {
       const { t } = it;
-      const pinned = it.n && pins.includes(pinKey(it.n.node_id, t.id));
+      const pinned = it.n && isPinned(it.n.node_id, t.id);
       return (
         <li key={`c/${it.n?.node_id}/${t.id}`}>
           <button

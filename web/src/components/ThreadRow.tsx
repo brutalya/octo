@@ -6,11 +6,12 @@ import { useChatStore } from '../stores/chat';
 import { useDevicesStore } from '../stores/devices';
 import { useViewStore } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
-import { pinKey, usePinsStore } from '../stores/pins';
+import { chatWindow, usePinsStore } from '../stores/pins';
+import { useLongPress } from '../lib/useLongPress';
 import { relativeTime } from '../lib/format';
 import { useClickOutside } from '../lib/useClickOutside';
 import { friendlyError } from '../lib/deviceError';
-import type { NodeInfo, Thread } from '../api/types';
+import type { NodeInfo, PinPlace, Thread } from '../api/types';
 
 function shortModel(id: string): string {
   return (id.split('/').pop() ?? id).replace(/:latest$/, '');
@@ -22,16 +23,26 @@ function subtitle(t: Thread, running: boolean, now: number): string {
   return `${t.provider}${model} · ${relativeTime(t.updated_at, now)}`;
 }
 
+/** Pin menu items for a window of `device`: where it is pinned now decides what is offered. */
+export function pinChoices(pinned: PinPlace | null, device: string): { label: string; place: PinPlace | null }[] {
+  if (pinned === 'pinned') return [{ label: 'Unpin', place: null }, { label: `Pin to ${device} instead`, place: 'device' }];
+  if (pinned === 'device') return [{ label: 'Unpin', place: null }, { label: 'Pin to Pinned instead', place: 'pinned' }];
+  return [{ label: 'Pin to Pinned', place: 'pinned' }, { label: `Pin to ${device}`, place: 'device' }];
+}
+
 export function ThreadRow({
-  t, detail, active, running, pinned, onSelect, onPin, onDelete,
+  t, detail, active, running, pinned, device, onSelect, onPin, onDelete,
 }: {
   t: Thread;
   detail: string;
   active: boolean;
   running: boolean;
-  pinned: boolean;
+  /** Where the chat is pinned, if it is. */
+  pinned: PinPlace | null;
+  /** Name of the chat's device, for "Pin to <device>". */
+  device: string;
   onSelect: () => void;
-  onPin: () => void;
+  onPin: (place: PinPlace | null) => void;
   onDelete: () => void;
 }) {
   const [menu, setMenu] = useState(false);
@@ -44,6 +55,7 @@ export function ThreadRow({
     setConfirming(false);
   }, []);
   useClickOutside(ref, menu, close);
+  const press = useLongPress(() => setMenu(true));
 
   // Deleting needs a second tap within 3 s.
   const del = () => {
@@ -62,7 +74,14 @@ export function ThreadRow({
       <button
         aria-label={t.title || 'Untitled'}
         aria-current={active}
-        onClick={onSelect}
+        onClick={() => {
+          if (!press.wasLong()) onSelect();
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenu(true);
+        }}
+        {...press.handlers}
         className={`flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left max-md:min-h-14 max-md:items-center ${
           active ? 'bg-slate-100' : 'hover:bg-slate-100/60'
         }`}
@@ -72,7 +91,7 @@ export function ThreadRow({
             <span className="h-2 w-2 rounded-full bg-indigo-500" />
           ) : t.space === 'private' ? (
             <Lock size={12} strokeWidth={2.4} role="img" aria-label="Private" className="text-violet-300" />
-          ) : pinned ? (
+          ) : pinned !== null ? (
             <Pin size={12} strokeWidth={2.4} aria-hidden="true" className="text-indigo-500" />
           ) : null}
         </span>
@@ -96,18 +115,21 @@ export function ThreadRow({
         <div
           role="menu"
           aria-label="Chat actions"
-          className="absolute right-1 top-full z-20 -mt-1 flex w-44 flex-col rounded-xl border border-slate-200 bg-white p-1 shadow-lg"
+          className="absolute right-1 top-full z-20 -mt-1 flex w-56 flex-col rounded-xl border border-slate-200 bg-white p-1 shadow-lg"
         >
-          <button
-            role="menuitem"
-            onClick={() => {
-              close();
-              onPin();
-            }}
-            className="flex h-10 items-center rounded-lg px-3 text-left text-sm text-slate-800 hover:bg-slate-100"
-          >
-            {pinned ? 'Unpin' : 'Pin'}
-          </button>
+          {pinChoices(pinned, device).map((c) => (
+            <button
+              key={c.label}
+              role="menuitem"
+              onClick={() => {
+                close();
+                onPin(c.place);
+              }}
+              className="flex h-10 items-center rounded-lg px-3 text-left text-sm text-slate-800 hover:bg-slate-100"
+            >
+              <span className="truncate">{c.label}</span>
+            </button>
+          ))}
           <button
             role="menuitem"
             onClick={del}
@@ -140,7 +162,9 @@ export function useChatRow(onNavigate?: () => void) {
   const activeId = useThreadsStore((s) => s.activeId);
   const streaming = useChatStore((s) => s.streaming);
   const pins = usePinsStore((s) => s.pins);
-  const { selfId, openId, goTo } = useDeviceChats();
+  const { self, selfId, openId, goTo } = useDeviceChats();
+  const placeOf = (nodeId: string, id: string) =>
+    pins.find((p) => p.device_id === nodeId && p.kind === 'chat' && p.ref === id)?.place ?? null;
   const now = useNow();
 
   const open = (n: NodeInfo | undefined, id: string) => {
@@ -152,7 +176,7 @@ export function useChatRow(onNavigate?: () => void) {
 
   const remove = async (n: NodeInfo | undefined, id: string) => {
     const nodeId = n?.node_id ?? selfId;
-    if (pins.includes(pinKey(nodeId, id))) usePinsStore.getState().toggle(pinKey(nodeId, id));
+    if (placeOf(nodeId, id) !== null) void usePinsStore.getState().unpin(nodeId, 'chat', id);
     if (nodeId === openId) {
       await useThreadsStore.getState().remove(id);
       return;
@@ -176,9 +200,14 @@ export function useChatRow(onNavigate?: () => void) {
         detail={detail ?? subtitle(t, running, now)}
         active={here && t.id === activeId}
         running={running}
-        pinned={pins.includes(pinKey(nodeId, t.id))}
+        pinned={placeOf(nodeId, t.id)}
+        device={(n ?? self)?.name ?? 'this device'}
         onSelect={() => open(n, t.id)}
-        onPin={() => usePinsStore.getState().toggle(pinKey(nodeId, t.id))}
+        onPin={(place) =>
+          void (place === null
+            ? usePinsStore.getState().unpin(nodeId, 'chat', t.id)
+            : usePinsStore.getState().pin(chatWindow(nodeId, t.id, t.title), place))
+        }
         onDelete={() => void remove(n, t.id)}
       />
     );

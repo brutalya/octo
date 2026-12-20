@@ -58,6 +58,7 @@ beforeEach(() => {
   vault = null;
   relay = { configured: true, active: true, online: true, error: null };
   f = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/windows/pins') return init?.method === 'PUT' ? new Response(String(init.body)) : json(usePinsStore.getState().pins);
     if (url === '/api/network') return json(network);
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(settings);
@@ -77,7 +78,7 @@ beforeEach(() => {
     load: async () => {},
     refresh: async () => {},
   });
-  usePinsStore.setState({ pins: [] });
+  usePinsStore.setState({ pins: [], error: null });
   useChatStore.setState({ streaming: {} });
   useViewStore.setState({ page: null, settings: false });
 });
@@ -430,12 +431,33 @@ describe('Device page: Chats', () => {
     expect(screen.queryByText('Taxes')).toBeNull();
   });
 
-  it('pin keeps the chat with its device', async () => {
+  it('a chat row pins its chat to Pinned or to its device, moves it and unpins it', async () => {
+    await open('pc', 'chats');
+    const row = screen.getByRole('button', { name: 'Taxes' }).closest('li') as HTMLElement;
+    const menu = () => userEvent.click(within(row).getByRole('button', { name: 'Chat actions' }));
+    await menu();
+    expect(screen.getByRole('menuitem', { name: 'Pin to Pc' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Pin to Pinned' }));
+    expect(usePinsStore.getState().pins).toEqual([{ device_id: 'pc', kind: 'chat', ref: 'p2', title: 'Taxes', place: 'pinned' }]);
+    await menu();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Pin to Pc instead' }));
+    expect(usePinsStore.getState().pins[0].place).toBe('device');
+    await menu();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Pin to Pinned instead' }));
+    expect(usePinsStore.getState().pins[0].place).toBe('pinned');
+    await menu();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Unpin' }));
+    expect(usePinsStore.getState().pins).toEqual([]);
+  });
+
+  it('deleting a pinned chat unpins it', async () => {
+    usePinsStore.setState({ pins: [{ device_id: 'pc', kind: 'chat', ref: 'p2', title: 'Taxes', place: 'pinned' }] });
     await open('pc', 'chats');
     const row = screen.getByRole('button', { name: 'Taxes' }).closest('li') as HTMLElement;
     await userEvent.click(within(row).getByRole('button', { name: 'Chat actions' }));
-    await userEvent.click(screen.getByRole('menuitem', { name: 'Pin' }));
-    expect(JSON.parse(localStorage.getItem('octo.pins') ?? '[]')).toEqual(['pc/p2']);
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Confirm delete' }));
+    expect(usePinsStore.getState().pins).toEqual([]);
   });
 
   it('new chat on the device opens the device first, then the dialog', async () => {

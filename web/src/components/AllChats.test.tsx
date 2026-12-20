@@ -135,7 +135,7 @@ describe('AllChats', () => {
   });
 
   it('the Pinned chip shows pinned chats only', async () => {
-    usePinsStore.setState({ pins: ['lin/l1'] });
+    usePinsStore.setState({ pins: [{ device_id: 'lin', kind: 'chat', ref: 'l1', title: '', place: 'device' }] });
     render(<AllChats device={null} onBack={() => {}} />);
     await userEvent.click(screen.getByRole('button', { name: 'Pinned' }));
     await waitFor(() => expect(screen.queryByText('Refactor the relay')).toBeNull());
