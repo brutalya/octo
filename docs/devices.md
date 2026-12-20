@@ -18,7 +18,13 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 - Sidebar: foldable groups, Pinned then Devices. Global chat search stays on top.
 - Phone: left (menu) and right (Files) drawers are full screen; the same header button opens and closes each.
 
-## SSH
+## Pins
+
+- A pin is `{device_id, kind: chat | terminal | port, ref, title, label?, place: pinned | device}`; `ref` is the thread id, terminal name or port number, `title` the window's title when pinned (shown while its device is offline), `label` the user's name for the pin.
+- A chat row's menu offers "Pin to Pinned" and "Pin to <device>"; a pin's menu (its button, right click, or a long press on the phone) offers Unpin, "Pin to <device> instead" / "Pin to Pinned instead" and Rename.
+- Pins live in this device's `settings.json` (`pins`), read and replaced with `GET` / `PUT /api/windows/pins` (the whole list; at most 200). The route is local only: not reachable through the tunnel. Pins of a device that is no longer this one or a member are dropped on the next read or write. Pins kept by the browser before (`localStorage` `octo.pins`) move to the device once, under their device. Syncing pins between own devices is a follow-up.
+- A pinned chat opens the thread; a pinned terminal or port opens its device page until those tabs exist.
+
 
 - SSH runs in the node of the device that connects ("Connect from"), including the Android app. Another own device uses those hosts through `/api/nodes/{id}/ssh/...`.
 - Remote use needs `Action::RemoteShell` in `octo-net::access`: the device itself, or a caller that manages others and has Private `full`.
