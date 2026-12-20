@@ -108,6 +108,104 @@ describe('App phone layout', () => {
     expect(screen.queryByRole('tab', { name: 'Private' })).toBeNull();
   });
 
+  it('phone: back closes the open drawer and focus returns to its toggle', async () => {
+    mockWidth(375);
+    render(<App />);
+    const menu = screen.getByRole('button', { name: 'Menu' });
+    await userEvent.click(menu);
+    expect(screen.getByRole('dialog', { name: 'Menu' })).toBeInTheDocument();
+    act(() => window.history.back());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
+    expect(document.activeElement).toBe(menu);
+
+    const files = screen.getByRole('button', { name: 'Files' });
+    await userEvent.click(files);
+    expect(screen.getByRole('tab', { name: 'Private' })).toBeInTheDocument();
+    act(() => window.history.back());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole('tab', { name: 'Private' })).toBeNull();
+    expect(document.activeElement).toBe(files);
+  });
+
+  it('phone: closing a drawer by its X leaves no extra history entry', async () => {
+    mockWidth(375);
+    render(<App />);
+    const push = vi.spyOn(window.history, 'pushState');
+    const back = vi.spyOn(window.history, 'back');
+    const menu = screen.getByRole('button', { name: 'Menu' });
+    await userEvent.click(menu);
+    await userEvent.click(screen.getByRole('button', { name: 'Close menu' }));
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(document.activeElement).toBe(menu);
+    // The entry pushed on open was popped again.
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(back).toHaveBeenCalledTimes(1);
+    push.mockRestore();
+    back.mockRestore();
+    await userEvent.click(menu);
+    act(() => window.history.back());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
+  });
+
+  it('phone: a choice made in the menu keeps focus on what it opened', async () => {
+    mockWidth(375);
+    render(<App />);
+    const back = vi.spyOn(window.history, 'back');
+    await userEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    await userEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Menu' }));
+    expect(back).toHaveBeenCalledTimes(1);
+    back.mockRestore();
+  });
+
+  it('phone: a drawer reopened right after X stays open, and back still closes it', async () => {
+    mockWidth(375);
+    render(<App />);
+    const menu = screen.getByRole('button', { name: 'Menu' });
+    await userEvent.click(menu);
+    act(() => screen.getByRole('button', { name: 'Close menu' }).click());
+    act(() => menu.click());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.getByRole('dialog', { name: 'Menu' })).toBeInTheDocument();
+    act(() => window.history.back());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
+  });
+
+  it('a drawer entry left over from before a reload is not popped on load', async () => {
+    mockWidth(375);
+    window.history.pushState({ octoDrawer: 'menu' }, '');
+    const back = vi.spyOn(window.history, 'back');
+    render(<App />);
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    expect(back).not.toHaveBeenCalled();
+    back.mockRestore();
+    window.history.replaceState(null, '');
+  });
+
+  it('phone: the menu close button sits where the menu button was', async () => {
+    mockWidth(375);
+    render(<App />);
+    await userEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    const buttons = within(screen.getByRole('dialog', { name: 'Menu' })).getAllByRole('button');
+    expect(buttons[0]).toHaveAccessibleName('Close menu');
+  });
+
+  it('phone: device page names the device and its link in the header; tabs scroll sideways', async () => {
+    mockWidth(375);
+    useNodesStore.setState({ nodes: [{ node_id: 'me', name: 'Home', is_self: true, online: true, trust: null, agents: null }] });
+    useViewStore.setState({ page: { device: 'me', tab: 'overview', seq: 1 } } as never);
+    render(<App />);
+    const header = screen.getByRole('banner');
+    expect(header).toHaveTextContent('Home');
+    expect(header).toHaveTextContent('this device');
+    expect(screen.getByRole('tablist', { name: 'Home' }).className).toMatch(/\boverflow-x-auto\b/);
+  });
+
   it('phone: files sheet uploads through a file input', async () => {
     mockWidth(375);
     const upload = vi.fn().mockResolvedValue(undefined);
