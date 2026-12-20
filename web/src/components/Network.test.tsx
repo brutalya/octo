@@ -3,6 +3,7 @@ import { render, screen, act, waitFor, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { Network } from './Network';
 import { useNodesStore } from '../stores/nodes';
+import { useViewStore } from '../stores/view';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const nodes = [
@@ -30,10 +31,16 @@ const openRelay = async () => {
   await userEvent.click(await screen.findByRole('button', { name: 'Network menu' }));
   await userEvent.click(screen.getByRole('menuitem', { name: 'Relay' }));
 };
+/** The network view is in: members listed, settings read. */
+const loaded = async () => {
+  await screen.findByRole('list', { name: 'Devices' });
+  await act(async () => {});
+};
 const calls = (m: string, u: string) =>
   f.mock.calls.filter((c) => c[0] === u && ((c[1] as RequestInit | undefined)?.method ?? 'GET') === m);
 
 beforeEach(() => {
+  useViewStore.setState({ page: null, settings: false });
   pending = null;
   unnamed = false;
   relayStatus = { configured: true, active: true, online: true, error: null };
@@ -78,8 +85,9 @@ describe('Network: in a network', () => {
     render(<Network />);
     expect(await screen.findByRole('heading', { name: 'Home net' })).toBeInTheDocument();
     expect(screen.getByText('r · 3 devices')).toBeInTheDocument();
-    expect(await screen.findByLabelText('Node name')).toHaveValue('Home');
     expect(await screen.findByText('Vps')).toBeInTheDocument();
+    // This device's name is on its own page now.
+    expect(screen.queryByLabelText('Node name')).toBeNull();
     expect(screen.getByRole('button', { name: 'Add device' })).toHaveTextContent('Add device');
     expect(screen.queryByLabelText('Code from the other device')).toBeNull();
     expect(screen.queryByLabelText('Relay address')).toBeNull();
@@ -122,24 +130,6 @@ describe('Network: in a network', () => {
     expect(await screen.findByRole('button', { name: 'Join a network' })).toBeInTheDocument();
   });
 
-  it('renames with Enter or Save name; the button appears only when the name changed', async () => {
-    render(<Network />);
-    const name = await screen.findByLabelText('Node name');
-    expect(screen.queryByRole('button', { name: 'Save name' })).toBeNull();
-    await userEvent.clear(name);
-    await userEvent.type(name, 'Box{Enter}');
-    expect(JSON.parse((calls('PATCH', '/api/settings')[0][1] as RequestInit).body as string)).toEqual({ node_name: 'Box' });
-  });
-
-  it('refuses an empty name inline instead of resetting it', async () => {
-    render(<Network />);
-    const name = await screen.findByLabelText('Node name');
-    await userEvent.clear(name);
-    await userEvent.type(name, '{Enter}');
-    expect(screen.getByRole('alert')).toHaveTextContent('Enter a name');
-    expect(calls('PATCH', '/api/settings')).toHaveLength(0);
-  });
-
   it('Add device is disabled while the device has no chosen name', async () => {
     unnamed = true;
     render(<Network />);
@@ -150,7 +140,7 @@ describe('Network: in a network', () => {
   it('a guest device cannot add devices and says why', async () => {
     network = { ...joined, removed_by: null, guest: true };
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     expect(screen.getByRole('button', { name: 'Add device' })).toBeDisabled();
     expect(screen.getByText('Only a device with full access to Private can add devices')).toBeInTheDocument();
     expect(screen.queryByText('Recovery phrase')).not.toBeInTheDocument();
@@ -164,7 +154,7 @@ describe('Network: in a network', () => {
 
   it('add device shows code with countdown, then SAS and confirm', async () => {
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     await act(async () => {
       screen.getByRole('button', { name: 'Add device' }).click();
@@ -190,7 +180,7 @@ describe('Network: in a network', () => {
   it('reject posts reject and clears the SAS', async () => {
     pending = json({ sas: '654321', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     expect(await screen.findByText('654321', {}, { timeout: 4000 })).toBeInTheDocument();
     pending = null;
@@ -203,7 +193,7 @@ describe('Network: in a network', () => {
   it('confirm carries the trust private toggle (default off)', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     await screen.findByText('123456', {}, { timeout: 4000 });
     const toggle = screen.getByRole('checkbox', { name: 'Trust private' });
@@ -217,7 +207,7 @@ describe('Network: in a network', () => {
   it('confirm without toggling sends trust_private false', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     await screen.findByText('123456', {}, { timeout: 4000 });
     await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
@@ -226,209 +216,25 @@ describe('Network: in a network', () => {
   });
 
 
-  it('members are one row each; icons show the permissions; a tap opens them', async () => {
+  it('members are one row each, online in words, icons show the permissions; a tap opens the device page', async () => {
     render(<Network />);
-    const vps = await screen.findByRole('button', { name: /^Vps/ });
-    const pc = screen.getByRole('button', { name: /^Pc/ });
-    expect(vps).toHaveAttribute('aria-expanded', 'false');
+    const vps = await screen.findByRole('button', { name: /^Vps Online/ });
     expect(screen.getAllByRole('img', { name: 'Private access' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'Keeps encrypted copies' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'No Private access' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'Can run agents here' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'Cannot run agents here' })).toHaveLength(2);
-    expect(screen.queryByRole('radiogroup', { name: 'Private for Vps' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Remove from network...' })).not.toBeInTheDocument();
-    await userEvent.click(vps);
-    expect(vps).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByRole('radio', { name: 'No access' })).toBeChecked();
-    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).not.toBeChecked();
-    expect(screen.getByText('Run agents on Home')).toBeInTheDocument();
-    // One open row at a time.
-    await userEvent.click(pc);
-    expect(vps).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.getByRole('radio', { name: 'Full access' })).toBeChecked();
-    expect(screen.getByRole('checkbox', { name: 'Run agents for Pc' })).toBeChecked();
-  });
-
-  it('full access asks first; Cancel has focus and changes nothing', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-    await userEvent.click(screen.getByRole('radio', { name: 'Full access' }));
-    expect(calls('PATCH', '/api/nodes/vps/private')).toHaveLength(0);
-    const ask = screen.getByRole('alertdialog', { name: 'Give Vps access to Private?' });
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    // Enter on the focused button cancels.
-    await userEvent.keyboard('{Enter}');
-    expect(ask).not.toBeInTheDocument();
-    expect(calls('PATCH', '/api/nodes/vps/private')).toHaveLength(0);
-    expect(screen.getByRole('radio', { name: 'No access' })).toBeChecked();
-    await userEvent.click(screen.getByRole('radio', { name: 'Full access' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Give access' }));
-    const up = calls('PATCH', '/api/nodes/vps/private')[0];
-    expect(JSON.parse((up[1] as RequestInit).body as string)).toEqual({ private: 'full' });
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-  });
-
-  it('escape cancels a confirm without closing Settings', async () => {
-    const onDocKey = vi.fn();
-    document.addEventListener('keydown', onDocKey);
-    try {
-      render(<Network />);
-      await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-      await userEvent.click(screen.getByRole('radio', { name: 'Full access' }));
-      expect(screen.getByRole('alertdialog')).toBeInTheDocument();
-      await userEvent.keyboard('{Escape}');
-      expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(calls('PATCH', '/api/nodes/vps/private')).toHaveLength(0);
-      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
-    } finally {
-      document.removeEventListener('keydown', onDocKey);
-    }
-  });
-
-  it('a row says online in words, not only by colour', async () => {
-    render(<Network />);
-    expect(await screen.findByRole('button', { name: /^Vps Online/ })).toBeInTheDocument();
-  });
-
-  it('closing a confirm gives the focus back to the control that opened it', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-    await userEvent.click(screen.getByRole('radio', { name: 'Full access' }));
-    await userEvent.keyboard('{Enter}');
-    expect(screen.getByRole('radio', { name: 'Full access' })).toHaveFocus();
-    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
-    await userEvent.keyboard('{Escape}');
-    expect(screen.getByRole('button', { name: 'Remove from network...' })).toHaveFocus();
-  });
-
-  it('escape still cancels after a click on the confirm text', async () => {
-    const onDocKey = vi.fn();
-    document.addEventListener('keydown', onDocKey);
-    try {
-      render(<Network />);
-      await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-      await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
-      await userEvent.click(screen.getByText(/It disappears on every device/));
-      await userEvent.keyboard('{Escape}');
-      expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
-    } finally {
-      document.removeEventListener('keydown', onDocKey);
-    }
-  });
-
-  it('a lower level is one tap', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));
-    await userEvent.click(screen.getByRole('radio', { name: 'No access' }));
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    const down = calls('PATCH', '/api/nodes/pc/private')[0];
-    expect(JSON.parse((down[1] as RequestInit).body as string)).toEqual({ private: 'none' });
-  });
-
-  it('arrow keys move nothing: a level applies only when chosen', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));
-    screen.getByRole('radio', { name: 'Full access' }).focus();
-    await userEvent.keyboard('{ArrowLeft}{ArrowRight}{ArrowUp}{ArrowDown}');
-    expect(calls('PATCH', '/api/nodes/pc/private')).toHaveLength(0);
-    expect(screen.getByRole('radio', { name: 'Full access' })).toBeChecked();
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-  });
-
-  it('keeping encrypted copies is one tap: the device cannot open them', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-    expect(screen.getByRole('radiogroup', { name: 'Private for Vps' })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('radio', { name: 'Keeps encrypted copies' }));
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    const set = calls('PATCH', '/api/nodes/vps/private')[0];
-    expect(JSON.parse((set[1] as RequestInit).body as string)).toEqual({ private: 'stores' });
-  });
-
-  it('a store lists the copies it keeps', async () => {
-    const now = Date.now();
-    vault = json({
-      owners: [
-        { owner: 'me', name: 'Home', ts: now - 4 * MIN, files: 10, bytes: 1024 ** 3 },
-        { owner: 'pc', name: 'Pc', ts: now - 90 * MIN, files: 5, bytes: 512 * 1024 ** 2 },
-      ],
-    });
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Box/ }));
-    expect(screen.getByRole('radio', { name: 'Keeps encrypted copies' })).toBeChecked();
-    expect(screen.getByText(/^Box keeps sealed copies of the Private files of your devices/)).toBeInTheDocument();
-    expect(await screen.findByText('Copies on Box')).toBeInTheDocument();
-    expect(screen.getByText('1.0 GB · 4 min ago')).toBeInTheDocument();
-    expect(screen.getByText('This device')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
-  });
-
-  it('a store that holds nothing yet says so; one out of reach says nothing', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Box/ }));
-    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /^Box/ }));
-    vault = json({ error: 'node unreachable' }, 502);
-    await userEvent.click(screen.getByRole('button', { name: /^Box/ }));
-    // The line of the first opening is gone at once, not when the second fetch fails.
-    expect(screen.queryByText(/^Holds|^Copies on/)).not.toBeInTheDocument();
-    await waitFor(() => expect(calls('GET', '/api/vault/box')).toHaveLength(2));
-    await act(async () => {});
-    expect(screen.queryByText(/^Holds|^Copies on/)).not.toBeInTheDocument();
-  });
-
-  it('a guest sees no Private levels and cannot remove devices', async () => {
-    network = { ...joined, removed_by: null, guest: true };
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
+    // Access is changed on the device's own page, not here.
     expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Remove from network...' })).not.toBeInTheDocument();
-    // Agents here stay this device's own choice.
-    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).toBeInTheDocument();
-    expect(
-      screen.getByText('Only a device with full access to Private can change access or remove devices'),
-    ).toBeInTheDocument();
-    expect(calls('GET', '/api/vault/box')).toHaveLength(0);
+    useViewStore.setState({ page: null, settings: true });
+    await userEvent.click(vps);
+    expect(useViewStore.getState().page).toEqual({ device: 'vps', tab: 'overview', keeper: false });
+    expect(useViewStore.getState().settings).toBe(false);
   });
-
-  it('turning agents on asks first; off is one tap', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Run agents for Vps' }));
-    expect(calls('PATCH', '/api/nodes/vps/agents')).toHaveLength(0);
-    screen.getByRole('alertdialog', { name: 'Let Vps run agents on Home?' });
-    expect(screen.getByText('Public chats only: Vps has no Private access')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    await userEvent.click(screen.getByRole('button', { name: 'Allow agents' }));
-    expect(JSON.parse((calls('PATCH', '/api/nodes/vps/agents')[0][1] as RequestInit).body as string)).toEqual({ agents: true });
-    await userEvent.click(screen.getByRole('button', { name: /^Pc/ }));
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Run agents for Pc' }));
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    expect(JSON.parse((calls('PATCH', '/api/nodes/pc/agents')[0][1] as RequestInit).body as string)).toEqual({ agents: false });
-  });
-
-  it('remove sits in the open row and asks first', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Vps/ }));
-    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
-    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
-    screen.getByRole('alertdialog', { name: 'Remove Vps from the network?' });
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
-    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Remove' }));
-    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(1);
-    // The row closes, so a removed device does not come back already open.
-    expect(screen.getByRole('button', { name: /^Vps/ })).toHaveAttribute('aria-expanded', 'false');
-  });
-
   it('SAS dialog carries allow_agents for host and joiner', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     await screen.findByText('123456', {}, { timeout: 4000 });
     await userEvent.click(screen.getByRole('checkbox', { name: 'Allow agents' }));
@@ -494,19 +300,10 @@ describe('Network: in a network', () => {
     expect(writeText).toHaveBeenCalledWith('ws://r/relay#TOK');
   });
 
-  it('each device names its permissions in words', async () => {
-    render(<Network />);
-    await userEvent.click(await screen.findByRole('button', { name: /^Pc/ }));
-    expect(screen.getByText('Private')).toBeInTheDocument();
-    // Private is network-wide, agents are this device only: the words say so.
-    expect(screen.getByText(/^Pc sees Private chats and files on all your devices.*Applies on every device\.$/)).toBeInTheDocument();
-    expect(screen.getByText(/^Pc can start Claude and Antigravity on this device\..*Only this device\.$/)).toBeInTheDocument();
-  });
-
   it('when adding a device the host shows whom the new device will meet and how', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     await screen.findByText('123456', {}, { timeout: 4000 });
     const meet = screen.getByRole('list', { name: 'Phone will also meet' });
@@ -537,7 +334,7 @@ describe('Network: in a network', () => {
 
   it('cancel on the code card ends the invite and brings back Add device', async () => {
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     await screen.findByText('ws://r/relay#TOK');
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
@@ -557,7 +354,7 @@ describe('Network: in a network', () => {
 
   it('only the code card and the connecting card offer Cancel', async () => {
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
   });
 });
@@ -567,7 +364,7 @@ describe('Network: pairing outcome', () => {
     console.log('[Step 1/3] add device, the numbers come');
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     expect(await screen.findByText('123456', {}, { timeout: 4000 })).toBeInTheDocument();
     console.log('[Step 2/3] the other device rejects: the card goes, the reason stays');
@@ -583,7 +380,7 @@ describe('Network: pairing outcome', () => {
   it('after confirm it waits for the other device, then shows a failure', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
-    await screen.findByLabelText('Node name');
+    await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
     await screen.findByText('123456', {}, { timeout: 4000 });
     pending = null;
@@ -669,11 +466,12 @@ describe('Network: not in a network', () => {
     expect(await screen.findByText('You are back in Home net')).toBeInTheDocument();
     expect(screen.getByText('Box keeps encrypted copies of your Private files.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Restore from Box' }));
-    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
+    // Restoring happens on the store's own page.
+    expect(useViewStore.getState().page).toEqual({ device: 'box', tab: 'overview', keeper: false });
     expect(screen.queryByText('You are back in Home net')).toBeNull();
   });
 
-  it('back in through a device not yet known as a store: offered when it holds copies, and its row lists them', async () => {
+  it('back in through a device not yet known as a store: offered when it holds copies, and its page lists them', async () => {
     via = 'vps';
     viaVault = { owners: [{ owner: 'old', name: 'Old pc', ts: Date.now() - 4 * MIN, files: 3, bytes: 1e6 }] };
     render(<Network />);
@@ -684,8 +482,8 @@ describe('Network: not in a network', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
     expect(await screen.findByText('Vps keeps encrypted copies of your Private files.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Restore from Vps' }));
-    expect(await screen.findByText('Copies on Vps')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Restore Old pc here' })).toBeInTheDocument();
+    // Its page lists the copies, though it is not a store yet.
+    expect(useViewStore.getState().page).toEqual({ device: 'vps', tab: 'overview', keeper: true });
   });
 
   it('back in while the way in still connects: its copies are offered once it answers', async () => {
@@ -738,7 +536,7 @@ describe('Network: not in a network', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Get back in' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Later' }));
     expect(screen.queryByText('You are back in Home net')).toBeNull();
-    expect(screen.queryByText('Holds nothing yet')).toBeNull();
+    expect(useViewStore.getState().page).toBeNull();
   });
 
   it('without a chosen name the name comes first: prefilled, and Join and Create wait for it', async () => {

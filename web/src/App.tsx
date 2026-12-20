@@ -12,6 +12,8 @@ import { useThreadsStore } from './stores/threads';
 import { useChatStore } from './stores/chat';
 import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
+import { useViewStore } from './stores/view';
+import { DevicePage } from './components/DevicePage';
 import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
 
@@ -25,11 +27,20 @@ export function App() {
   const notice = useNodesStore((s) => s.notice);
   const streaming = useChatStore((s) => (activeId ? s.streaming[activeId] !== undefined : false));
 
+  const page = useViewStore((s) => s.page);
+  const pageNode = useNodesStore((s) => (page ? s.nodes.find((n) => n.node_id === page.device) : undefined));
+
   const phone = useIsPhone();
   const vvHeight = useVisualViewportHeight(phone);
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
   const closeDrawer = () => setDrawer(false);
+  // A page opened from inside the drawer (Settings > a device) is shown at once.
+  const [shownPage, setShownPage] = useState(page);
+  if (page !== shownPage) {
+    setShownPage(page);
+    if (page) setDrawer(false);
+  }
   /** The remembered device being reopened on load, until its chats are in (or it is given up). */
   const [connecting, setConnecting] = useState<string | null>(() => {
     try {
@@ -191,16 +202,18 @@ export function App() {
   const body = (
     <>
       {notice && <div className="px-4 pt-2 text-xs text-slate-500">{notice}</div>}
-      {chat}
+      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} keeper={page.keeper} /> : chat}
     </>
   );
+  // The device page replaces the open chat; the chat comes back when the page closes.
+  const chatShown = !(page && pageNode);
 
   if (!phone) {
     return (
       <div className="flex h-full bg-slate-50 text-slate-800">
         <Sidebar />
         <div className="flex min-w-0 flex-1 flex-col">
-          {active && <ThreadHeader thread={active} />}
+          {active && chatShown && <ThreadHeader thread={active} />}
           <main className="flex min-h-0 flex-1 flex-col">{body}</main>
         </div>
         <FilesPanel />
@@ -221,15 +234,17 @@ export function App() {
           <Menu size={20} />
         </button>
         <div className="flex min-w-0 flex-1 flex-col items-center leading-tight">
-          <div className="max-w-full truncate text-sm font-semibold text-slate-800">{active ? active.title || 'Untitled' : ''}</div>
-          {(remote || active) && (
+          <div className="max-w-full truncate text-sm font-semibold text-slate-800">
+            {page && pageNode ? pageNode.name : active ? active.title || 'Untitled' : ''}
+          </div>
+          {!(page && pageNode) && (remote || active) && (
             <div className="flex max-w-full items-center gap-1.5 truncate text-xs text-slate-400">
               {remote && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${offline ? 'bg-slate-300' : 'bg-emerald-500'}`} />}
               {[remote && `on ${remote}`, active?.provider].filter(Boolean).join(' · ')}
             </div>
           )}
         </div>
-        {active && (
+        {active && chatShown && (
           <button
             aria-label={`Tool approval: ${active.approval === 'auto' ? 'Auto' : 'Ask'}`}
             onClick={() => void useThreadsStore.getState().setApproval(active.id, active.approval === 'auto' ? 'confirm' : 'auto')}

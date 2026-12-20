@@ -3,7 +3,8 @@ import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, KeyRound, Lock, LogIn, Mo
 import { api, ApiError } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
-import { DeviceList } from './DeviceList';
+import { AccessFlags } from './DeviceControls';
+import { useViewStore } from '../stores/view';
 import { Permission } from './Permission';
 import { errMsg } from '../lib/format';
 import { RecoveryPhrase } from './RecoveryPhrase';
@@ -57,7 +58,6 @@ export function Network() {
   // The device it came in through, once it is seen to hold copies: a store whose level no
   // full device has told this one yet (it may be the only one online).
   const [keeper, setKeeper] = useState<string | null>(null);
-  const [show, setShow] = useState<{ id: string } | null>(null);
   const [address, setAddress] = useState('');
   const [relayKey, setRelayKey] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -849,7 +849,7 @@ export function Network() {
           </div>
         )}
 
-        {deviceCard}
+        {!named && deviceCard}
 
         {backIn && (
           <div className={`${card} flex flex-col gap-2 p-4`}>
@@ -868,7 +868,7 @@ export function Network() {
                   key={n.node_id}
                   onClick={() => {
                     setBackIn(false);
-                    setShow({ id: n.node_id });
+                    useViewStore.getState().openDevice(n.node_id, 'overview', n.node_id === keeper);
                   }}
                   className={primary}
                 >
@@ -879,7 +879,26 @@ export function Network() {
           </div>
         )}
 
-        {members.length > 0 && <DeviceList members={members} selfId={self?.node_id ?? ''} selfName={selfName} guest={net?.guest === true} act={act} show={show} keeper={keeper} />}
+        {members.length > 0 && (
+          <ul aria-label="Devices" className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
+            {members.map((n) => (
+              <li key={n.node_id}>
+                <button
+                  onClick={() => useViewStore.getState().openDevice(n.node_id, 'overview', n.node_id === keeper)}
+                  className="flex h-14 w-full items-center gap-3 px-4 text-left hover:bg-slate-100/50"
+                >
+                  <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+                  <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                    <span className="truncate font-semibold text-slate-800">{n.name}</span>{' '}
+                    {n.online ? <span className="sr-only">Online</span> : <span className="text-xs text-slate-500">Offline</span>}
+                  </span>
+                  <AccessFlags n={n} />
+                  <ChevronRight size={16} className="shrink-0 text-slate-500" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
 
         {pairingCard ?? (
           <button
