@@ -192,7 +192,7 @@ impl IntoResponse for ApiError {
         }
         let status = match &err {
             CoreError::NotFound => StatusCode::NOT_FOUND,
-            CoreError::Busy => StatusCode::CONFLICT,
+            CoreError::Busy | CoreError::Conflict(_) => StatusCode::CONFLICT,
             CoreError::Invalid(_) => StatusCode::BAD_REQUEST,
             CoreError::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             CoreError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,

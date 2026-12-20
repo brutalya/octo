@@ -109,3 +109,90 @@ async fn without_a_network_only_this_devices_pins_stay() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v, json!([pin("chat", "t1", "pinned")]));
 }
+
+async fn put_if(
+    app: &Router,
+    tag: Option<&str>,
+    body: Value,
+) -> (StatusCode, Option<String>, Value) {
+    let mut b = Request::builder()
+        .method("PUT")
+        .uri("/api/windows/pins")
+        .header("content-type", "application/json");
+    if let Some(t) = tag {
+        b = b.header("if-match", t);
+    }
+    let r = app
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let s = r.status();
+    let etag = r
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    (
+        s,
+        etag,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn get_tag(app: &Router) -> String {
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/windows/pins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    r.headers()
+        .get("etag")
+        .expect("GET carries an etag")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_put_from_a_stale_copy_is_refused_so_two_windows_do_not_overwrite_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_at(dir.path());
+    let first = get_tag(&app).await;
+
+    // Window A saves from the list it loaded: accepted, a new tag comes back.
+    let a = json!([pin("chat", "a", "pinned")]);
+    let (s, tag_a, v) = put_if(&app, Some(&first), a.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let tag_a = tag_a.expect("PUT carries the new etag");
+    assert_ne!(tag_a, first);
+    assert_eq!(get_tag(&app).await, tag_a);
+
+    // Window B still has the first list: refused, A's pin stays.
+    let (s, _, _) = put_if(&app, Some(&first), json!([pin("chat", "b", "pinned")])).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(json(&app, "GET", "/api/windows/pins", None).await.1, a);
+
+    // Without If-Match the list is replaced as before.
+    let (s, _, _) = put_if(&app, None, json!([])).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_title_with_line_breaks_is_cleaned_not_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_at(dir.path());
+    let mut p = pin("chat", "t1", "pinned");
+    p["title"] = json!(format!("fix this\nerror:\tboom{}", "x".repeat(300)));
+    let (s, _, v) = put_if(&app, None, json!([p])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let title = v[0]["title"].as_str().unwrap();
+    assert!(title.starts_with("fix this error: boom"), "{title}");
+    assert_eq!(title.chars().count(), 200);
+}

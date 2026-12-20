@@ -8,7 +8,7 @@ import { useChatStore } from '../stores/chat';
 import { useDevicesStore } from '../stores/devices';
 import { usePinsStore } from '../stores/pins';
 import { useViewStore } from '../stores/view';
-import type { NodeInfo, Thread } from '../api/types';
+import type { NodeInfo, Thread, Window as Pin } from '../api/types';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const MIN = 60_000;
@@ -52,13 +52,19 @@ const real = {
   nodeSelect: useNodesStore.getState().select,
 };
 
+/** Pins as the device has them. */
+let served: Pin[] = [];
 beforeEach(() => {
+  served = [];
   localStorage.clear();
   network = { joined: true, name: 'Home net', relay_host: 'r', devices: 5, removed_by: null, guest: false };
   vault = null;
   relay = { configured: true, active: true, online: true, error: null };
   f = vi.fn(async (url: string, init?: RequestInit) => {
-    if (url === '/api/windows/pins') return init?.method === 'PUT' ? new Response(String(init.body)) : json(usePinsStore.getState().pins);
+    if (url === '/api/windows/pins') {
+      if (init?.method === 'PUT') served = JSON.parse(String(init.body)) as Pin[];
+      return json(served);
+    }
     if (url === '/api/network') return json(network);
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(settings);
@@ -78,7 +84,7 @@ beforeEach(() => {
     load: async () => {},
     refresh: async () => {},
   });
-  usePinsStore.setState({ pins: [], error: null });
+  usePinsStore.getState().reset();
   useChatStore.setState({ streaming: {} });
   useViewStore.setState({ page: null, settings: false });
 });
@@ -451,12 +457,14 @@ describe('Device page: Chats', () => {
   });
 
   it('deleting a pinned chat unpins it', async () => {
-    usePinsStore.setState({ pins: [{ device_id: 'pc', kind: 'chat', ref: 'p2', title: 'Taxes', place: 'pinned' }] });
+    served = [{ device_id: 'pc', kind: 'chat', ref: 'p2', title: 'Taxes', place: 'pinned' }];
+    await usePinsStore.getState().load();
     await open('pc', 'chats');
     const row = screen.getByRole('button', { name: 'Taxes' }).closest('li') as HTMLElement;
     await userEvent.click(within(row).getByRole('button', { name: 'Chat actions' }));
     await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     await userEvent.click(screen.getByRole('menuitem', { name: 'Confirm delete' }));
+    await waitFor(() => expect(served).toEqual([]));
     expect(usePinsStore.getState().pins).toEqual([]);
   });
 

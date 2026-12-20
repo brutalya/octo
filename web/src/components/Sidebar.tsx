@@ -40,6 +40,7 @@ function Fold({ open, label, onClick }: { open: boolean; label: string; onClick:
 
 export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: () => void } = {}) {
   const error = useThreadsStore((s) => s.error);
+  const pinError = usePinsStore((s) => s.error);
   const { nodes, self, multi, allowed, listOf, goTo, openId } = useDeviceChats();
   const pins = usePinsStore((s) => s.pins);
   const lists = useDevicesStore((s) => s.lists);
@@ -276,6 +277,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
         </>
       )}
       {error && <div className="px-1 text-xs text-red-500">{error}</div>}
+      {pinError && <div className="px-1 text-xs text-red-500">{pinError}</div>}
       <button
         onClick={() => useViewStore.getState().openSettings(true)}
         className="flex h-10 items-center gap-2.5 rounded-lg px-2.5 text-sm text-slate-600 hover:bg-slate-100 hover:text-slate-800 max-md:h-12"

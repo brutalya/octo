@@ -55,7 +55,35 @@ fn plain(s: &str, max: usize) -> bool {
     s.chars().count() <= max && !s.chars().any(char::is_control)
 }
 
-/// Checks a whole pin list as the UI sends it: titles trimmed, an empty label dropped, a
+/// One line of display text: control characters and runs of white space become one space,
+/// cut to `max` characters (a chat title can be the first lines of its first message).
+fn one_line(s: &str, max: usize) -> String {
+    let spaced: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    spaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// A short tag of the list, for `ETag` / `If-Match`: a save from a stale copy is refused.
+pub fn tag(pins: &[Window]) -> String {
+    use blake2::{Blake2s256, Digest};
+    let mut h = Blake2s256::new();
+    h.update(serde_json::to_vec(pins).unwrap_or_default());
+    let d = h.finalize();
+    let hex: String = d.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
+}
+
+/// Checks a whole pin list as the UI sends it: titles and labels made one line, an empty label dropped, a
 /// window pinned twice kept once (first place wins), order kept.
 pub fn normalize(pins: Vec<Window>) -> Result<Vec<Window>, &'static str> {
     if pins.len() > MAX_PINS {
@@ -75,17 +103,11 @@ pub fn normalize(pins: Vec<Window>) -> Result<Vec<Window>, &'static str> {
         if w.kind == WindowKind::Port && !w.reference.parse::<u16>().is_ok_and(|p| p > 0) {
             return Err("pin ref of a port must be a port number");
         }
-        w.title = w.title.trim().to_string();
-        if !plain(&w.title, MAX_TITLE) {
-            return Err("pin title is too long or has control characters");
-        }
+        w.title = one_line(&w.title, MAX_TITLE);
         w.label = w
             .label
-            .map(|l| l.trim().to_string())
+            .map(|l| one_line(&l, MAX_TITLE))
             .filter(|l| !l.is_empty());
-        if w.label.as_deref().is_some_and(|l| !plain(l, MAX_TITLE)) {
-            return Err("pin label is too long or has control characters");
-        }
         if !out.iter().any(|o| o.same(&w)) {
             out.push(w);
         }
@@ -154,10 +176,6 @@ mod tests {
             w("a1", WindowKind::Port, "http", PinPlace::Pinned),
             w("a1", WindowKind::Port, "0", PinPlace::Pinned),
             w("a1", WindowKind::Port, "70000", PinPlace::Pinned),
-            Window {
-                label: Some("x".repeat(MAX_TITLE + 1)),
-                ..w("a1", WindowKind::Chat, "x", PinPlace::Pinned)
-            },
         ];
         for b in bad {
             assert!(normalize(vec![b.clone()]).is_err(), "{b:?}");
@@ -166,6 +184,28 @@ mod tests {
             .map(|i| w("a1", WindowKind::Chat, &i.to_string(), PinPlace::Pinned))
             .collect();
         assert!(normalize(many).is_err());
+    }
+
+    #[test]
+    fn cleans_titles_and_labels_instead_of_refusing_them() {
+        let mut a = w("a1", WindowKind::Chat, "x", PinPlace::Pinned);
+        a.title = " fix this\r\nerror:\tboom ".into();
+        a.label = Some(format!("{}\n", "y".repeat(MAX_TITLE + 5)));
+        let out = normalize(vec![a]).unwrap();
+        assert_eq!(out[0].title, "fix this error: boom");
+        assert_eq!(
+            out[0].label.as_deref(),
+            Some("y".repeat(MAX_TITLE).as_str())
+        );
+    }
+
+    #[test]
+    fn the_tag_follows_the_list() {
+        let a = vec![w("a1", WindowKind::Chat, "x", PinPlace::Pinned)];
+        let b = vec![w("a1", WindowKind::Chat, "x", PinPlace::Device)];
+        assert_eq!(tag(&a), tag(&a.clone()));
+        assert_ne!(tag(&a), tag(&b));
+        assert_ne!(tag(&a), tag(&[]));
     }
 
     #[test]

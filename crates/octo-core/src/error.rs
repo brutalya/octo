@@ -10,6 +10,9 @@ pub enum CoreError {
     Busy,
     #[error("{0}")]
     Invalid(&'static str),
+    /// The change was made from a stale copy (409).
+    #[error("{0}")]
+    Conflict(&'static str),
     #[error("internal error: {0}")]
     Internal(&'static str),
     #[error("{0}")]

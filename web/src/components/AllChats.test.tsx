@@ -32,7 +32,7 @@ const importSession = vi.fn(async () => {});
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true, now: at + HOUR });
   localStorage.clear();
-  usePinsStore.setState({ pins: [] });
+  usePinsStore.getState().reset();
   useNodesStore.setState({
     nodes: [node('me', 'phone', true), node('pc', 'pc'), node('lin', 'linux'), node('lap', 'laptop', false, false)],
     selectedId: 'pc',
