@@ -75,6 +75,7 @@ beforeEach(() => {
     lists: { pc: [t('p1', 'Relay', 1000), t('p2', 'Taxes', 2000), t('p3', 'Notes', 3000), t('p4', 'Old one', 4000)], lap: [t('x1', 'Last seen chat', 1)] },
     access: { pc: { agents: true, private_files: true }, lap: { agents: true, private_files: true }, vps: { agents: false, private_files: false } },
     load: async () => {},
+    refresh: async () => {},
   });
   usePinsStore.setState({ pins: [] });
   useChatStore.setState({ streaming: {} });
@@ -101,6 +102,25 @@ describe('Device page: header and tabs', () => {
     await open('vps', 'chats');
     expect(screen.getAllByRole('tab').map((x) => x.textContent)).toEqual(['Overview']);
     expect(screen.getByRole('heading', { name: 'Device' })).toBeInTheDocument();
+  });
+
+  it('the device is asked what this one may do there on open and while the page is open', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refresh = vi.fn(async () => {});
+    useDevicesStore.setState({ refresh });
+    await open('vps');
+    expect(refresh).toHaveBeenCalledWith('vps');
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it('Chats shows up once the device answers that agents are allowed', async () => {
+    await open('vps');
+    expect(screen.queryByRole('tab', { name: 'Chats' })).toBeNull();
+    act(() => useDevicesStore.setState((s) => ({ access: { ...s.access, vps: { agents: true, private_files: false } } })));
+    expect(screen.getByRole('tab', { name: 'Chats' })).toBeInTheDocument();
   });
 
   it('this device says so and always has Chats', async () => {

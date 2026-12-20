@@ -49,6 +49,13 @@ const tabLabel: Record<DeviceTab, string> = { overview: 'Overview', chats: 'Chat
 /** `seq` changes when the page is opened again, so what it shows is fetched afresh. */
 export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: DeviceTab; keeper?: boolean; seq?: number }) {
   const { allowed } = useDeviceChats();
+  // What this device may do there can change on the other side: ask on open and while open.
+  useEffect(() => {
+    if (n.is_self || !n.online) return;
+    void useDevicesStore.getState().refresh(n.node_id);
+    const tick = setInterval(() => void useDevicesStore.getState().refresh(n.node_id), 20_000);
+    return () => clearInterval(tick);
+  }, [n.node_id, n.is_self, n.online, seq]);
   const tabs = tabsOf(n, allowed(n));
   const shown = tabs.includes(tab) ? tab : 'overview';
   const how = n.is_self ? 'this device' : n.online ? 'relay' : 'relay · offline';

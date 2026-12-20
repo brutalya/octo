@@ -219,11 +219,11 @@ describe('access revoked while a chat of the device is open', () => {
     console.log('[Step 3/3] its chat is gone without a reload; Vps stays a member, without Chats');
     expect(useDevicesStore.getState().access.vps?.agents).toBe(false);
     await waitFor(() => expect(screen.queryByText('Remote chat')).toBeNull());
+    // The device is asked again on the next load, not only after the access TTL.
+    expect('vps' in useDevicesStore.getState().accessAt).toBe(false);
     await userEvent.click(screen.getByRole('button', { name: 'Vps, online' }));
     expect(await screen.findByRole('tab', { name: 'Overview' })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Chats' })).toBeNull();
-    // The device is asked again on the next load, not only after the access TTL.
-    expect('vps' in useDevicesStore.getState().accessAt).toBe(false);
   });
 
   it('the device list saying agents are off leaves the device', async () => {
