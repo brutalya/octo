@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Plus, Search, Settings, X } from 'lucide-react';
 import { SettingsModal } from './SettingsModal';
 import { AllChats } from './AllChats';
-import { useChatRow } from './ThreadRow';
+import { PinnedRow } from './PinnedRow';
 import { api } from '../api/client';
 import { useThreadsStore } from '../stores/threads';
 import { useDevicesStore } from '../stores/devices';
@@ -10,10 +10,11 @@ import { useViewStore } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { usePinsStore } from '../stores/pins';
 import { Logo } from './Logo';
-import type { NetworkView, NodeInfo } from '../api/types';
+import type { NetworkView, Window as Pin } from '../api/types';
 
 const COLLAPSED = 'octo.collapsed';
 const DEVICES = 'group:devices';
+const PINNED = 'group:pinned';
 
 function storedCollapsed(): string[] {
   try {
@@ -39,11 +40,13 @@ function Fold({ open, label, onClick }: { open: boolean; label: string; onClick:
 
 export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onClose?: () => void } = {}) {
   const error = useThreadsStore((s) => s.error);
-  const { nodes, self, multi, allowed, listOf } = useDeviceChats();
+  const pinError = usePinsStore((s) => s.error);
+  const { nodes, self, multi, allowed, listOf, goTo, openId } = useDeviceChats();
   const pins = usePinsStore((s) => s.pins);
+  const lists = useDevicesStore((s) => s.lists);
+  const activeId = useThreadsStore((s) => s.activeId);
   const settingsOpen = useViewStore((s) => s.settings);
   const page = useViewStore((s) => s.page);
-  const row = useChatRow(onNavigate);
   /** All chats screen: undefined = closed, null = every device, else that device's chip. */
   const [all, setAll] = useState<string | null | undefined>(undefined);
   const [net, setNet] = useState<NetworkView | null>(null);
@@ -55,6 +58,15 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
   const members = nodes.map((n) => n.node_id).join(',');
   useEffect(() => {
     api.network().then((n) => setNet(n.joined ? n : null)).catch(() => {});
+  }, [members]);
+
+  useEffect(() => {
+    void usePinsStore.getState().load();
+  }, []);
+
+  // Pins of a device that left the network go (the device drops them too).
+  useEffect(() => {
+    if (members) usePinsStore.getState().forgetDevices(members.split(','));
   }, [members]);
 
   useEffect(() => {
@@ -73,16 +85,57 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     }
   };
 
-  /** Chats pinned to a device that may still be used from here. */
-  const pinnedOn = (n: NodeInfo) => {
-    if (multi && !allowed(n)) return [];
-    const chats = listOf(n.node_id);
-    return pins.flatMap((key) => {
-      const [nodeId, id] = key.split('/');
-      const t = nodeId === n.node_id ? chats.find((x) => x.id === id) : undefined;
-      return t ? [t] : [];
-    });
+  /** A pin as the sidebar shows it, or null when it has nothing to show. */
+  const shown = (p: Pin) => {
+    const n = nodes.find((x) => x.node_id === p.device_id);
+    if (!n) return null;
+    const offline = !n.is_self && !n.online;
+    if (p.kind !== 'chat') {
+      const title = p.label ?? (p.title || (p.kind === 'port' ? `:${p.ref}` : p.ref));
+      return { p, n, title, offline, active: false, open: () => useViewStore.getState().openDevice(n.node_id) };
+    }
+    // Chats of a device that no longer lets this one run agents stay pinned but hidden.
+    if (multi && !allowed(n)) return null;
+    const here = n.node_id === openId;
+    const t = listOf(n.node_id).find((x) => x.id === p.ref);
+    // A chat its device no longer lists is gone.
+    if (!t && (here || lists[n.node_id] !== undefined)) return null;
+    const title = p.label ?? (t?.title || p.title || 'Untitled');
+    return {
+      p,
+      n,
+      title,
+      offline,
+      active: here && activeId === p.ref && !page,
+      open: () => {
+        goTo(n);
+        useThreadsStore.getState().select(p.ref);
+        useViewStore.getState().closePage();
+      },
+    };
   };
+  const rows = (list: Pin[], showDevice: boolean) =>
+    list.flatMap((p) => {
+      const s = shown(p);
+      if (!s) return [];
+      return [
+        <PinnedRow
+          key={`${p.device_id}/${p.kind}/${p.ref}`}
+          pin={p}
+          title={s.title}
+          device={s.n.name}
+          showDevice={showDevice}
+          offline={s.offline}
+          active={s.active}
+          onOpen={() => {
+            s.open();
+            onNavigate?.();
+          }}
+        />,
+      ];
+    });
+  const global = rows(pins.filter((p) => p.place === 'pinned'), true);
+  const pinnedOpen = !collapsed.includes(PINNED);
 
   // This device first, then the members: online before offline.
   const devices = [
@@ -150,6 +203,20 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
             Search all chats
           </button>
           <nav className="-mx-1 flex-1 overflow-y-auto px-1">
+            {global.length > 0 && (
+              <section className="mb-2">
+                <div className="flex items-center">
+                  <Fold open={pinnedOpen} label="Pinned" onClick={() => collapse(PINNED)} />
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Pinned</h3>
+                  {!pinnedOpen && <span className="ml-auto pr-2 text-xs text-slate-400">{global.length}</span>}
+                </div>
+                {pinnedOpen && (
+                  <ul aria-label="Pinned" className="flex flex-col gap-0.5">
+                    {global}
+                  </ul>
+                )}
+              </section>
+            )}
             <section>
               <div className="flex items-center">
                 <Fold open={devicesOpen} label="Devices" onClick={() => collapse(DEVICES)} />
@@ -161,7 +228,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                     const offline = !n.is_self && !n.online;
                     const state = n.is_self ? 'this device' : n.online ? 'online' : 'offline';
                     const shut = collapsed.includes(n.node_id);
-                    const pinned = pinnedOn(n);
+                    const pinned = rows(pins.filter((p) => p.place === 'device' && p.device_id === n.node_id), false);
                     const current = page?.device === n.node_id;
                     return (
                       <li key={n.node_id}>
@@ -188,7 +255,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                         </div>
                         {!shut && pinned.length > 0 && (
                           <ul aria-label={`Pinned on ${n.name}`} className="flex flex-col gap-0.5 pl-4">
-                            {pinned.map((t) => row(n, t))}
+                            {pinned}
                           </ul>
                         )}
                       </li>
@@ -210,6 +277,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
         </>
       )}
       {error && <div className="px-1 text-xs text-red-500">{error}</div>}
+      {pinError && <div className="px-1 text-xs text-red-500">{pinError}</div>}
       <button
         onClick={() => useViewStore.getState().openSettings(true)}
         className="flex h-10 items-center gap-2.5 rounded-lg px-2.5 text-sm text-slate-600 hover:bg-slate-100 hover:text-slate-800 max-md:h-12"

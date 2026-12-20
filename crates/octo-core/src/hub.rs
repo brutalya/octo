@@ -143,6 +143,11 @@ impl Hub {
         self.net.subscribe()
     }
 
+    /// This device's node id.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     pub fn settings(&self) -> SettingsView {
         self.settings_snapshot()
             .view_with(&self.node_id, &self.files.public_dir())
@@ -319,6 +324,49 @@ impl Hub {
         *s = next;
         self.net.send_replace(s.net());
         Ok(s.view_with(&self.node_id, &self.files.public_dir()))
+    }
+
+    /// Pinned windows of devices in `known` (this device and the network's members); the pins
+    /// of any other device are dropped for good.
+    pub fn pins(
+        &self,
+        known: &[String],
+    ) -> Result<(Vec<crate::windows::Window>, String), CoreError> {
+        let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        let kept = crate::windows::prune(&s.pins, known);
+        if kept.len() != s.pins.len() {
+            let mut next = s.clone();
+            next.pins = kept.clone();
+            next.save(&self.config.settings_path())?;
+            *s = next;
+        }
+        let tag = crate::windows::tag(&kept);
+        Ok((kept, tag))
+    }
+
+    /// Replaces the pinned windows; pins of devices not in `known` are left out. With
+    /// `expected` (the tag of the list the caller changed), a list changed since is not
+    /// overwritten: `Conflict`.
+    pub fn set_pins(
+        &self,
+        pins: Vec<crate::windows::Window>,
+        known: &[String],
+        expected: Option<&str>,
+    ) -> Result<(Vec<crate::windows::Window>, String), CoreError> {
+        let pins = crate::windows::normalize(pins).map_err(CoreError::Invalid)?;
+        let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = expected {
+            let now = crate::windows::prune(&s.pins, known);
+            if crate::windows::tag(&now) != t {
+                return Err(CoreError::Conflict("pins changed elsewhere; reload them"));
+            }
+        }
+        let mut next = s.clone();
+        next.pins = crate::windows::prune(&pins, known);
+        next.save(&self.config.settings_path())?;
+        *s = next;
+        let tag = crate::windows::tag(&s.pins);
+        Ok((s.pins.clone(), tag))
     }
 
     pub async fn providers(&self) -> Vec<ProviderStatus> {

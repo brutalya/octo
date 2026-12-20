@@ -3,6 +3,7 @@ import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
+  Window as PinnedWindow,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
@@ -130,6 +131,12 @@ const SETTINGS_TIMEOUT_MS = 10_000;
 /** A run-state check on a link that died in the background must fail, not hang. */
 const RUN_STATE_TIMEOUT_MS = 8_000;
 
+/** Pins as the device has them, and the tag of that list. */
+export interface TaggedPins {
+  pins: PinnedWindow[];
+  tag: string | null;
+}
+
 const jsonInit = (method: string, body: unknown): RequestInit => ({
   method,
   headers: { 'content-type': 'application/json' },
@@ -169,6 +176,19 @@ export const api = {
   },
   patchSettings: async (patch: SettingsPatch): Promise<SettingsView> =>
     (await request('/settings', jsonInit('PATCH', patch), true)).json(),
+  /** Windows pinned in this device's UI (local only, like settings). */
+  /** The pinned windows and their tag (`ETag`), to send back on the next save. */
+  pins: async (): Promise<TaggedPins> => {
+    const r = await request('/windows/pins', undefined, true);
+    return { pins: (await r.json()) as PinnedWindow[], tag: r.headers.get('etag') };
+  },
+  /** Replaces the pinned windows; with `tag`, only if they did not change since (else 409). */
+  setPins: async (pins: PinnedWindow[], tag: string | null = null): Promise<TaggedPins> => {
+    const init = jsonInit('PUT', pins);
+    if (tag) init.headers = { ...(init.headers as Record<string, string>), 'if-match': tag };
+    const r = await request('/windows/pins', init, true);
+    return { pins: (await r.json()) as PinnedWindow[], tag: r.headers.get('etag') };
+  },
   /** Where this device keeps Public files (local only, like settings). */
   filesView: async (): Promise<FilesView> => (await request('/settings/files', undefined, true)).json(),
   pickFolder: async (): Promise<PickedFolder> =>

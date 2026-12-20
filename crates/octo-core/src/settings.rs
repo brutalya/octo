@@ -21,6 +21,8 @@ pub struct Settings {
     /// Octo's files folder (`<picked>/octo`) holding the Public folder; `None`: `<data>/public`.
     /// Changed only through [`crate::Hub::set_files_root`].
     pub files_root: Option<PathBuf>,
+    /// Pinned windows of this device's UI. Changed only through [`crate::Hub::set_pins`].
+    pub pins: Vec<crate::windows::Window>,
 }
 
 impl Default for Settings {
@@ -34,6 +36,7 @@ impl Default for Settings {
             network_name: None,
             public_sync: false,
             files_root: None,
+            pins: Vec::new(),
         }
     }
 }
@@ -53,6 +56,7 @@ impl std::fmt::Debug for Settings {
             .field("network_name", &self.network_name)
             .field("public_sync", &self.public_sync)
             .field("files_root", &self.files_root)
+            .field("pins", &self.pins.len())
             .finish()
     }
 }

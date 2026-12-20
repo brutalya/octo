@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, within, act } from '@testing-library/react';
+import { render, screen, within, act, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Sidebar } from './Sidebar';
 import { useThreadsStore } from '../stores/threads';
@@ -7,7 +7,7 @@ import { useNodesStore } from '../stores/nodes';
 import { useDevicesStore } from '../stores/devices';
 import { usePinsStore } from '../stores/pins';
 import { useViewStore } from '../stores/view';
-import type { NodeInfo, ProviderStatus, Thread } from '../api/types';
+import type { NodeInfo, ProviderStatus, Thread, Window as Pin } from '../api/types';
 
 const providers: ProviderStatus[] = [
   { kind: 'claude', installed: true, version: '1', is_local: false },
@@ -21,6 +21,9 @@ const t = (id: string, title: string, ago = 0): Thread => ({
 });
 const node = (node_id: string, name: string, is_self = false, online = true): NodeInfo => ({
   node_id, name, is_self, online, trust: is_self ? null : 'full', agents: is_self ? null : true,
+});
+const pin = (device_id: string, ref: string, place: Pin['place'], kind: Pin['kind'] = 'chat', title = ''): Pin => ({
+  device_id, kind, ref, title, place,
 });
 const network = { joined: true, name: 'Home', relay_host: 'r', devices: 3 };
 
@@ -53,17 +56,29 @@ const real = {
   nodeSelect: useNodesStore.getState().select,
 };
 let f: ReturnType<typeof vi.fn>;
+/** Pins as the device has them. */
+let served: Pin[] = [];
+/** Puts `list` on the device and loads it, as the app does at start. */
+const seedPins = async (list: Pin[]) => {
+  served = list;
+  await usePinsStore.getState().load();
+};
 beforeEach(() => {
+  served = [];
   useThreadsStore.setState({ select: real.select, remove: real.remove });
   useNodesStore.setState({ select: real.nodeSelect });
   localStorage.clear();
   useViewStore.setState({ page: null, settings: false });
-  usePinsStore.setState({ pins: [] });
+  usePinsStore.getState().reset();
   useDevicesStore.setState({ lists: {}, access: {}, load: async () => {} });
   useThreadsStore.setState({ providers, menuOpen: false, error: null });
-  f = vi.fn(async (url: string) =>
-    new Response(JSON.stringify(url === '/api/network' ? network : url === '/api/settings' ? { node_name: 'Home', suggested_name: 'devbox' } : []), { status: 200 }),
-  );
+  f = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/windows/pins') {
+      if (init?.method === 'PUT') served = JSON.parse(String(init.body)) as Pin[];
+      return new Response(JSON.stringify(served));
+    }
+    return new Response(JSON.stringify(url === '/api/network' ? network : url === '/api/settings' ? { node_name: 'Home', suggested_name: 'devbox' } : []), { status: 200 });
+  });
   vi.stubGlobal('fetch', f);
   single([t('a', 'First'), t('b', 'Second')]);
 });
@@ -171,7 +186,7 @@ describe('Sidebar in a network', () => {
   });
 
   it('pinned chats sit under their device; a pinned chat opens on that device', async () => {
-    usePinsStore.setState({ pins: ['lin/l1'] });
+    await seedPins([pin('lin', 'l1', 'device')]);
     const select = vi.fn();
     useNodesStore.setState({ select });
     const onNavigate = vi.fn();
@@ -186,17 +201,17 @@ describe('Sidebar in a network', () => {
   });
 
   it('unpin takes a chat out from under its device', async () => {
-    usePinsStore.setState({ pins: ['lin/l1'] });
+    await seedPins([pin('lin', 'l1', 'device')]);
     render(<Sidebar />);
     const pinned = screen.getByRole('list', { name: 'Pinned on linux' });
-    await userEvent.click(within(pinned).getByRole('button', { name: 'Chat actions' }));
+    await userEvent.click(within(pinned).getByRole('button', { name: 'Pin actions' }));
     await userEvent.click(screen.getByRole('menuitem', { name: 'Unpin' }));
     expect(screen.queryByRole('list', { name: 'Pinned on linux' })).toBeNull();
-    expect(JSON.parse(localStorage.getItem('octo.pins') ?? '[]')).toEqual([]);
+    expect(usePinsStore.getState().pins).toEqual([]);
   });
 
-  it('pinned chats of an offline allowed device stay; they go when access is denied', () => {
-    usePinsStore.setState({ pins: ['lap/x1'] });
+  it('pinned chats of an offline allowed device stay; they go when access is denied', async () => {
+    await seedPins([pin('lap', 'x1', 'device')]);
     const { unmount } = render(<Sidebar />);
     expect(within(screen.getByRole('list', { name: 'Pinned on laptop' })).getByText('Hidden')).toBeInTheDocument();
     unmount();
@@ -207,7 +222,7 @@ describe('Sidebar in a network', () => {
   });
 
   it('a device folds its pinned chats, and the fold survives a reload', async () => {
-    usePinsStore.setState({ pins: ['lin/l1'] });
+    await seedPins([pin('lin', 'l1', 'device')]);
     const { unmount } = render(<Sidebar />);
     const fold = screen.getByRole('button', { name: 'Pinned on linux' });
     expect(fold).toHaveAttribute('aria-expanded', 'true');
@@ -217,6 +232,143 @@ describe('Sidebar in a network', () => {
     render(<Sidebar />);
     expect(screen.getByRole('button', { name: 'Pinned on linux' })).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByText('Server backups')).toBeNull();
+  });
+
+  it('the Pinned group lists pinned windows with their device; a pinned chat opens on its device', async () => {
+    network3();
+    await seedPins([pin('lin', 'l1', 'pinned'), pin('pc', 'p2', 'pinned')]);
+    const select = vi.fn();
+    useNodesStore.setState({ select });
+    render(<Sidebar />);
+    const group = screen.getByRole('list', { name: 'Pinned' });
+    const items = within(group).getAllByRole('listitem');
+    expect(items.map((i) => i.textContent)).toEqual(['Server backupslinux', 'Taxespc']);
+    // Pinned to the group only: not under the device too.
+    expect(screen.queryByRole('list', { name: 'Pinned on linux' })).toBeNull();
+    await userEvent.click(within(group).getByRole('button', { name: 'Server backups' }));
+    expect(select).toHaveBeenCalledWith('lin');
+    expect(useThreadsStore.getState().activeId).toBe('l1');
+  });
+
+  it('no Pinned group without pins; folded it shows the count', async () => {
+    network3();
+    const { unmount } = render(<Sidebar />);
+    expect(screen.queryByRole('button', { name: 'Pinned' })).toBeNull();
+    unmount();
+    await seedPins([pin('lin', 'l1', 'pinned'), pin('pc', 'p2', 'pinned')]);
+    render(<Sidebar />);
+    await userEvent.click(screen.getByRole('button', { name: 'Pinned' }));
+    expect(screen.queryByRole('list', { name: 'Pinned' })).toBeNull();
+    expect(screen.getByText('2')).toBeInTheDocument();
+  });
+
+  it('a pin that cannot be saved goes back and the sidebar says why', async () => {
+    network3();
+    await seedPins([pin('lin', 'l1', 'pinned')]);
+    render(<Sidebar />);
+    const ok = f.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (url: string, init?: RequestInit) =>
+      url === '/api/windows/pins' && init?.method === 'PUT' ? new Response('{"error":"disk full"}', { status: 500 }) : ok(url, init),
+    );
+    await userEvent.click(within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Pin actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Unpin' }));
+    expect(await screen.findByText('disk full')).toBeInTheDocument();
+    expect(within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Server backups' })).toBeInTheDocument();
+  });
+
+  it('a pin moves between the Pinned group and its device, and back', async () => {
+    network3();
+    await seedPins([pin('lin', 'l1', 'pinned')]);
+    render(<Sidebar />);
+    await userEvent.click(within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Pin actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Pin to linux instead' }));
+    expect(screen.queryByRole('list', { name: 'Pinned' })).toBeNull();
+    const under = screen.getByRole('list', { name: 'Pinned on linux' });
+    await userEvent.click(within(under).getByRole('button', { name: 'Pin actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Pin to Pinned instead' }));
+    expect(within(screen.getByRole('list', { name: 'Pinned' })).getByText('Server backups')).toBeInTheDocument();
+    const put = f.mock.calls.filter(([u, i]) => u === '/api/windows/pins' && (i as RequestInit | undefined)?.method === 'PUT');
+    expect(JSON.parse(String((put.at(-1)?.[1] as RequestInit).body))).toEqual([pin('lin', 'l1', 'pinned')]);
+  });
+
+  it('the pin menu opens on right click and with the keyboard, and closes on Escape', async () => {
+    network3();
+    await seedPins([pin('lin', 'l1', 'pinned')]);
+    render(<Sidebar />);
+    const group = screen.getByRole('list', { name: 'Pinned' });
+    await userEvent.pointer({ keys: '[MouseRight]', target: within(group).getByRole('button', { name: 'Server backups' }) });
+    expect(screen.getByRole('menu', { name: 'Pin actions' })).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).toBeNull();
+    within(group).getByRole('button', { name: 'Pin actions' }).focus();
+    await userEvent.keyboard('{Enter}');
+    expect(screen.getByRole('menuitem', { name: 'Unpin' })).toBeInTheDocument();
+  });
+
+  it('a long press opens the pin menu and does not open the chat', async () => {
+    vi.useFakeTimers();
+    try {
+      network3();
+      await seedPins([pin('lin', 'l1', 'pinned')]);
+      const select = vi.fn();
+      useNodesStore.setState({ select });
+      render(<Sidebar />);
+      const item = within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Server backups' });
+      fireEvent.touchStart(item);
+      act(() => void vi.advanceTimersByTime(600));
+      fireEvent.touchEnd(item);
+      fireEvent.click(item);
+      expect(screen.getByRole('menu', { name: 'Pin actions' })).toBeInTheDocument();
+      expect(select).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rename gives a pin its own name; an empty name brings the title back', async () => {
+    network3();
+    await seedPins([pin('lin', 'l1', 'pinned')]);
+    render(<Sidebar />);
+    const group = () => screen.getByRole('list', { name: 'Pinned' });
+    await userEvent.click(within(group()).getByRole('button', { name: 'Pin actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+    const box = screen.getByRole('textbox', { name: 'Pin name' });
+    await userEvent.clear(box);
+    await userEvent.type(box, 'Backups{Enter}');
+    expect(within(group()).getByRole('button', { name: 'Backups' })).toBeInTheDocument();
+    expect(usePinsStore.getState().pins[0].label).toBe('Backups');
+    await userEvent.click(within(group()).getByRole('button', { name: 'Pin actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+    await userEvent.type(screen.getByRole('textbox', { name: 'Pin name' }), 'Nope{Escape}');
+    expect(within(group()).getByRole('button', { name: 'Backups' })).toBeInTheDocument();
+    await userEvent.click(within(group()).getByRole('button', { name: 'Pin actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+    await userEvent.clear(screen.getByRole('textbox', { name: 'Pin name' }));
+    await userEvent.keyboard('{Enter}');
+    expect(within(group()).getByRole('button', { name: 'Server backups' })).toBeInTheDocument();
+  });
+
+  it('terminal and port pins show by their name and open their device page', async () => {
+    network3();
+    await seedPins([pin('lin', 'bash', 'pinned', 'terminal', 'Terminal 1'), pin('lin', '3000', 'device', 'port', ':3000')]);
+    render(<Sidebar />);
+    await userEvent.click(within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Terminal 1' }));
+    expect(useViewStore.getState().page?.device).toBe('lin');
+    useViewStore.setState({ page: null });
+    await userEvent.click(within(screen.getByRole('list', { name: 'Pinned on linux' })).getByRole('button', { name: ':3000' }));
+    expect(useViewStore.getState().page?.device).toBe('lin');
+  });
+
+  it('pins of an offline device stay with their last title; pins of a device that left go', async () => {
+    network3();
+    await seedPins([pin('lap', 'x9', 'pinned', 'chat', 'Kept title'), pin('old', 'o1', 'pinned', 'chat', 'Gone')]);
+    useDevicesStore.setState((s) => ({ lists: { ...s.lists, lap: undefined as unknown as Thread[] } }));
+    render(<Sidebar />);
+    const group = screen.getByRole('list', { name: 'Pinned' });
+    expect(within(group).getByText('Kept title')).toBeInTheDocument();
+    expect(within(group).getByText('laptop')).toBeInTheDocument();
+    expect(screen.queryByText('Gone')).toBeNull();
+    expect(usePinsStore.getState().pins.map((p) => p.device_id)).toEqual(['lap']);
   });
 
   it('the Devices group folds, and the fold survives a reload', async () => {

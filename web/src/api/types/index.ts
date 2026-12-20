@@ -36,3 +36,6 @@ export type { PickedFolder } from './PickedFolder';
 export type { MoveStatus } from './MoveStatus';
 export type { MoveState } from './MoveState';
 export type { Tally } from './Tally';
+export type { Window } from './Window';
+export type { WindowKind } from './WindowKind';
+export type { PinPlace } from './PinPlace';

@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useDevicesStore } from './devices';
-import { usePinsStore, pinKey } from './pins';
 import { useNodesStore } from './nodes';
 import { setNodeBase } from '../api/client';
 
@@ -97,17 +96,6 @@ describe('devices store', () => {
     useDevicesStore.setState({ lists: { vps: [thread('old') as never] }, access: {}, accessAt: {} });
     await useDevicesStore.getState().load();
     expect(useDevicesStore.getState().lists.vps.map((t) => t.id)).toEqual(['old']);
-  });
-});
-
-describe('pins store', () => {
-  it('pins per device and thread, survives a reload', () => {
-    usePinsStore.setState({ pins: [] });
-    usePinsStore.getState().toggle(pinKey('pc', 't1'));
-    expect(usePinsStore.getState().pins).toEqual(['pc/t1']);
-    expect(JSON.parse(localStorage.getItem('octo.pins') ?? '[]')).toEqual(['pc/t1']);
-    usePinsStore.getState().toggle(pinKey('pc', 't1'));
-    expect(usePinsStore.getState().pins).toEqual([]);
   });
 });
 

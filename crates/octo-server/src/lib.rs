@@ -5,6 +5,7 @@ pub mod node;
 pub mod policy;
 mod shares_api;
 mod tunnel;
+mod windows_api;
 
 use axum::Json;
 pub use axum::Router;
@@ -191,7 +192,7 @@ impl IntoResponse for ApiError {
         }
         let status = match &err {
             CoreError::NotFound => StatusCode::NOT_FOUND,
-            CoreError::Busy => StatusCode::CONFLICT,
+            CoreError::Busy | CoreError::Conflict(_) => StatusCode::CONFLICT,
             CoreError::Invalid(_) => StatusCode::BAD_REQUEST,
             CoreError::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             CoreError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -316,6 +317,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         .route("/mcp/{token}", post(mcp::handle))
         .with_state(hub.clone());
     let files_root = files_root_api::routes(hub.clone(), folders);
+    let windows = windows_api::routes(hub.clone(), node.clone());
     let local = local_api(hub);
     let api = match node {
         Some(n) => {
@@ -347,7 +349,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         None => local,
     };
     // not in `local`: member nodes never reach these through the tunnel
-    let api = api.merge(files_root);
+    let api = api.merge(files_root).merge(windows);
     // an unknown /api path is an API error, never the web UI
     let api = api.fallback(api_not_found);
     let guard_host = token.is_none();
