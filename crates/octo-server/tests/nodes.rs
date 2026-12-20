@@ -1001,6 +1001,35 @@ async fn removing_a_member_is_local_only_and_rotates_no_network_key() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn pins_are_local_and_go_when_their_device_leaves_the_network() {
+    let (a, b, id_b) = paired(None, None).await;
+    let id_a = a.id().await;
+    let pins = json!([
+        {"device_id": id_a, "kind": "chat", "ref": "t1", "title": "Mine", "place": "device"},
+        {"device_id": id_b, "kind": "chat", "ref": "t2", "title": "Theirs", "place": "pinned"},
+        {"device_id": id_b, "kind": "port", "ref": "3000", "title": ":3000", "place": "device"},
+    ]);
+    let (s, v) = a.json("PUT", "/api/windows/pins", Some(pins.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, pins);
+    // A member cannot read or change them through the tunnel.
+    for m in ["GET", "PUT"] {
+        let (s, _) = b
+            .json(
+                m,
+                &format!("/api/nodes/{id_a}/windows/pins"),
+                Some(json!([])),
+            )
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{m}");
+    }
+    let (s, _) = a.json("DELETE", &format!("/api/nodes/{id_b}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v) = a.json("GET", "/api/windows/pins", None).await;
+    assert_eq!(v, json!([pins[0]]));
+}
+
 // ---------------------------------------------------------------- Private files
 
 const MULTIPART_B: &str = "XBOUNDARYX";
