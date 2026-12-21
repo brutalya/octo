@@ -25,17 +25,33 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 - Pins live in this device's `settings.json` (`pins`), read and replaced with `GET` / `PUT /api/windows/pins` (the whole list; at most 200; titles and labels are made one line and cut to 200 characters). `GET` and `PUT` answer with an `ETag`; a `PUT` with `If-Match` is refused with 409 if the list changed since (another window saved), and the UI then reloads it and makes its change again. The UI saves nothing before it has loaded the list. The route is local only: not reachable through the tunnel. Pins of a device that is no longer this one or a member are dropped on the next read or write. Pins kept by the browser before (`localStorage` `octo.pins`) move to the device once, under their device. Syncing pins between own devices is a follow-up.
 - A pinned chat opens the thread; a pinned terminal or port opens its device page until those tabs exist.
 
+## SSH
 
 - SSH runs in the node of the device that connects ("Connect from"), including the Android app. Another own device uses those hosts through `/api/nodes/{id}/ssh/...`.
 - Remote use needs `Action::RemoteShell` in `octo-net::access`: the device itself, or a caller that manages others and has Private `full`.
 - Host keys are trusted on first use after the user confirms the fingerprint; a changed key is refused until accepted explicitly.
 - Key files are read by path, never copied. A saved password is sealed with the device at-rest key and never leaves the device.
 - Octo never changes a server's SSH setup, users or firewall.
-- Installing a node over SSH puts the headless `octo-server` in the user's home as a user service (or Docker), bound to `127.0.0.1`, and adds it to the network by relay pairing with the SAS check.
+- Installing a node over SSH puts the headless `octo-server` in the user's home as a user service (or Docker), bound to `127.0.0.1`, and adds it to the network by pairing with the number check (below).
 
 ## Adding a device
 
-"Add device" offers Relay (pairing code, as today), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH.
+Redesign of 2026-12-21 (mockups H, P, Q). Wi-Fi and relay are one flow; the carrier is chosen under the hood.
+
+- Only a main device (Private `full` and `manages`) adds devices. Other devices have no "Add device", and `POST /api/pairing/invite` answers 403 there.
+- "Add device" has two tabs: Octo and SSH. Octo shows a one-time code as a QR and as a text key with Copy; it is valid 5 min and admits one device. The QR and the key are the same string: version, a 16-byte fingerprint of the host's static key, the 16-byte pairing secret, the relay URL (if the network has one) and the host's LAN addresses (if its LAN listener is on). The key is for copy and paste, not for typing.
+- The new device: "Join a network" offers "Scan QR code" (Android, `tauri-plugin-barcode-scanner`) and a key field (every platform). "New network" makes this device the first main device; the relay address is optional.
+- The new device tries every LAN address in the code and the relay at the same time; the first handshake that completes wins and the others are dropped. The handshake is the same Noise `XX` with the secret in the prologue on both carriers, so the carrier does not change what is proven.
+- Number check: after the handshake the new device shows 6 digits (from the handshake hash, as today) and "Enter this number on <host>". The user types them on the main device, which alone decides: a match admits the device with the Mine and agents switches as today; a wrong number asks again, and the third wrong number ends the pairing and burns the code. Either side can Cancel. The new device has no confirm step.
+- Known weakness to fix in this redesign: the side that sends the last handshake message can grind its payload to hit a chosen 20-bit number, so the number protects only against someone who also has the code. The new pairing adds a commitment so that neither side can pick the number; the scheme goes through `/security-review`.
+
+## Wi-Fi (LAN) transport
+
+- All traffic between two members goes directly over the LAN when they see each other, and through the relay otherwise; the switch is automatic. It is the same Noise `IK` session layer over another carrier (TCP), so the end-to-end protection is unchanged. New streams take the LAN when it is up; a stream that is running stays on its carrier.
+- A node with the LAN listener on accepts TCP on a configured port on its LAN interfaces. The listener speaks only Octo frames (pairing `XX` with a valid code, member `IK`); anything else, and a static key that is not a member, is dropped, with a per-address rate limit. The HTTP API stays on `127.0.0.1`.
+- Members find each other with mDNS (`_octo._tcp`). The record carries the port and an opaque tag, BLAKE2s("octo-lan-v1" || network key || hour), never the network id or the device name; a member that sees its network's tag connects and proves membership with `IK`.
+- The listener is on by default in the desktop and Android apps and off in the headless server; it is a setting in Settings > Network.
+- A network may have no relay: its members then meet only on the LAN. A main device can add or change the relay later in Settings > Network; the new address and key go to every member in an announcement that is accepted only from a `full` member.
 
 ## Tasks, in order
 
@@ -45,11 +61,11 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 | | #185 | Windows and pinning |
 | | #186 | Phone full-screen drawers, device page on the phone |
 | 2. SSH | #187 | Host store and client in the node, `RemoteShell` |
-| | #190 | Add device dialog (Relay, SSH) |
+| | #190 | Add device: one code (QR and key), number entered on the main device, only main devices add, SSH tab |
 | | #188 | Terminal tabs |
 | | #189 | Web port tabs |
 | 3. Node over SSH | #191 | Install, update, remove the node; headless release binaries |
 | | #114 | Desktop app updater (same "Update to x.y.z" pattern) |
-| 4. Later | #192 | Same Wi-Fi discovery |
+| 4. Later | #192 | Wi-Fi transport: LAN listener, mDNS, network without a relay |
 
 Prerequisite for correct device lists: #150. Each SSH, pairing or install change goes through `/security-review`.
