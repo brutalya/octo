@@ -17,6 +17,7 @@ import { DevicePage } from './components/DevicePage';
 import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
 import { deviceLink } from './lib/deviceLink';
+import { useBack, useBackHandling } from './lib/back';
 
 export function App() {
   const activeId = useThreadsStore((s) => s.activeId);
@@ -36,24 +37,13 @@ export function App() {
   const [drawer, setDrawer] = useState(false);
   const [sheet, setSheet] = useState(false);
   /**
-   * An open drawer stands on its own history entry, so back (Android's back button goes back in
-   * the webview) closes it instead of leaving the app. Closing it any other way pops that entry.
    * Focus goes back to the drawer's button only when the drawer was dismissed (X or back), not
    * when a choice in it opened something else.
    */
   const toggle = useRef<HTMLButtonElement | null>(null);
   const menuBtn = useRef<HTMLButtonElement>(null);
   const filesBtn = useRef<HTMLButtonElement>(null);
-  /** This app pushed the current drawer entry and has not seen it popped. */
-  const pushed = useRef(false);
-  /** A history.back() this app made to pop its entry is still on the way. */
-  const selfPop = useRef(false);
   const openDrawer = (which: 'menu' | 'files') => {
-    // While a pop of ours is pending, the new entry is pushed once it lands (onPop).
-    if (!pushed.current) {
-      window.history.pushState({ octoDrawer: which }, '');
-      pushed.current = true;
-    }
     toggle.current = which === 'menu' ? menuBtn.current : filesBtn.current;
     if (which === 'menu') setDrawer(true);
     else setSheet(true);
@@ -64,36 +54,10 @@ export function App() {
     setSheet(false);
     toggle.current?.focus();
   };
-  const open = drawer || sheet;
-  const openRef = useRef(open);
-  useEffect(() => {
-    openRef.current = open;
-    if (!open && pushed.current && !selfPop.current) {
-      selfPop.current = true;
-      window.history.back();
-    }
-  }, [open]);
-  useEffect(() => {
-    const onPop = () => {
-      if (selfPop.current) {
-        selfPop.current = false;
-        pushed.current = false;
-        // Reopened while the pop was on the way: it gets its own entry now.
-        if (openRef.current) {
-          window.history.pushState({ octoDrawer: 'open' }, '');
-          pushed.current = true;
-        }
-        return;
-      }
-      pushed.current = false;
-      if (!openRef.current) return;
-      setDrawer(false);
-      setSheet(false);
-      toggle.current?.focus();
-    };
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
-  }, []);
+  // A phone held sideways has the desktop layout, and its back button still.
+  useBackHandling(phone || /Android/.test(navigator.userAgent));
+  useBack(drawer, dismiss);
+  useBack(sheet, dismiss);
   // A page opened from inside the drawer (Settings > a device) is shown at once.
   const [shownPage, setShownPage] = useState(page);
   if (page !== shownPage) {

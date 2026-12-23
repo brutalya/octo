@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import { errMsg } from '../lib/format';
 import { useFilesStore } from '../stores/files';
 import type { FilesRootCheck, FilesView } from '../api/types';
+import { useBack } from '../lib/back';
 
 const card = 'flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-4';
 const btn =
@@ -35,6 +36,7 @@ function MoveDialog({
   onCancel: () => void;
   onChoose: (move: boolean) => void;
 }) {
+  useBack(true, onCancel);
   // Move is the default answer
   const moveBtn = useRef<HTMLButtonElement>(null);
   useEffect(() => moveBtn.current?.focus(), []);

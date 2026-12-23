@@ -7,6 +7,8 @@ import { useViewStore } from '../stores/view';
 import { useNodesStore } from '../stores/nodes';
 import { useDevicesStore } from '../stores/devices';
 import type { ModelInfo, ProviderKind, ProviderStatus, SessionSummary, Space } from '../api/types';
+import { useBack } from '../lib/back';
+import { moveTo } from '../lib/screens';
 
 const MODEL_PROVIDERS: ProviderKind[] = ['ollama', 'openrouter'];
 
@@ -234,9 +236,11 @@ function Body({ onClose }: { onClose: () => void }) {
   const start = () => {
     if (!kind || (needsModel && !model)) return;
     onClose();
-    goThere();
-    useViewStore.getState().closePage();
-    void useThreadsStore.getState().create(kind, chosenSpace, ask ? 'confirm' : 'auto', model ?? undefined);
+    moveTo(() => {
+      goThere();
+      useViewStore.getState().closePage();
+      return useThreadsStore.getState().create(kind, chosenSpace, ask ? 'confirm' : 'auto', model ?? undefined);
+    });
   };
 
   return (
@@ -351,9 +355,11 @@ function Body({ onClose }: { onClose: () => void }) {
           kind={kind}
           onPick={(id) => {
             onClose();
-            goThere();
-            useViewStore.getState().closePage();
-            void useThreadsStore.getState().importSession(kind, id);
+            moveTo(() => {
+              goThere();
+              useViewStore.getState().closePage();
+              return useThreadsStore.getState().importSession(kind, id);
+            });
           }}
         />
       )}
@@ -382,6 +388,7 @@ function Body({ onClose }: { onClose: () => void }) {
 /** Choosing assistant, space and tool approval for a new thread, or continuing an existing session. */
 export function NewThreadDialog() {
   const open = useThreadsStore((s) => s.menuOpen);
+  useBack(open, () => useThreadsStore.getState().openMenu(false));
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {

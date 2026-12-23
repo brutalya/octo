@@ -1,7 +1,9 @@
 import { useEffect, type RefObject } from 'react';
+import { useBack } from './back';
 
-/** While `active`, calls `onClose` on a pointerdown outside `ref` or on Escape. */
+/** While `active`, calls `onClose` on a pointerdown outside `ref`, on Escape or on back. */
 export function useClickOutside(ref: RefObject<HTMLElement | null>, active: boolean, onClose: () => void): void {
+  useBack(active, onClose);
   useEffect(() => {
     if (!active) return;
     const onDown = (e: PointerEvent) => {

@@ -12,6 +12,7 @@ import { Recover } from './Recover';
 import { classifyCode, codeHost, joinRelay, relayFromCode, splitRelay } from '../lib/relay';
 import { useClickOutside } from '../lib/useClickOutside';
 import type { NetworkView, PairingPending, RelayStatus, SettingsView } from '../api/types';
+import { useBack } from '../lib/back';
 
 type Mode =
   | { kind: 'idle' }
@@ -84,6 +85,11 @@ export function Network() {
   const menuRef = useRef<HTMLDivElement>(null);
   const closeMenu = useCallback(() => setMenu(false), []);
   useClickOutside(menuRef, menu, closeMenu);
+  const toChoice = () => {
+    setView('choose');
+    setError(null);
+  };
+  useBack(net !== null && !net.joined && view !== 'choose' && mode.kind === 'idle', toChoice);
 
   const reload = () => void useNodesStore.getState().load();
   const loadNet = () =>
@@ -472,10 +478,7 @@ export function Network() {
     const back = (
       <button
         aria-label="Back"
-        onClick={() => {
-          setView('choose');
-          setError(null);
-        }}
+        onClick={toChoice}
         className="-ml-2 flex h-10 w-fit items-center gap-1 rounded-lg px-2 text-sm text-slate-500 hover:text-slate-800"
       >
         <ChevronLeft size={16} />

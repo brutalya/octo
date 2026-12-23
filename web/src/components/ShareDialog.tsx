@@ -3,6 +3,7 @@ import { Monitor, X } from 'lucide-react';
 import { useSharesStore } from '../stores/shares';
 import { useNodesStore } from '../stores/nodes';
 import { nodeName } from '../lib/shareTree';
+import { useBack } from '../lib/back';
 
 /** What is being shared: a Private path in place, or a unit already shared. */
 export type ShareTarget = { kind: 'path'; path: string; dir: boolean } | { kind: 'unit'; id: string };
@@ -11,6 +12,7 @@ const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1);
 
 /** Pick the devices (only those that are Mine) a Private folder or file is shared with. */
 export function ShareDialog({ target, onClose }: { target: ShareTarget; onClose: () => void }) {
+  useBack(true, onClose);
   const nodes = useNodesStore((s) => s.nodes);
   const unit = useSharesStore((s) => (target.kind === 'unit' ? s.units.find((u) => u.id === target.id) : undefined));
   const [picked, setPicked] = useState<Set<string>>(new Set());
