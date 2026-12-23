@@ -57,6 +57,8 @@ function show(s: Screen): boolean {
 let moves = 0;
 /** The screen shown after the last move. */
 let shown: Screen | null = null;
+/** The move that left its screen and still waits for the chat it makes. */
+let waiting: number | null = null;
 
 function moved(): void {
   moves += 1;
@@ -81,14 +83,17 @@ function leave(s: Screen): void {
  * elsewhere meanwhile, back returns there first.
  */
 export function moveTo(go: () => void | Promise<void>): void {
-  const from = here();
+  // While a chat is made on another device, that device shows one the user did not open: no step.
+  const from = waiting === moves ? null : here();
   const done = go();
   const left = from !== null && !same(from, here());
   if (left) leave(from);
   moved();
   if (!done) return;
   const move = moves;
+  if (left) waiting = move;
   void done.then(() => {
+    if (waiting === move) waiting = null;
     const last = moves === move ? (left ? null : from) : shown;
     if (last !== null && !same(last, here())) leave(last);
     moved();

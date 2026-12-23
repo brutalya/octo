@@ -267,6 +267,32 @@ describe('back on a phone', () => {
     expect(title()).toContain('First');
   });
 
+  it.each([
+    ['there', 'Pc older', ['Pc older', 'First']],
+    ['here', 'Second', ['First']],
+  ])('a chat another device opened by itself while a new one is made is no step (next chat %s)', async (_, next, steps) => {
+    let land = () => {};
+    render(<App />);
+    act(() =>
+      moveTo(async () => {
+        useNodesStore.getState().select('pc'); // its newest chat opens by itself
+        await new Promise<void>((r) => (land = r));
+        if (useNodesStore.getState().selectedId !== 'pc') return; // left meanwhile: not shown
+        useThreadsStore.setState((s) => ({ threads: [t('new', 'Fresh'), ...s.threads], activeId: 'new' }));
+      }),
+    );
+    await settle();
+    expect(title()).toContain('Pc newest');
+    await openChat(next);
+    await act(async () => land());
+    await settle();
+    for (const step of steps) {
+      await back();
+      expect(title()).toContain(step);
+    }
+    expect(window.history.state).toBeNull();
+  });
+
   it('a new chat that fails adds no step', async () => {
     let fail = () => {};
     render(<App />);
