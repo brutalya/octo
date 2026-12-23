@@ -44,10 +44,11 @@ function show(s: Screen): boolean {
     view.showPage(s.device, s.tab, s.keeper);
     return true;
   }
+  const loads = s.node !== useNodesStore.getState().selectedId;
   useNodesStore.getState().select(s.node);
   useThreadsStore.getState().select(s.chat);
   // Its list is not in: the load opens another chat if this one is gone.
-  if (useThreadsStore.getState().threads.length === 0) void useThreadsStore.getState().load();
+  if (!loads && useThreadsStore.getState().threads.length === 0) void useThreadsStore.getState().load();
   view.closePage();
   return true;
 }
@@ -97,7 +98,7 @@ export function moveTo(go: () => void | Promise<void>): void {
 /** Keeps back from standing on screens that are gone or shown already; used once, by App. */
 export function useScreenSweep(): void {
   useEffect(() => {
-    const stop = [useThreadsStore, useNodesStore, useViewStore].map((s) => s.subscribe(sweepLayers));
+    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore].map((s) => s.subscribe(sweepLayers));
     return () => stop.forEach((f) => f());
   }, []);
 }

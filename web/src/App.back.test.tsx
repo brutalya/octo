@@ -1,10 +1,11 @@
+import { StrictMode } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from './App';
 import { Confirm } from './components/DeviceControls';
 import { moveTo } from './lib/screens';
-import { api } from './api/client';
+import { api, setNodeBase } from './api/client';
 import { useThreadsStore } from './stores/threads';
 import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
@@ -49,6 +50,7 @@ const listPc = [t('p1', 'Pc newest'), t('p2', 'Pc older')];
 beforeEach(() => {
   mockPhone(true);
   localStorage.clear();
+  setNodeBase(null);
   window.history.pushState(null, ''); // a start of its own for every test
   vi.spyOn(api, 'importSessionsOn').mockResolvedValue([]);
   useViewStore.setState({ page: null, settings: false });
@@ -338,6 +340,77 @@ describe('back on a phone', () => {
     await settle();
     await back();
     expect(onNo).toHaveBeenCalledTimes(1);
+  });
+
+  it('a new chat that is made while the menu is open: back closes the menu first', async () => {
+    let land = () => {};
+    render(<App />);
+    act(() =>
+      moveTo(async () => {
+        await new Promise<void>((r) => (land = r));
+        useThreadsStore.setState((s) => ({ threads: [t('new', 'Fresh'), ...s.threads], activeId: 'new' }));
+      }),
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    await act(async () => land());
+    await settle();
+    await back();
+    expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
+    expect(title()).toContain('Fresh');
+    await back();
+    expect(title()).toContain('First');
+  });
+
+  it('does not return to the last chat of this device once it was deleted', async () => {
+    vi.spyOn(api, 'deleteThread').mockResolvedValue(undefined as never);
+    useThreadsStore.setState({ threads: [listHere[0]], load: vi.fn().mockResolvedValue(undefined) } as never);
+    useDevicesStore.setState({ lists: { me: [listHere[0]], pc: listPc } });
+    render(<App />);
+    act(() => useViewStore.getState().openDevice('me', 'chats'));
+    await act(async () => useThreadsStore.getState().remove('a'));
+    await settle();
+    await back();
+    expect(useThreadsStore.getState().activeId).toBeNull();
+  });
+
+  it('a preview left open in the sheet closes before the sheet', async () => {
+    useFilesStore.setState({ preview: { space: 'public', path: 'a.txt', text: 'hi' } });
+    render(<App />);
+    await userEvent.click(screen.getByRole('button', { name: 'Files' }));
+    await settle();
+    await back();
+    expect(screen.queryByRole('dialog', { name: 'a.txt' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Close files' })).toBeInTheDocument();
+  });
+
+  it('a step to a device that stopped letting this one in is dropped at once', async () => {
+    render(<App />);
+    const start = window.history.state;
+    await openChat('Pc older');
+    await openChat('First');
+    act(() => useDevicesStore.setState({ access: { pc: { private_files: false, agents: false } } } as never));
+    await settle();
+    // Only the first chat was left before it, and that one is shown again.
+    expect(window.history.state).toEqual(start);
+  });
+
+  it('asks for the list of a device once when back returns to it', async () => {
+    render(<App />);
+    await openChat('Pc older');
+    const load = vi.fn(() => new Promise<void>(() => {}));
+    useThreadsStore.setState({ load } as never);
+    await back();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('strict mode: steps left over from before a reload are dropped once, not twice', async () => {
+    window.history.pushState({ octoBack: 1 }, '');
+    window.history.pushState({ octoBack: 2 }, '');
+    const go = vi.spyOn(window.history, 'go');
+    render(<StrictMode><App /></StrictMode>);
+    await settle();
+    expect(go).toHaveBeenCalledTimes(1);
+    expect(window.history.state).toBeNull();
   });
 
   it('desktop: chats and dialogs add nothing to the browser history', async () => {

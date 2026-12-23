@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Globe, MessageSquare, MoreHorizontal, SquareTerminal } from 'lucide-react';
 import { usePinsStore } from '../stores/pins';
 import { useClickOutside } from '../lib/useClickOutside';
+import { useBack } from '../lib/back';
 import { useLongPress } from '../lib/useLongPress';
 import { pinChoices } from './ThreadRow';
 import type { Window as Pin } from '../api/types';
@@ -127,6 +128,7 @@ function RenameBox({ initial, onDone }: { initial: string; onDone: (name: string
     done.current = true;
     onDone(name);
   };
+  useBack(true, () => finish(null));
   return (
     <input
       ref={box}

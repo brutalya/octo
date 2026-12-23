@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { api, currentNodeId, nodeGeneration, NODE_KEY } from '../api/client';
 import { friendlyError, isRefusal } from '../lib/deviceError';
 import { useNodesStore } from './nodes';
+import { useDevicesStore } from './devices';
 import type { Approval, Effort, ProviderKind, ProviderStatus, Space, Thread } from '../api/types';
 
 const CACHE = 'octo.threads';
@@ -153,6 +154,9 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
         if (!live()) return;
         const { threads, activeId } = get();
         const rest = threads.filter((t) => t.id !== id);
+        const { nodes, selectedId } = useNodesStore.getState();
+        const device = selectedId ?? nodes.find((n) => n.is_self)?.node_id;
+        if (device !== undefined) useDevicesStore.setState((s) => ({ lists: { ...s.lists, [device]: rest } }));
         set({ threads: rest, activeId: activeId === id ? (rest[0]?.id ?? null) : activeId, error: null });
         save();
       }),

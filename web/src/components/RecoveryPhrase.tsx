@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Copy, KeyRound } from 'lucide-react';
+import { useBack } from '../lib/back';
 import { api } from '../api/client';
 import type { NodeInfo } from '../api/types';
 import type { PhraseMade } from '../api/client';
@@ -37,6 +38,11 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
   // `made`: the network's phrase (who, when); `held`: whether this device has its key.
   const [state, setState] = useState<{ made: PhraseMade | null; held: boolean } | undefined>(undefined);
   const [step, setStep] = useState<Step>({ kind: 'idle' });
+  // As the buttons: from typing back to the words, from the words out.
+  useBack(step.kind === 'words' || step.kind === 'check', () => setStep({ kind: 'idle' }));
+  useBack(step.kind === 'check', () => {
+    if (step.kind === 'check') setStep({ kind: 'words', words: step.words, replace: step.replace });
+  });
   const [typed, setTyped] = useState<string[]>(['', '', '']);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);

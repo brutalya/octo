@@ -58,8 +58,8 @@ export function App() {
   // A phone held sideways has the desktop layout, and its back button still.
   useBackHandling(phone || /Android/.test(navigator.userAgent));
   useScreenSweep();
-  useBack(drawer, dismiss);
-  useBack(sheet, dismiss);
+  useBack(phone && drawer, dismiss, true);
+  useBack(phone && sheet, dismiss, true);
   // A page opened from inside the drawer (Settings > a device) is shown at once.
   const [shownPage, setShownPage] = useState(page);
   if (page !== shownPage) {

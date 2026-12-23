@@ -86,6 +86,7 @@ export function Network() {
   const closeMenu = useCallback(() => setMenu(false), []);
   useClickOutside(menuRef, menu, closeMenu);
   useBack(renaming, () => setRenaming(false));
+  useBack(confirmLeave, () => setConfirmLeave(false));
   const toChoice = () => {
     setView('choose');
     setError(null);

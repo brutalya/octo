@@ -64,11 +64,17 @@ function onPop(): void {
   sync();
 }
 
+/** Puts a layer over the screens left before, which come first, and under every open overlay. */
+function insert(layer: Layer): void {
+  const screens = layers.filter((l) => l.alive !== undefined).length;
+  layers = [...layers.slice(0, screens), layer, ...layers.slice(screens)];
+  sync();
+}
+
 /** Adds a layer that only back takes away (a screen that was left). Does nothing where back is not handled. */
 export function pushLayer(undo: () => boolean, alive: () => boolean): void {
   if (!enabled) return;
-  layers.push({ undo, alive });
-  sync();
+  insert({ undo, alive });
 }
 
 let sweeping = false;
@@ -82,8 +88,11 @@ export function sweepLayers(): void {
   });
 }
 
-/** While `active`, back calls `onBack` (which closes it) instead of leaving. */
-export function useBack(active: boolean, onBack: () => void): void {
+/**
+ * While `active`, back calls `onBack` (which closes it) instead of leaving. `outer`: it holds the
+ * other overlays, so it closes after them even when one inside it opened at the same time.
+ */
+export function useBack(active: boolean, onBack: () => void, outer = false): void {
   const latest = useRef(onBack);
   useEffect(() => {
     latest.current = onBack;
@@ -96,14 +105,17 @@ export function useBack(active: boolean, onBack: () => void): void {
         return true;
       },
     };
-    layers.push(layer);
-    sync();
+    if (outer) insert(layer);
+    else {
+      layers.push(layer);
+      sync();
+    }
     return () => {
       if (!layers.includes(layer)) return;
       layers = layers.filter((l) => l !== layer);
       sync();
     };
-  }, [active]);
+  }, [active, outer]);
 }
 
 /** Handles back for the whole app while `on`; used once, by App. */
@@ -122,7 +134,7 @@ export function useBackHandling(on: boolean): void {
     enabled = true;
     // Entries from before a reload stand for nothing now: sync leaves them.
     depth = position();
-    sync();
+    sweepLayers();
     return () => {
       enabled = false;
     };
