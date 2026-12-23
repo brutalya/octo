@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Archive, Lock, SquareTerminal } from 'lucide-react';
 import { api } from '../api/client';
 import type { NodeInfo, PrivateLevel } from '../api/types';
+import { useBack } from '../lib/back';
 import { Permission } from './Permission';
 import { StoreCopies } from './StoreCopies';
 
@@ -29,6 +30,7 @@ export function Confirm({
   children: React.ReactNode;
 }) {
   const id = useId();
+  useBack(true, onNo);
   return (
     <div
       role="alertdialog"

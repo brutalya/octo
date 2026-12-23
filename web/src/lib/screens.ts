@@ -1,17 +1,18 @@
+import { useEffect } from 'react';
 import { useDevicesStore } from '../stores/devices';
 import { useNodesStore } from '../stores/nodes';
 import { useThreadsStore } from '../stores/threads';
 import { useViewStore, type DeviceTab } from '../stores/view';
-import { pushLayer } from './back';
+import { pushLayer, sweepLayers } from './back';
 
 /** What the main area shows: a device page, or a chat of a device (`null`: this one). */
-type Screen = { device: string; tab: DeviceTab } | { node: string | null; chat: string };
+type Screen = { device: string; tab: DeviceTab; keeper?: boolean } | { node: string | null; chat: string };
 
 /** The screen shown now; null when none is (nothing open yet, a list still loading). */
 function here(): Screen | null {
   const { page } = useViewStore.getState();
   const { nodes, selectedId } = useNodesStore.getState();
-  if (page && nodes.some((n) => n.node_id === page.device)) return { device: page.device, tab: page.tab };
+  if (page && nodes.some((n) => n.node_id === page.device)) return { device: page.device, tab: page.tab, keeper: page.keeper };
   const chat = useThreadsStore.getState().activeId;
   return chat === null ? null : { node: selectedId, chat };
 }
@@ -26,11 +27,12 @@ function same(a: Screen, b: Screen | null): boolean {
 function exists(s: Screen): boolean {
   const { nodes, selectedId } = useNodesStore.getState();
   if ('device' in s) return nodes.some((n) => n.node_id === s.device);
-  if (s.node === selectedId) return useThreadsStore.getState().threads.some((t) => t.id === s.chat);
   const { access, lists } = useDevicesStore.getState();
-  const id = s.node ?? nodes.find((n) => n.is_self)?.node_id;
   if (s.node !== null && (!nodes.some((n) => n.node_id === s.node) || access[s.node]?.agents === false)) return false;
-  const list = id === undefined ? undefined : lists[id];
+  const { threads } = useThreadsStore.getState();
+  const id = s.node ?? nodes.find((n) => n.is_self)?.node_id;
+  // The open device's list is empty until it is in: its last known one is asked, as for the others.
+  const list = s.node === selectedId && threads.length > 0 ? threads : id === undefined ? undefined : lists[id];
   return list === undefined || list.some((t) => t.id === s.chat);
 }
 
@@ -39,27 +41,63 @@ function show(s: Screen): boolean {
   if (same(s, here()) || !exists(s)) return false;
   const view = useViewStore.getState();
   if ('device' in s) {
-    view.showPage(s.device, s.tab);
+    view.showPage(s.device, s.tab, s.keeper);
     return true;
   }
   useNodesStore.getState().select(s.node);
   useThreadsStore.getState().select(s.chat);
+  // Its list is not in: the load opens another chat if this one is gone.
+  if (useThreadsStore.getState().threads.length === 0) void useThreadsStore.getState().load();
   view.closePage();
   return true;
 }
 
+/** Counts the moves between screens, back included. */
+let moves = 0;
+/** The screen shown after the last move. */
+let shown: Screen | null = null;
+
+function moved(): void {
+  moves += 1;
+  shown = here();
+}
+
+/** Has back return to `s`. */
+function leave(s: Screen): void {
+  pushLayer(
+    () => {
+      const ok = show(s);
+      if (ok) moved();
+      return ok;
+    },
+    () => !same(s, here()) && exists(s),
+  );
+}
+
 /**
  * Runs a move the user made to another screen, so that back returns to the one shown before.
- * A move that ends later (a chat being created) counts once it changed the screen.
+ * A move that ends later (a chat being made) counts once it changed the screen; if the user went
+ * elsewhere meanwhile, back returns there first.
  */
 export function moveTo(go: () => void | Promise<void>): void {
   const from = here();
   const done = go();
-  if (from === null) return;
-  const left = () => {
-    if (same(from, here())) return false;
-    pushLayer(() => show(from));
-    return true;
-  };
-  if (!left() && done) void done.then(left);
+  const left = from !== null && !same(from, here());
+  if (left) leave(from);
+  moved();
+  if (!done) return;
+  const move = moves;
+  void done.then(() => {
+    const last = moves === move ? (left ? null : from) : shown;
+    if (last !== null && !same(last, here())) leave(last);
+    moved();
+  });
+}
+
+/** Keeps back from standing on screens that are gone or shown already; used once, by App. */
+export function useScreenSweep(): void {
+  useEffect(() => {
+    const stop = [useThreadsStore, useNodesStore, useViewStore].map((s) => s.subscribe(sweepLayers));
+    return () => stop.forEach((f) => f());
+  }, []);
 }

@@ -78,6 +78,12 @@ export const useNodesStore = create<NodesState>((set, get) => ({
   select: (id) => {
     const target = id && get().nodes.some((n) => n.node_id === id && !n.is_self) ? id : null;
     if (target === get().selectedId) return;
+    // The list of the device being left is the newest there is (a chat just made is in it).
+    const left = get().selectedId ?? get().nodes.find((n) => n.is_self)?.node_id;
+    const { threads } = useThreadsStore.getState();
+    if (left !== undefined && threads.length > 0) {
+      useDevicesStore.setState((s) => ({ lists: { ...s.lists, [left]: threads } }));
+    }
     setNodeBase(target);
     store(target);
     set({ selectedId: target, notice: null });

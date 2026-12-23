@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from './App';
+import { Confirm } from './components/DeviceControls';
+import { moveTo } from './lib/screens';
 import { api } from './api/client';
 import { useThreadsStore } from './stores/threads';
 import { useNodesStore } from './stores/nodes';
@@ -187,6 +189,7 @@ describe('back on a phone', () => {
     await openChat('Second');
     await openChat('Third');
     act(() => useThreadsStore.setState({ threads: listHere.filter((x) => x.id !== 'b') }));
+    await settle();
     await back();
     expect(title()).toContain('First');
   });
@@ -217,6 +220,124 @@ describe('back on a phone', () => {
     await back();
     expect(screen.queryByRole('dialog', { name: 'Menu' })).toBeNull();
     await waitFor(() => expect(title()).toContain('First'));
+  });
+
+  it('a second press before the list of the device is in goes one chat further back', async () => {
+    render(<App />);
+    await openChat('Second');
+    await openChat('Pc older');
+    // The list of this device takes a while.
+    useThreadsStore.setState({ load: vi.fn(() => new Promise<void>(() => {})) } as never);
+    await back();
+    expect(useThreadsStore.getState().activeId).toBe('b');
+    await back();
+    expect(useThreadsStore.getState().activeId).toBe('a');
+  });
+
+  it('returns to a chat made on another device that its last fetched list lacks', async () => {
+    render(<App />);
+    await openChat('Pc newest');
+    const made = t('new', 'Fresh');
+    act(() => useThreadsStore.setState({ threads: [made, ...listPc] }));
+    act(() => moveTo(() => useThreadsStore.getState().select('new')));
+    await openChat('Second');
+    await back();
+    expect(useNodesStore.getState().selectedId).toBe('pc');
+    expect(useThreadsStore.getState().activeId).toBe('new');
+  });
+
+  it('a chat opened while a new one is made is where back returns first', async () => {
+    let land = () => {};
+    render(<App />);
+    act(() =>
+      moveTo(async () => {
+        await new Promise<void>((r) => (land = r));
+        useThreadsStore.setState((s) => ({ threads: [t('new', 'Fresh'), ...s.threads], activeId: 'new' }));
+      }),
+    );
+    await openChat('Second');
+    await act(async () => land());
+    await settle();
+    expect(title()).toContain('Fresh');
+    await back();
+    expect(title()).toContain('Second');
+    await back();
+    expect(title()).toContain('First');
+  });
+
+  it('a new chat that fails adds no step', async () => {
+    let fail = () => {};
+    render(<App />);
+    const start = window.history.state;
+    act(() => moveTo(() => new Promise<void>((r) => (fail = r))));
+    await openChat('Second');
+    await act(async () => fail());
+    await back();
+    expect(title()).toContain('First');
+    expect(window.history.state).toEqual(start);
+  });
+
+  it('a step to the chat shown after a delete is dropped, so no press is wasted', async () => {
+    render(<App />);
+    const start = window.history.state;
+    await openChat('Second');
+    act(() => useThreadsStore.setState({ threads: listHere.filter((x) => x.id !== 'b'), activeId: 'a' }));
+    await settle();
+    expect(window.history.state).toEqual(start);
+  });
+
+  it('steps left over from before a reload are dropped on load', async () => {
+    const start = window.history.state;
+    window.history.pushState({ octoBack: 1 }, '');
+    window.history.pushState({ octoBack: 2 }, '');
+    render(<App />);
+    await settle();
+    expect(window.history.state).toEqual(start);
+    await openChat('Second');
+    await back();
+    expect(title()).toContain('First');
+  });
+
+  it('an open sheet still closes on back after the screen was wide for a while', async () => {
+    const subs = new Set<() => void>();
+    const change = () => subs.forEach((f) => f());
+    let wide = false;
+    window.matchMedia = ((q: string) => ({
+      get matches() {
+        return !wide;
+      },
+      media: q,
+      addEventListener: (_: string, cb: () => void) => subs.add(cb),
+      removeEventListener: (_: string, cb: () => void) => subs.delete(cb),
+    })) as unknown as typeof window.matchMedia;
+    render(<App />);
+    const start = window.history.state;
+    await userEvent.click(screen.getByRole('button', { name: 'Files' }));
+    act(() => ((wide = true), change()));
+    await settle();
+    act(() => ((wide = false), change()));
+    await settle();
+    expect(screen.getByRole('button', { name: 'Close files' })).toBeInTheDocument();
+    await back();
+    expect(screen.queryByRole('button', { name: 'Close files' })).toBeNull();
+    expect(window.history.state).toEqual(start);
+  });
+
+  it('a page opened as a keeper of Private copies is one again after back', async () => {
+    render(<App />);
+    act(() => useViewStore.getState().openDevice('pc', 'overview', true));
+    act(() => useViewStore.getState().setTab('chats'));
+    await settle();
+    await back();
+    expect(useViewStore.getState().page).toMatchObject({ device: 'pc', tab: 'overview', keeper: true });
+  });
+
+  it('closes an inline question, not the page it is on', async () => {
+    const onNo = vi.fn();
+    render(<><App /><Confirm tone="remove" title="Remove?" yes="Remove" onYes={() => {}} onNo={onNo}>x</Confirm></>);
+    await settle();
+    await back();
+    expect(onNo).toHaveBeenCalledTimes(1);
   });
 
   it('desktop: chats and dialogs add nothing to the browser history', async () => {

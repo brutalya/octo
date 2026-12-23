@@ -18,6 +18,7 @@ import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
 import { deviceLink } from './lib/deviceLink';
 import { useBack, useBackHandling } from './lib/back';
+import { useScreenSweep } from './lib/screens';
 
 export function App() {
   const activeId = useThreadsStore((s) => s.activeId);
@@ -56,6 +57,7 @@ export function App() {
   };
   // A phone held sideways has the desktop layout, and its back button still.
   useBackHandling(phone || /Android/.test(navigator.userAgent));
+  useScreenSweep();
   useBack(drawer, dismiss);
   useBack(sheet, dismiss);
   // A page opened from inside the drawer (Settings > a device) is shown at once.
