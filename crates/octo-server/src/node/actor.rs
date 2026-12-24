@@ -404,6 +404,7 @@ impl Actor {
                 Some((&PLAIN_MUX, rest)) => {
                     // Waits for room (the mux reader never blocks): a frame is never dropped.
                     let in_tx = self.peers.get(&from).map(|p| p.in_tx.clone());
+                    *self.sh.heard().entry(from).or_default() += 1;
                     if let Some(in_tx) = in_tx
                         && in_tx.send(rest.to_vec()).await.is_err()
                     {

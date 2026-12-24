@@ -117,7 +117,15 @@ impl Tuner {
         let rate = self.got as f64 / took.as_secs_f64();
         let fastest = self.most as f64 / took.as_secs_f64();
         self.next_round(now);
-        if !whole && self.size > self.min {
+        if !whole && self.size == self.min {
+            // Slow even with the smallest window: a larger one only makes others wait.
+            self.rate = rate;
+            self.kept = self.min;
+            self.settling = false;
+            self.rest(now);
+            return;
+        }
+        if !whole {
             // No stream got its window in time. Each stream's real window follows the size
             // slowly, so the new size comes from the speed, never from the size before.
             let to = ((fastest * SHRINK_TO) as u32).max(self.min);
@@ -225,6 +233,19 @@ mod tests {
         assert!(size <= 512 * K, "{size}");
         let size = run(&mut t, &mut now, 20e6, 0.1, 30);
         assert!(size >= 1024 * K, "{size}");
+    }
+
+    #[test]
+    fn stays_small_on_a_link_too_slow_for_the_smallest_window() {
+        let mut t = Tuner::new(256 * K, 2048 * K);
+        let mut now = Instant::now();
+        for _ in 0..60 {
+            assert_eq!(run(&mut t, &mut now, 1e5, 0.1, 1), 256 * K);
+        }
+        assert!(
+            run(&mut t, &mut now, 20e6, 0.1, 20) >= 1024 * K,
+            "a better link"
+        );
     }
 
     #[test]

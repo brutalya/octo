@@ -35,6 +35,8 @@ const WRITE_CHUNK: usize = 16_384;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a peer that sent END hears that its data is still being read.
 const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
+/// How often streams that went quiet are looked for (`Shared::release_quiet`).
+const QUIET: Duration = Duration::from_secs(5);
 const MAX_STREAMS: usize = 256;
 const MAX_WINDOW_UPDATE: u32 = 1 << 24;
 /// Remembered ids we already answered with RESET (bounded; cleared when full).
@@ -71,10 +73,24 @@ impl Budget {
     }
 }
 
+/// What a stream's window holds beyond `INITIAL_WINDOW`.
+#[derive(Default)]
+struct Extra {
+    /// Taken from the budget.
+    held: u32,
+    /// Granted to the peer, but no longer in the budget: the stream went quiet and others may
+    /// grow. Taken back from what it reads next.
+    owed: u32,
+    /// Read since the watchdog last looked for quiet streams.
+    read: u64,
+    /// The peer sends nothing more: no part of the budget any longer.
+    over: bool,
+}
+
 struct StreamInner {
     id: u32,
-    /// Part of the budget this stream holds: its window is `INITIAL_WINDOW` and this.
-    extra: AtomicU32,
+    /// Changed together with the budget, under this lock only.
+    extra: Mutex<Extra>,
     send_win: Semaphore,
     inbox: mpsc::UnboundedSender<Msg>,
     /// Bytes the peer may still send; goes down on arrival, up when the app reads.
@@ -101,6 +117,10 @@ struct Shared {
 }
 
 impl StreamInner {
+    fn extra(&self) -> std::sync::MutexGuard<'_, Extra> {
+        self.extra.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Marks the stream dead and wakes its writers; true if this call did it.
     fn mark_dead(&self) -> bool {
         if self.dead.swap(true, Ordering::SeqCst) {
@@ -158,7 +178,7 @@ impl Shared {
         let (tx, rx) = mpsc::unbounded_channel();
         let inner = Arc::new(StreamInner {
             id,
-            extra: AtomicU32::new(0),
+            extra: Mutex::default(),
             send_win: Semaphore::new(INITIAL_WINDOW as usize),
             inbox: tx,
             credit: AtomicI64::new(INITIAL_WINDOW as i64),
@@ -195,7 +215,23 @@ impl Shared {
 
     /// The peer sends nothing more on this stream: others may use its extra window.
     fn release_extra(&self, s: &StreamInner) {
-        self.budget.release(s.extra.swap(0, Ordering::SeqCst));
+        let mut x = s.extra();
+        x.over = true;
+        self.budget.release(std::mem::take(&mut x.held));
+    }
+
+    /// Streams that read less than one initial window since the last call give their part of
+    /// the budget back, so one burst long ago does not slow down everybody else.
+    fn release_quiet(&self) {
+        let all: Vec<_> = self.map().values().cloned().collect();
+        for s in all {
+            let mut x = s.extra();
+            if std::mem::take(&mut x.read) < u64::from(INITIAL_WINDOW) {
+                let held = std::mem::take(&mut x.held);
+                x.owed += held;
+                self.budget.release(held);
+            }
+        }
     }
 
     fn forget_if_done(&self, s: &StreamInner) {
@@ -328,9 +364,14 @@ async fn pump(out: mpsc::Sender<Vec<u8>>, mut ctl: mpsc::UnboundedReceiver<Vec<u
 
 /// Resets streams that saw no frame in either direction for `idle` (stalled or dead peer).
 async fn watchdog(shared: Arc<Shared>, idle: Duration) {
-    let tick = (idle / 4).max(Duration::from_millis(10));
+    let tick = (idle / 4).min(QUIET).max(Duration::from_millis(10));
+    let mut looked = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(tick).await;
+        if looked.elapsed() >= QUIET {
+            looked = tokio::time::Instant::now();
+            shared.release_quiet();
+        }
         let now = shared.now_ms();
         let stale: Vec<_> = shared
             .map()
@@ -536,8 +577,13 @@ impl Stream {
         let n = n as u32; // at most `MAX_DATA`
         self.total += u64::from(n);
         self.frame = (self.frame * 31 + n).div_ceil(32);
-        let extra = self.inner.extra.load(Ordering::SeqCst);
-        let window = INITIAL_WINDOW + extra;
+        let inner = self.inner.clone();
+        let mut x = inner.extra();
+        if x.over {
+            return; // ended meanwhile
+        }
+        x.read += u64::from(n);
+        let window = INITIAL_WINDOW + x.held + x.owed;
         let size = {
             let mut t = self.shared.tuner.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
@@ -547,17 +593,23 @@ impl Stream {
         // A stream that carries little (a chat) keeps the initial window.
         let want = u64::from(size.min(self.frame.saturating_mul(MAX_FRAMES)))
             .min(self.total)
-            .max(u64::from(INITIAL_WINDOW)) as u32;
-        if want < window {
-            let less = (window - want).min(n - n.div_ceil(4));
-            self.inner.extra.fetch_sub(less, Ordering::SeqCst);
+            .max(u64::from(INITIAL_WINDOW)) as u32
+            - INITIAL_WINDOW;
+        let grant = if x.owed > 0 || want < x.held {
+            // What is owed first: it is in nobody's budget.
+            let most = n - n.div_ceil(4);
+            let owed = x.owed.min(most);
+            let less = x.held.saturating_sub(want).min(most - owed);
+            x.owed -= owed;
+            x.held -= less;
             self.shared.budget.release(less);
-            self.grant(n - less);
+            n - owed - less
         } else {
-            let more = self.shared.budget.reserve(want - window);
-            self.inner.extra.fetch_add(more, Ordering::SeqCst);
-            self.grant(n + more);
-        }
+            let more = self.shared.budget.reserve(want - x.held);
+            x.held += more;
+            n + more
+        };
+        self.grant(grant);
     }
 
     fn grant(&mut self, n: u32) {
@@ -702,7 +754,7 @@ mod tests {
         }
         let held = || b.shared.budget.0.load(Ordering::SeqCst);
         assert!(held() > 0);
-        assert_eq!(held(), r.inner.extra.load(Ordering::SeqCst));
+        assert_eq!(held(), r.inner.extra().held);
         // Reset while its owner still holds it (a paused player): others get the window.
         r.reset().await;
         assert_eq!(held(), 0);
@@ -725,7 +777,7 @@ mod tests {
         let (m, mut r, mut out, inb) = accepted().await;
         // As if grown before; the session's window is the initial one again.
         let extra = m.shared.budget.reserve(MAX_EXTRA);
-        r.inner.extra.store(extra, Ordering::SeqCst);
+        r.inner.extra().held = extra;
         r.inner
             .credit
             .fetch_add(i64::from(MAX_EXTRA), Ordering::SeqCst);
@@ -738,7 +790,7 @@ mod tests {
             assert_eq!(f[4], K_WINDOW);
             assert!(u32::from_be_bytes(f[5..].try_into().unwrap()) >= 4096);
         }
-        assert!(r.inner.extra.load(Ordering::SeqCst) < MAX_EXTRA);
+        assert!(r.inner.extra().held < MAX_EXTRA);
     }
 
     #[tokio::test(start_paused = true)]
@@ -756,5 +808,47 @@ mod tests {
             r.read().await.unwrap().unwrap();
             assert_eq!(out.try_recv().expect("a sign of life")[4], K_WINDOW);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_stream_leaves_the_budget_to_others_and_pays_back_what_it_reads() {
+        let (m, mut r, mut out, inb) = accepted().await;
+        let extra = m.shared.budget.reserve(MAX_EXTRA);
+        r.inner.extra().held = extra;
+        r.inner
+            .credit
+            .fetch_add(i64::from(MAX_EXTRA), Ordering::SeqCst);
+        assert_eq!(m.shared.budget.reserve(1), 0, "all taken");
+        // Only a keepalive now and then.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            inb.send(frame(1, K_DATA, &[0, 0])).await.unwrap();
+            r.read().await.unwrap().unwrap();
+        }
+        assert_eq!(m.shared.budget.reserve(MAX_EXTRA), MAX_EXTRA, "free again");
+        while out.try_recv().is_ok() {}
+        // The next burst returns less than it reads until the window is the initial one.
+        for _ in 0..200 {
+            inb.send(frame(1, K_DATA, &[7; 16_384])).await.unwrap();
+            r.read().await.unwrap().unwrap();
+        }
+        assert_eq!(r.inner.extra().owed, 0);
+        assert_eq!(
+            r.inner.credit.load(Ordering::SeqCst),
+            i64::from(INITIAL_WINDOW)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reading_what_is_left_of_an_ended_stream_takes_no_budget() {
+        let (m, mut r, _out, inb) = accepted().await;
+        inb.send(frame(1, K_DATA, &[7; 16_384])).await.unwrap();
+        inb.send(frame(1, K_END, &[])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // As if END arrived between `read`'s check and the accounting.
+        r.total = u64::from(MAX_WINDOW);
+        r.return_credit(16_384);
+        assert_eq!(m.shared.budget.0.load(Ordering::SeqCst), 0);
+        assert_eq!(r.inner.extra().held, 0);
     }
 }
