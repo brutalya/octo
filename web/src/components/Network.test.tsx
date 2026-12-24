@@ -70,7 +70,7 @@ beforeEach(() => {
     if (url === '/api/vault/box') return vault ?? json({ owners: [] });
     if (url === '/api/vault/restore') return json(null);
     if (url === '/api/relay/check') return json(relayCheck);
-    if (url.startsWith('/api/pairing/') || url.startsWith('/api/nodes/')) return json({}, 204);
+    if (url.startsWith('/api/pairing/') || url.startsWith('/api/nodes/')) return new Response(null, { status: 204 });
     return json({}, 404);
   });
   vi.stubGlobal('fetch', f);

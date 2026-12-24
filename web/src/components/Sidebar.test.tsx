@@ -68,7 +68,7 @@ beforeEach(() => {
   useThreadsStore.setState({ select: real.select, remove: real.remove });
   useNodesStore.setState({ select: real.nodeSelect });
   localStorage.clear();
-  useViewStore.setState({ page: null, settings: false });
+  useViewStore.setState({ page: null, settings: false, adding: false });
   usePinsStore.getState().reset();
   useDevicesStore.setState({ lists: {}, access: {}, load: async () => {} });
   useThreadsStore.setState({ providers, menuOpen: false, error: null });
@@ -120,13 +120,13 @@ describe('Sidebar on one device', () => {
   });
 
 
-  it('settings and Add device open the settings page', async () => {
+  it('Settings opens the settings page, Add device its dialog', async () => {
     render(<Sidebar />);
     await userEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(useViewStore.getState().settings).toBe(true);
     act(() => useViewStore.getState().openSettings(false));
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
-    expect(useViewStore.getState().settings).toBe(true);
+    expect(useViewStore.getState()).toMatchObject({ adding: true, settings: false });
   });
 });
 
