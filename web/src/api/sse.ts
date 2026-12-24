@@ -95,9 +95,9 @@ export async function* readAgentEvents(body: ReadableStream<Uint8Array>): AsyncG
   }
 }
 
-/** `written`: bytes from before this reader; `at`: bytes written before `data`. */
+/** `seen`: bytes that readers got before; `at`: bytes written before `data`. */
 export type TerminalEvent =
-  | { type: 'start'; written: number }
+  | { type: 'start'; seen: number }
   | { type: 'output'; at: number; data: Uint8Array }
   | { type: 'ended'; end: TerminalEnd }
   | { type: 'taken' };
@@ -107,7 +107,7 @@ const TERMINAL_IDLE_MS = 40_000;
 
 export async function* readTerminalEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<TerminalEvent> {
   for await (const m of readSse(body, TERMINAL_IDLE_MS)) {
-    if (m.event === 'start') yield { type: 'start', written: (JSON.parse(m.data) as { written: number }).written };
+    if (m.event === 'start') yield { type: 'start', seen: (JSON.parse(m.data) as { seen: number }).seen };
     else if (m.event === 'output') {
       const { at, data } = JSON.parse(m.data) as { at: number; data: string };
       yield { type: 'output', at, data: Uint8Array.from(atob(data), (c) => c.charCodeAt(0)) };

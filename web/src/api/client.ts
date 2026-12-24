@@ -27,6 +27,9 @@ export type RestoreStatus = {
 };
 export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
 
+/** Names this window among the readers of a terminal. */
+const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
 export interface TerminalSize { cols: number; rows: number }
 
 const LOCAL = '/api';
@@ -237,14 +240,18 @@ export const api = {
   terminalClose: async (via: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
-  /** What it writes, from byte `from` on; whoever read it before is cut off. */
-  terminalOutput: async (via: string | null, id: string, from: number, signal: AbortSignal): Promise<AsyncGenerator<TerminalEvent>> => {
-    const res = await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/output?from=${from}`, { signal });
+  /** What it writes, from byte `from` on. Another window that reads it is cut off, with `resume` this one if there is one. */
+  terminalOutput: async (via: string | null, id: string, from: number, resume: boolean, signal: AbortSignal): Promise<AsyncGenerator<TerminalEvent>> => {
+    const res = await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/output?from=${from}&reader=${READER}&resume=${resume}`, { signal });
     if (!res.body) throw new Error('no output');
     return readTerminalEvents(res.body);
   },
   terminalInput: async (via: string | null, id: string, data: string): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/input`, jsonInit('POST', { data }));
+  },
+  /** It is still wanted, though nobody reads it. */
+  terminalKeep: async (via: string | null, id: string): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/keep`, { method: 'POST' });
   },
   terminalSize: async (via: string | null, id: string, size: TerminalSize): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/size`, jsonInit('POST', size));

@@ -27,6 +27,8 @@ interface Shell {
   id: string; host_id: string; name: string; out: string; ended: TerminalEnd | null;
   input: string[]; sizes: { cols: number; rows: number }[];
   reader: ReadableStreamDefaultController<Uint8Array> | null; from: number[];
+  /** How far any reader got, and the last one's name. */
+  seen: number; by: string; kept: number;
 }
 /** By API prefix: '' is this device. */
 let shells: Record<string, Shell[]>;
@@ -42,6 +44,7 @@ const send = (s: Shell, event: string, data: unknown) =>
 const print = (s: Shell, text: string) => {
   const at = s.out.length;
   s.out += text;
+  if (s.reader) s.seen = s.out.length;
   send(s, 'output', { at, data: btoa(text) });
 };
 const finish = (s: Shell, end: TerminalEnd) => {
@@ -65,7 +68,7 @@ function node(prefix: string, path: string, method: string, body: Record<string,
     if (check) return json({ state: 'failed', check });
     const s: Shell = {
       id: `s${++made}`, host_id: open[1], name: body.name as string, out: '', ended: null, input: [],
-      sizes: [{ cols: body.cols as number, rows: body.rows as number }], reader: null, from: [],
+      sizes: [{ cols: body.cols as number, rows: body.rows as number }], reader: null, from: [], seen: 0, by: '', kept: 0,
     };
     list.push(s);
     print(s, '$ ');
@@ -76,13 +79,17 @@ function node(prefix: string, path: string, method: string, body: Record<string,
   if (!s) return json({ error: 'not found' }, 404);
   if (what === 'output') {
     const from = Number(/from=(\d+)/.exec(path)?.[1]);
+    const by = /reader=(\w+)/.exec(path)?.[1] ?? '';
+    if (path.includes('resume=true') && by !== s.by) return new Response('event: taken\ndata: {}\n\n');
+    s.by = by;
     s.from.push(from);
     send(s, 'taken', {});
     s.reader?.close();
     const stream = new ReadableStream<Uint8Array>({
       start: (c) => {
         s.reader = c;
-        send(s, 'start', { written: s.out.length });
+        send(s, 'start', { seen: s.seen });
+        s.seen = s.out.length;
         if (s.out.length > from) send(s, 'output', { at: from, data: btoa(s.out.slice(from)) });
         if (s.ended) finish(s, s.ended);
       },
@@ -96,6 +103,7 @@ function node(prefix: string, path: string, method: string, body: Record<string,
     return new Response(stream);
   }
   if (what === 'input') s.input.push(body.data as string);
+  else if (what === 'keep') s.kept += 1;
   else if (what === 'size') s.sizes.push(body as unknown as { cols: number; rows: number });
   else if (method === 'PATCH') s.name = body.name as string;
   else if (method === 'DELETE') shells[prefix] = list.filter((x) => x !== s);
@@ -265,7 +273,7 @@ describe('Terminal tabs', () => {
   });
 
   it('one opened elsewhere has a tab here; its old questions are not answered again', async () => {
-    shells = { '': [{ id: 's9', host_id: 'h1', name: 'build', out: 'was here \x1b[c', ended: null, input: [], sizes: [], reader: null, from: [] }] };
+    shells = { '': [{ id: 's9', host_id: 'h1', name: 'build', out: 'was here \x1b[c', ended: null, input: [], sizes: [], reader: null, from: [], seen: 12, by: 'other', kept: 0 }] };
     await openServer();
     await click('tab', 'build');
     const s = await running();
@@ -308,7 +316,63 @@ describe('Terminal tabs', () => {
     await click('tab', 'Overview');
     const before = s.sizes.length;
     await act(() => vi.advanceTimersByTimeAsync(KEEP_MS + 100));
-    expect(s.sizes.length).toBe(before + 1);
+    expect(s.kept).toBe(1);
+    // Another window may use it at its own size.
+    expect(s.sizes.length).toBe(before);
+  });
+
+  it('a lost link does not take it back from another window, and what that one saw is not answered again', async () => {
+    await openServer();
+    await click('button', 'New terminal');
+    const s = await running();
+    s.by = 'other';
+    s.out += 'theirs \x1b[c';
+    s.seen = s.out.length;
+    cut(s);
+    await waitFor(async () => expect(await status()).toHaveTextContent('Open in another window'), { timeout: 4000 });
+    await click('button', 'Use here');
+    await running();
+    await waitFor(() => expect(shown()).toContain('theirs'));
+    expect(s.input).toEqual([]);
+  });
+
+  it('a size that did not arrive is sent when the link is back', async () => {
+    await openServer();
+    await click('button', 'New terminal');
+    const s = await running();
+    down = true;
+    act(() => useTerminalsStore.getState().resize(useTerminalsStore.getState().terms[0].key, { cols: 100, rows: 40 }));
+    cut(s);
+    await waitFor(async () => expect(await status()).toHaveTextContent('Connecting to gpu-box'));
+    down = false;
+    await waitFor(() => expect(s.sizes.at(-1)).toEqual({ cols: 100, rows: 40 }), { timeout: 4000 });
+  });
+
+  it('a key the server refuses is not taken for a wrong password', async () => {
+    hosts[''] = [host({ auth: { kind: 'key', path: '~/k' } })];
+    refuse = (secret) => (secret === undefined ? { state: 'needs_passphrase', wrong: false } : { state: 'auth_failed' });
+    await openServer();
+    await click('button', 'New terminal');
+    await userEvent.type(await screen.findByLabelText('Passphrase'), 'phrase{Enter}');
+    await waitFor(async () => expect(await status()).toHaveTextContent('The server did not accept this sign-in'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Edit SSH access' })).toBeInTheDocument();
+  });
+
+  it('a name in use gets a number; a pin follows a name given elsewhere', async () => {
+    await openServer();
+    await click('button', 'New terminal');
+    const one = await running();
+    await click('button', 'Terminal actions');
+    await click('menuitem', 'Pin to gpu-box');
+    await click('button', 'New terminal');
+    const two = await running(1);
+    act(() => useTerminalsStore.getState().rename(useTerminalsStore.getState().terms[1].key, 'Terminal 1'));
+    await waitFor(() => expect(two.name).toBe('Terminal 1 2'));
+    one.name = 'build';
+    await act(() => useTerminalsStore.getState().load([{ key: 'ssh:me:h1', from: useNodesStore.getState().nodes[0], host: hosts[''][0] }]));
+    await waitFor(() => expect(pins).toMatchObject([{ ref: 'h1/build', title: 'build' }]));
+    expect(tabs()).toEqual(['Overview', 'build', 'Terminal 1 2']);
   });
 });
 

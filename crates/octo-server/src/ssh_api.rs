@@ -1,13 +1,13 @@
 //! `/api/ssh/*`: the SSH hosts of this device. Members reach these routes through the tunnel
 //! only with `Action::RemoteShell` (see `policy`).
 
-use crate::{ApiError, ApiResult, blocking};
+use crate::{ApiError, ApiResult, Stopping, blocking};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::sse::{self, KeepAlive, Sse};
 use axum::routing::{get, patch, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
@@ -45,6 +45,7 @@ pub(crate) fn routes(data_dir: &std::path::Path) -> Router {
         .route("/ssh/terminals/{id}/output", get(terminal_output))
         .route("/ssh/terminals/{id}/input", post(terminal_input))
         .route("/ssh/terminals/{id}/size", post(terminal_size))
+        .route("/ssh/terminals/{id}/keep", post(keep_terminal))
         .route("/ssh/check", post(check_draft))
         .route("/ssh/suggestions", get(suggestions))
         .with_state(Ctx {
@@ -86,26 +87,28 @@ async fn change(
     Path(id): Path<String>,
     Json(p): Json<HostPatch>,
 ) -> ApiResult<Json<HostView>> {
-    let terminals = c.terminals.clone();
-    let host = id.clone();
-    // Another server or user: a terminal opened before is not on it.
-    let (moved, view) = blocking(move || {
+    // All in one step that a caller going away does not cut in two.
+    let view = blocking(move || {
         let of = |h: &HostView| (h.user.clone(), h.host.clone(), h.port);
-        let before = c.store.list()?.iter().find(|h| h.id == host).map(of);
-        let view = c.store.patch(&host, p)?;
-        Ok::<_, StoreError>((before != Some(of(&view)), view))
+        let before = c.store.list()?.iter().find(|h| h.id == id).map(of);
+        let view = c.store.patch(&id, p)?;
+        // Another server or user: a terminal opened before is not on it.
+        if before != Some(of(&view)) {
+            c.terminals.close_host(&id);
+        }
+        Ok::<_, StoreError>(view)
     })
     .await?;
-    if moved {
-        terminals.close_host(&id);
-    }
     Ok(Json(view))
 }
 
 async fn remove(State(c): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    let host = id.clone();
-    blocking(move || c.store.remove(&host)).await?;
-    c.terminals.close_host(&id);
+    blocking(move || {
+        c.store.remove(&id)?;
+        c.terminals.close_host(&id);
+        Ok::<_, StoreError>(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -203,19 +206,29 @@ async fn open_terminal(
     Json(b): Json<NewTerminal>,
 ) -> ApiResult<Json<TerminalOpen>> {
     let (store, host) = (c.store.clone(), id.clone());
+    // Before the server is read: a change after this point ends what is opened on the old one.
+    let place = c.terminals.place(&id)?;
     let target = blocking(move || store.target(&host)).await?;
     let size = Size {
         cols: b.cols,
         rows: b.rows,
     };
     let times = client::Timeouts::default();
-    let opened = c
-        .terminals
-        .open(&id, &b.name, target, b.secret, size, times);
-    match opened.await {
+    match place.open(&b.name, target, b.secret, size, times).await {
         Ok(info) => Ok(Json(TerminalOpen::Open(info))),
         Err(OpenError::Check(check)) => Ok(Json(TerminalOpen::Failed { check })),
-        Err(OpenError::TooMany) => Err(CoreError::Conflict("too many open terminals").into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl From<OpenError> for ApiError {
+    fn from(e: OpenError) -> Self {
+        ApiError::Core(match e {
+            OpenError::TooMany => CoreError::Conflict("too many open terminals"),
+            OpenError::Changed => CoreError::Conflict("the server was changed or removed"),
+            // Told in the answer.
+            OpenError::Check(_) => CoreError::Internal("no terminal"),
+        })
     }
 }
 
@@ -252,19 +265,29 @@ async fn close_terminal(State(c): State<Ctx>, Path(id): Path<String>) -> ApiResu
 struct Since {
     #[serde(default)]
     from: u64,
+    /// The window that reads, by a name of its own choice.
+    #[serde(default)]
+    reader: String,
+    /// Goes on after a lost link, unless another window took over meanwhile.
+    #[serde(default)]
+    resume: bool,
 }
 
-/// Events `start` (`{written}`: bytes written so far), `output` (`{at, data}`, `data` in base64),
+/// Events `start` (`{seen}`: bytes some reader got before), `output` (`{at, data}`, `data` in base64),
 /// then `ended` (why) or `taken` (another reader took over). The terminal stays open when the reader goes away.
 async fn terminal_output(
     State(c): State<Ctx>,
     Path(id): Path<String>,
     Query(q): Query<Since>,
+    stopping: Option<Extension<Stopping>>,
 ) -> ApiResult<impl IntoResponse> {
-    let reader = c.terminals.read(&id, q.from).ok_or(CoreError::NotFound)?;
-    let start = sse::Event::default()
-        .event("start")
-        .json_data(serde_json::json!({ "written": reader.written() }));
+    let reader = c.terminals.read(&id, q.from, &q.reader, q.resume);
+    let reader = reader.ok_or(CoreError::NotFound)?;
+    let start = reader.seen().map(|seen| {
+        sse::Event::default()
+            .event("start")
+            .json_data(serde_json::json!({ "seen": seen }))
+    });
     let events = futures_util::stream::unfold(reader, |mut r| async move {
         let e = match r.next().await? {
             Event::Output { at, data } => sse::Event::default()
@@ -275,7 +298,14 @@ async fn terminal_output(
         };
         Some((e, r))
     });
-    let events = futures_util::stream::iter([start]).chain(events);
+    let events = futures_util::stream::iter(start).chain(events);
+    // Without this the open stream would hold the node when it stops.
+    let events = events.take_until(async move {
+        match stopping {
+            Some(Extension(s)) => s.wait().await,
+            None => std::future::pending().await,
+        }
+    });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
@@ -298,6 +328,11 @@ async fn terminal_size(
     Json(size): Json<Size>,
 ) -> ApiResult<StatusCode> {
     done(c.terminals.resize(&id, size).await)
+}
+
+/// A window has it in a hidden tab: it is still wanted.
+async fn keep_terminal(State(c): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    done(c.terminals.keep(&id))
 }
 
 async fn suggestions() -> ApiResult<Json<Vec<Suggestion>>> {

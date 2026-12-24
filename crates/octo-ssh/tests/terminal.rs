@@ -25,7 +25,8 @@ async fn server() -> TestServer {
 
 async fn try_open(t: &Terminals, s: &TestServer, host: &str) -> Result<Info, OpenError> {
     let times = Timeouts::default();
-    t.open(host, "Terminal 1", target(s), None, SIZE, times)
+    t.place(host)?
+        .open("Terminal 1", target(s), None, SIZE, times)
         .await
 }
 
@@ -69,7 +70,7 @@ async fn a_shell_is_written_to_resized_and_exits() {
     let s = server().await;
     let t = Terminals::default();
     let id = open(&t, &s).await;
-    let mut r = t.read(&id, 0).unwrap();
+    let mut r = t.read(&id, 0, "a", false).unwrap();
     until(&mut r, "$ ").await;
     assert!(t.write(&id, b"hello\r".to_vec()).await);
     until(&mut r, "hello\r").await;
@@ -93,23 +94,52 @@ async fn a_reader_that_comes_back_goes_on_where_it_was() {
     let s = server().await;
     let t = Terminals::default();
     let id = open(&t, &s).await;
-    let mut r = t.read(&id, 0).unwrap();
+    let mut r = t.read(&id, 0, "a", false).unwrap();
     until(&mut r, "$ ").await;
     drop(r);
     t.write(&id, b"while away".to_vec()).await;
-    let mut r = t.read(&id, 2).unwrap();
+    let mut r = t.read(&id, 2, "a", false).unwrap();
     let Some(Event::Output { at: 2, data }) = next(&mut r).await else {
         panic!("not from byte 2");
     };
     assert_eq!(data, b"while away");
-    let mut again = t.read(&id, 0).unwrap();
-    assert_eq!(again.written(), 12);
+    let mut again = t.read(&id, 0, "b", false).unwrap();
+    assert_eq!(again.seen(), Some(12));
     assert_eq!(until(&mut again, "away").await, "$ while away");
     assert_eq!(next(&mut r).await, Some(Event::Taken));
     assert_eq!(next(&mut r).await, None);
     drop(r);
     t.write(&id, b"still mine".to_vec()).await;
     until(&mut again, "still mine").await;
+    println!("a lost link does not take it back from another window");
+    let mut r = t.read(&id, 12, "a", true).unwrap();
+    assert_eq!(r.seen(), None);
+    assert_eq!(next(&mut r).await, Some(Event::Taken));
+    t.write(&id, b", b's".to_vec()).await;
+    until(&mut again, ", b's").await;
+    drop(again);
+    let mut again = t.read(&id, 22, "b", true).unwrap();
+    assert!(again.seen().is_some());
+    until(&mut again, ", b's").await;
+}
+
+#[tokio::test]
+async fn one_that_opens_while_its_host_changes_is_not_kept() {
+    let s = server().await;
+    let t = Terminals::default();
+    let place = t.place("h1").unwrap();
+    let other = t.place("h2").unwrap();
+    t.close_host("h1");
+    let times = Timeouts::default();
+    let r = place.open("x", target(&s), None, SIZE, times).await;
+    assert_eq!(r, Err(OpenError::Changed));
+    assert!(t.list().is_empty());
+    eventually("connection left open", closed(&s)).await;
+    other
+        .open("x", target(&s), None, SIZE, times)
+        .await
+        .unwrap();
+    assert!(try_open(&t, &s, "h1").await.is_ok());
 }
 
 #[tokio::test]
@@ -117,7 +147,7 @@ async fn a_slow_reader_gets_every_byte_and_holds_the_server_back() {
     let s = server().await;
     let t = Terminals::default();
     let id = open(&t, &s).await;
-    let mut r = t.read(&id, 0).unwrap();
+    let mut r = t.read(&id, 0, "a", false).unwrap();
     until(&mut r, "$ ").await;
     let lines = 1_000_000;
     t.write(&id, format!("flood {lines}").into_bytes()).await;
@@ -153,7 +183,7 @@ async fn without_a_reader_the_newest_output_is_kept() {
     })
     .await;
     t.write(&id, b"the end".to_vec()).await;
-    let mut r = t.read(&id, 0).unwrap();
+    let mut r = t.read(&id, 0, "a", false).unwrap();
     let Some(Event::Output { at, .. }) = next(&mut r).await else {
         panic!("no output");
     };
@@ -176,7 +206,7 @@ async fn closing_dropping_and_losing_leave_no_connection() {
     t.close_host("h1");
     assert_eq!(t.list().len(), 1);
     println!("[Step 3/4] the server goes away: the reader is told");
-    let mut r = t.read(&other, 0).unwrap();
+    let mut r = t.read(&other, 0, "a", false).unwrap();
     until(&mut r, "$ ").await;
     t.write(&other, b"drop".to_vec()).await;
     assert_eq!(next(&mut r).await, Some(Event::Ended(End::Lost)));
@@ -191,7 +221,7 @@ async fn a_reader_is_told_when_its_terminal_is_closed() {
     let s = server().await;
     let t = Terminals::default();
     let id = open(&t, &s).await;
-    let mut r = t.read(&id, 0).unwrap();
+    let mut r = t.read(&id, 0, "a", false).unwrap();
     until(&mut r, "$ ").await;
     t.close_host("h1");
     assert_eq!(next(&mut r).await, Some(Event::Ended(End::Lost)));
@@ -205,15 +235,14 @@ async fn one_that_nobody_reads_is_closed_and_an_ended_one_forgotten() {
         ..Default::default()
     });
     let id = open(&t, &s).await;
-    let mut r = t.read(&id, 0).unwrap();
+    let mut r = t.read(&id, 0, "a", false).unwrap();
     until(&mut r, "$ ").await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(t.list().len(), 1, "closed while it was read");
     drop(r);
-    let size = Size { cols: 80, rows: 24 };
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(t.resize(&id, size).await, "closed while it was used");
+        assert!(t.keep(&id), "closed while it was used");
     }
     eventually("still there unread", || t.list().is_empty()).await;
     eventually("connection left open", closed(&s)).await;
@@ -248,7 +277,8 @@ async fn there_is_a_limit_per_host_and_in_all() {
     let mut bad = target(&s);
     bad.auth = Auth::Password(None);
     let times = Timeouts::default();
-    let r = t.open("h2", "", bad, None, SIZE, times).await;
+    let place = t.place("h2").unwrap();
+    let r = place.open("", bad, None, SIZE, times).await;
     assert_eq!(r, Err(OpenError::Check(CheckResult::NeedsPassword)));
     try_open(&t, &s, "h2").await.unwrap();
     assert_eq!(try_open(&t, &s, "h3").await, Err(OpenError::TooMany));

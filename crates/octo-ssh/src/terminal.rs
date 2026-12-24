@@ -78,6 +78,8 @@ pub struct Info {
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenError {
     TooMany,
+    /// The host was changed or removed meanwhile.
+    Changed,
     /// The connection did not get to a shell.
     Check(CheckResult),
 }
@@ -107,6 +109,10 @@ struct OutState {
     ended: Option<End>,
     /// Grows with every reader: only the newest one reads.
     reader: u64,
+    /// The name that one gave.
+    name: String,
+    /// How far any reader got.
+    seen: u64,
     /// How far that reader is; `None` when it left.
     read_to: Option<u64>,
     left_at: Instant,
@@ -128,6 +134,8 @@ impl Output {
                 written: 0,
                 ended: None,
                 reader: 0,
+                name: String::new(),
+                seen: 0,
                 read_to: None,
                 left_at: Instant::now(),
             }),
@@ -138,6 +146,12 @@ impl Output {
 
     fn state(&self) -> MutexGuard<'_, OutState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Someone wants it, reading or not.
+    fn used(&self) {
+        self.state().left_at = Instant::now();
+        self.read.notify_waiters();
     }
 
     fn push(&self, data: &[u8]) {
@@ -198,14 +212,14 @@ pub struct Reader {
     out: Arc<Output>,
     me: u64,
     at: u64,
-    written: u64,
+    seen: Option<u64>,
     done: bool,
 }
 
 impl Reader {
-    /// Bytes the terminal had written when this reader came: an earlier one may have seen them.
-    pub fn written(&self) -> u64 {
-        self.written
+    /// Bytes that readers before this one got; `None` when it did not take over.
+    pub fn seen(&self) -> Option<u64> {
+        self.seen
     }
 
     /// The next event; `None` after the end or after another reader took over.
@@ -233,6 +247,7 @@ impl Reader {
                     let data: Vec<u8> = s.buf.iter().skip(skip).take(CHUNK).copied().collect();
                     let at = self.at;
                     self.at += data.len() as u64;
+                    s.seen = s.seen.max(self.at);
                     drop(s);
                     out.read.notify_waiters();
                     return Some(Event::Output { at, data });
@@ -291,6 +306,8 @@ struct Table {
     open: HashMap<String, Terminal>,
     /// Per host: terminals on their way.
     opening: HashMap<String, usize>,
+    /// Per host: how often its terminals were closed because it changed.
+    changes: HashMap<String, u64>,
     seq: u64,
 }
 
@@ -305,9 +322,11 @@ fn lock(t: &Mutex<Table>) -> MutexGuard<'_, Table> {
 }
 
 /// A place among the open terminals, given back when opening fails or is cancelled.
-struct Place<'a> {
-    table: &'a Mutex<Table>,
+pub struct Place<'a> {
+    table: &'a Arc<Mutex<Table>>,
+    unread: Duration,
     host_id: &'a str,
+    changes: u64,
 }
 
 impl Drop for Place<'_> {
@@ -319,6 +338,60 @@ impl Drop for Place<'_> {
                 t.opening.remove(self.host_id);
             }
         }
+    }
+}
+
+impl Place<'_> {
+    /// Connects, signs in and starts the user's shell. `given` as in [`crate::client::check`].
+    pub async fn open(
+        self,
+        name: &str,
+        target: Target,
+        given: Option<Secret>,
+        size: Size,
+        times: Timeouts,
+    ) -> Result<Info, OpenError> {
+        let (conn, (read, write)) = connect(target, given, size.clamped(), times)
+            .await
+            .map_err(OpenError::Check)?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let (input, inputs) = mpsc::channel(64);
+        let out = Arc::new(Output::new());
+        let task = tokio::spawn(live(
+            Shell {
+                read,
+                write,
+                inputs,
+                conn,
+            },
+            out.clone(),
+            self.unread,
+            Arc::downgrade(self.table),
+            id.clone(),
+        ));
+        let info = Info {
+            id: id.clone(),
+            host_id: self.host_id.into(),
+            name: name_of(name),
+            ended: None,
+        };
+        let mut t = lock(self.table);
+        t.seq += 1;
+        let terminal = Terminal {
+            host_id: self.host_id.into(),
+            name: info.name.clone(),
+            input,
+            out,
+            seq: t.seq,
+            _task: Task(task),
+        };
+        if t.changes.get(self.host_id).copied().unwrap_or(0) != self.changes {
+            drop(t);
+            return Err(OpenError::Changed);
+        }
+        t.open.insert(id, terminal);
+        drop(t);
+        Ok(info)
     }
 }
 
@@ -336,7 +409,8 @@ impl Terminals {
         }
     }
 
-    fn place<'a>(&'a self, host_id: &'a str) -> Result<Place<'a>, OpenError> {
+    /// Takes a place for a terminal on `host_id`; ask for it before the host's data is read.
+    pub fn place<'a>(&'a self, host_id: &'a str) -> Result<Place<'a>, OpenError> {
         let mut t = lock(&self.table);
         let live = |x: &&Terminal| x.out.state().ended.is_none();
         let here = t.open.values().filter(|x| x.host_id == host_id);
@@ -348,59 +422,10 @@ impl Terminals {
         *t.opening.entry(host_id.into()).or_default() += 1;
         Ok(Place {
             table: &self.table,
+            unread: self.limits.unread,
             host_id,
+            changes: t.changes.get(host_id).copied().unwrap_or(0),
         })
-    }
-
-    /// Connects, signs in and starts the user's shell. `given` as in [`crate::client::check`].
-    pub async fn open(
-        &self,
-        host_id: &str,
-        name: &str,
-        target: Target,
-        given: Option<Secret>,
-        size: Size,
-        times: Timeouts,
-    ) -> Result<Info, OpenError> {
-        let place = self.place(host_id)?;
-        let (conn, (read, write)) = connect(target, given, size.clamped(), times)
-            .await
-            .map_err(OpenError::Check)?;
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let (input, inputs) = mpsc::channel(64);
-        let out = Arc::new(Output::new());
-        let task = tokio::spawn(live(
-            Shell {
-                read,
-                write,
-                inputs,
-                conn,
-            },
-            out.clone(),
-            self.limits.unread,
-            Arc::downgrade(&self.table),
-            id.clone(),
-        ));
-        let info = Info {
-            id: id.clone(),
-            host_id: host_id.into(),
-            name: name_of(name),
-            ended: None,
-        };
-        let mut t = lock(&self.table);
-        t.seq += 1;
-        let terminal = Terminal {
-            host_id: host_id.into(),
-            name: info.name.clone(),
-            input,
-            out,
-            seq: t.seq,
-            _task: Task(task),
-        };
-        t.open.insert(id, terminal);
-        drop(t);
-        drop(place);
-        Ok(info)
     }
 
     /// In the order they were opened.
@@ -433,17 +458,31 @@ impl Terminals {
 
     /// The host was removed, or is another server now.
     pub fn close_host(&self, host_id: &str) {
-        lock(&self.table).open.retain(|_, x| x.host_id != host_id);
+        let mut t = lock(&self.table);
+        *t.changes.entry(host_id.into()).or_default() += 1;
+        t.open.retain(|_, x| x.host_id != host_id);
     }
 
     /// Reads from byte `from` on, or from the oldest one kept; an earlier reader is told and ends.
-    pub fn read(&self, id: &str, from: u64) -> Option<Reader> {
+    /// `name` is the reader's own; with `resume` it goes on only if nobody else read since.
+    pub fn read(&self, id: &str, from: u64, name: &str, resume: bool) -> Option<Reader> {
         let out = lock(&self.table).open.get(id)?.out.clone();
         let mut s = out.state();
+        if resume && s.name != name {
+            drop(s);
+            return Some(Reader {
+                out,
+                me: 0,
+                at: 0,
+                seen: None,
+                done: false,
+            });
+        }
+        s.name = name.into();
         s.reader += 1;
         let at = from.min(s.written);
         s.read_to = Some(at);
-        let (me, written) = (s.reader, s.written);
+        let (me, seen) = (s.reader, s.seen);
         drop(s);
         out.fresh.notify_waiters();
         out.read.notify_waiters();
@@ -451,7 +490,7 @@ impl Terminals {
             out,
             me,
             at,
-            written,
+            seen: Some(seen),
             done: false,
         })
     }
@@ -464,10 +503,17 @@ impl Terminals {
         else {
             return false;
         };
-        // Used without being read (a hidden tab): still wanted.
-        out.state().left_at = Instant::now();
-        out.read.notify_waiters();
+        out.used();
         tx.send(i).await.is_ok()
+    }
+
+    /// Counts as reading it, for how long it is kept. False when it is not there.
+    pub fn keep(&self, id: &str) -> bool {
+        let out = lock(&self.table).open.get(id).map(|x| x.out.clone());
+        out.is_some_and(|o| {
+            o.used();
+            true
+        })
     }
 
     /// False when there is no such terminal or it has ended.

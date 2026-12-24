@@ -1,8 +1,8 @@
 import { create } from 'zustand';
 import { api, ApiError, type TerminalSize } from '../api/client';
 import { errMsg } from '../lib/format';
-import { terminalWindow, usePinsStore } from './pins';
-import { viaOf, type SshDevice } from './ssh';
+import { terminalOf, terminalWindow, usePinsStore } from './pins';
+import { useSshStore, viaOf, type SshDevice } from './ssh';
 import type { SshCheck, TerminalEnd } from '../api/types';
 
 export type TerminalState =
@@ -43,8 +43,6 @@ interface Run {
   id: string | null;
   /** Bytes shown so far. */
   at: number;
-  /** Someone else may have read what comes next. */
-  shared: boolean;
   opening: boolean;
   size: TerminalSize | null;
   sent: TerminalSize | null;
@@ -91,7 +89,8 @@ let keys = 0;
 const changes = new Map<string, number>();
 const changed = (from: string) => changes.set(from, (changes.get(from) ?? 0) + 1);
 
-function failure(c: SshCheck, given: boolean): TerminalState {
+/** `password`: one was given for this once. */
+function failure(c: SshCheck, password: boolean): TerminalState {
   const failed = (problem: string, access = true): TerminalState => ({ kind: 'failed', problem, access });
   switch (c.state) {
     case 'needs_password':
@@ -99,7 +98,7 @@ function failure(c: SshCheck, given: boolean): TerminalState {
     case 'needs_passphrase':
       return { kind: 'secret', what: 'passphrase', wrong: c.wrong };
     case 'auth_failed':
-      return given ? { kind: 'secret', what: 'password', wrong: true } : failed('The server did not accept this sign-in');
+      return password ? { kind: 'secret', what: 'password', wrong: true } : failed('The server did not accept this sign-in');
     case 'unknown_key':
       return failed('The key of this server is not confirmed yet');
     case 'changed_key':
@@ -143,16 +142,17 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     }
     keeping ??= runs.size === 0 ? undefined : setInterval(() => {
       for (const [key, r] of runs) {
-        const { id, size } = r;
-        if (r.reading || id === null || size === null || term(key)?.state.kind !== 'open') continue;
-        api.terminalSize(r.via, id, size).catch((e: unknown) => {
+        const { id } = r;
+        const kind = term(key)?.state.kind;
+        if (r.reading || id === null || (kind !== 'open' && kind !== 'connecting')) continue;
+        api.terminalKeep(r.via, id).catch((e: unknown) => {
           if (e instanceof ApiError && e.status === 404 && r.id === id && !r.reading) become(key, { kind: 'ended', end: LOST });
         });
       }
     }, KEEP_MS);
   };
 
-  const add = (d: { server: string; name: string }, run: Pick<Run, 'via' | 'from' | 'host' | 'id' | 'shared'>): string => {
+  const add = (d: { server: string; name: string }, run: Pick<Run, 'via' | 'from' | 'host' | 'id'>): string => {
     const key = `t${++keys}`;
     runs.set(key, { ...run, at: 0, opening: false, size: null, sent: null, sizing: false, typed: '', typing: false, screen: null, reading: null });
     set({ terms: [...get().terms, { key, ...d, state: { kind: 'connecting' } }] });
@@ -174,8 +174,13 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     while (r.id !== null && r.size !== null && r.size !== r.sent) {
       const size = r.size;
       r.sent = size;
-      // Sent again when the terminal is next shown.
-      await api.terminalSize(r.via, r.id, size).catch(() => {});
+      try {
+        await api.terminalSize(r.via, r.id, size);
+      } catch {
+        // Sent again when its output comes again.
+        r.sent = null;
+        break;
+      }
     }
     r.sizing = false;
   };
@@ -203,8 +208,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     const ctl = new AbortController();
     const { signal } = ctl;
     r.reading = ctl;
-    r.sent = null;
-    void sendSize(r);
+    let resume = false;
     const stop = (state: TerminalState) => {
       if (signal.aborted) return;
       r.reading = null;
@@ -214,27 +218,29 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       const { id, screen } = r;
       if (id === null || screen === null) return;
       try {
-        let replayed = 0;
-        for await (const e of await api.terminalOutput(r.via, id, r.at, signal)) {
+        let seen = 0;
+        for await (const e of await api.terminalOutput(r.via, id, r.at, resume, signal)) {
           if (signal.aborted) return;
           if (e.type === 'start') {
-            replayed = r.shared ? e.written : 0;
+            ({ seen } = e);
+            resume = true;
             wait = 1000;
+            // Another window may have given it its own.
+            r.sent = null;
+            void sendSize(r);
             become(key, { kind: 'open' });
           } else if (e.type === 'output') {
             const fresh = e.data.subarray(Math.max(0, r.at - e.at));
             r.at = Math.max(r.at, e.at + e.data.length);
             // The next part is asked for only when this one is shown.
-            await screen.write(fresh, e.at < replayed);
+            await screen.write(fresh, e.at < seen);
           } else if (e.type === 'ended') {
             stop({ kind: 'ended', end: e.end });
             return;
           } else {
-            r.shared = true;
             stop({ kind: 'taken' });
             return;
           }
-          if (r.at >= replayed) r.shared = false;
         }
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) return stop({ kind: 'ended', end: LOST });
@@ -244,6 +250,16 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       become(key, { kind: 'connecting' });
       await pause(wait, signal);
     }
+  };
+
+  /** Its new name; its pin goes by the name and follows. */
+  const named = (key: string, old: string, name: string) => {
+    const r = runs.get(key);
+    if (!r) return;
+    patch(key, { name });
+    const pins = usePinsStore.getState();
+    const from = terminalWindow(r.from, r.host, old);
+    if (pins.find(r.from, 'terminal', from.ref)) void pins.move(from, terminalWindow(r.from, r.host, name));
   };
 
   const loadFrom = async (ways: SshDevice[]) => {
@@ -257,9 +273,10 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       const key = known.get(i.id);
       const way = ways.find((w) => w.host.id === i.host_id);
       if (key !== undefined) {
-        if (term(key)?.name !== i.name) patch(key, { name: i.name });
+        const t = term(key);
+        if (t && t.name !== i.name) named(key, t.name, i.name);
       } else if (way && !i.ended) {
-        add({ server: way.key, name: i.name }, { via, from: from.node_id, host: i.host_id, id: i.id, shared: true });
+        add({ server: way.key, name: i.name }, { via, from: from.node_id, host: i.host_id, id: i.id });
       }
     }
     for (const [id, key] of known) {
@@ -272,15 +289,18 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     }
   };
 
-  /** "Terminal 1", or the next number no tab or pin of this server has. */
-  const freeName = (d: SshDevice): string => {
-    const used = new Set([
-      ...get().terms.filter((t) => t.server === d.key).map((t) => t.name),
-      ...usePinsStore.getState().pins.filter((p) => p.device_id === d.from.node_id && p.kind === 'terminal' && p.ref.startsWith(`${d.host.id}/`)).map((p) => p.title),
-    ]);
-    let n = 1;
-    while (used.has(`Terminal ${n}`)) n += 1;
-    return `Terminal ${n}`;
+  /** Names the tabs and pins of a server have, but for `except`: a pin finds its terminal by them. */
+  const namesOn = (server: string, from: string, host: string, except?: string) =>
+    new Set([
+      ...get().terms.filter((t) => t.server === server).map((t) => t.name),
+      ...usePinsStore.getState().pins.filter((p) => p.device_id === from && p.kind === 'terminal').map((p) => terminalOf(p.ref)).filter((x) => x.host === host).map((x) => x.name),
+    ].filter((n) => n !== except));
+
+  /** `base` with the next free number. */
+  const numbered = (base: string, first: number, used: Set<string>): string => {
+    let n = first;
+    while (used.has(`${base} ${n}`)) n += 1;
+    return `${base} ${n}`;
   };
 
   return {
@@ -290,7 +310,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       await Promise.all(from.map((id) => loadFrom(ways.filter((w) => w.from.node_id === id))));
     },
     open: (d, name) =>
-      add({ server: d.key, name: name ?? freeName(d) }, { via: viaOf(d.from), from: d.from.node_id, host: d.host.id, id: null, shared: false }),
+      add({ server: d.key, name: name ?? numbered('Terminal', 1, namesOn(d.key, d.from.node_id, d.host.id)) }, { via: viaOf(d.from), from: d.from.node_id, host: d.host.id, id: null }),
     openNamed: async (d, name) => {
       const find = () => get().terms.find((t) => t.server === d.key && t.name === name)?.key;
       const key = find();
@@ -303,7 +323,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       const t = term(key);
       if (!r || !t || r.opening) return;
       const old = r.id;
-      Object.assign(r, { opening: true, id: null, at: 0, shared: false, typed: '' });
+      Object.assign(r, { opening: true, id: null, at: 0, typed: '' });
       r.reading?.abort();
       r.reading = null;
       r.screen?.reset();
@@ -317,7 +337,8 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
           r.id = o.id;
           state = { kind: 'open' };
         } else {
-          state = failure(o.check, secret !== undefined);
+          const auth = useSshStore.getState().hosts[r.from]?.find((h) => h.id === r.host)?.auth.kind;
+          state = failure(o.check, secret !== undefined && auth !== 'key');
         }
       } catch (e) {
         state = { kind: 'failed', problem: errMsg(e), access: false };
@@ -372,14 +393,13 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     rename: (key, name) => {
       const r = runs.get(key);
       const t = term(key);
-      const next = head(name.trim().replace(/\s+/g, ' '), MAX_NAME);
-      if (!r || !t || next === '' || next === t.name) return;
-      patch(key, { name: next });
+      const wanted = head(name.trim().replace(/\s+/g, ' '), MAX_NAME);
+      if (!r || !t || wanted === '' || wanted === t.name) return;
+      const used = namesOn(t.server, r.from, r.host, t.name);
+      const next = used.has(wanted) ? numbered(head(wanted, MAX_NAME - 4), 2, used) : wanted;
+      named(key, t.name, next);
       changed(r.from);
       if (r.id !== null) void api.terminalRename(r.via, r.id, next).catch(() => {}).finally(() => changed(r.from));
-      const pins = usePinsStore.getState();
-      const old = terminalWindow(r.from, r.host, t.name);
-      if (pins.find(r.from, 'terminal', old.ref)) void pins.move(old, terminalWindow(r.from, r.host, next));
     },
     close: (key) => {
       const r = runs.get(key);
