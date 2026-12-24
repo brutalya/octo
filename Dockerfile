@@ -12,10 +12,11 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/octo-core/Cargo.toml crates/octo-core/Cargo.toml
 COPY crates/octo-net/Cargo.toml crates/octo-net/Cargo.toml
+COPY crates/octo-ssh/Cargo.toml crates/octo-ssh/Cargo.toml
 COPY crates/octo-server/Cargo.toml crates/octo-server/Cargo.toml
 COPY crates/octo-desktop/Cargo.toml crates/octo-desktop/Cargo.toml
-RUN mkdir -p crates/octo-core/src crates/octo-net/src crates/octo-server/src crates/octo-desktop/src \
- && touch crates/octo-core/src/lib.rs crates/octo-net/src/lib.rs crates/octo-server/src/lib.rs crates/octo-desktop/src/lib.rs \
+RUN mkdir -p crates/octo-core/src crates/octo-net/src crates/octo-ssh/src crates/octo-server/src crates/octo-desktop/src \
+ && touch crates/octo-core/src/lib.rs crates/octo-net/src/lib.rs crates/octo-ssh/src/lib.rs crates/octo-server/src/lib.rs crates/octo-desktop/src/lib.rs \
  && echo 'fn main() {}' | tee crates/octo-server/src/main.rs > crates/octo-desktop/src/main.rs \
  && cargo build --release -p octo-server || true
 COPY crates/ crates/

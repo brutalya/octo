@@ -143,6 +143,11 @@ impl Hub {
         self.net.subscribe()
     }
 
+    /// Where this device keeps its data.
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.config.data_dir
+    }
+
     /// This device's node id.
     pub fn node_id(&self) -> &str {
         &self.node_id

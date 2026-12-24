@@ -26,9 +26,9 @@ pub struct TunnelReq<'a> {
 
 /// Routes reachable through the tunnel (allow-list by first path segment after `/api/`):
 /// threads (incl. messages, cancel, run state), providers (incl. models), files, import, sync,
-/// and `POST /api/shares/{id}/files/{fid}/fetch`. Everything else (settings, pairing, nodes,
+/// ssh (only for [`Action::RemoteShell`]), and `POST /api/shares/{id}/files/{fid}/fetch`. Everything else (settings, pairing, nodes,
 /// other `/api/shares/*` routes, unknown paths) is denied, so new routes are private by default.
-const TUNNEL_ROUTES: [&str; 5] = ["threads", "providers", "files", "import", "sync"];
+const TUNNEL_ROUTES: [&str; 6] = ["threads", "providers", "files", "import", "sync", "ssh"];
 
 /// Path segments after `/api/` (query dropped); empty if the path is not under `/api/`.
 fn segments(path: &str) -> Vec<&str> {
@@ -110,6 +110,9 @@ pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
         } else {
             Vec::new()
         };
+    }
+    if seg.first() == Some(&"ssh") {
+        return vec![Action::RemoteShell];
     }
     let read = req.method == "GET";
     let mut out = vec![if read {

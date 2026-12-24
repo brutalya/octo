@@ -4212,3 +4212,53 @@ async fn crossing_dials_over_a_slow_relay_end_in_one_working_session() {
     let (sa, sb) = tokio::join!(threads_of(&a, &id_b), threads_of(&b, &id_a));
     assert_eq!((sa, sb), (StatusCode::OK, StatusCode::OK));
 }
+
+// ---------------------------------------------------------------- SSH hosts
+
+#[tokio::test]
+async fn ssh_hosts_of_another_device_need_full_private_access() {
+    let (a, b, id_b) = paired_trust(None, None, Some(true)).await;
+    let id_a = a.id().await;
+    let base = format!("/api/nodes/{id_b}/ssh");
+    let new = json!({"user": "ann", "host": "127.0.0.1", "port": 1,
+                     "auth": {"kind": "password", "password": "hunter2-plain"}});
+
+    println!("[Step 1/3] a full device adds and checks a host of b; it is kept on b only");
+    let (s, h) = a
+        .json("POST", &format!("{base}/hosts"), Some(new.clone()))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{h}");
+    let id = h["id"].as_str().unwrap().to_string();
+    let check = format!("{base}/hosts/{id}/check");
+    let (s, v) = a.json("POST", &check, None).await;
+    assert_eq!(
+        (s, &v["state"]),
+        (StatusCode::OK, &json!("unreachable")),
+        "{v}"
+    );
+    assert_eq!(b.json("GET", "/api/ssh/hosts", None).await.1, json!([h]));
+    assert_eq!(a.json("GET", "/api/ssh/hosts", None).await.1, json!([]));
+
+    println!("[Step 2/3] b takes a out of Private, but lets it run agents");
+    let trust = format!("/api/nodes/{id_a}/trust");
+    let (s, _) = b
+        .json("PATCH", &trust, Some(json!({"trust": "public"})))
+        .await;
+    assert!(s.is_success());
+    allow_agents(&b, &a).await;
+
+    println!("[Step 3/3] every SSH route is closed to a now");
+    let one = format!("{base}/hosts/{id}");
+    for (m, uri, body) in [
+        ("GET", format!("{base}/hosts"), None),
+        ("POST", format!("{base}/hosts"), Some(new)),
+        ("PATCH", one.clone(), Some(json!({"name": "x"}))),
+        ("DELETE", one, None),
+        ("POST", check, None),
+        ("GET", format!("{base}/suggestions"), None),
+    ] {
+        let (s, _) = a.json(m, &uri, body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}");
+    }
+    assert_eq!(b.json("GET", "/api/ssh/hosts", None).await.1, json!([h]));
+}

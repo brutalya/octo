@@ -2,36 +2,37 @@
 use octo_net::access::{Action, Caller, PrivateAccess, authorize};
 use octo_net::membership::Trust;
 
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; 7] = [
     Action::ReadPublic,
     Action::ChangePublic,
     Action::RunAgent,
     Action::ReadPrivate,
     Action::ChangePrivate,
     Action::Manage,
+    Action::RemoteShell,
 ];
 
 #[test]
 fn v2_capability_matrix() {
     use PrivateAccess::{Full, None, Stores};
-    // private, manages, agents => ReadPublic, ChangePublic, RunAgent, ReadPrivate, ChangePrivate, Manage
+    // private, manages, agents => ReadPublic, ChangePublic, RunAgent, ReadPrivate, ChangePrivate, Manage, RemoteShell
     #[rustfmt::skip]
-    let table: [(PrivateAccess, bool, bool, [bool; 6]); 12] = [
+    let table: [(PrivateAccess, bool, bool, [bool; 7]); 12] = [
         // A managed device requests nothing from the others.
-        (None,   false, false, [false, false, false, false, false, false]),
-        (None,   false, true,  [false, false, false, false, false, false]),
-        (Stores, false, false, [false, false, false, false, false, false]),
-        (Stores, false, true,  [false, false, false, false, false, false]),
-        (Full,   false, false, [false, false, false, false, false, false]),
-        (Full,   false, true,  [false, false, false, false, false, false]),
+        (None,   false, false, [false, false, false, false, false, false, false]),
+        (None,   false, true,  [false, false, false, false, false, false, false]),
+        (Stores, false, false, [false, false, false, false, false, false, false]),
+        (Stores, false, true,  [false, false, false, false, false, false, false]),
+        (Full,   false, false, [false, false, false, false, false, false, false]),
+        (Full,   false, true,  [false, false, false, false, false, false, false]),
         // A managing device sees Public; Private and management need full access.
-        (None,   true,  false, [true,  true,  false, false, false, false]),
-        (None,   true,  true,  [true,  true,  true,  false, false, false]),
+        (None,   true,  false, [true,  true,  false, false, false, false, false]),
+        (None,   true,  true,  [true,  true,  true,  false, false, false, false]),
         // Storing sealed copies grants no reading.
-        (Stores, true,  false, [true,  true,  false, false, false, false]),
-        (Stores, true,  true,  [true,  true,  true,  false, false, false]),
-        (Full,   true,  false, [true,  true,  false, true,  true,  true ]),
-        (Full,   true,  true,  [true,  true,  true,  true,  true,  true ]),
+        (Stores, true,  false, [true,  true,  false, false, false, false, false]),
+        (Stores, true,  true,  [true,  true,  true,  false, false, false, false]),
+        (Full,   true,  false, [true,  true,  false, true,  true,  true,  true ]),
+        (Full,   true,  true,  [true,  true,  true,  true,  true,  true,  true ]),
     ];
     for (private, manages, agents, expected) in table {
         let caller = Caller {
