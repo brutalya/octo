@@ -6,8 +6,6 @@ import { useSyncExternalStore } from 'react';
  * no way back: a step too many would move another frame, or Octo itself.
  */
 let trail: string[] = [];
-/** Steps back that a new page would replace. */
-let ahead = 0;
 let length = 0;
 let asked = false;
 const listeners = new Set<() => void>();
@@ -20,29 +18,23 @@ function become(next: string[]): void {
 /** Octo went to another entry of its own. */
 export function octoMoved(): void {
   length = window.history.length;
-  ahead = 0;
   asked = false;
   if (trail.length > 0) become([]);
 }
 
 /** The first page of a frame: that makes no entry. */
 export function frameStarted(): void {
-  length = Math.max(length, window.history.length);
+  length = window.history.length;
 }
 
 /** The frame `id` shows another page. */
 export function frameMoved(id: string): void {
-  const grew = window.history.length > length;
+  // A new entry is added, or takes the place of several. One that takes the place of a single
+  // one looks like a page that loads itself anew, and like a step back.
+  const added = window.history.length !== length;
   length = window.history.length;
-  const top = trail.at(-1) === id;
-  if (!asked && (grew || (!top && ahead > 0))) {
-    ahead = 0;
-    become([...trail, id]);
-  } else if (top) {
-    // A step back, or the page was replaced.
-    ahead += 1;
-    become(trail.slice(0, -1));
-  }
+  if (added && !asked) become([...trail, id]);
+  else if (trail.at(-1) === id) become(trail.slice(0, -1));
   asked = false;
 }
 

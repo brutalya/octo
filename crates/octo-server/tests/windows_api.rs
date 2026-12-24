@@ -51,7 +51,7 @@ async fn pins_start_empty_round_trip_and_survive_a_restart() {
     let mut renamed = pin("chat", "t1", "device");
     renamed["label"] = json!("Notes");
     let list = json!([
-        pin("port", "3000", "pinned"),
+        pin("port", "h1/3000", "pinned"),
         renamed,
         pin("terminal", "bash", "pinned")
     ]);
