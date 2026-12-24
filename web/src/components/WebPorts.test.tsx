@@ -260,6 +260,16 @@ describe('web ports', () => {
     await frame();
   });
 
+  it('in the Android app a page opens no windows', async () => {
+    const f = await openTab();
+    expect(f.getAttribute('sandbox')).toContain('allow-popups');
+    (window as { __OCTO_APP__?: boolean }).__OCTO_APP__ = true;
+    const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 16) Chrome/140 Mobile');
+    await userEvent.click(screen.getByRole('button', { name: 'Reload' }));
+    await waitFor(async () => expect((await frame()).getAttribute('sandbox')).not.toContain('allow-popups'));
+    agent.mockRestore();
+  });
+
   it('in the app, a link is marked for its guard while it is followed', async () => {
     (window as { __OCTO_APP__?: boolean }).__OCTO_APP__ = true;
     let went = '';

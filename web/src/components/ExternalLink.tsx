@@ -2,7 +2,7 @@ import type { ComponentProps, MouseEvent, ReactNode } from 'react';
 
 /** True inside the Octo app (set by its init script), where the app opens web links in the
  *  system browser from a plain navigation; Android has no new-window handler for _blank. */
-function inApp(): boolean {
+export function inApp(): boolean {
   return (window as { __OCTO_APP__?: boolean }).__OCTO_APP__ === true;
 }
 

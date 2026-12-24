@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type FormEvent } from 'react';
 import { ChevronLeft, ExternalLink as OpenIcon, RotateCw } from 'lucide-react';
-import { ExternalLink } from './ExternalLink';
+import { ExternalLink, inApp } from './ExternalLink';
 import { SecretDialog } from './SecretDialog';
 import { Spinner } from './Spinner';
 import { SshForm } from './SshForm';
@@ -14,7 +14,9 @@ let views = 0;
 const icon = 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 disabled:text-slate-300 disabled:hover:bg-transparent max-md:h-11 max-md:w-11';
 
 /** What the page may do. It must not replace Octo itself: top navigation is left out. */
-const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads';
+const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-modals allow-downloads';
+/** The Android app has one window: a new one a page asks for could take the place of Octo. */
+const sandbox = () => (inApp() && /android/i.test(navigator.userAgent) ? SANDBOX : `${SANDBOX} allow-popups allow-popups-to-escape-sandbox`);
 
 /** The page of a web port of the server `d`. A hidden one stays loaded. */
 export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidden: boolean }) {
@@ -98,7 +100,7 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
           ref={born}
           title={`Port ${port} of ${d.host.name}`}
           src={`${base}${path}`}
-          sandbox={SANDBOX}
+          sandbox={sandbox()}
           onLoad={loaded}
           className="min-h-0 w-full flex-1 border-0 bg-white [color-scheme:light]"
         />
