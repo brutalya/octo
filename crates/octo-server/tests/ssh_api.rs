@@ -151,3 +151,57 @@ async fn bad_input_is_refused() {
     let (st, _) = call(&app, "GET", "/api/ssh/suggestions", None).await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_server_is_checked_before_it_is_added_and_nothing_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let s = ssh::serve(ssh::new_key(), None, linux()).await;
+    let check = "/api/ssh/check";
+    let mut draft = json!({
+        "user": ssh::USER, "host": "127.0.0.1", "port": s.addr.port(),
+        "auth": {"kind": "password"},
+    });
+
+    println!("[Step 1/4] the key is asked about first, then the password");
+    let (st, v) = call(&app, "POST", check, Some(draft.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"state": "unknown_key", "fingerprint": s.fingerprint})
+    );
+    draft["host_key"] = json!(s.fingerprint);
+    let (_, v) = call(&app, "POST", check, Some(draft.clone())).await;
+    assert_eq!(v, json!({"state": "needs_password"}));
+
+    println!("[Step 2/4] a wrong password, then the right one");
+    draft["auth"]["password"] = json!("nope");
+    let (_, v) = call(&app, "POST", check, Some(draft.clone())).await;
+    assert_eq!(v, json!({"state": "auth_failed"}));
+    draft["auth"]["password"] = json!(ssh::PASSWORD);
+    let (_, v) = call(&app, "POST", check, Some(draft.clone())).await;
+    assert_eq!(v["state"], "ok", "{v}");
+    let mut with_secret = draft.clone();
+    with_secret["auth"] = json!({"kind": "password"});
+    with_secret["secret"] = json!(ssh::PASSWORD);
+    let (_, v) = call(&app, "POST", check, Some(with_secret)).await;
+    assert_eq!(v["state"], "ok", "{v}");
+
+    println!("[Step 3/4] nothing was kept");
+    assert_eq!(call(&app, "GET", "/api/ssh/hosts", None).await.1, json!([]));
+    assert!(!dir.path().join("ssh.json").exists());
+
+    println!("[Step 4/4] added as it was checked: no question about the key again");
+    let (st, h) = call(&app, "POST", "/api/ssh/hosts", Some(draft.clone())).await;
+    assert_eq!(st, StatusCode::CREATED, "{h}");
+    let url = format!("/api/ssh/hosts/{}/check", h["id"].as_str().unwrap());
+    assert_eq!(call(&app, "POST", &url, None).await.1["state"], "ok");
+
+    draft["host_key"] = json!("SHA256:short");
+    let (st, _) = call(&app, "POST", check, Some(draft.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    draft["host_key"] = Value::Null;
+    draft["auth"] = json!({"kind": "key", "path": "relative/key"});
+    let (st, _) = call(&app, "POST", check, Some(draft)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

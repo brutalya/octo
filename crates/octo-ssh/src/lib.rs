@@ -65,6 +65,8 @@ pub struct HostView {
     pub auth: AuthView,
     /// SHA-256 fingerprint of the host key the user trusted; `null` before the first connect.
     pub host_key: Option<String>,
+    /// The network device this server is; `null`: known by SSH only.
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +95,11 @@ pub struct NewHost {
     #[serde(default = "default_port")]
     pub port: u16,
     pub auth: AuthInput,
+    /// The fingerprint the user confirmed while checking the server.
+    #[serde(default)]
+    pub host_key: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 /// Absent fields stay as they are.

@@ -459,6 +459,7 @@ fn ssh_routes_need_the_remote_shell_action() {
         ("PATCH", "/api/ssh/hosts/h1"),
         ("DELETE", "/api/ssh/hosts/h1"),
         ("POST", "/api/ssh/hosts/h1/check"),
+        ("POST", "/api/ssh/check"),
         ("POST", "/api/ssh/hosts/h1/trust-key"),
         ("GET", "/api/ssh/suggestions"),
         ("POST", "/api/ssh"),

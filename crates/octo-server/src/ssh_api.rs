@@ -7,8 +7,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use octo_core::CoreError;
-use octo_ssh::store::{HostStore, StoreError};
-use octo_ssh::{CheckResult, HostPatch, HostView, NewHost, Secret, Suggestion, client};
+use octo_ssh::store::{self, HostStore, StoreError};
+use octo_ssh::{CheckResult, HostPatch, HostView, NewHost, Secret, Suggestion, Target, client};
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -28,6 +28,7 @@ pub(crate) fn routes(data_dir: &std::path::Path) -> Router {
         .route("/ssh/hosts/{id}", patch(change).delete(remove))
         .route("/ssh/hosts/{id}/check", post(check))
         .route("/ssh/hosts/{id}/trust-key", post(trust_key))
+        .route("/ssh/check", post(check_draft))
         .route("/ssh/suggestions", get(suggestions))
         .with_state(Ctx {
             store: Arc::new(HostStore::new(data_dir)),
@@ -89,13 +90,33 @@ async fn check(
     Path(id): Path<String>,
     body: Option<Json<CheckBody>>,
 ) -> ApiResult<Json<CheckResult>> {
+    let store = c.store.clone();
+    let target = blocking(move || store.target(&id)).await?;
+    connect(&c, target, body.and_then(|Json(b)| b.secret)).await
+}
+
+#[derive(Deserialize)]
+struct DraftBody {
+    #[serde(flatten)]
+    host: NewHost,
+    /// The key's passphrase (or the password), for this attempt only.
+    #[serde(default)]
+    secret: Option<Secret>,
+}
+
+/// The same for a server that is not added yet; nothing is kept.
+async fn check_draft(
+    State(c): State<Ctx>,
+    Json(b): Json<DraftBody>,
+) -> ApiResult<Json<CheckResult>> {
+    connect(&c, store::draft(b.host)?, b.secret).await
+}
+
+async fn connect(c: &Ctx, target: Target, secret: Option<Secret>) -> ApiResult<Json<CheckResult>> {
     let _permit = c
         .checks
         .try_acquire()
         .map_err(|_| CoreError::Conflict("too many SSH checks at once"))?;
-    let store = c.store.clone();
-    let target = blocking(move || store.target(&id)).await?;
-    let secret = body.and_then(|Json(b)| b.secret);
     Ok(Json(
         client::check(target, secret, client::Timeouts::default()).await,
     ))

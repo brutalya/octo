@@ -39,9 +39,10 @@ Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) o
 
 | Route | What |
 |---|---|
-| `GET /api/ssh/hosts` | `[{id, name, user, host, port, auth, host_key}]`; `auth` is `{kind: "key", path}` or `{kind: "password", saved}`. A password is never returned |
-| `POST /api/ssh/hosts` | `{name?, user, host, port = 22, auth}`, 201. `auth`: `{kind: "key", path}` (absolute or `~/...`) or `{kind: "password", password?}` (saved only when given) |
+| `GET /api/ssh/hosts` | `[{id, name, user, host, port, auth, host_key, device_id}]`; `device_id` names the network device this server is, `null` for one known by SSH only; `auth` is `{kind: "key", path}` or `{kind: "password", saved}`. A password is never returned |
+| `POST /api/ssh/hosts` | `{name?, user, host, port = 22, auth, host_key?, device_id?}`, 201. `host_key`: the fingerprint the user confirmed. `auth`: `{kind: "key", path}` (absolute or `~/...`) or `{kind: "password", password?}` (saved only when given) |
 | `PATCH`, `DELETE /api/ssh/hosts/{id}` | Changes the given fields; removes the host |
+| `POST /api/ssh/check` | The body of `POST /api/ssh/hosts` and `secret?`: checks a server before it is added, nothing is kept; answers as below |
 | `POST /api/ssh/hosts/{id}/check` | `{secret?}`: password or key passphrase for this attempt. Connects once, 200 with `state` (below) |
 | `POST /api/ssh/hosts/{id}/trust-key` | `{fingerprint, replaces?}`. Replacing a trusted key needs the old fingerprint in `replaces`, else 409 |
 | `GET /api/ssh/suggestions` | Hosts of `~/.ssh/config` (`Host`, `HostName`, `User`, `Port`, `IdentityFile`; patterns, `Match` and `Include` are skipped) |
