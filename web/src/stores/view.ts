@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 import { moveTo } from '../lib/screens';
 
-export type DeviceTab = 'overview' | 'chats';
+export type DeviceTab = 'overview' | 'chats' | `terminal:${string}`;
+
+/** The tab of the terminal `key` (see the terminals store). */
+export const terminalTab = (key: string): DeviceTab => `terminal:${key}`;
 
 /** A device page in the main area; `keeper`: the device is known to hold Private copies. */
 export interface DevicePageRef {
@@ -24,6 +27,8 @@ interface ViewState {
   /** Opens a device page without a step for back (it is where back returns to). */
   showPage: (device: string, tab: DeviceTab, keeper?: boolean) => void;
   setTab: (tab: DeviceTab) => void;
+  /** The open tab was closed: back does not return to it. */
+  leaveTab: () => void;
   closePage: () => void;
   openSettings: (open: boolean) => void;
   openAdd: (open: boolean) => void;
@@ -41,6 +46,10 @@ export const useViewStore = create<ViewState>((set, get) => ({
   setTab: (tab) => {
     const { page } = get();
     if (page) moveTo(() => set({ page: { ...page, tab } }));
+  },
+  leaveTab: () => {
+    const { page } = get();
+    if (page) set({ page: { ...page, tab: 'overview' } });
   },
   closePage: () => set({ page: null }),
   openSettings: (open) => set({ settings: open }),

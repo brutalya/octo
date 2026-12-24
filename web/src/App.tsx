@@ -16,7 +16,7 @@ import { useDevicesStore } from './stores/devices';
 import { useViewStore } from './stores/view';
 import { DevicePage } from './components/DevicePage';
 import { SshPage } from './components/SshPage';
-import { sshOnly, useSshStore } from './stores/ssh';
+import { sshOf, sshOnly, useSshStore } from './stores/ssh';
 import { formatAddress } from './lib/sshAddress';
 import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
@@ -40,6 +40,7 @@ export function App() {
   const pageNodes = useNodesStore((s) => s.nodes);
   const sshHosts = useSshStore((s) => s.hosts);
   const pageServer = page ? sshOnly(pageNodes, sshHosts).find((d) => d.key === page.device) : undefined;
+  const pageWay = page ? sshOf(page.device, pageNodes, sshHosts)[0] : undefined;
   const pageTried = useNodesStore((s) => page !== null && s.trying.includes(page.device));
 
   const phone = useIsPhone();
@@ -236,7 +237,7 @@ export function App() {
   const body = (
     <>
       {notice && <div className="px-4 pt-2 text-xs text-slate-500">{notice}</div>}
-      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : pageServer ? <SshPage key={pageServer.key} d={pageServer} /> : chat}
+      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : pageServer ? <SshPage key={pageServer.key} d={pageServer} tab={page?.tab ?? 'overview'} /> : chat}
     </>
   );
   // The device page replaces the open chat; the chat comes back when the page closes.
@@ -272,7 +273,7 @@ export function App() {
           <div className="max-w-full truncate text-sm font-semibold text-slate-800">
             {page && pageNode ? pageNode.name : pageServer ? pageServer.host.name : active ? active.title || 'Untitled' : ''}
           </div>
-          {page && pageNode && <div className="max-w-full truncate text-xs text-slate-400">{deviceLink(pageNode, pageTried)}</div>}
+          {page && pageNode && <div className="max-w-full truncate text-xs text-slate-400">{deviceLink(pageNode, pageTried)}{pageWay && ` · SSH from ${pageWay.from.name}`}</div>}
           {pageServer && (
             <div className="max-w-full truncate text-xs text-slate-400">SSH {formatAddress(pageServer.host)}</div>
           )}

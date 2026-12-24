@@ -20,10 +20,10 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 
 ## Pins
 
-- A pin is `{device_id, kind: chat | terminal | port, ref, title, label?, place: pinned | device}`; `ref` is the thread id, terminal name or port number, `title` the window's title when pinned (shown while its device is offline), `label` the user's name for the pin.
+- A pin is `{device_id, kind: chat | terminal | port, ref, title, label?, place: pinned | device}`; `ref` is the thread id, `<server id>/<terminal name>` or port number (`device_id` of a terminal is the device that connects to the server), `title` the window's title when pinned (shown while its device is offline), `label` the user's name for the pin.
 - A chat row's menu offers "Pin to Pinned" and "Pin to <device>"; a pin's menu (its button, right click, or a long press on the phone) offers Unpin, "Pin to <device> instead" / "Pin to Pinned instead" and Rename.
 - Pins live in this device's `settings.json` (`pins`), read and replaced with `GET` / `PUT /api/windows/pins` (the whole list; at most 200; titles and labels are made one line and cut to 200 characters). `GET` and `PUT` answer with an `ETag`; a `PUT` with `If-Match` is refused with 409 if the list changed since (another window saved), and the UI then reloads it and makes its change again. The UI saves nothing before it has loaded the list. The route is local only: not reachable through the tunnel. Pins of a device that is no longer this one or a member are dropped on the next read or write. Pins kept by the browser before (`localStorage` `octo.pins`) move to the device once, under their device. Syncing pins between own devices is a follow-up.
-- A pinned chat opens the thread; a pinned terminal or port opens its device page until those tabs exist.
+- A pinned chat opens the thread; a pinned terminal its open tab, or a new shell of that name. It shows under the device its server is. A pinned port opens its device page until those tabs exist.
 
 
 - SSH runs in the node of the device that connects ("Connect from"), including the Android app. Another own device uses those hosts through `/api/nodes/{id}/ssh/...`.
@@ -60,10 +60,12 @@ A terminal is a shell (`xterm-256color`) over an SSH connection of its own, owne
 | `POST /api/ssh/hosts/{id}/terminals` | `{cols, rows, name?, secret?}`; `{state: "open", id, host_id, name, ended}` or `{state: "failed", check}` with the outcome of a check. 409 with 8 open on the host or 32 in all |
 | `GET /api/ssh/terminals` | Open and just ended ones, in the order they were opened |
 | `PATCH`, `DELETE /api/ssh/terminals/{id}` | `{name}`; closes |
-| `GET /api/ssh/terminals/{id}/output?from=N` | Event stream: `output` `{at, data}` (`at`: bytes written before, `data`: base64), then `ended` `{reason: "exited", code}` / `{reason: "lost"}`, or `taken` when another reader took over |
+| `GET /api/ssh/terminals/{id}/output?from=N` | Event stream: `start` `{written}` (bytes written so far: an earlier reader may have seen them), `output` `{at, data}` (`at`: bytes written before, `data`: base64), then `ended` `{reason: "exited", code}` / `{reason: "lost"}`, or `taken` when another reader took over |
 | `POST .../input`, `POST .../size` | `{data}` (text; send one request after another), `{cols, rows}`. 404 once it has ended |
 
-One reader at a time. While it lags, the server is held back, so nothing is lost; without a reader the newest 256 KB are kept (in memory only, never on disk) and `from` goes on where the reader was. A terminal is closed by `DELETE`, when its host is removed or gets another user or address, when the server misses three keepalives (15 s apart), after 10 minutes without a reader, and when the node stops. Any device with `RemoteShell` can read and use the terminals of this one.
+One reader at a time. While it lags, the server is held back, so nothing is lost; without a reader the newest 256 KB are kept (in memory only, never on disk) and `from` goes on where the reader was. A terminal is closed by `DELETE`, when its host is removed or gets another user or address, when the server misses three keepalives (15 s apart), after 10 minutes without a reader, input or resize, and when the node stops. Any device with `RemoteShell` can read and use the terminals of this one.
+
+In the UI every terminal is a tab of its device's page, also one opened from another device. Only the tab on screen reads (a browser allows few open connections per address); a hidden one goes on where it was, and is kept open while the app runs. A second window that shows it takes it over ("Use here" takes it back). After a lost link the tab reconnects by itself; after the end, Reconnect starts a new shell. The emulator (`@xterm/xterm`) is bundled and loaded with the first terminal. Ctrl+Shift+C copies, Ctrl+Shift+V pastes. On a phone a key row has Esc, Tab, Ctrl, Alt, arrows, `|`, `~`, `/`; text cannot be selected by touch.
 
 ## Adding a device
 

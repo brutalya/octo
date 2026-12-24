@@ -3,7 +3,8 @@ import { useDevicesStore } from '../stores/devices';
 import { useNodesStore } from '../stores/nodes';
 import { useThreadsStore } from '../stores/threads';
 import { sshOnly, useSshStore } from '../stores/ssh';
-import { useViewStore, type DeviceTab } from '../stores/view';
+import { useTerminalsStore } from '../stores/terminals';
+import { terminalTab, useViewStore, type DeviceTab } from '../stores/view';
 import { pushLayer, sweepLayers } from './back';
 
 /** What the main area shows: a device page, or a chat of a device (`null`: this one). */
@@ -14,6 +15,10 @@ function isDevice(id: string): boolean {
   const { nodes } = useNodesStore.getState();
   return nodes.some((n) => n.node_id === id) || sshOnly(nodes, useSshStore.getState().hosts).some((d) => d.key === id);
 }
+
+/** False for a terminal that was closed. */
+const isTab = (tab: DeviceTab): boolean =>
+  tab === 'overview' || tab === 'chats' || useTerminalsStore.getState().terms.some((t) => terminalTab(t.key) === tab);
 
 /** The screen shown now; null when none is (nothing open yet, a list still loading). */
 function here(): Screen | null {
@@ -33,7 +38,7 @@ function same(a: Screen, b: Screen | null): boolean {
 /** Whether the screen can still be shown: its device and chat are there and let this one in. */
 function exists(s: Screen): boolean {
   const { nodes, selectedId } = useNodesStore.getState();
-  if ('device' in s) return isDevice(s.device);
+  if ('device' in s) return isDevice(s.device) && isTab(s.tab);
   const { access, lists } = useDevicesStore.getState();
   if (s.node !== null && (!nodes.some((n) => n.node_id === s.node) || access[s.node]?.agents === false)) return false;
   const { threads } = useThreadsStore.getState();
@@ -110,7 +115,7 @@ export function moveTo(go: () => void | Promise<void>): void {
 /** Keeps back from standing on screens that are gone or shown already; used once, by App. */
 export function useScreenSweep(): void {
   useEffect(() => {
-    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore, useSshStore].map((s) => s.subscribe(sweepLayers));
+    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore, useSshStore, useTerminalsStore].map((s) => s.subscribe(sweepLayers));
     return () => stop.forEach((f) => f());
   }, []);
 }

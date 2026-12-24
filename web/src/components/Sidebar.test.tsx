@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, within, act, fireEvent } from '@testing-library/react';
+import { render, screen, within, act, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Sidebar } from './Sidebar';
 import { useThreadsStore } from '../stores/threads';
@@ -369,12 +369,15 @@ describe('Sidebar in a network', () => {
     expect(within(group()).getByRole('button', { name: 'Server backups' })).toBeInTheDocument();
   });
 
-  it('terminal and port pins show by their name and open their device page', async () => {
+  it('a port pin, and a terminal pin of a device that has not answered, open the device page; a terminal of a removed server is hidden', async () => {
     network3();
-    await seedPins([pin('lin', 'bash', 'pinned', 'terminal', 'Terminal 1'), pin('lin', '3000', 'device', 'port', ':3000')]);
+    await seedPins([
+      pin('lap', 'h1/Terminal 1', 'pinned', 'terminal', 'Terminal 1'), pin('lin', 'gone/Old', 'pinned', 'terminal', 'Old'), pin('lin', '3000', 'device', 'port', ':3000'),
+    ]);
     render(<Sidebar />);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Old' })).toBeNull());
     await userEvent.click(within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Terminal 1' }));
-    expect(useViewStore.getState().page?.device).toBe('lin');
+    expect(useViewStore.getState().page?.device).toBe('lap');
     useViewStore.setState({ page: null });
     await userEvent.click(within(screen.getByRole('list', { name: 'Pinned on linux' })).getByRole('button', { name: ':3000' }));
     expect(useViewStore.getState().page?.device).toBe('lin');

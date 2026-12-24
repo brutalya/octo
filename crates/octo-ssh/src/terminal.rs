@@ -198,10 +198,16 @@ pub struct Reader {
     out: Arc<Output>,
     me: u64,
     at: u64,
+    written: u64,
     done: bool,
 }
 
 impl Reader {
+    /// Bytes the terminal had written when this reader came: an earlier one may have seen them.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
     /// The next event; `None` after the end or after another reader took over.
     pub async fn next(&mut self) -> Option<Event> {
         if self.done {
@@ -271,6 +277,13 @@ struct Terminal {
     /// Keeps the order in which terminals were opened.
     seq: u64,
     _task: Task,
+}
+
+impl Drop for Terminal {
+    /// Whoever still reads it is told.
+    fn drop(&mut self) {
+        self.out.end(End::Lost);
+    }
 }
 
 #[derive(Default)]
@@ -430,7 +443,7 @@ impl Terminals {
         s.reader += 1;
         let at = from.min(s.written);
         s.read_to = Some(at);
-        let me = s.reader;
+        let (me, written) = (s.reader, s.written);
         drop(s);
         out.fresh.notify_waiters();
         out.read.notify_waiters();
@@ -438,14 +451,20 @@ impl Terminals {
             out,
             me,
             at,
+            written,
             done: false,
         })
     }
 
     async fn send(&self, id: &str, i: Input) -> bool {
-        let Some(tx) = lock(&self.table).open.get(id).map(|x| x.input.clone()) else {
+        let Some((tx, out)) =
+            lock(&self.table).open.get(id).map(|x| (x.input.clone(), x.out.clone()))
+        else {
             return false;
         };
+        // Used without being read (a hidden tab): still wanted.
+        out.state().left_at = Instant::now();
+        out.read.notify_waiters();
         tx.send(i).await.is_ok()
     }
 

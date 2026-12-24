@@ -103,6 +103,7 @@ async fn a_reader_that_comes_back_goes_on_where_it_was() {
     };
     assert_eq!(data, b"while away");
     let mut again = t.read(&id, 0).unwrap();
+    assert_eq!(again.written(), 12);
     assert_eq!(until(&mut again, "away").await, "$ while away");
     assert_eq!(next(&mut r).await, Some(Event::Taken));
     assert_eq!(next(&mut r).await, None);
@@ -186,6 +187,17 @@ async fn closing_dropping_and_losing_leave_no_connection() {
 }
 
 #[tokio::test]
+async fn a_reader_is_told_when_its_terminal_is_closed() {
+    let s = server().await;
+    let t = Terminals::default();
+    let id = open(&t, &s).await;
+    let mut r = t.read(&id, 0).unwrap();
+    until(&mut r, "$ ").await;
+    t.close_host("h1");
+    assert_eq!(next(&mut r).await, Some(Event::Ended(End::Lost)));
+}
+
+#[tokio::test]
 async fn one_that_nobody_reads_is_closed_and_an_ended_one_forgotten() {
     let s = server().await;
     let t = Terminals::new(Limits {
@@ -198,6 +210,11 @@ async fn one_that_nobody_reads_is_closed_and_an_ended_one_forgotten() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(t.list().len(), 1, "closed while it was read");
     drop(r);
+    let size = Size { cols: 80, rows: 24 };
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(t.resize(&id, size).await, "closed while it was used");
+    }
     eventually("still there unread", || t.list().is_empty()).await;
     eventually("connection left open", closed(&s)).await;
 

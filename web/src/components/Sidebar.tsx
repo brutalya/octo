@@ -8,10 +8,11 @@ import { PinnedRow } from './PinnedRow';
 import { api } from '../api/client';
 import { useThreadsStore } from '../stores/threads';
 import { useDevicesStore } from '../stores/devices';
-import { connectors, sshOnly, useSshStore } from '../stores/ssh';
-import { useViewStore } from '../stores/view';
+import { connectors, sshKey, sshOnly, useSshStore, type SshDevice } from '../stores/ssh';
+import { useTerminalsStore } from '../stores/terminals';
+import { terminalTab, useViewStore } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
-import { usePinsStore } from '../stores/pins';
+import { terminalOf, usePinsStore } from '../stores/pins';
 import { Logo } from './Logo';
 import type { NetworkView, Window as Pin } from '../api/types';
 import { moveTo } from '../lib/screens';
@@ -89,7 +90,22 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     const tick = setInterval(() => void useSshStore.getState().load(), 20_000);
     return () => clearInterval(tick);
   }, [via]);
-  const servers = sshOnly(nodes, useSshStore((s) => s.hosts));
+  const hosts = useSshStore((s) => s.hosts);
+  const servers = sshOnly(nodes, hosts);
+  const terms = useTerminalsStore((s) => s.terms);
+
+  /** The server of a pinned terminal and the page it is on; null when it is not known (any more). */
+  const terminalAt = (p: Pin): { d: SshDevice; page: string; device: string } | null => {
+    const from = nodes.find((x) => x.node_id === p.device_id);
+    const host = hosts[p.device_id]?.find((h) => h.id === terminalOf(p.ref).host);
+    if (!from || !host) return null;
+    const key = sshKey(from, host);
+    const n = nodes.find((x) => x.node_id === host.device_id);
+    return { d: { key, from, host }, page: n?.node_id ?? key, device: n?.name ?? host.name };
+  };
+  /** The page a pin is on. */
+  const pageOf = (p: Pin): string | undefined =>
+    p.kind !== 'terminal' || hosts[p.device_id] === undefined ? p.device_id : terminalAt(p)?.page;
 
   const collapse = (id: string) => {
     const next = collapsed.includes(id) ? collapsed.filter((x) => x !== id) : [...collapsed, id];
@@ -106,9 +122,31 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     const n = nodes.find((x) => x.node_id === p.device_id);
     if (!n) return null;
     const offline = !n.is_self && !n.online;
-    if (p.kind !== 'chat') {
-      const title = p.label ?? (p.title || (p.kind === 'port' ? `:${p.ref}` : p.ref));
-      return { p, n, title, offline, active: false, open: () => useViewStore.getState().openDevice(n.node_id) };
+    if (p.kind === 'terminal') {
+      const at = terminalAt(p);
+      if (!at) {
+        // Its device has not told its servers yet, or the server was removed.
+        if (hosts[p.device_id] !== undefined) return null;
+        return { p, device: n.name, title: p.label ?? p.title, offline, active: false, open: () => useViewStore.getState().openDevice(n.node_id) };
+      }
+      const { name } = terminalOf(p.ref);
+      const t = terms.find((x) => x.server === at.d.key && x.name === name);
+      return {
+        p,
+        device: at.device,
+        title: p.label ?? name,
+        offline,
+        active: t !== undefined && page?.device === at.page && page.tab === terminalTab(t.key),
+        open: () =>
+          moveTo(async () => {
+            const key = await useTerminalsStore.getState().openNamed(at.d, name);
+            useViewStore.getState().showPage(at.page, terminalTab(key));
+          }),
+      };
+    }
+    if (p.kind === 'port') {
+      const title = p.label ?? (p.title || `:${p.ref}`);
+      return { p, device: n.name, title, offline, active: false, open: () => useViewStore.getState().openDevice(n.node_id) };
     }
     // Chats of a device that no longer lets this one run agents stay pinned but hidden.
     if (multi && !allowed(n)) return null;
@@ -119,7 +157,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     const title = p.label ?? (t?.title || p.title || 'Untitled');
     return {
       p,
-      n,
+      device: n.name,
       title,
       offline,
       active: here && activeId === p.ref && !page,
@@ -141,7 +179,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
           key={`${p.device_id}/${p.kind}/${p.ref}`}
           pin={p}
           title={s.title}
-          device={s.n.name}
+          device={s.device}
           showDevice={showDevice}
           offline={s.offline}
           active={s.active}
@@ -247,7 +285,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                     const tried = offline && trying.includes(n.node_id);
                     const state = n.is_self ? 'this device' : n.online ? 'online' : tried ? 'connecting' : 'offline';
                     const shut = collapsed.includes(n.node_id);
-                    const pinned = rows(pins.filter((p) => p.place === 'device' && p.device_id === n.node_id), false);
+                    const pinned = rows(pins.filter((p) => p.place === 'device' && pageOf(p) === n.node_id), false);
                     const current = page?.device === n.node_id;
                     return (
                       <li key={n.node_id}>
@@ -295,24 +333,35 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                       </li>
                     );
                   })}
-                  {servers.map((d) => (
-                    <li key={d.key}>
-                      <button
-                        aria-label={`${d.host.name}, SSH only`}
-                        aria-current={page?.device === d.key ? 'page' : undefined}
-                        onClick={() => {
-                          useViewStore.getState().openDevice(d.key);
-                          onNavigate?.();
-                        }}
-                        className={`flex h-9 w-full items-center gap-2 rounded-lg pl-6 pr-2 text-left max-md:h-11 max-md:pl-9 ${
-                          page?.device === d.key ? 'bg-slate-100' : 'hover:bg-slate-100/60'
-                        }`}
-                      >
-                        <span className="truncate text-sm font-semibold text-slate-800">{d.host.name}</span>
-                        <span className="shrink-0 text-xs text-slate-400">SSH only</span>
-                      </button>
-                    </li>
-                  ))}
+                  {servers.map((d) => {
+                    const shut = collapsed.includes(d.key);
+                    const pinned = rows(pins.filter((p) => p.place === 'device' && pageOf(p) === d.key), false);
+                    const current = page?.device === d.key;
+                    return (
+                      <li key={d.key}>
+                        <div className={`flex items-center rounded-lg ${current ? 'bg-slate-100' : 'hover:bg-slate-100/60'}`}>
+                          <Fold open={!shut} label={`Pinned on ${d.host.name}`} onClick={() => collapse(d.key)} />
+                          <button
+                            aria-label={`${d.host.name}, SSH only`}
+                            aria-current={current ? 'page' : undefined}
+                            onClick={() => {
+                              useViewStore.getState().openDevice(d.key);
+                              onNavigate?.();
+                            }}
+                            className="flex h-9 min-w-0 flex-1 items-center gap-2 pr-2 text-left max-md:h-11"
+                          >
+                            <span className="truncate text-sm font-semibold text-slate-800">{d.host.name}</span>
+                            <span className="shrink-0 text-xs text-slate-400">SSH only</span>
+                          </button>
+                        </div>
+                        {!shut && pinned.length > 0 && (
+                          <ul aria-label={`Pinned on ${d.host.name}`} className="flex flex-col gap-0.5 pl-4">
+                            {pinned}
+                          </ul>
+                        )}
+                      </li>
+                    );
+                  })}
                   <li>
                     <button
                       onClick={() => useViewStore.getState().openAdd(true)}

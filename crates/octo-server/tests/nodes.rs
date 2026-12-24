@@ -4285,7 +4285,7 @@ async fn terminal_until(r: &mut Response<Body>, want: &str) -> String {
                     .decode(v["data"].as_str().unwrap())
                     .unwrap();
                 all += &String::from_utf8_lossy(&b);
-            } else {
+            } else if !e.starts_with("event: start\n") {
                 all += e;
             }
             raw = rest.to_string();

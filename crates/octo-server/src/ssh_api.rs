@@ -10,6 +10,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::StreamExt;
 use octo_core::CoreError;
 use octo_ssh::store::{self, HostStore, StoreError};
 use octo_ssh::terminal::{Event, Info, OpenError, Size, Terminals};
@@ -253,14 +254,17 @@ struct Since {
     from: u64,
 }
 
-/// Events `output` (`{at, data}`, `data` in base64), then `ended` (why) or `taken` (another
-/// reader took over). The terminal stays open when the reader goes away.
+/// Events `start` (`{written}`: bytes written so far), `output` (`{at, data}`, `data` in base64),
+/// then `ended` (why) or `taken` (another reader took over). The terminal stays open when the reader goes away.
 async fn terminal_output(
     State(c): State<Ctx>,
     Path(id): Path<String>,
     Query(q): Query<Since>,
 ) -> ApiResult<impl IntoResponse> {
     let reader = c.terminals.read(&id, q.from).ok_or(CoreError::NotFound)?;
+    let start = sse::Event::default()
+        .event("start")
+        .json_data(serde_json::json!({ "written": reader.written() }));
     let events = futures_util::stream::unfold(reader, |mut r| async move {
         let e = match r.next().await? {
             Event::Output { at, data } => sse::Event::default()
@@ -271,6 +275,7 @@ async fn terminal_output(
         };
         Some((e, r))
     });
+    let events = futures_util::stream::iter([start]).chain(events);
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 

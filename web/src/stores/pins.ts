@@ -18,6 +18,20 @@ export const chatWindow = (device: string, thread: string, title: string): Windo
   title,
 });
 
+/** A terminal belongs to the device that connects, on one of its servers, and goes by its name. */
+export const terminalWindow = (from: string, host: string, name: string): WindowRef => ({
+  device_id: from,
+  kind: 'terminal',
+  ref: `${host}/${name}`,
+  title: name,
+});
+
+/** The server and the name in the ref of a pinned terminal. */
+export function terminalOf(ref: string): { host: string; name: string } {
+  const i = ref.indexOf('/');
+  return { host: ref.slice(0, i), name: ref.slice(i + 1) };
+}
+
 const same = (p: Pin, device: string, kind: WindowKind, ref: string) =>
   p.device_id === device && p.kind === kind && p.ref === ref;
 
@@ -47,6 +61,8 @@ interface PinsState {
   unpin: (device: string, kind: WindowKind, ref: string) => Promise<void>;
   /** The user's name for a pin; empty: the window's own title. */
   rename: (device: string, kind: WindowKind, ref: string, label: string) => Promise<void>;
+  /** The window goes by another ref now (a terminal was renamed): its pin follows. */
+  move: (from: WindowRef, to: WindowRef) => Promise<void>;
   /** Drops (here) the pins of devices not in `known`; the device drops them too on its next read. */
   forgetDevices: (known: string[]) => void;
   /** Forgets everything loaded (tests). */
@@ -171,6 +187,12 @@ export const usePinsStore = create<PinsState>((set, get) => {
         }),
       );
     },
+    move: (from, to) =>
+      change((pins) =>
+        pins
+          .filter((p) => !same(p, to.device_id, to.kind, to.ref) || same(p, from.device_id, from.kind, from.ref))
+          .map((p) => (same(p, from.device_id, from.kind, from.ref) ? { ...p, ...to } : p)),
+      ),
     forgetDevices: (known) => {
       devices = known;
       show();

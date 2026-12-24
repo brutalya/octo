@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { splitRelay } from '../lib/relay';
@@ -17,6 +16,9 @@ import { useChatRow } from './ThreadRow';
 import { Row } from './Card';
 import { btn, card } from '../lib/cardStyles';
 import { SshAccess } from './SshPage';
+import { DeviceTabs } from './DeviceTabs';
+import { formatAddress } from '../lib/sshAddress';
+import { sshOf, useSshStore } from '../stores/ssh';
 import type { NodeInfo, RelayStatus, SettingsView } from '../api/types';
 
 function Dot({ on }: { on: boolean }) {
@@ -29,11 +31,9 @@ function relayHost(url: string): string {
 }
 
 /** The tabs a device offers: chats only where this device may run agents. */
-export function tabsOf(n: NodeInfo, allowed: boolean): DeviceTab[] {
+export function tabsOf(n: NodeInfo, allowed: boolean): ('overview' | 'chats')[] {
   return n.is_self || allowed ? ['overview', 'chats'] : ['overview'];
 }
-
-const tabLabel: Record<DeviceTab, string> = { overview: 'Overview', chats: 'Chats' };
 
 /** One device: how it is reached, and a tab per thing it offers. */
 /** `seq` changes when the page is opened again, so what it shows is fetched afresh. */
@@ -47,38 +47,15 @@ export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: Devi
     return () => clearInterval(tick);
   }, [n.node_id, n.is_self, n.online, seq]);
   const tabs = tabsOf(n, allowed(n));
-  const shown = tabs.includes(tab) ? tab : 'overview';
   const tried = useNodesStore((s) => s.trying.includes(n.node_id));
-  const how = deviceLink(n, tried);
+  const nodes = useNodesStore((s) => s.nodes);
+  const ways = sshOf(n.node_id, nodes, useSshStore((s) => s.hosts));
+  const how = [deviceLink(n, tried), ways[0] && `SSH ${formatAddress(ways[0].host)}`].filter(Boolean).join(' · ');
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-col border-b border-slate-200 bg-white px-4 pt-2 max-md:px-2 max-md:pt-0">
-        <h1 className="truncate text-sm font-semibold text-slate-800 max-md:hidden">{n.name}</h1>
-        <span className="truncate text-xs text-slate-500 max-md:hidden">{how}</span>
-        <div role="tablist" aria-label={n.name} className="-mb-px mt-1.5 flex gap-1 overflow-x-auto [scrollbar-width:none]">
-          {tabs.map((t) => (
-            <button
-              key={t}
-              role="tab"
-              aria-selected={shown === t}
-              onClick={() => useViewStore.getState().setTab(t)}
-              className={`flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 text-sm ${
-                shown === t ? 'border-indigo-500 font-medium text-slate-800' : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              {t === 'chats' && <MessageSquare size={14} />}
-              {tabLabel[t]}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div role="tabpanel" aria-label={tabLabel[shown]} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-2xl flex-col gap-4 px-6 py-6 max-md:px-3 max-md:py-4">
-          {shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} keeper={keeper} /> : <Chats n={n} />}
-        </div>
-      </div>
-    </div>
+    <DeviceTabs name={n.name} how={how} tabs={tabs} tab={tab} ways={ways}>
+      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} keeper={keeper} /> : <Chats n={n} />)}
+    </DeviceTabs>
   );
 }
 
