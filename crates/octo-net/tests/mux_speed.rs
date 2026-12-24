@@ -160,11 +160,11 @@ async fn a_link_that_turns_slow_does_not_hold_messages_for_long() {
     });
     let mut r = bulk(&a, &mut b).await;
     rate(&mut r, 10).await;
-    speed.store(MB as u64, Ordering::Relaxed);
+    speed.store(MB as u64 * 2 / 5, Ordering::Relaxed);
     let first = worst_message_delay(&a, &mut b, vec![r]).await;
-    println!("30 to 1 MB/s: a small message waits up to {first:?}");
-    // Under the 5 s a ping may take, or the session would be reset.
-    assert!(first < Duration::from_millis(4000), "{first:?}");
+    println!("30 to 0.4 MB/s: a small message waits up to {first:?}");
+    // One ping may miss its 5 s, the next one must not, or the session would be reset.
+    assert!(first < Duration::from_millis(7000), "{first:?}");
 }
 
 #[tokio::test(start_paused = true)]

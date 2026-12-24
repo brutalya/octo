@@ -235,6 +235,10 @@ fn the_message_rate_carries_the_byte_rate_in_mux_frames() {
             "{} msgs/s",
             l.msgs_per_sec
         );
+        assert!(
+            l.msgs_per_sec >= 1024.0,
+            "small messages at a low byte rate"
+        );
     }
     assert_eq!(
         RelayLimits::with_max_rate(200).bytes_per_sec,

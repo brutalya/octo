@@ -7,7 +7,7 @@
 //! transfers share one link, and one of them taking speed from another is no gain. The window
 //! doubles for as long as that makes the session faster, goes back when it does not, and is
 //! tried again after a pause, smaller first. When the link turns so slow that a window takes
-//! over `TOO_SLOW` to arrive, it shrinks at once. Only the receiver decides: the sender just
+//! over a second to arrive, it shrinks at once. Only the receiver decides: the sender just
 //! spends the credit it is given, so a peer of any version works.
 use std::time::Duration;
 use tokio::time::Instant;
@@ -20,8 +20,7 @@ const MIN_MEASURE: Duration = Duration::from_millis(20);
 const MAX_MEASURE: Duration = Duration::from_secs(1);
 /// Nothing read for this long: the sender had nothing to send, the measurement is void.
 const IDLE: Duration = Duration::from_secs(1);
-/// The windows in use may take this long to arrive, and shrink to `SHRINK_TO` beyond it.
-const TOO_SLOW: f64 = 1.0;
+/// A window that takes over `MAX_MEASURE` to arrive shrinks to what arrives in this many seconds.
 const SHRINK_TO: f64 = 0.5;
 const MIN_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(8);
@@ -37,6 +36,13 @@ enum Step {
     Pause(Instant),
 }
 
+/// What one stream read in the measurement `round`.
+#[derive(Default)]
+pub(crate) struct Mark {
+    round: u64,
+    got: u64,
+}
+
 pub(crate) struct Tuner {
     size: u32,
     min: u32,
@@ -45,15 +51,15 @@ pub(crate) struct Tuner {
     /// The window that gave `rate` (bytes per second).
     kept: u32,
     rate: f64,
-    /// Number of the current measurement; streams compare it to count themselves in once.
+    /// Number of the current measurement (see `Mark`).
     round: u64,
     /// The size just changed: this round still runs on the old one and is not judged.
     settling: bool,
     since: Option<Instant>,
     last: Option<Instant>,
     got: u64,
-    /// Windows of the streams read in this round: what one round trip can carry.
-    in_use: u64,
+    /// The most any one stream read in this round.
+    most: u64,
     pause: Duration,
 }
 
@@ -71,7 +77,7 @@ impl Tuner {
             since: None,
             last: None,
             got: 0,
-            in_use: 0,
+            most: 0,
             pause: MIN_PAUSE,
         }
     }
@@ -81,9 +87,9 @@ impl Tuner {
         self.size
     }
 
-    /// The application read `n` bytes of a stream whose window is `window`. `seen` is that
-    /// stream's own mark (starts at 0).
-    pub fn on_read(&mut self, now: Instant, n: usize, window: u32, seen: &mut u64) {
+    /// The application read `n` bytes of a stream whose window is `window`; `mark` is
+    /// that stream's own.
+    pub fn on_read(&mut self, now: Instant, n: usize, window: u32, mark: &mut Mark) {
         let idle = self.last.is_some_and(|l| now - l >= IDLE);
         self.last = Some(now);
         let since = match self.since {
@@ -93,26 +99,38 @@ impl Tuner {
                 return;
             }
         };
-        if *seen != self.round {
-            *seen = self.round;
-            self.in_use += u64::from(window);
+        if mark.round != self.round {
+            *mark = Mark {
+                round: self.round,
+                got: 0,
+            };
         }
+        mark.got += n as u64;
         self.got += n as u64;
+        self.most = self.most.max(mark.got);
         let took = now - since;
-        if (self.got < self.in_use || took < MIN_MEASURE) && took < MAX_MEASURE {
+        // One stream read a whole window: a round trip has passed.
+        let whole = mark.got >= u64::from(window) && took >= MIN_MEASURE;
+        if !whole && took < MAX_MEASURE {
             return;
         }
         let rate = self.got as f64 / took.as_secs_f64();
-        let in_use = self.in_use as f64;
+        let fastest = self.most as f64 / took.as_secs_f64();
         self.next_round(now);
-        if self.size > self.min && in_use > rate * TOO_SLOW {
-            // The windows in use shrink in proportion, to what arrives in `SHRINK_TO`.
-            let to = f64::from(self.size) * rate * SHRINK_TO / in_use;
-            self.rate = rate;
-            self.kept = (to as u32).max(self.min);
-            self.resize(self.kept);
-            self.rest(now);
+        if !whole && self.size > self.min {
+            // No stream got its window in time. Each stream's real window follows the size
+            // slowly, so the new size comes from the speed, never from the size before.
+            let to = ((fastest * SHRINK_TO) as u32).max(self.min);
+            if to < self.size {
+                self.rate = rate;
+                self.kept = to;
+                self.resize(to);
+                self.rest(now);
+            }
             return;
+        }
+        if window > self.size {
+            return; // still shrinking to the size
         }
         if std::mem::take(&mut self.settling) {
             return;
@@ -168,7 +186,7 @@ impl Tuner {
         self.round += 1;
         self.since = Some(now);
         self.got = 0;
-        self.in_use = 0;
+        self.most = 0;
     }
 }
 
@@ -178,16 +196,21 @@ mod tests {
 
     const K: u32 = 1024;
 
-    /// One stream read for `secs` on a link of `link` bytes/s with this round trip.
+    /// One stream read for `secs` on a link of `link` bytes/s with this round trip; the
+    /// largest size of the last second (smaller ones are tried in between).
     fn run(t: &mut Tuner, now: &mut Instant, link: f64, rtt: f64, secs: u64) -> u32 {
         let end = *now + Duration::from_secs(secs);
-        let mut seen = 0;
+        let mut mark = Mark::default();
+        let mut largest = 0;
         while *now < end {
             let speed = link.min(f64::from(t.size()) / rtt);
             *now += Duration::from_secs_f64(16_384.0 / speed);
-            t.on_read(*now, 16_384, t.size(), &mut seen);
+            t.on_read(*now, 16_384, t.size(), &mut mark);
+            if end - *now < Duration::from_secs(1) {
+                largest = largest.max(t.size());
+            }
         }
-        t.size()
+        largest
     }
 
     #[test]
@@ -218,14 +241,53 @@ mod tests {
         // 200 KB at 1 MB/s, then nothing for 5 s.
         let mut t = Tuner::new(256 * K, 8192 * K);
         let mut now = Instant::now();
-        let mut seen = 0;
+        let mut mark = Mark::default();
         for _ in 0..100 {
             for _ in 0..12 {
                 now += Duration::from_millis(16);
-                t.on_read(now, 16_384, t.size(), &mut seen);
+                t.on_read(now, 16_384, t.size(), &mut mark);
             }
             now += Duration::from_secs(5);
         }
         assert_eq!(t.size(), 256 * K);
+    }
+
+    #[test]
+    fn small_streams_next_to_a_transfer_do_not_shrink_its_window() {
+        let mut t = Tuner::new(256 * K, 2048 * K);
+        let mut now = Instant::now();
+        let grown = run(&mut t, &mut now, 8e6, 0.1, 5);
+        assert!(grown >= 1024 * K, "{grown}");
+        let mut mark = Mark::default();
+        let mut least = t.size();
+        for i in 0..3000 {
+            let speed = 8e6f64.min(f64::from(t.size()) / 0.1);
+            now += Duration::from_secs_f64(16_384.0 / speed);
+            t.on_read(now, 16_384, t.size(), &mut mark);
+            // Every tenth read a new small stream, each with a window of its own.
+            if i % 10 == 0 {
+                t.on_read(now, 200, 256 * K, &mut Mark::default());
+            }
+            least = least.min(t.size());
+        }
+        assert!(least >= 512 * K, "{least}");
+    }
+
+    #[test]
+    fn a_link_that_turns_slow_gets_the_window_that_fits_it() {
+        let mut t = Tuner::new(256 * K, 2048 * K);
+        let mut now = Instant::now();
+        assert_eq!(run(&mut t, &mut now, 50e6, 0.2, 5), 2048 * K);
+        // 1.5 MB/s; the stream's own window follows a quarter of each read behind.
+        let (mut window, mut mark) = (2048 * K, Mark::default());
+        let mut least = window;
+        for _ in 0..300 {
+            now += Duration::from_secs_f64(16_384.0 / 1.5e6);
+            t.on_read(now, 16_384, window, &mut mark);
+            window -= window.saturating_sub(t.size()).min(4096);
+            least = least.min(t.size());
+        }
+        // half a second at 1.5 MB/s
+        assert!((600_000..900_000).contains(&least), "{least}");
     }
 }

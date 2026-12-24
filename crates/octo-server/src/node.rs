@@ -42,7 +42,7 @@ use octo_net::NetError;
 use octo_net::access::{self, Action};
 use octo_net::identity::{NodeId, NodeKey};
 use octo_net::membership::{Change, MemberState, Membership, Trust};
-use octo_net::mux::{Mux, Stream};
+use octo_net::mux::{Budget, Mux, Stream};
 use octo_net::pairing::{self, PAIR_TTL, PairHost, PairingCode};
 use octo_net::relay_client::{Event, LinkStatus, LinkWaker, RelayClientConfig, RelayHandle};
 use octo_net::session::{Handled, Sessions};

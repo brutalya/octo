@@ -10,7 +10,7 @@
 //! RESET and window frames never block the read loop: if the outgoing queue is full they wait in
 //! an internal queue drained by a pump task.
 use crate::error::{NetError, Result};
-use crate::window::Tuner;
+use crate::window::{Mark, Tuner};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -22,11 +22,14 @@ use tokio::task::JoinHandle;
 /// Largest data body in one frame (whole frame stays below the 64 KB session limit).
 pub const MAX_DATA: usize = 64_000;
 pub const INITIAL_WINDOW: u32 = 262_144;
-/// Largest window a stream grows to. All streams of a session share what is over
-/// `INITIAL_WINDOW` each (`MAX_EXTRA`), so a grown session still fits the queues on the way
-/// (256 frames of 16 KiB in the relay client and in the relay) and never blocks what others send.
-pub const MAX_WINDOW: u32 = 3 << 20;
+/// Largest window a stream grows to.
+pub const MAX_WINDOW: u32 = 2 << 20;
+/// What all streams of a device together may hold beyond `INITIAL_WINDOW` each (`Budget`).
+/// The queues on the way (relay client, relay) take 256 frames; a full one holds up everything
+/// its sender sends, and what waits in them must pass well within a ping's timeout.
 const MAX_EXTRA: u32 = MAX_WINDOW - INITIAL_WINDOW;
+/// Those queues count frames, so a window holds at most this many (of the size seen lately).
+const MAX_FRAMES: u32 = MAX_WINDOW / WRITE_CHUNK as u32;
 const WRITE_CHUNK: usize = 16_384;
 /// A stream with no frame in either direction for this long is reset.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,8 +52,29 @@ enum Msg {
     Reset,
 }
 
+/// Window bytes granted beyond the initial ones. Clones share one budget: give the same one to
+/// every mux of a device.
+#[derive(Clone, Default)]
+pub struct Budget(Arc<AtomicU32>);
+
+impl Budget {
+    /// Takes up to `n` bytes; returns how many.
+    fn reserve(&self, n: u32) -> u32 {
+        let before = self.0.fetch_add(n, Ordering::SeqCst);
+        let got = n.min(MAX_EXTRA.saturating_sub(before));
+        self.release(n - got);
+        got
+    }
+
+    fn release(&self, n: u32) {
+        self.0.fetch_sub(n, Ordering::SeqCst);
+    }
+}
+
 struct StreamInner {
     id: u32,
+    /// Part of the budget this stream holds: its window is `INITIAL_WINDOW` and this.
+    extra: AtomicU32,
     send_win: Semaphore,
     inbox: mpsc::UnboundedSender<Msg>,
     /// Bytes the peer may still send; goes down on arrival, up when the app reads.
@@ -72,8 +96,7 @@ struct Shared {
     /// Next id to hand out (u64 so exhaustion is detectable).
     next_id: AtomicU64,
     base: Instant,
-    /// Window bytes granted beyond the initial ones, all streams (at most `MAX_EXTRA`).
-    extra: AtomicU32,
+    budget: Budget,
     tuner: Mutex<Tuner>,
 }
 
@@ -135,6 +158,7 @@ impl Shared {
         let (tx, rx) = mpsc::unbounded_channel();
         let inner = Arc::new(StreamInner {
             id,
+            extra: AtomicU32::new(0),
             send_win: Semaphore::new(INITIAL_WINDOW as usize),
             inbox: tx,
             credit: AtomicI64::new(INITIAL_WINDOW as i64),
@@ -161,6 +185,7 @@ impl Shared {
         if !s.mark_dead() {
             return;
         }
+        self.release_extra(s);
         let _ = s.inbox.send(Msg::Reset);
         self.map().remove(&s.id);
         if tell_peer {
@@ -168,16 +193,9 @@ impl Shared {
         }
     }
 
-    /// Takes up to `n` bytes of the session's extra window; returns how many.
-    fn reserve(&self, n: u32) -> u32 {
-        let before = self.extra.fetch_add(n, Ordering::SeqCst);
-        let got = n.min(MAX_EXTRA.saturating_sub(before));
-        self.release(n - got);
-        got
-    }
-
-    fn release(&self, n: u32) {
-        self.extra.fetch_sub(n, Ordering::SeqCst);
+    /// The peer sends nothing more on this stream: others may use its extra window.
+    fn release_extra(&self, s: &StreamInner) {
+        self.budget.release(s.extra.swap(0, Ordering::SeqCst));
     }
 
     fn forget_if_done(&self, s: &StreamInner) {
@@ -205,6 +223,7 @@ impl Drop for Mux {
         let streams: Vec<_> = self.shared.map().drain().map(|(_, s)| s).collect();
         for s in streams {
             s.mark_dead();
+            self.shared.release_extra(&s);
             let _ = s.inbox.send(Msg::Reset);
         }
     }
@@ -221,12 +240,32 @@ impl Mux {
         Self::with_idle(out, inbound, initiator, IDLE_TIMEOUT)
     }
 
+    /// Like `new`, sharing `budget` with the device's other muxes.
+    pub fn with_budget(
+        out: mpsc::Sender<Vec<u8>>,
+        inbound: mpsc::Receiver<Vec<u8>>,
+        initiator: bool,
+        budget: Budget,
+    ) -> Self {
+        Self::build(out, inbound, initiator, IDLE_TIMEOUT, budget)
+    }
+
     /// Like `new`, with an explicit per-stream idle timeout.
     pub fn with_idle(
         out: mpsc::Sender<Vec<u8>>,
         inbound: mpsc::Receiver<Vec<u8>>,
         initiator: bool,
         idle: Duration,
+    ) -> Self {
+        Self::build(out, inbound, initiator, idle, Budget::default())
+    }
+
+    fn build(
+        out: mpsc::Sender<Vec<u8>>,
+        inbound: mpsc::Receiver<Vec<u8>>,
+        initiator: bool,
+        idle: Duration,
+        budget: Budget,
     ) -> Self {
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -235,7 +274,7 @@ impl Mux {
             streams: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(if initiator { 1 } else { 2 }),
             base: Instant::now(),
-            extra: AtomicU32::new(0),
+            budget,
             tuner: Mutex::new(Tuner::new(INITIAL_WINDOW, MAX_WINDOW)),
         });
         let (accept_tx, accept_rx) = mpsc::channel(64);
@@ -259,9 +298,9 @@ impl Mux {
             shared: self.shared.clone(),
             inbox,
             read_done: false,
-            window: INITIAL_WINDOW,
             total: 0,
-            round: 0,
+            frame: WRITE_CHUNK as u32,
+            mark: Mark::default(),
             granted: tokio::time::Instant::now(),
         };
         self.shared
@@ -351,9 +390,9 @@ async fn read_loop(
                     shared: shared.clone(),
                     inbox,
                     read_done: false,
-                    window: INITIAL_WINDOW,
                     total: 0,
-                    round: 0,
+                    frame: WRITE_CHUNK as u32,
+                    mark: Mark::default(),
                     granted: tokio::time::Instant::now(),
                 };
                 if accept.try_send(s).is_err() {
@@ -383,6 +422,7 @@ async fn read_loop(
                     continue;
                 };
                 s.remote_end.store(true, Ordering::SeqCst);
+                shared.release_extra(&s);
                 let _ = s.inbox.send(Msg::End);
                 shared.forget_if_done(&s);
             }
@@ -416,12 +456,12 @@ pub struct Stream {
     shared: Arc<Shared>,
     inbox: mpsc::UnboundedReceiver<Msg>,
     read_done: bool,
-    /// This stream's window, moved towards the session's (`Shared::tuner`) as it is read.
-    window: u32,
     /// Bytes read so far.
     total: u64,
+    /// Size of the frames read lately (moving average).
+    frame: u32,
     /// See `Tuner::on_read`.
-    round: u64,
+    mark: Mark,
     /// When credit was last returned.
     granted: tokio::time::Instant,
 }
@@ -462,16 +502,17 @@ impl Stream {
         match self.inbox.recv().await {
             Some(Msg::Data(b)) => {
                 self.shared.touch(&self.inner);
-                // After the peer's END it needs no credit, only a sign of life now and then
-                // while buffered data is read; a stream both sides ended is forgotten there.
-                let needed = if self.inner.remote_end.load(Ordering::SeqCst) {
-                    !self.inner.local_end.load(Ordering::SeqCst)
-                        && self.granted.elapsed() >= SIGN_OF_LIFE
-                } else {
-                    true
-                };
-                if needed && !self.inner.dead.load(Ordering::SeqCst) {
+                let ended = self.inner.remote_end.load(Ordering::SeqCst);
+                let dead = self.inner.dead.load(Ordering::SeqCst);
+                if !ended && !dead {
                     self.return_credit(b.len());
+                } else if !dead
+                    && !self.inner.local_end.load(Ordering::SeqCst)
+                    && self.granted.elapsed() >= SIGN_OF_LIFE
+                {
+                    // The peer needs no more credit, only to hear that its data is still
+                    // being read. (A stream both sides ended is forgotten there.)
+                    self.grant(b.len() as u32);
                 }
                 Ok(Some(b))
             }
@@ -489,36 +530,42 @@ impl Stream {
 
 impl Stream {
     /// The application read `n` bytes: the peer may send as many again, more while the window
-    /// grows, fewer (at least half) while it shrinks. Every read returns something, so the
+    /// grows, fewer (at least a quarter) while it shrinks. Every read returns something, so the
     /// peer never takes a slow reader for a dead one.
     fn return_credit(&mut self, n: usize) {
         let n = n as u32; // at most `MAX_DATA`
-        let now = tokio::time::Instant::now();
-        self.granted = now;
         self.total += u64::from(n);
-        let want = {
+        self.frame = (self.frame * 31 + n).div_ceil(32);
+        let extra = self.inner.extra.load(Ordering::SeqCst);
+        let window = INITIAL_WINDOW + extra;
+        let size = {
             let mut t = self.shared.tuner.lock().unwrap_or_else(|e| e.into_inner());
-            t.on_read(now, n as usize, self.window, &mut self.round);
+            let now = tokio::time::Instant::now();
+            t.on_read(now, n as usize, window, &mut self.mark);
             t.size()
         };
         // A stream that carries little (a chat) keeps the initial window.
-        let want = u64::from(want).min(self.total.max(u64::from(INITIAL_WINDOW))) as u32;
-        let grant = if want < self.window {
-            let less = (self.window - want).min(n / 2);
-            self.window -= less;
-            self.shared.release(less);
-            n - less
+        let want = u64::from(size.min(self.frame.saturating_mul(MAX_FRAMES)))
+            .min(self.total)
+            .max(u64::from(INITIAL_WINDOW)) as u32;
+        if want < window {
+            let less = (window - want).min(n - n.div_ceil(4));
+            self.inner.extra.fetch_sub(less, Ordering::SeqCst);
+            self.shared.budget.release(less);
+            self.grant(n - less);
         } else {
-            let more = self.shared.reserve(want - self.window);
-            self.window += more;
-            n + more
-        };
+            let more = self.shared.budget.reserve(want - window);
+            self.inner.extra.fetch_add(more, Ordering::SeqCst);
+            self.grant(n + more);
+        }
+    }
+
+    fn grant(&mut self, n: u32) {
+        self.granted = tokio::time::Instant::now();
         // Before the frame goes out, so the data it allows is never over the window.
-        self.inner
-            .credit
-            .fetch_add(i64::from(grant), Ordering::SeqCst);
+        self.inner.credit.fetch_add(i64::from(n), Ordering::SeqCst);
         self.shared
-            .send_ctl(frame(self.inner.id, K_WINDOW, &grant.to_be_bytes()));
+            .send_ctl(frame(self.inner.id, K_WINDOW, &n.to_be_bytes()));
     }
 }
 
@@ -583,7 +630,7 @@ impl StreamWriter {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.shared.release(self.window - INITIAL_WINDOW);
+        self.shared.release_extra(&self.inner);
         let i = &self.inner;
         let finished = i.local_end.load(Ordering::SeqCst) && i.remote_end.load(Ordering::SeqCst);
         if !finished && i.mark_dead() {
@@ -611,25 +658,19 @@ mod tests {
     }
 
     #[test]
-    fn extra_window_is_shared_by_all_streams_and_given_back() {
-        let s = Shared {
-            out: mpsc::channel(1).0,
-            ctl: mpsc::unbounded_channel().0,
-            streams: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
-            base: Instant::now(),
-            extra: AtomicU32::new(0),
-            tuner: Mutex::new(Tuner::new(INITIAL_WINDOW, MAX_WINDOW)),
-        };
-        assert_eq!(s.reserve(MAX_EXTRA - 10), MAX_EXTRA - 10);
-        assert_eq!(s.reserve(11), 10, "only what is left");
-        assert_eq!(s.reserve(1), 0);
-        s.release(MAX_EXTRA);
-        assert_eq!(s.reserve(MAX_EXTRA), MAX_EXTRA);
+    fn a_budget_is_shared_by_its_clones_and_given_back() {
+        let (a, b) = (Budget::default(), Budget::default());
+        let a2 = a.clone();
+        assert_eq!(a.reserve(MAX_EXTRA - 10), MAX_EXTRA - 10);
+        assert_eq!(a2.reserve(11), 10, "only what is left");
+        assert_eq!(a.reserve(1), 0);
+        assert_eq!(b.reserve(5), 5, "another budget");
+        a2.release(MAX_EXTRA);
+        assert_eq!(a.reserve(MAX_EXTRA), MAX_EXTRA);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_dropped_stream_gives_its_extra_window_back() {
+    async fn a_stream_that_is_over_gives_its_extra_window_back() {
         // Round trip 100 ms, no bandwidth limit: the window grows.
         fn delay() -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
@@ -659,13 +700,14 @@ mod tests {
         while n < 64 << 20 {
             n += r.read().await.unwrap().unwrap().len();
         }
-        assert_eq!(
-            b.shared.extra.load(Ordering::SeqCst),
-            r.window - INITIAL_WINDOW
-        );
-        assert!(r.window > INITIAL_WINDOW);
+        let held = || b.shared.budget.0.load(Ordering::SeqCst);
+        assert!(held() > 0);
+        assert_eq!(held(), r.inner.extra.load(Ordering::SeqCst));
+        // Reset while its owner still holds it (a paused player): others get the window.
+        r.reset().await;
+        assert_eq!(held(), 0);
         drop(r);
-        assert_eq!(b.shared.extra.load(Ordering::SeqCst), 0);
+        assert_eq!(held(), 0);
     }
 
     /// A stream the peer (driven by hand) opened, the frames sent to it and the way in.
@@ -682,7 +724,8 @@ mod tests {
     async fn every_read_returns_credit_while_the_window_shrinks() {
         let (m, mut r, mut out, inb) = accepted().await;
         // As if grown before; the session's window is the initial one again.
-        r.window += m.shared.reserve(MAX_EXTRA);
+        let extra = m.shared.budget.reserve(MAX_EXTRA);
+        r.inner.extra.store(extra, Ordering::SeqCst);
         r.inner
             .credit
             .fetch_add(i64::from(MAX_EXTRA), Ordering::SeqCst);
@@ -693,9 +736,9 @@ mod tests {
             r.read().await.unwrap().unwrap();
             let f = out.try_recv().expect("a WINDOW frame for every read");
             assert_eq!(f[4], K_WINDOW);
-            assert!(u32::from_be_bytes(f[5..].try_into().unwrap()) >= 8192);
+            assert!(u32::from_be_bytes(f[5..].try_into().unwrap()) >= 4096);
         }
-        assert!(r.window < MAX_WINDOW);
+        assert!(r.inner.extra.load(Ordering::SeqCst) < MAX_EXTRA);
     }
 
     #[tokio::test(start_paused = true)]

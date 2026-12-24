@@ -8,7 +8,8 @@ use octo_net::mux::MAX_DATA;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const ALIVE: Duration = Duration::from_secs(15);
-const PIECE: usize = 16 * 1024;
+/// With its length in front it fills one mux frame.
+const PIECE: usize = 16 * 1024 - 2;
 const _: () =
     assert!(ALIVE.as_secs() * 3 < octo_net::mux::IDLE_TIMEOUT.as_secs() && PIECE < MAX_DATA);
 

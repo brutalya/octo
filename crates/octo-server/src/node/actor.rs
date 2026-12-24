@@ -87,6 +87,8 @@ struct Actor {
     ctl: CtlQueue,
     connecting: HashMap<NodeId, Instant>,
     out_tx: mpsc::Sender<(NodeId, Vec<u8>)>,
+    /// One for all peers: they share the relay's queue for this device.
+    windows: Budget,
 }
 
 async fn next_event(r: &mut Option<RelayHandle>) -> Option<Event> {
@@ -109,6 +111,7 @@ pub(super) async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::R
         ctl: CtlQueue::default(),
         connecting: HashMap::new(),
         out_tx,
+        windows: Budget::default(),
     };
     a.reconfigure();
     a.check_own_name().await;
@@ -609,7 +612,7 @@ impl Actor {
         let (in_tx, in_rx) = mpsc::channel(4096);
         let (open_tx, open_rx) = mpsc::channel(16);
         let initiator = self.sh.key.node_id() < peer;
-        let mux = Mux::new(mux_out_tx, in_rx, initiator);
+        let mux = Mux::with_budget(mux_out_tx, in_rx, initiator, self.windows.clone());
         let task = self.sh.spawn(peer_task(
             self.sh.clone(),
             peer,
