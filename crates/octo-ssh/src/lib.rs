@@ -7,6 +7,7 @@ pub mod client;
 pub mod config_file;
 mod detect;
 pub mod store;
+pub mod terminal;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;

@@ -51,6 +51,20 @@ Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) o
 
 Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-interactive and two-step sign-in, SSH agents and jump hosts are not supported. A device with `RemoteShell` can make this one connect to any address and try any key file path (it learns only whether the key worked).
 
+### Terminals
+
+A terminal is a shell (`xterm-256color`) over an SSH connection of its own, owned by the device that connects.
+
+| Route | What |
+|---|---|
+| `POST /api/ssh/hosts/{id}/terminals` | `{cols, rows, name?, secret?}`; `{state: "open", id, host_id, name, ended}` or `{state: "failed", check}` with the outcome of a check. 409 with 8 open on the host or 32 in all |
+| `GET /api/ssh/terminals` | Open and just ended ones, in the order they were opened |
+| `PATCH`, `DELETE /api/ssh/terminals/{id}` | `{name}`; closes |
+| `GET /api/ssh/terminals/{id}/output?from=N` | Event stream: `output` `{at, data}` (`at`: bytes written before, `data`: base64), then `ended` `{reason: "exited", code}` / `{reason: "lost"}`, or `taken` when another reader took over |
+| `POST .../input`, `POST .../size` | `{data}` (text; send one request after another), `{cols, rows}`. 404 once it has ended |
+
+One reader at a time. While it lags, the server is held back, so nothing is lost; without a reader the newest 256 KB are kept (in memory only, never on disk) and `from` goes on where the reader was. A terminal is closed by `DELETE`, when its host is removed or gets another user or address, when the server misses three keepalives (15 s apart), after 10 minutes without a reader, and when the node stops. Any device with `RemoteShell` can read and use the terminals of this one.
+
 ## Adding a device
 
 "Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.

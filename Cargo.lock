@@ -3723,6 +3723,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "futures-util",
  "http-body-util",
  "octo-core",
  "octo-net",

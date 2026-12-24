@@ -19,6 +19,10 @@ const MAX_OUTPUT: usize = 16 * 1024;
 /// A connection nothing passes through is closed after this.
 const IDLE: Duration = Duration::from_secs(60);
 
+/// A terminal may be silent for long: the server is asked for a sign of life this often, and
+/// is gone when it misses three.
+const ALIVE: Duration = Duration::from_secs(15);
+
 /// Longest wait for one address of a server.
 const PER_ADDRESS: Duration = Duration::from_secs(4);
 
@@ -49,7 +53,7 @@ pub(crate) fn expand(path: &str) -> Option<PathBuf> {
 }
 
 /// Accepts only the trusted host key; anything else ends the connection before sign-in.
-struct Verify {
+pub(crate) struct Verify {
     trusted: Option<String>,
     refused: Arc<Mutex<Option<CheckResult>>>,
 }
@@ -85,8 +89,8 @@ impl Drop for Pump {
     }
 }
 
-struct Connection {
-    session: Handle<Verify>,
+pub(crate) struct Connection {
+    pub(crate) session: Handle<Verify>,
     _pump: Pump,
 }
 
@@ -131,8 +135,9 @@ async fn dial(addrs: &[SocketAddr], each: Duration) -> std::io::Result<TcpStream
 }
 
 impl Connection {
-    /// Connects and checks the host key; nothing about the user is sent yet.
-    async fn open(t: &Target) -> Result<Self, CheckResult> {
+    /// Connects and checks the host key; nothing about the user is sent yet. `stay`: the
+    /// connection is kept while nothing passes through it.
+    async fn open(t: &Target, stay: bool) -> Result<Self, CheckResult> {
         let mut addrs = tokio::net::lookup_host((t.host.as_str(), t.port))
             .await
             .map_err(|_| unreachable("host not found"))?
@@ -152,7 +157,11 @@ impl Connection {
             refused: refused.clone(),
         };
         let mut config = client::Config::default();
-        config.inactivity_timeout = Some(IDLE);
+        if stay {
+            config.keepalive_interval = Some(ALIVE);
+        } else {
+            config.inactivity_timeout = Some(IDLE);
+        }
         match client::connect_stream(Arc::new(config), ours, verify).await {
             Ok(session) => Ok(Self {
                 session,
@@ -279,20 +288,31 @@ fn load_key(path: &str, passphrase: Option<&Secret>) -> Result<PrivateKey, Check
         .map_err(|_| CheckResult::NeedsPassphrase { wrong: true })
 }
 
+/// A connection signed in to `target`, or why there is none.
+pub(crate) async fn sign_in_to(
+    target: Target,
+    given: Option<Secret>,
+    limits: Timeouts,
+    stay: bool,
+) -> Result<Connection, CheckResult> {
+    let end = Instant::now() + limits.total;
+    let mut c = timeout(limits.connect, Connection::open(&target, stay))
+        .await
+        .map_err(|_| unreachable("no answer"))??;
+    timeout_at(end, c.sign_in(&target.user, target.auth, given))
+        .await
+        .map_err(|_| unreachable("no answer"))??;
+    Ok(c)
+}
+
 /// Connects once, signs in and looks at what runs there; the connection is closed when this
 /// returns or is dropped. `given` is a password or passphrase for this attempt only.
 pub async fn check(target: Target, given: Option<Secret>, limits: Timeouts) -> CheckResult {
     let end = Instant::now() + limits.total;
-    let mut c = match timeout(limits.connect, Connection::open(&target)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(r)) => return r,
-        Err(_) => return unreachable("no answer"),
+    let c = match sign_in_to(target, given, limits, false).await {
+        Ok(c) => c,
+        Err(r) => return r,
     };
-    match timeout_at(end, c.sign_in(&target.user, target.auth, given)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(r)) => return r,
-        Err(_) => return unreachable("no answer"),
-    }
     let found = timeout_at(end, c.detect()).await;
     CheckResult::Ok(found.ok().flatten().unwrap_or_default())
 }

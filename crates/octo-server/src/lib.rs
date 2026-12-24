@@ -38,15 +38,30 @@ pub use files_root_api::{NativeFolders, OpenFolder, PickFolder};
 
 type Shared = Arc<Hub>;
 
-/// Serves `app` on `listener` until `shutdown` resolves, then drains connections.
+/// Longest wait for open connections at the end: an event stream (a terminal, a run) goes on.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Serves `app` on `listener` until `shutdown` resolves, then drains connections for a while.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        shutdown.await;
+        let _ = stopping.send(());
+    };
+    let drained = async {
+        if stopped.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(DRAIN).await;
+    };
+    tokio::select! {
+        r = axum::serve(listener, app).with_graceful_shutdown(shutdown) => r,
+        () = drained => Ok(()),
+    }
 }
 
 /// Router for the separate relay listener: only `/relay` (WebSocket) and `/healthz`.
