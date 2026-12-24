@@ -33,6 +33,11 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
   const [trustPrivate, setTrustPrivate] = useState(false);
   const [allowAgents, setAllowAgents] = useState(false);
   const seen = useRef(false);
+  // The effects below outlive a render: they call what the last one passed.
+  const latest = useRef({ setError, onJoining, onEnd });
+  useEffect(() => {
+    latest.current = { setError, onJoining, onEnd };
+  });
 
   useEffect(() => {
     let stopped = false;
@@ -54,12 +59,12 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
         setMode({ kind: 'invite', code: st.invite.code, expires: st.invite.expires_at });
       } else if (st.stage === 'finishing') {
         setMode({ kind: 'finishing' });
-        onJoining();
+        latest.current.onJoining();
       } else if (st.stage !== 'idle') {
         setMode({ kind: 'joining' });
-        onJoining();
+        latest.current.onJoining();
       } else if (st.error) {
-        setError(st.error);
+        latest.current.setError(st.error);
       }
     };
     void resume();
@@ -108,9 +113,9 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
         if (ended) {
           seen.current = false;
           reset();
-          setError(st.error);
+          latest.current.setError(st.error);
           void useNodesStore.getState().load();
-          onEnd(st.error);
+          latest.current.onEnd(st.error);
           return;
         }
         if (st?.stage === 'finishing' && seen.current) {

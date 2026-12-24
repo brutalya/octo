@@ -3,7 +3,7 @@ import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
-  Window as PinnedWindow,
+  Window as PinnedWindow, SshCheck, SshHost, SshServer, SshSuggestion,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
@@ -203,6 +203,26 @@ export const api = {
   nodes: async (): Promise<NodeInfo[]> => {
     const n: unknown = await (await request('/nodes', undefined, true)).json();
     return Array.isArray(n) ? (n as NodeInfo[]) : [];
+  },
+  /** SSH servers of a device (`null`: this one), whatever device is open. */
+  sshHosts: async (via: string | null): Promise<SshHost[]> => (await requestAt(baseOf(via), '/ssh/hosts')).json(),
+  sshSuggestions: async (via: string | null): Promise<SshSuggestion[]> =>
+    (await requestAt(baseOf(via), '/ssh/suggestions')).json(),
+  /** Connects once with what the form has; nothing is kept. */
+  sshCheck: async (via: string | null, server: SshServer & { host_key: string | null; secret?: string }): Promise<SshCheck> =>
+    (await requestAt(baseOf(via), '/ssh/check', jsonInit('POST', server))).json(),
+  /** Connects once to a saved server; `secret`: the password or key passphrase, for this once. */
+  sshCheckHost: async (via: string | null, id: string, secret?: string): Promise<SshCheck> =>
+    (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}/check`, jsonInit('POST', { secret }))).json(),
+  sshAdd: async (via: string | null, server: SshServer & { name: string; host_key: string | null; device_id: string | null }): Promise<SshHost> =>
+    (await requestAt(baseOf(via), '/ssh/hosts', jsonInit('POST', server))).json(),
+  sshPatch: async (via: string | null, id: string, patch: Partial<SshServer> & { name?: string }): Promise<SshHost> =>
+    (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}`, jsonInit('PATCH', patch))).json(),
+  /** `replaces`: the trusted key the new one takes the place of. */
+  sshTrust: async (via: string | null, id: string, fingerprint: string, replaces?: string): Promise<SshHost> =>
+    (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}/trust-key`, jsonInit('POST', { fingerprint, replaces }))).json(),
+  sshRemove: async (via: string | null, id: string): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
   pairingInvite: async (): Promise<PairingInvite> =>
     (await request('/pairing/invite', { method: 'POST' }, true)).json(),

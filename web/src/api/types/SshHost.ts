@@ -8,4 +8,8 @@ export type SshHost = { id: string, name: string, user: string, host: string, po
 /**
  * SHA-256 fingerprint of the host key the user trusted; `null` before the first connect.
  */
-host_key: string | null, };
+host_key: string | null, 
+/**
+ * The network device this server is; `null`: known by SSH only.
+ */
+device_id: string | null, };

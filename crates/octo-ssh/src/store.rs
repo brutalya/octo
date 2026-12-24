@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 const MAX_HOSTS: usize = 200;
 const MAX_NAME: usize = 200;
+const MAX_ID: usize = 128;
 const MAX_HOST: usize = 253;
 const MAX_USER: usize = 128;
 const MAX_PATH: usize = 4096;
@@ -52,6 +53,8 @@ struct Host {
     auth: StoredAuth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +85,7 @@ impl Host {
                 },
             },
             host_key: self.host_key.clone(),
+            device_id: self.device_id.clone(),
         }
     }
 
@@ -140,6 +144,54 @@ fn is_fingerprint(s: &str) -> bool {
         b.len() == 43
             && b.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+    })
+}
+
+fn check_key_path(path: &str) -> Result<()> {
+    if path.len() > MAX_PATH || crate::client::expand(path).is_none() {
+        return Err(StoreError::Invalid(
+            "key must be an absolute path or start with ~/",
+        ));
+    }
+    Ok(())
+}
+
+fn check_password(p: &Secret) -> Result<()> {
+    if p.expose().is_empty() || p.expose().len() > MAX_PASSWORD {
+        return Err(StoreError::Invalid("password is empty or too long"));
+    }
+    Ok(())
+}
+
+fn check_fingerprint(s: &str) -> Result<()> {
+    if !is_fingerprint(s) {
+        return Err(StoreError::Invalid("not a SHA256 fingerprint"));
+    }
+    Ok(())
+}
+
+/// A server that is not in the store (yet), checked as if it were added.
+pub fn draft(new: NewHost) -> Result<Target> {
+    let host = bare(&new.host).to_string();
+    check_server(&new.user, &host, new.port)?;
+    new.host_key.as_deref().map_or(Ok(()), check_fingerprint)?;
+    let auth = match new.auth {
+        AuthInput::Key { path } => {
+            let path = path.trim();
+            check_key_path(path)?;
+            Auth::Key(path.into())
+        }
+        AuthInput::Password { password } => {
+            password.as_ref().map_or(Ok(()), check_password)?;
+            Auth::Password(password)
+        }
+    };
+    Ok(Target {
+        user: new.user,
+        host,
+        port: new.port,
+        auth,
+        host_key: new.host_key,
     })
 }
 
@@ -207,21 +259,14 @@ impl HostStore {
         h.auth = match auth {
             AuthInput::Key { path } => {
                 let path = path.trim();
-                if path.len() > MAX_PATH || crate::client::expand(path).is_none() {
-                    return Err(StoreError::Invalid(
-                        "key must be an absolute path or start with ~/",
-                    ));
-                }
+                check_key_path(path)?;
                 StoredAuth::Key { path: path.into() }
             }
             AuthInput::Password { password: None } => StoredAuth::Password { sealed: None },
             AuthInput::Password { password: Some(p) } => {
-                let p = p.expose();
-                if p.is_empty() || p.len() > MAX_PASSWORD {
-                    return Err(StoreError::Invalid("password is empty or too long"));
-                }
+                check_password(&p)?;
                 let key = Key::load_or_create(&self.key_path)?;
-                let sealed = crypto::encrypt(&key, p.as_bytes(), &h.aad())?;
+                let sealed = crypto::encrypt(&key, p.expose().as_bytes(), &h.aad())?;
                 StoredAuth::Password {
                     sealed: Some(STANDARD.encode(sealed)),
                 }
@@ -238,6 +283,10 @@ impl HostStore {
     pub fn add(&self, mut new: NewHost) -> Result<HostView> {
         new.host = bare(&new.host).to_string();
         check_server(&new.user, &new.host, new.port)?;
+        new.host_key.as_deref().map_or(Ok(()), check_fingerprint)?;
+        if new.device_id.as_deref().is_some_and(|d| !plain(d, MAX_ID)) {
+            return Err(StoreError::Invalid("not a device id"));
+        }
         let name = one_line(new.name.as_deref().unwrap_or_default());
         let mut h = Host {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -250,7 +299,8 @@ impl HostStore {
             host: new.host,
             port: new.port,
             auth: StoredAuth::Password { sealed: None },
-            host_key: None,
+            host_key: new.host_key,
+            device_id: new.device_id,
         };
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = self.load()?;
@@ -312,9 +362,7 @@ impl HostStore {
         fingerprint: &str,
         replaces: Option<&str>,
     ) -> Result<HostView> {
-        if !is_fingerprint(fingerprint) {
-            return Err(StoreError::Invalid("not a SHA256 fingerprint"));
-        }
+        check_fingerprint(fingerprint)?;
         self.change(id, |h| {
             match h.host_key.as_deref() {
                 Some(held) if held != fingerprint && replaces != Some(held) => {

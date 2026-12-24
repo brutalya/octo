@@ -39,9 +39,10 @@ Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) o
 
 | Route | What |
 |---|---|
-| `GET /api/ssh/hosts` | `[{id, name, user, host, port, auth, host_key}]`; `auth` is `{kind: "key", path}` or `{kind: "password", saved}`. A password is never returned |
-| `POST /api/ssh/hosts` | `{name?, user, host, port = 22, auth}`, 201. `auth`: `{kind: "key", path}` (absolute or `~/...`) or `{kind: "password", password?}` (saved only when given) |
+| `GET /api/ssh/hosts` | `[{id, name, user, host, port, auth, host_key, device_id}]`; `device_id` names the network device this server is, `null` for one known by SSH only; `auth` is `{kind: "key", path}` or `{kind: "password", saved}`. A password is never returned |
+| `POST /api/ssh/hosts` | `{name?, user, host, port = 22, auth, host_key?, device_id?}`, 201. `host_key`: the fingerprint the user confirmed. `auth`: `{kind: "key", path}` (absolute or `~/...`) or `{kind: "password", password?}` (saved only when given) |
 | `PATCH`, `DELETE /api/ssh/hosts/{id}` | Changes the given fields; removes the host |
+| `POST /api/ssh/check` | The body of `POST /api/ssh/hosts` and `secret?`: checks a server before it is added, nothing is kept; answers as below |
 | `POST /api/ssh/hosts/{id}/check` | `{secret?}`: password or key passphrase for this attempt. Connects once, 200 with `state` (below) |
 | `POST /api/ssh/hosts/{id}/trust-key` | `{fingerprint, replaces?}`. Replacing a trusted key needs the old fingerprint in `replaces`, else 409 |
 | `GET /api/ssh/suggestions` | Hosts of `~/.ssh/config` (`Host`, `HostName`, `User`, `Port`, `IdentityFile`; patterns, `Match` and `Include` are skipped) |
@@ -52,7 +53,11 @@ Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-
 
 ## Adding a device
 
-"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today that is Relay.
+"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.
+
+SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
+
+A server that is no network device is listed in the sidebar as "SSH only", with a page of its own (Connection, Edit, Remove). It has no online dot: nothing is connected to it. A network device gets SSH access on its page ("Add SSH access"), which links the host to it by `device_id`; when that device leaves the network, the host shows as "SSH only". Edit tries a changed key or address before saving; a changed host key is shown next to the saved one and trusted only by choice. The list of servers is not stored in the browser.
 
 ## Tasks, in order
 

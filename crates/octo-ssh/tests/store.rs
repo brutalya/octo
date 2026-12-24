@@ -19,7 +19,30 @@ fn with_password(host: &str) -> NewHost {
         auth: AuthInput::Password {
             password: Some(Secret::new("hunter2-plain")),
         },
+        host_key: None,
+        device_id: None,
     }
+}
+
+#[test]
+fn a_host_can_come_with_the_key_the_user_confirmed_and_its_device() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let mut new = with_password("srv.example.com");
+    new.host_key = Some(KEY_A.into());
+    new.device_id = Some("a1b2".into());
+    let v = s.add(new).unwrap();
+    assert_eq!(v.host_key.as_deref(), Some(KEY_A));
+    assert_eq!(v.device_id.as_deref(), Some("a1b2"));
+    assert_eq!(open(d.path()).list().unwrap(), vec![v]);
+
+    let mut bad = with_password("srv.example.com");
+    bad.host_key = Some("SHA256:short".into());
+    assert!(matches!(s.add(bad), Err(StoreError::Invalid(_))));
+    let mut bad = with_password("srv.example.com");
+    bad.device_id = Some("a b".into());
+    assert!(matches!(s.add(bad), Err(StoreError::Invalid(_))));
+    assert_eq!(s.list().unwrap().len(), 1);
 }
 
 fn saved(s: &HostStore, id: &str) -> Option<String> {

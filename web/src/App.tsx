@@ -15,6 +15,9 @@ import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
 import { useViewStore } from './stores/view';
 import { DevicePage } from './components/DevicePage';
+import { SshPage } from './components/SshPage';
+import { sshOnly, useSshStore } from './stores/ssh';
+import { formatAddress } from './lib/sshAddress';
 import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
 import { deviceLink } from './lib/deviceLink';
@@ -34,6 +37,9 @@ export function App() {
   const page = useViewStore((s) => s.page);
   const pageNode = useNodesStore((s) => (page ? s.nodes.find((n) => n.node_id === page.device) : undefined));
 
+  const pageNodes = useNodesStore((s) => s.nodes);
+  const sshHosts = useSshStore((s) => s.hosts);
+  const pageServer = page ? sshOnly(pageNodes, sshHosts).find((d) => d.key === page.device) : undefined;
   const pageTried = useNodesStore((s) => page !== null && s.trying.includes(page.device));
 
   const phone = useIsPhone();
@@ -230,11 +236,11 @@ export function App() {
   const body = (
     <>
       {notice && <div className="px-4 pt-2 text-xs text-slate-500">{notice}</div>}
-      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : chat}
+      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : pageServer ? <SshPage key={pageServer.key} d={pageServer} /> : chat}
     </>
   );
   // The device page replaces the open chat; the chat comes back when the page closes.
-  const chatShown = !(page && pageNode);
+  const chatShown = !(page && pageNode) && !pageServer;
 
   if (!phone) {
     return (
@@ -264,10 +270,13 @@ export function App() {
         </button>
         <div className="flex min-w-0 flex-1 flex-col items-center leading-tight">
           <div className="max-w-full truncate text-sm font-semibold text-slate-800">
-            {page && pageNode ? pageNode.name : active ? active.title || 'Untitled' : ''}
+            {page && pageNode ? pageNode.name : pageServer ? pageServer.host.name : active ? active.title || 'Untitled' : ''}
           </div>
           {page && pageNode && <div className="max-w-full truncate text-xs text-slate-400">{deviceLink(pageNode, pageTried)}</div>}
-          {!(page && pageNode) && (remote || active) && (
+          {pageServer && (
+            <div className="max-w-full truncate text-xs text-slate-400">SSH {formatAddress(pageServer.host)}</div>
+          )}
+          {chatShown && (remote || active) && (
             <div className="flex max-w-full items-center gap-1.5 truncate text-xs text-slate-400">
               {remote && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${offline ? 'bg-slate-300' : 'bg-emerald-500'}`} />}
               {[remote && `on ${remote}`, active?.provider].filter(Boolean).join(' · ')}
