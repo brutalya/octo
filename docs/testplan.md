@@ -159,11 +159,11 @@ Spec: `docs/private-folders.md`. Continues from S1 (A, B, C all `full`) unless s
 | ID | Steps | Expected |
 |---|---|---|
 | U1 | Reload A's UI with B and C online | Own chats and files < 1 s; B and C sections < 1 s from cache; sample the DOM every 100 ms for 5 s: no section disappears or reappears |
-| U2 | Reload with B offline | B's section stays with the reconnect marker; no raw error text anywhere, also not in the right panel |
+| U2 | Reload with B offline | B's sidebar row stays with a Reconnect button ("connecting" shows only while a connection is tried, up to 20 s); no raw error text anywhere, also not in the right panel |
 | U3 | Reload while the remembered device is offline | The center shows something useful (not an empty "Start a thread" while chats exist) |
 | U4 | Pair A and B entirely through the UI (Add device, Join a network, SAS card on both) | Same result as P1; both UIs show the other device without a reload |
 | U5 | UI pairing where one side fails | The failing side shows an error; the other side does not show a new device |
-| U6 | Settings, Network: open a device row, change "Access to Private" (turning it on asks a confirm) and agents, reload | Values persist and match the API |
+| U6 | Settings, Network: open a device row (it opens the device page), on its Overview change the Private level (No access / Keeps encrypted copies / Full access; only Full access asks a confirm) and the run agents switch, reload | Values persist and match the API |
 | U7 | Files panel with A, B, C and one of them offline | One Public list, markers per device, "… is offline · Reconnect" line; "Connecting to …" while it is tried |
 | U8 | Mobile width (390 px) for U1, U2, U7 | Usable, no overflow |
 
