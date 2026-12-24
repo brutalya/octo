@@ -1,4 +1,3 @@
-import type React from 'react';
 import { useEffect, useState } from 'react';
 import { MessageSquare } from 'lucide-react';
 import { api } from '../api/client';
@@ -15,21 +14,10 @@ import { Spinner } from './Spinner';
 import { DeviceControls } from './DeviceControls';
 import { NameForm } from './DeviceName';
 import { useChatRow } from './ThreadRow';
+import { Row } from './Card';
+import { btn, card } from '../lib/cardStyles';
+import { SshAccess } from './SshPage';
 import type { NodeInfo, RelayStatus, SettingsView } from '../api/types';
-
-const card = 'flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4';
-const btn =
-  'flex h-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 px-3.5 text-sm text-slate-700 hover:bg-slate-100 max-md:h-11';
-
-function Row({ label, children, action }: { label: string; children: React.ReactNode; action?: React.ReactNode }) {
-  return (
-    <div className="flex min-h-9 items-center gap-3">
-      <span className="w-32 shrink-0 text-sm text-slate-500 max-md:w-24">{label}</span>
-      <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-slate-800">{children}</span>
-      {action}
-    </div>
-  );
-}
 
 function Dot({ on }: { on: boolean }) {
   return <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${on ? 'bg-emerald-500' : 'bg-slate-300'}`} />;
@@ -191,6 +179,7 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
           {tried && !relayOn ? <Spinner /> : <Dot on={relayOn} />}
           <span className="min-w-0 break-words">{relayLine}</span>
         </Row>
+        {!n.is_self && <SshAccess n={n} />}
       </section>
     </>
   );

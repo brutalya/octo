@@ -2,17 +2,24 @@ import { useEffect } from 'react';
 import { useDevicesStore } from '../stores/devices';
 import { useNodesStore } from '../stores/nodes';
 import { useThreadsStore } from '../stores/threads';
+import { sshOnly, useSshStore } from '../stores/ssh';
 import { useViewStore, type DeviceTab } from '../stores/view';
 import { pushLayer, sweepLayers } from './back';
 
 /** What the main area shows: a device page, or a chat of a device (`null`: this one). */
 type Screen = { device: string; tab: DeviceTab; keeper?: boolean } | { node: string | null; chat: string };
 
+/** A device of the network, or a server known by SSH only. */
+function isDevice(id: string): boolean {
+  const { nodes } = useNodesStore.getState();
+  return nodes.some((n) => n.node_id === id) || sshOnly(nodes, useSshStore.getState().hosts).some((d) => d.key === id);
+}
+
 /** The screen shown now; null when none is (nothing open yet, a list still loading). */
 function here(): Screen | null {
   const { page } = useViewStore.getState();
-  const { nodes, selectedId } = useNodesStore.getState();
-  if (page && nodes.some((n) => n.node_id === page.device)) return { device: page.device, tab: page.tab, keeper: page.keeper };
+  const { selectedId } = useNodesStore.getState();
+  if (page && isDevice(page.device)) return { device: page.device, tab: page.tab, keeper: page.keeper };
   const chat = useThreadsStore.getState().activeId;
   return chat === null ? null : { node: selectedId, chat };
 }
@@ -26,7 +33,7 @@ function same(a: Screen, b: Screen | null): boolean {
 /** Whether the screen can still be shown: its device and chat are there and let this one in. */
 function exists(s: Screen): boolean {
   const { nodes, selectedId } = useNodesStore.getState();
-  if ('device' in s) return nodes.some((n) => n.node_id === s.device);
+  if ('device' in s) return isDevice(s.device);
   const { access, lists } = useDevicesStore.getState();
   if (s.node !== null && (!nodes.some((n) => n.node_id === s.node) || access[s.node]?.agents === false)) return false;
   const { threads } = useThreadsStore.getState();
@@ -103,7 +110,7 @@ export function moveTo(go: () => void | Promise<void>): void {
 /** Keeps back from standing on screens that are gone or shown already; used once, by App. */
 export function useScreenSweep(): void {
   useEffect(() => {
-    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore].map((s) => s.subscribe(sweepLayers));
+    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore, useSshStore].map((s) => s.subscribe(sweepLayers));
     return () => stop.forEach((f) => f());
   }, []);
 }

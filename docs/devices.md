@@ -53,7 +53,11 @@ Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-
 
 ## Adding a device
 
-"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today that is Relay.
+"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.
+
+SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
+
+A server that is no network device is listed in the sidebar as "SSH only", with a page of its own (Connection, Edit, Remove). It has no online dot: nothing is connected to it. A network device gets SSH access on its page ("Add SSH access"), which links the host to it by `device_id`; when that device leaves the network, the host shows as "SSH only". Edit tries a changed key or address before saving; a changed host key is shown next to the saved one and trusted only by choice. The list of servers is not stored in the browser.
 
 ## Tasks, in order
 

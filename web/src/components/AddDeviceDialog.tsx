@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { X } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
+import { sshKey } from '../stores/ssh';
 import { useViewStore } from '../stores/view';
+import { Dialog } from './Dialog';
 import { NameForm } from './DeviceName';
 import { JoinForm, PairingCard } from './Pairing';
-import { useBack } from '../lib/back';
+import { Segmented } from './Segmented';
+import { SshForm } from './SshForm';
 import { errMsg } from '../lib/format';
 import { GUEST_NOTE } from '../lib/pairing';
 import { primary } from '../lib/styles';
 import { usePairing, type Pairing } from '../lib/usePairing';
 import type { NetworkView, NodeInfo, SettingsView } from '../api/types';
+
+const TITLE = 'Add device';
+type Way = 'relay' | 'ssh';
+const WAYS: { value: Way; label: string }[] = [{ value: 'relay', label: 'Relay' }, { value: 'ssh', label: 'SSH' }];
 
 interface Props {
   pairing: Pairing;
@@ -26,27 +32,7 @@ interface Props {
 
 /** The dialog itself. Closing it leaves a code that is out valid; Cancel ends it. */
 export function AddDevice({ pairing, net, selfName, members, error, onClose, children }: Props) {
-  useBack(true, onClose);
-  const box = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const before = document.activeElement;
-    box.current?.focus();
-    return () => {
-      if (before instanceof HTMLElement) before.focus();
-    };
-  }, []);
-
-  // On window in the capture phase: Escape closes this dialog only, not Settings under it.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      onClose();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  const [way, setWay] = useState<Way>('relay');
 
   // In a network the code is what the dialog is for: ask for one unless a pairing already runs.
   const asked = useRef(false);
@@ -91,37 +77,32 @@ export function AddDevice({ pairing, net, selfName, members, error, onClose, chi
     content = <p className="text-sm text-slate-500">Getting a code</p>;
   }
 
+  const ways = !children && (
+    <Segmented label="How to add" value={way} options={WAYS} onChange={setWay} />
+  );
+  if (way === 'ssh') {
+    return (
+      <SshForm
+        title={TITLE}
+        top={ways}
+        onClose={onClose}
+        onSaved={(from, host) => {
+          onClose();
+          useViewStore.getState().openDevice(sshKey(from, host));
+        }}
+      />
+    );
+  }
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center p-4 max-md:p-0">
-      <div className="absolute inset-0 bg-slate-900/30" onClick={onClose} />
-      <div
-        ref={box}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="add-device-title"
-        className="relative flex max-h-[85vh] w-full max-w-md flex-col gap-4 overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-xl outline-none max-md:h-full max-md:max-h-none max-md:max-w-none max-md:rounded-none max-md:border-0 max-md:p-4"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h2 id="add-device-title" className="text-base font-semibold text-slate-800">
-            Add device
-          </h2>
-          <button
-            aria-label="Close"
-            onClick={onClose}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 max-md:h-11 max-md:w-11"
-          >
-            <X size={16} />
-          </button>
-        </div>
-        {error && (
-          <p role="alert" className="text-sm text-red-500">
-            {error}
-          </p>
-        )}
-        {content}
-      </div>
-    </div>
+    <Dialog title={TITLE} onClose={onClose}>
+      {ways}
+      {error && (
+        <p role="alert" className="text-sm text-red-500">
+          {error}
+        </p>
+      )}
+      {content}
+    </Dialog>
   );
 }
 

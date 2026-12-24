@@ -8,6 +8,7 @@ import { PinnedRow } from './PinnedRow';
 import { api } from '../api/client';
 import { useThreadsStore } from '../stores/threads';
 import { useDevicesStore } from '../stores/devices';
+import { connectors, sshOnly, useSshStore } from '../stores/ssh';
 import { useViewStore } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { usePinsStore } from '../stores/pins';
@@ -78,6 +79,17 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     const tick = setInterval(() => void useDevicesStore.getState().load(), 20_000);
     return () => clearInterval(tick);
   }, [reach]);
+
+  // After the access answers are in: they say which devices share their servers with this one.
+  const access = useDevicesStore((s) => s.access);
+  const via = connectors(nodes, access).map((n) => n.node_id).join(',');
+  useEffect(() => {
+    if (!via) return;
+    void useSshStore.getState().load();
+    const tick = setInterval(() => void useSshStore.getState().load(), 20_000);
+    return () => clearInterval(tick);
+  }, [via]);
+  const servers = sshOnly(nodes, useSshStore((s) => s.hosts));
 
   const collapse = (id: string) => {
     const next = collapsed.includes(id) ? collapsed.filter((x) => x !== id) : [...collapsed, id];
@@ -283,6 +295,24 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                       </li>
                     );
                   })}
+                  {servers.map((d) => (
+                    <li key={d.key}>
+                      <button
+                        aria-label={`${d.host.name}, SSH only`}
+                        aria-current={page?.device === d.key ? 'page' : undefined}
+                        onClick={() => {
+                          useViewStore.getState().openDevice(d.key);
+                          onNavigate?.();
+                        }}
+                        className={`flex h-9 w-full items-center gap-2 rounded-lg pl-6 pr-2 text-left max-md:h-11 max-md:pl-9 ${
+                          page?.device === d.key ? 'bg-slate-100' : 'hover:bg-slate-100/60'
+                        }`}
+                      >
+                        <span className="truncate text-sm font-semibold text-slate-800">{d.host.name}</span>
+                        <span className="shrink-0 text-xs text-slate-400">SSH only</span>
+                      </button>
+                    </li>
+                  ))}
                   <li>
                     <button
                       onClick={() => useViewStore.getState().openAdd(true)}
