@@ -171,7 +171,8 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
         <code className="select-all break-all rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-800">{step.fingerprint}</code>
         <div className="flex justify-end gap-2">
           <button onClick={back} className={btn}>Cancel</button>
-          <button disabled={busy} onClick={() => void check(draft, { trust: step.fingerprint })} className={primary}>
+          {/* Keyed: a second press meant for this one must not reach the other question. */}
+          <button key="trust" disabled={busy} onClick={() => void check(draft, { trust: step.fingerprint })} className={primary}>
             Trust and connect
           </button>
         </div>
@@ -194,7 +195,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
         </dl>
         <div className="flex justify-end gap-2">
           <button onClick={back} className={btn}>Close</button>
-          <button disabled={busy} onClick={() => void check(draft, { trust: step.fingerprint })} className={btn}>
+          <button key="trust-new" disabled={busy} onClick={() => void check(draft, { trust: step.fingerprint })} className={btn}>
             Trust the new key
           </button>
         </div>
