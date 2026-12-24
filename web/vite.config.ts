@@ -7,6 +7,8 @@ export default defineConfig({
   server: {
     proxy: { '/api': { target: 'http://127.0.0.1:7878', changeOrigin: true } },
   },
+  // With older targets esbuild breaks `let x; f(x ||= {})` in @xterm/xterm (see termBuild.test.ts).
+  build: { target: 'es2021' },
   test: {
     globals: true,
     environment: 'jsdom',

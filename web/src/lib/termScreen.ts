@@ -32,17 +32,31 @@ function theme() {
 }
 
 /** One finger scrolls: the emulator knows the wheel only. */
-function scrollByTouch(el: HTMLElement): void {
+function scrollByTouch(el: HTMLElement, term: Terminal): void {
   let y: number | null = null;
+  /** Of a line, in pixels: moved but not scrolled yet. */
+  let rest = 0;
   el.addEventListener('touchstart', (e) => {
     y = e.touches.length === 1 ? e.touches[0].clientY : null;
+    rest = 0;
   }, { passive: true });
   el.addEventListener('touchmove', (e) => {
     if (y === null || e.touches.length !== 1) return;
     const { clientX, clientY } = e.touches[0];
     e.preventDefault();
-    e.target?.dispatchEvent(new WheelEvent('wheel', { deltaY: y - clientY, clientX, clientY, bubbles: true, cancelable: true }));
+    const moved = y - clientY;
     y = clientY;
+    if (term.buffer.active.type === 'alternate' || term.modes.mouseTrackingMode !== 'none') {
+      // The program scrolls.
+      e.target?.dispatchEvent(new WheelEvent('wheel', { deltaY: moved, clientX, clientY, bubbles: true, cancelable: true }));
+      return;
+    }
+    // Not by a made-up wheel event: the browser gives it a `wheelDeltaY` of the wrong sign.
+    const line = (el.querySelector('.xterm-screen')?.clientHeight ?? 0) / term.rows || 16;
+    rest += moved;
+    const lines = Math.trunc(rest / line);
+    rest -= lines * line;
+    if (lines !== 0) term.scrollLines(lines);
   }, { passive: false });
 }
 
@@ -58,7 +72,7 @@ function make(): TermScreen & { dispose: () => void } {
   term.loadAddon(fitter);
   const el = document.createElement('div');
   el.style.height = '100%';
-  scrollByTouch(el);
+  scrollByTouch(el, term);
   let opened = false;
   /** Writes under way that hold old questions: the answers are not sent again. */
   let replaying = 0;

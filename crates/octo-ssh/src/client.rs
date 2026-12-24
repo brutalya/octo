@@ -159,6 +159,9 @@ impl Connection {
         let mut config = client::Config::default();
         if stay {
             config.keepalive_interval = Some(ALIVE);
+            // Output on its way is still drawn after Ctrl+C: little of it, and no delay for keys.
+            config.window_size = 256 * 1024;
+            config.nodelay = true;
         } else {
             config.inactivity_timeout = Some(IDLE);
         }
