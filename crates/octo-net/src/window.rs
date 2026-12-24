@@ -1,141 +1,155 @@
-//! Receive window of one mux stream: the smallest one that still gives the stream its full
-//! speed. A stream moves at most one window per round trip, so a fixed small window is slow
-//! over a long way; a window larger than needed only fills queues that every other stream of
-//! the link (chats, terminals) then waits in.
+//! Receive window for the streams of one mux session: the smallest one that still gives the
+//! session its full speed. A stream moves at most one window per round trip, so a fixed small
+//! window is slow over a long way; a window larger than needed only fills queues that every
+//! other stream of the link (chats, terminals, pings) then waits in.
 //!
-//! The speed is measured over whole windows as the application reads. The window doubles for as
-//! long as that makes the stream faster, goes back when it does not, and is tried again after a
-//! pause, smaller first. Only the receiver decides: the sender just spends the credit it is
-//! given, so a peer of any version works.
+//! The speed is that of all streams together, measured as the application reads: parallel
+//! transfers share one link, and one of them taking speed from another is no gain. The window
+//! doubles for as long as that makes the session faster, goes back when it does not, and is
+//! tried again after a pause, smaller first. When the link turns so slow that a window takes
+//! over `TOO_SLOW` to arrive, it shrinks at once. Only the receiver decides: the sender just
+//! spends the credit it is given, so a peer of any version works.
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// A larger window must be this much faster to be kept.
+/// A larger window must make the session this much faster to be kept.
 const GAIN: f64 = 1.25;
 /// A smaller window is kept when it still gives this share of the speed.
 const KEEP: f64 = 0.9;
-/// Shorter measurements say nothing.
 const MIN_MEASURE: Duration = Duration::from_millis(20);
+const MAX_MEASURE: Duration = Duration::from_secs(1);
+/// Nothing read for this long: the sender had nothing to send, the measurement is void.
+const IDLE: Duration = Duration::from_secs(1);
+/// The windows in use may take this long to arrive, and shrink to `SHRINK_TO` beyond it.
+const TOO_SLOW: f64 = 1.0;
+const SHRINK_TO: f64 = 0.5;
 const MIN_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Copy)]
 enum Step {
     /// First measurement, at the initial window.
     First,
-    /// Trying twice the window that gave `rate`.
+    /// Trying a larger window than `kept`.
     Larger,
-    /// Trying half the window that gave `rate`.
+    /// Trying a smaller window than `kept`.
     Smaller,
     Pause(Instant),
 }
 
-pub(crate) struct Window {
+pub(crate) struct Tuner {
     size: u32,
     min: u32,
     max: u32,
     step: Step,
-    /// Bytes still sent under the previous window; not measured.
-    skip: u64,
-    /// Current measurement: when it started and the bytes read since.
-    since: Option<Instant>,
-    got: u64,
-    /// Bytes per second at the window last kept.
+    /// The window that gave `rate` (bytes per second).
+    kept: u32,
     rate: f64,
+    /// Number of the current measurement; streams compare it to count themselves in once.
+    round: u64,
+    /// The size just changed: this round still runs on the old one and is not judged.
+    settling: bool,
+    since: Option<Instant>,
+    last: Option<Instant>,
+    got: u64,
+    /// Windows of the streams read in this round: what one round trip can carry.
+    in_use: u64,
     pause: Duration,
 }
 
-impl Window {
+impl Tuner {
     pub fn new(min: u32, max: u32) -> Self {
         Self {
             size: min,
             min,
             max,
             step: Step::First,
-            skip: 0,
-            since: None,
-            got: 0,
+            kept: min,
             rate: 0.0,
+            round: 1,
+            settling: false,
+            since: None,
+            last: None,
+            got: 0,
+            in_use: 0,
             pause: MIN_PAUSE,
         }
     }
 
+    /// The window each stream should have.
     pub fn size(&self) -> u32 {
         self.size
     }
 
-    /// The application read `n` bytes. `reserve(bytes)` asks for memory to grow by and may
-    /// refuse. The size may change here.
-    pub fn on_read(&mut self, now: Instant, n: usize, reserve: impl Fn(u32) -> bool) {
-        let n = n as u64;
-        if self.skip > 0 {
-            self.skip = self.skip.saturating_sub(n);
-            self.since = None;
-            return;
-        }
-        let Some(since) = self.since else {
-            self.since = Some(now);
-            self.got = 0;
-            return;
+    /// The application read `n` bytes of a stream whose window is `window`. `seen` is that
+    /// stream's own mark (starts at 0).
+    pub fn on_read(&mut self, now: Instant, n: usize, window: u32, seen: &mut u64) {
+        let idle = self.last.is_some_and(|l| now - l >= IDLE);
+        self.last = Some(now);
+        let since = match self.since {
+            Some(s) if !idle => s,
+            _ => {
+                self.next_round(now);
+                return;
+            }
         };
-        self.got += n;
+        if *seen != self.round {
+            *seen = self.round;
+            self.in_use += u64::from(window);
+        }
+        self.got += n as u64;
         let took = now - since;
-        if self.got < u64::from(self.size) || took < MIN_MEASURE {
+        if (self.got < self.in_use || took < MIN_MEASURE) && took < MAX_MEASURE {
             return;
         }
         let rate = self.got as f64 / took.as_secs_f64();
-        self.since = Some(now);
-        self.got = 0;
+        let in_use = self.in_use as f64;
+        self.next_round(now);
+        if self.size > self.min && in_use > rate * TOO_SLOW {
+            // The windows in use shrink in proportion, to what arrives in `SHRINK_TO`.
+            let to = f64::from(self.size) * rate * SHRINK_TO / in_use;
+            self.rate = rate;
+            self.kept = (to as u32).max(self.min);
+            self.resize(self.kept);
+            self.rest(now);
+            return;
+        }
+        if std::mem::take(&mut self.settling) {
+            return;
+        }
         match self.step {
-            Step::First => {
-                self.rate = rate;
-                self.larger(now, self.size, reserve);
-            }
-            Step::Larger if rate >= self.rate * GAIN => {
-                self.rate = rate;
-                self.pause = MIN_PAUSE;
-                self.larger(now, self.size, reserve);
-            }
-            Step::Larger => {
-                self.resize(self.size / 2);
+            Step::Larger if rate < self.rate * GAIN => {
+                self.resize(self.kept);
                 self.rest(now);
             }
-            Step::Smaller if rate >= self.rate * KEEP => {
+            Step::Smaller if rate < self.rate * KEEP => self.larger(now),
+            Step::Pause(until) if now < until => self.rate = rate,
+            step => {
+                if matches!(step, Step::Larger | Step::Smaller) {
+                    self.pause = MIN_PAUSE;
+                }
                 self.rate = rate;
-                self.pause = MIN_PAUSE;
-                self.smaller(now);
-            }
-            // Half was too little: past the window that was fine, to the next larger one.
-            Step::Smaller => self.larger(now, self.size * 2, reserve),
-            Step::Pause(until) => {
-                self.rate = rate;
-                if now >= until && self.size > self.min {
-                    self.smaller(now);
-                } else if now >= until {
-                    self.larger(now, self.size, reserve);
+                self.kept = self.size;
+                let down = matches!(step, Step::Smaller | Step::Pause(_));
+                if down && self.size > self.min {
+                    self.resize((self.size / 2).max(self.min));
+                    self.step = Step::Smaller;
+                } else if matches!(step, Step::Smaller) {
+                    self.rest(now);
+                } else {
+                    self.larger(now);
                 }
             }
         }
     }
 
-    /// Tries twice `kept`, the window that gave `rate`.
-    fn larger(&mut self, now: Instant, kept: u32, reserve: impl Fn(u32) -> bool) {
-        let target = kept.saturating_mul(2);
-        if target <= self.max && reserve(target - self.size) {
-            self.resize(target);
+    /// Tries twice `kept`, if that is allowed.
+    fn larger(&mut self, now: Instant) {
+        if self.kept < self.max {
+            self.resize(self.kept.saturating_mul(2).min(self.max));
             self.step = Step::Larger;
-            return;
-        }
-        if kept > self.size && reserve(kept - self.size) {
-            self.resize(kept);
-        }
-        self.rest(now);
-    }
-
-    fn smaller(&mut self, now: Instant) {
-        if self.size > self.min {
-            self.resize(self.size / 2);
-            self.step = Step::Smaller;
         } else {
+            self.resize(self.kept);
             self.rest(now);
         }
     }
@@ -146,8 +160,15 @@ impl Window {
     }
 
     fn resize(&mut self, size: u32) {
-        self.skip = u64::from(self.size);
+        self.settling = size != self.size;
         self.size = size;
+    }
+
+    fn next_round(&mut self, now: Instant) {
+        self.round += 1;
+        self.since = Some(now);
+        self.got = 0;
+        self.in_use = 0;
     }
 }
 
@@ -157,45 +178,54 @@ mod tests {
 
     const K: u32 = 1024;
 
-    /// Reads for `secs` on a link of `link` bytes/s with this round trip; the final size.
-    fn run(w: &mut Window, now: &mut Instant, link: f64, rtt: f64, secs: u64, room: u32) -> u32 {
+    /// One stream read for `secs` on a link of `link` bytes/s with this round trip.
+    fn run(t: &mut Tuner, now: &mut Instant, link: f64, rtt: f64, secs: u64) -> u32 {
         let end = *now + Duration::from_secs(secs);
+        let mut seen = 0;
         while *now < end {
-            let speed = link.min(f64::from(w.size()) / rtt);
+            let speed = link.min(f64::from(t.size()) / rtt);
             *now += Duration::from_secs_f64(16_384.0 / speed);
-            w.on_read(*now, 16_384, |more| more <= room);
+            t.on_read(*now, 16_384, t.size(), &mut seen);
         }
-        w.size()
+        t.size()
     }
 
     #[test]
     fn grows_to_what_the_link_needs_and_shrinks_when_it_slows_down() {
-        let mut w = Window::new(256 * K, 8192 * K);
+        let mut t = Tuner::new(256 * K, 8192 * K);
         let mut now = Instant::now();
         // 20 MB/s * 100 ms = 2 MB in flight
-        let size = run(&mut w, &mut now, 20e6, 0.1, 5, u32::MAX);
-        assert!((2048 * K..=4096 * K).contains(&size), "{size}");
-        // 1 MB/s * 100 ms: the smallest window is enough
-        let size = run(&mut w, &mut now, 1e6, 0.1, 60, u32::MAX);
+        let size = run(&mut t, &mut now, 20e6, 0.1, 5);
+        assert!((1024 * K..=4096 * K).contains(&size), "{size}");
+        // 1 MB/s: small again within seconds, not after several pauses
+        let size = run(&mut t, &mut now, 1e6, 0.1, 5);
         assert!(size <= 512 * K, "{size}");
-        let size = run(&mut w, &mut now, 20e6, 0.1, 30, u32::MAX);
+        let size = run(&mut t, &mut now, 20e6, 0.1, 30);
         assert!(size >= 1024 * K, "{size}");
     }
 
     #[test]
-    fn stays_within_its_bounds() {
+    fn never_grows_over_its_maximum() {
         let mut now = Instant::now();
-        let mut w = Window::new(256 * K, 1024 * K);
-        assert_eq!(
-            run(&mut w, &mut now, 1e9, 0.2, 20, u32::MAX) / K,
-            1024,
-            "never over the largest window"
-        );
-        let mut w = Window::new(256 * K, 8192 * K);
-        assert_eq!(
-            run(&mut w, &mut now, 1e9, 0.2, 20, 0) / K,
-            256,
-            "no memory left: the initial window"
-        );
+        let mut t = Tuner::new(256 * K, 1536 * K);
+        for _ in 0..200 {
+            assert!(run(&mut t, &mut now, 1e9, 0.2, 1) <= 1536 * K);
+        }
+    }
+
+    #[test]
+    fn bursts_with_pauses_between_them_do_not_grow_the_window() {
+        // 200 KB at 1 MB/s, then nothing for 5 s.
+        let mut t = Tuner::new(256 * K, 8192 * K);
+        let mut now = Instant::now();
+        let mut seen = 0;
+        for _ in 0..100 {
+            for _ in 0..12 {
+                now += Duration::from_millis(16);
+                t.on_read(now, 16_384, t.size(), &mut seen);
+            }
+            now += Duration::from_secs(5);
+        }
+        assert_eq!(t.size(), 256 * K);
     }
 }

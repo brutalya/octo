@@ -4,14 +4,13 @@
 //! 4 window (body u32 BE = bytes of credit). The initiator opens odd ids, the responder even.
 //! Flow control: each direction of each stream starts with `INITIAL_WINDOW` bytes of credit;
 //! the receiver returns credit only when the application *reads* data, so a slow reader
-//! stalls only its own stream's writer. The receiver grows the window (up to `MAX_WINDOW`, and
-//! `MAX_EXTRA` for all streams together) by returning more than was read, and shrinks it by
-//! returning less (see `window`). Data beyond the window, or an empty data frame, resets
+//! stalls only its own stream's writer. The receiver grows the window (up to `MAX_WINDOW`) by
+//! returning more than was read, and shrinks it by returning less (see `window`). Data beyond the window, or an empty data frame, resets
 //! the stream; a data/end/window frame for an unknown stream is answered with RESET (once per id).
 //! RESET and window frames never block the read loop: if the outgoing queue is full they wait in
 //! an internal queue drained by a pump task.
 use crate::error::{NetError, Result};
-use crate::window::Window;
+use crate::window::Tuner;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -23,13 +22,16 @@ use tokio::task::JoinHandle;
 /// Largest data body in one frame (whole frame stays below the 64 KB session limit).
 pub const MAX_DATA: usize = 64_000;
 pub const INITIAL_WINDOW: u32 = 262_144;
-/// Largest window a stream grows to (see `window`).
-pub const MAX_WINDOW: u32 = 8 << 20;
-/// What the windows of all streams of a session may hold beyond `INITIAL_WINDOW` each.
-const MAX_EXTRA: u32 = 32 << 20;
+/// Largest window a stream grows to. All streams of a session share what is over
+/// `INITIAL_WINDOW` each (`MAX_EXTRA`), so a grown session still fits the queues on the way
+/// (256 frames of 16 KiB in the relay client and in the relay) and never blocks what others send.
+pub const MAX_WINDOW: u32 = 3 << 20;
+const MAX_EXTRA: u32 = MAX_WINDOW - INITIAL_WINDOW;
 const WRITE_CHUNK: usize = 16_384;
 /// A stream with no frame in either direction for this long is reset.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a peer that sent END hears that its data is still being read.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
 const MAX_STREAMS: usize = 256;
 const MAX_WINDOW_UPDATE: u32 = 1 << 24;
 /// Remembered ids we already answered with RESET (bounded; cleared when full).
@@ -72,6 +74,7 @@ struct Shared {
     base: Instant,
     /// Window bytes granted beyond the initial ones, all streams (at most `MAX_EXTRA`).
     extra: AtomicU32,
+    tuner: Mutex<Tuner>,
 }
 
 impl StreamInner {
@@ -165,13 +168,12 @@ impl Shared {
         }
     }
 
-    /// Takes `n` bytes of the session's extra window; false when there is not enough left.
-    fn reserve(&self, n: u32) -> bool {
-        if self.extra.fetch_add(n, Ordering::SeqCst) + n <= MAX_EXTRA {
-            return true;
-        }
-        self.release(n);
-        false
+    /// Takes up to `n` bytes of the session's extra window; returns how many.
+    fn reserve(&self, n: u32) -> u32 {
+        let before = self.extra.fetch_add(n, Ordering::SeqCst);
+        let got = n.min(MAX_EXTRA.saturating_sub(before));
+        self.release(n - got);
+        got
     }
 
     fn release(&self, n: u32) {
@@ -234,6 +236,7 @@ impl Mux {
             next_id: AtomicU64::new(if initiator { 1 } else { 2 }),
             base: Instant::now(),
             extra: AtomicU32::new(0),
+            tuner: Mutex::new(Tuner::new(INITIAL_WINDOW, MAX_WINDOW)),
         });
         let (accept_tx, accept_rx) = mpsc::channel(64);
         let task = tokio::spawn(read_loop(shared.clone(), inbound, accept_tx, initiator));
@@ -256,8 +259,10 @@ impl Mux {
             shared: self.shared.clone(),
             inbox,
             read_done: false,
-            window: Window::new(INITIAL_WINDOW, MAX_WINDOW),
-            owed: 0,
+            window: INITIAL_WINDOW,
+            total: 0,
+            round: 0,
+            granted: tokio::time::Instant::now(),
         };
         self.shared
             .out
@@ -346,8 +351,10 @@ async fn read_loop(
                     shared: shared.clone(),
                     inbox,
                     read_done: false,
-                    window: Window::new(INITIAL_WINDOW, MAX_WINDOW),
-                    owed: 0,
+                    window: INITIAL_WINDOW,
+                    total: 0,
+                    round: 0,
+                    granted: tokio::time::Instant::now(),
                 };
                 if accept.try_send(s).is_err() {
                     shared.kill(&inner, true);
@@ -409,9 +416,14 @@ pub struct Stream {
     shared: Arc<Shared>,
     inbox: mpsc::UnboundedReceiver<Msg>,
     read_done: bool,
-    window: Window,
-    /// Credit to return to the peer; negative while a window that shrank is paid back.
-    owed: i64,
+    /// This stream's window, moved towards the session's (`Shared::tuner`) as it is read.
+    window: u32,
+    /// Bytes read so far.
+    total: u64,
+    /// See `Tuner::on_read`.
+    round: u64,
+    /// When credit was last returned.
+    granted: tokio::time::Instant,
 }
 
 impl Stream {
@@ -450,9 +462,15 @@ impl Stream {
         match self.inbox.recv().await {
             Some(Msg::Data(b)) => {
                 self.shared.touch(&self.inner);
-                if !self.inner.remote_end.load(Ordering::SeqCst)
-                    && !self.inner.dead.load(Ordering::SeqCst)
-                {
+                // After the peer's END it needs no credit, only a sign of life now and then
+                // while buffered data is read; a stream both sides ended is forgotten there.
+                let needed = if self.inner.remote_end.load(Ordering::SeqCst) {
+                    !self.inner.local_end.load(Ordering::SeqCst)
+                        && self.granted.elapsed() >= SIGN_OF_LIFE
+                } else {
+                    true
+                };
+                if needed && !self.inner.dead.load(Ordering::SeqCst) {
                     self.return_credit(b.len());
                 }
                 Ok(Some(b))
@@ -470,27 +488,37 @@ impl Stream {
 }
 
 impl Stream {
-    /// The application read `n` bytes: the peer may send as many again, more when the window
-    /// grew, fewer when it shrank.
+    /// The application read `n` bytes: the peer may send as many again, more while the window
+    /// grows, fewer (at least half) while it shrinks. Every read returns something, so the
+    /// peer never takes a slow reader for a dead one.
     fn return_credit(&mut self, n: usize) {
-        let before = self.window.size();
-        self.window.on_read(tokio::time::Instant::now(), n, |more| {
-            self.shared.reserve(more)
-        });
-        let after = self.window.size();
-        if after < before {
-            self.shared.release(before - after);
-        }
-        self.owed += n as i64 + i64::from(after) - i64::from(before);
-        if let Ok(grant @ 1..) = u32::try_from(self.owed) {
-            self.owed = 0;
-            // Before the frame goes out, so the data it allows is never over the window.
-            self.inner
-                .credit
-                .fetch_add(i64::from(grant), Ordering::SeqCst);
-            self.shared
-                .send_ctl(frame(self.inner.id, K_WINDOW, &grant.to_be_bytes()));
-        }
+        let n = n as u32; // at most `MAX_DATA`
+        let now = tokio::time::Instant::now();
+        self.granted = now;
+        self.total += u64::from(n);
+        let want = {
+            let mut t = self.shared.tuner.lock().unwrap_or_else(|e| e.into_inner());
+            t.on_read(now, n as usize, self.window, &mut self.round);
+            t.size()
+        };
+        // A stream that carries little (a chat) keeps the initial window.
+        let want = u64::from(want).min(self.total.max(u64::from(INITIAL_WINDOW))) as u32;
+        let grant = if want < self.window {
+            let less = (self.window - want).min(n / 2);
+            self.window -= less;
+            self.shared.release(less);
+            n - less
+        } else {
+            let more = self.shared.reserve(want - self.window);
+            self.window += more;
+            n + more
+        };
+        // Before the frame goes out, so the data it allows is never over the window.
+        self.inner
+            .credit
+            .fetch_add(i64::from(grant), Ordering::SeqCst);
+        self.shared
+            .send_ctl(frame(self.inner.id, K_WINDOW, &grant.to_be_bytes()));
     }
 }
 
@@ -555,7 +583,7 @@ impl StreamWriter {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.shared.release(self.window.size() - INITIAL_WINDOW);
+        self.shared.release(self.window - INITIAL_WINDOW);
         let i = &self.inner;
         let finished = i.local_end.load(Ordering::SeqCst) && i.remote_end.load(Ordering::SeqCst);
         if !finished && i.mark_dead() {
@@ -591,12 +619,13 @@ mod tests {
             next_id: AtomicU64::new(1),
             base: Instant::now(),
             extra: AtomicU32::new(0),
+            tuner: Mutex::new(Tuner::new(INITIAL_WINDOW, MAX_WINDOW)),
         };
-        assert!(s.reserve(MAX_EXTRA - 10));
-        assert!(!s.reserve(11), "over the session's limit");
-        assert!(s.reserve(10), "a refusal takes nothing");
+        assert_eq!(s.reserve(MAX_EXTRA - 10), MAX_EXTRA - 10);
+        assert_eq!(s.reserve(11), 10, "only what is left");
+        assert_eq!(s.reserve(1), 0);
         s.release(MAX_EXTRA);
-        assert!(s.reserve(MAX_EXTRA));
+        assert_eq!(s.reserve(MAX_EXTRA), MAX_EXTRA);
     }
 
     #[tokio::test(start_paused = true)]
@@ -632,10 +661,57 @@ mod tests {
         }
         assert_eq!(
             b.shared.extra.load(Ordering::SeqCst),
-            r.window.size() - INITIAL_WINDOW
+            r.window - INITIAL_WINDOW
         );
-        assert!(r.window.size() > INITIAL_WINDOW);
+        assert!(r.window > INITIAL_WINDOW);
         drop(r);
         assert_eq!(b.shared.extra.load(Ordering::SeqCst), 0);
+    }
+
+    /// A stream the peer (driven by hand) opened, the frames sent to it and the way in.
+    async fn accepted() -> (Mux, Stream, mpsc::Receiver<Vec<u8>>, mpsc::Sender<Vec<u8>>) {
+        let (out_tx, out) = mpsc::channel(4096);
+        let (inb, in_rx) = mpsc::channel(4096);
+        let mut m = Mux::new(out_tx, in_rx, false);
+        inb.send(frame(1, K_OPEN, &[])).await.unwrap();
+        let r = m.accept().await.unwrap();
+        (m, r, out, inb)
+    }
+
+    #[tokio::test]
+    async fn every_read_returns_credit_while_the_window_shrinks() {
+        let (m, mut r, mut out, inb) = accepted().await;
+        // As if grown before; the session's window is the initial one again.
+        r.window += m.shared.reserve(MAX_EXTRA);
+        r.inner
+            .credit
+            .fetch_add(i64::from(MAX_EXTRA), Ordering::SeqCst);
+        for _ in 0..60 {
+            inb.send(frame(1, K_DATA, &[7; 16_384])).await.unwrap();
+        }
+        for _ in 0..60 {
+            r.read().await.unwrap().unwrap();
+            let f = out.try_recv().expect("a WINDOW frame for every read");
+            assert_eq!(f[4], K_WINDOW);
+            assert!(u32::from_be_bytes(f[5..].try_into().unwrap()) >= 8192);
+        }
+        assert!(r.window < MAX_WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_ended_hears_that_its_data_is_still_being_read() {
+        let (_m, mut r, mut out, inb) = accepted().await;
+        for _ in 0..10 {
+            inb.send(frame(1, K_DATA, &[7; 16_384])).await.unwrap();
+        }
+        inb.send(frame(1, K_END, &[])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        r.read().await.unwrap().unwrap();
+        assert!(out.try_recv().is_err(), "read at once: nothing to say");
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            r.read().await.unwrap().unwrap();
+            assert_eq!(out.try_recv().expect("a sign of life")[4], K_WINDOW);
+        }
     }
 }
