@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { FilesPanel } from './FilesPanel';
 import { useFilesStore } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
-import { useNodesStore } from '../stores/nodes';
+import { TRY_MS, useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
 import { useTransfersStore } from '../stores/transfers';
@@ -574,6 +574,66 @@ describe('FilesPanel', () => {
       await act(async () => useNodesStore.setState({ nodes: [me, lin] }));
       expect(asked).toHaveBeenCalled();
       expect(screen.queryByText('linux is offline')).toBeNull();
+      expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+    });
+
+    it('a device that is online but never answers is offline again after the try, with Reconnect', async () => {
+      vi.useFakeTimers();
+      try {
+        const devices = [{ id: 'lin', name: 'linux', online: true }];
+        for (let i = 0; i < 3; i++) await realLoadOthers('public', devices);
+        render(<FilesPanel />);
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        files = () => new Promise(() => {});
+        fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+        await act(() => vi.advanceTimersByTimeAsync(TRY_MS - 100));
+        expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+        await act(() => vi.advanceTimersByTimeAsync(200));
+        expect(screen.getByText('linux is offline')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('Private follows the device itself, not a Public request left unfinished', async () => {
+      useThreadsStore.setState({ activeId: 'b' });
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }] });
+      useFilesStore.setState({ links: { lin: { name: 'linux', state: 'connecting', retried: true } } });
+      render(<FilesPanel />);
+      await act(async () => {});
+      expect(screen.getByText('linux is offline')).toBeInTheDocument();
+      act(() => useNodesStore.setState({ nodes: [me] })); // removed from the network
+      expect(screen.queryByText('linux is offline')).toBeNull();
+    });
+
+    it('Private refreshes at the normal pace while a Public request is left unfinished', async () => {
+      vi.useFakeTimers();
+      try {
+        useThreadsStore.setState({ activeId: 'b' });
+        useFilesStore.setState({ links: { lin: { name: 'linux', state: 'connecting' } } });
+        render(<FilesPanel />);
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        load.mockClear();
+        await act(() => vi.advanceTimersByTimeAsync(15_000));
+        expect(load).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('attaching a file of a device being tried says it is connecting', async () => {
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }], trying: ['lin'] });
+      useFilesStore.setState({
+        others: {
+          private: [],
+          public: [{ id: 'lin', name: 'linux', entries: [{ path: 'b.png', kind: 'file', size: 1, modified: 1 }], stale: 'offline' }],
+        },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select b.png' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      expect(screen.getByRole('status')).toHaveTextContent('b.png: connecting to linux');
     });
 
     it('Private does not call an online device offline because its Public files failed', async () => {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { FolderPlus, Loader2, Lock, PanelRightClose, PanelRightOpen, Upload, X } from 'lucide-react';
-import { useFilesStore } from '../stores/files';
+import { useFilesStore, type DeviceLink } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
@@ -143,7 +143,8 @@ export function FilesPanel({
     const tick = async () => {
       await pull(space);
       if (!live) return;
-      const waiting = Object.values(useFilesStore.getState().links ?? {}).some((l) => l.state === 'connecting');
+      const waiting =
+        space === 'public' && Object.values(useFilesStore.getState().links ?? {}).some((l) => l.state === 'connecting');
       timer = setTimeout(() => void tick(), waiting ? RETRY_MS : REFRESH_MS);
     };
     void tick();
@@ -155,13 +156,20 @@ export function FilesPanel({
 
   const error = filesError ?? (space === 'private' ? sharesError : null);
   const trying = useNodesStore((s) => s.trying);
-  const away = Object.entries(links ?? {}).filter(([, l]) => l.state !== 'online');
-  const isTried = ([id, l]: (typeof away)[number]) => trying.includes(id) || (l.state === 'connecting' && l.retried);
   const nodeOnline = (id: string) => nodes.find((n) => n.node_id === id)?.online === true;
-  // Only Public asks the other devices for files: elsewhere a failed answer of an online one says nothing.
-  const offline = away.filter((e) => e[1].state === 'offline' && !isTried(e) && (space === 'public' || !nodeOnline(e[0])));
-  const tried = away.filter((e) => isTried(e) && (space === 'public' || !nodeOnline(e[0])));
-  const names = (of: typeof away) => of.map(([, l]) => l.name).join(', ');
+  // Only Public asks the other devices for files; on Private a device is as reachable as its node.
+  const state = (id: string, l: DeviceLink): 'tried' | 'offline' | null => {
+    const n = nodes.find((x) => x.node_id === id);
+    if (space === 'private' && (!n || n.online)) return null;
+    if (l.state !== 'online' && trying.includes(id)) return 'tried';
+    if (space === 'private') return l.state === 'online' ? null : 'offline';
+    if (l.state === 'offline') return 'offline';
+    return l.state === 'connecting' && l.retried ? 'tried' : null;
+  };
+  const inState = (want: 'tried' | 'offline') => Object.entries(links ?? {}).filter(([id, l]) => state(id, l) === want);
+  const offline = inState('offline');
+  const tried = inState('tried');
+  const names = (of: typeof offline) => of.map(([, l]) => l.name).join(', ');
   const reconnect = () => {
     const ids = offline.map(([id]) => id);
     for (const id of ids) useNodesStore.getState().reconnect(id);
@@ -198,6 +206,12 @@ export function FilesPanel({
     const ready: SharedEntry[] = [];
     const failures: string[] = [];
     const toFetch: { entry: SharedEntry; fromIds: string[]; label: string }[] = [];
+    /** Why a file cannot be fetched now: its holders are being tried, or are offline. */
+    const unreachable = (e: SharedEntry, ids: string[], names: string[]) => {
+      const who = names.length ? names.join(', ') : chatDeviceName;
+      if (ids.some((id) => trying.includes(id))) return `${baseName(e.path)}: connecting to ${who}`;
+      return `${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`;
+    };
     const over = attachLimit(items.map((e) => e.size));
     if (over) {
       setReason(over);
@@ -228,8 +242,7 @@ export function FilesPanel({
           : [];
         if (onlineHolders.length === 0) {
           const names = otherHolders.map((h) => (h === me ? device : nodeName(h, nodes)));
-          const who = names.length ? names.join(', ') : chatDeviceName;
-          failures.push(`${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`);
+          failures.push(unreachable(e, otherHolders, names));
         } else {
           const label = onlineHolders.map((h) => (h === me ? device : nodeName(h, nodes))).join(', ');
           toFetch.push({ entry: e, fromIds: onlineHolders, label });
@@ -242,9 +255,7 @@ export function FilesPanel({
         }
         const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
         if (onlineHolders.length === 0) {
-          const names = candidates.map((c) => c.name);
-          const who = names.length ? names.join(', ') : chatDeviceName;
-          failures.push(`${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`);
+          failures.push(unreachable(e, candidates.map((c) => c.id), candidates.map((c) => c.name)));
         } else {
           toFetch.push({
             entry: e,

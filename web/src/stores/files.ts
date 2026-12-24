@@ -3,6 +3,7 @@ import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import { uniqueName } from '../lib/files';
 import { putCache, pruneCache, readCache } from '../lib/filesCache';
+import { TRY_MS } from '../lib/deviceLink';
 import type { Holder, Reach, SharedEntry } from '../lib/shared';
 import { useTransfersStore } from './transfers';
 import type { FileEntry, Space } from '../api/types';
@@ -30,7 +31,7 @@ const unreachable = (e: unknown) =>
 export interface DeviceLink {
   name: string;
   state: Reach;
-  /** Asked again by the user (Reconnect) and not settled yet. */
+  /** Was offline and is asked again (Reconnect, or it came back); for `TRY_MS` at most. */
   retried?: boolean;
 }
 
@@ -102,6 +103,25 @@ export const useFilesStore = create<FilesState>((set, get) => {
     const n = (misses.get(key) ?? 0) + 1;
     misses.set(key, n);
     return n >= RETRIES ? 'offline' : 'connecting';
+  };
+  const limits = new Map<string, ReturnType<typeof setTimeout>>();
+  /** A device asked again is offline once more when it has not answered in `TRY_MS`, even if a request still hangs. */
+  const limitRetry = (id: string) => {
+    clearTimeout(limits.get(id));
+    limits.set(
+      id,
+      setTimeout(() => {
+        limits.delete(id);
+        const l = get().links[id];
+        if (l?.state !== 'connecting' || !l.retried) return;
+        misses.set(id, RETRIES);
+        const off = (hs: Holder[]) => hs.map((h): Holder => (h.id === id && h.stale ? { ...h, stale: 'offline' } : h));
+        set((s) => ({
+          links: { ...s.links, [id]: { name: l.name, state: 'offline' } },
+          others: { private: off(s.others.private), public: off(s.others.public) },
+        }));
+      }, TRY_MS),
+    );
   };
 
   const fail = (e: unknown) => set({ error: unreachable(e) ? UNREACHABLE : errMsg(e) });
@@ -253,10 +273,12 @@ export const useFilesStore = create<FilesState>((set, get) => {
           Object.entries(s.links).map(([id, l]) => [id, ids.includes(id) ? { name: l.name, state: 'connecting', retried: true } : l]),
         ),
       }));
+      ids.forEach(limitRetry);
     },
     loadOthers: async (space, devices) => {
       // Only Public is ever cached; Private lives in memory for the session.
       const cache = space === 'public' ? readCache() : {};
+      const again: string[] = [];
       // Right away: what is known (shown or cached) while the devices are asked.
       set((s) => {
         const before = new Map(s.others[space].map((h) => [h.id, h]));
@@ -273,13 +295,14 @@ export const useFilesStore = create<FilesState>((set, get) => {
         const links: Record<string, DeviceLink> = {};
         for (const d of devices) {
           const link = s.links[d.id];
-          links[d.id] =
-            link && !(link.state === 'offline' && back(d))
-              ? link
-              : { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
+          if (link?.state === 'offline' && back(d)) {
+            links[d.id] = { name: d.name, state: 'connecting', retried: true };
+            again.push(d.id);
+          } else links[d.id] = link ?? { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
         }
         return { others: { ...s.others, [space]: next }, links };
       });
+      again.forEach(limitRetry);
       for (const k of [...misses.keys()]) if (!devices.some((d) => d.id === k)) misses.delete(k);
       if (space === 'public') pruneCache(devices.map((d) => d.id));
 

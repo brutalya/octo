@@ -5,6 +5,7 @@ import { useFilesStore } from './files';
 import { useAttachStore } from './attach';
 import { useChatStore } from './chat';
 import { useDevicesStore } from './devices';
+import { TRY_MS } from '../lib/deviceLink';
 import type { AccessView, NodeInfo } from '../api/types';
 
 function stored(): string | null {
@@ -42,8 +43,7 @@ interface NodesState {
 
 let inflight: Promise<void> | null = null;
 
-/** How long a device that does not answer is shown as connecting before it is left offline. */
-export const TRY_MS = 20_000;
+export { TRY_MS };
 /** How often the list is asked after Reconnect: every ask has the node check its members. */
 const ASK_MS = 2000;
 
