@@ -121,6 +121,36 @@ pub(super) async fn liveness(sh: Arc<Shared>) {
     }
 }
 
+impl Shared {
+    pub(super) fn heard(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, u64>> {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next piece of a body from `peer`. `CHUNK_TIMEOUT` without one is an error, unless
+    /// other data of the peer keeps coming that this one may wait behind (the mux resets a
+    /// stream that stays silent for `IDLE_TIMEOUT`).
+    pub(super) async fn next_chunk(
+        &self,
+        peer: &NodeId,
+        f: &mut Framed,
+    ) -> Result<Option<Vec<u8>>, NetError> {
+        let next = f.next_body();
+        tokio::pin!(next);
+        loop {
+            let before = self.frames_from(peer);
+            match tokio::time::timeout(CHUNK_TIMEOUT, &mut next).await {
+                Ok(r) => return r,
+                Err(_) if self.frames_from(peer) - before >= ALIVE_FRAMES => {}
+                Err(_) => return Err(NetError::Timeout),
+            }
+        }
+    }
+
+    fn frames_from(&self, peer: &NodeId) -> u64 {
+        self.heard().get(peer).copied().unwrap_or(0)
+    }
+}
+
 /// When the next background ping to a member is due: `LIVENESS_EVERY` after our last ping to
 /// an online member (`started`, from any caller), or `PEER_PING_GRACE` more after its last
 /// answered ping to us (`heard`), whichever is later, so two peers do not both ping each other; `LIVENESS_OFFLINE_EVERY`
@@ -187,10 +217,12 @@ async fn ping(sh: &Arc<Shared>, peer: NodeId) -> Ping {
         let r: RespHead = f.read_head().await.ok()?;
         Some(r.status == 204)
     };
-    let ok = matches!(
-        tokio::time::timeout(PING_TIMEOUT, probe).await,
-        Ok(Some(true))
-    );
+    let before = sh.frames_from(&peer);
+    let ok = match tokio::time::timeout(PING_TIMEOUT, probe).await {
+        Ok(answer) => answer == Some(true),
+        // A slow link full of data: the answer waits its turn.
+        Err(_) => sh.frames_from(&peer) - before >= ALIVE_FRAMES,
+    };
     let (online, reset) = {
         let mut g = sh.pings.lock().unwrap_or_else(|e| e.into_inner());
         let (online, reset, next) = ping_verdict(g.get(&peer).copied(), ok);

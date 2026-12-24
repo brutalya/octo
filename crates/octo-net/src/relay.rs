@@ -124,15 +124,27 @@ pub struct RelayLimits {
     pub abuse_after: Duration,
 }
 
+/// Default of [`RelayLimits::with_max_rate`].
+pub const DEFAULT_MAX_RATE: u32 = 32;
+
 impl Default for RelayLimits {
     fn default() -> Self {
+        Self::with_max_rate(DEFAULT_MAX_RATE)
+    }
+}
+
+impl RelayLimits {
+    /// Limits that let one connection send up to `mib_per_sec` MiB per second.
+    pub fn with_max_rate(mib_per_sec: u32) -> Self {
+        let rate = f64::from(mib_per_sec);
         Self {
             // One mux frame (up to 16 KiB) per message: twice the byte rate in such frames,
             // so small control frames in between never cap a transfer below the byte limit.
-            msgs_per_sec: 1024.0,
-            msg_burst: 2048.0,
-            bytes_per_sec: 8.0 * 1024.0 * 1024.0,
-            byte_burst: 16.0 * 1024.0 * 1024.0,
+            // Chats, terminals and window updates need as many messages at any byte rate.
+            msgs_per_sec: (rate * 128.0).max(1024.0),
+            msg_burst: (rate * 256.0).max(2048.0),
+            bytes_per_sec: rate * 1024.0 * 1024.0,
+            byte_burst: rate * 2.0 * 1024.0 * 1024.0,
             handshake_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(120),
             write_timeout: Duration::from_secs(30),

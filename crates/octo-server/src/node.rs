@@ -42,7 +42,7 @@ use octo_net::NetError;
 use octo_net::access::{self, Action};
 use octo_net::identity::{NodeId, NodeKey};
 use octo_net::membership::{Change, MemberState, Membership, Trust};
-use octo_net::mux::{Mux, Stream};
+use octo_net::mux::{Budget, Mux, Stream};
 use octo_net::pairing::{self, PAIR_TTL, PairHost, PairingCode};
 use octo_net::relay_client::{Event, LinkStatus, LinkWaker, RelayClientConfig, RelayHandle};
 use octo_net::session::{Handled, Sessions};
@@ -75,6 +75,9 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// A mobile link can take a few seconds; one slow answer is not a dead session.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// So many stream frames from a peer during a ping say it is alive although the answer did not
+/// come in time. More than a peer sends with nothing under way (its own ping: three).
+const ALIVE_FRAMES: u64 = 8;
 /// While a tunneled request or stream to a peer is open, its liveness is checked this often
 /// (one ping at a time), so a lost peer ends it without anyone polling `GET /api/nodes`.
 const TUNNEL_PING_EVERY: Duration = Duration::from_secs(2);
@@ -96,7 +99,7 @@ const UNREACHABLE_EVENT: &[u8] =
 pub struct NodeOpts {
     /// How long a request waits for a session with the target node.
     pub connect_timeout: Duration,
-    /// Sending a request: a piece of it (head, 1 MB of body, end) that does not go out within
+    /// Sending a request: a piece of it (head, 256 KiB of body, end) that does not go out within
     /// this long means the session stalled (a lost frame); the request is sent again once.
     pub stall_timeout: Duration,
     /// How long a pairing waits for the other device while it is away (an app in the
@@ -134,7 +137,7 @@ const VAULT_EVERY: Duration = Duration::from_secs(10 * 60);
 const VAULT_RETRY: Duration = Duration::from_secs(30);
 
 /// Request bodies go out in pieces this size, each within `stall_timeout`.
-const SEND_PIECE: usize = 1 << 20;
+const SEND_PIECE: usize = 256 << 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -285,6 +288,9 @@ struct Shared {
     /// When each peer last pinged us and got our answer: proof it is alive (and its session
     /// to us works both ways), so our own background ping to it waits (`ping_due`).
     pinged_by: Mutex<HashMap<NodeId, tokio::time::Instant>>,
+    /// Stream frames received per peer: a ping that got no answer in time while they keep
+    /// coming waits behind them, the peer is not gone.
+    heard: Mutex<HashMap<NodeId, u64>>,
     /// Open tunneled requests per peer; an entry means its liveness watcher runs.
     tunnels: Mutex<HashMap<NodeId, usize>>,
     /// Peers a Public auto-sync pull is running from (at most one per peer).
@@ -578,6 +584,7 @@ impl Node {
             pinging: Mutex::new(std::collections::HashSet::new()),
             ping_started: Mutex::new(HashMap::new()),
             pinged_by: Mutex::new(HashMap::new()),
+            heard: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),

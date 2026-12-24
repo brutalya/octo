@@ -56,7 +56,7 @@ Update: `docker compose pull && docker compose up -d`.
 
 ## Flags
 
-`--addr` (API, default `127.0.0.1:7878`; non-loopback needs `--token` or `--token-file`), `--token-file <path>` (created with a random token, mode 0600, if missing; **preferred**: `--token <secret>` is visible in the process list), `--token <secret>` (must not be empty), `--relay-addr`, `--relay-only`, `--relay-secret-file <path>` (private relay: clients need `?key=<secret>` in the relay URL; created with a random secret, mode 0600, if missing; the log prints the relay code), `--relay-public-url <ws(s)://...>` (the address devices reach the relay at, used in the printed relay code; default the local listener), `--data-dir`, `--web-dir <dir>` (default `./web/dist` if it exists; an explicit path that is not a directory is a startup error), `--healthcheck <addr>` (probe `/healthz`, exit code 0/1).
+`--addr` (API, default `127.0.0.1:7878`; non-loopback needs `--token` or `--token-file`), `--token-file <path>` (created with a random token, mode 0600, if missing; **preferred**: `--token <secret>` is visible in the process list), `--token <secret>` (must not be empty), `--relay-addr`, `--relay-only`, `--relay-secret-file <path>` (private relay: clients need `?key=<secret>` in the relay URL; created with a random secret, mode 0600, if missing; the log prints the relay code), `--relay-public-url <ws(s)://...>` (the address devices reach the relay at, used in the printed relay code; default the local listener), `--relay-max-rate <MiB/s>` (default 32, 1 to 1024; see Limits), `--data-dir`, `--web-dir <dir>` (default `./web/dist` if it exists; an explicit path that is not a directory is a startup error), `--healthcheck <addr>` (probe `/healthz`, exit code 0/1).
 
 An empty `--token` or an empty token file is a startup error. Configuration is validated before any port is bound. SIGTERM and Ctrl-C stop accepting connections, end running agent processes and exit.
 
@@ -65,6 +65,8 @@ Without a token the API only answers requests whose `Host` header is `127.0.0.1`
 The relay listener (`--relay-addr`) only forwards end-to-end encrypted frames between nodes of one network id and sees no plaintext. Without `--relay-secret-file` it is open to any Octo node; with it, upgrades without `Authorization: Bearer <secret>` get 401 before any handshake. `/healthz` stays open.
 
 ## Limits
+
+The relay takes at most `--relay-max-rate` MiB per second from one device (default 32) and slows a faster sender down; nothing is dropped. All transfers, chats and terminals of that device share it. Every byte passes the relay's host twice, in and out: lower it when the host's link or traffic is limited, raise it when the links of the devices and the host are faster.
 
 Files have no size cap: uploads, downloads and transfers between devices stream through a temp file next to the target (fsync, then an atomic rename), so memory stays bounded. A file is refused with `507 {code: "insufficient_space", needed, free}` when the disk would keep less than 256 MiB free. Files in a Private share stream the same way, sealed in segments between devices. Other request bodies (JSON) are capped at 16 MB. A reverse proxy in front of the node must allow large bodies (Nginx / NPM: `client_max_body_size 0;` and `proxy_request_buffering off;` in the Advanced tab).
 

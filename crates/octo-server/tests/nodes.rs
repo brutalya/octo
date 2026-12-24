@@ -1892,6 +1892,55 @@ async fn a_relay_with_a_tiny_queue_carries_a_large_upload_whole() {
     assert_eq!(s, StatusCode::OK);
 }
 
+/// On a very slow link a ping waits behind the data of a transfer for longer than it may take.
+/// The peer is not gone as long as that data arrives: no reset, the file comes whole.
+#[tokio::test]
+async fn a_transfer_on_a_very_slow_link_does_not_end_the_session() {
+    println!("[Step 1/2] a relay that carries 40 KB/s: one 256 KiB window takes over 6 s");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let limits = octo_net::relay::RelayLimits {
+        bytes_per_sec: 40_000.0,
+        byte_burst: 60_000.0,
+        ..Default::default()
+    };
+    let app = router(Relay::new(limits).unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    let url = format!("ws://{addr}/relay");
+    let a = start_opts(&url, "alpha", None, None, NodeOpts::default()).await;
+    let b = start_opts(&url, "beta", None, None, NodeOpts::default()).await;
+    pair_nodes(&a, &b, None).await;
+    let id_b = b.id().await;
+    wait_online(&a, &id_b).await;
+    let data = "0123456789abcdef".repeat(50_000);
+    put(&b, "public", "slow.txt", data.as_bytes()).await;
+
+    println!("[Step 2/2] 800 KB arrive whole, b stays online meanwhile");
+    let uri = format!("/api/nodes/{id_b}/files/public/content?path=slow.txt");
+    let download = raw(&a, "GET", &uri);
+    let watch = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (_, v) = a.json("GET", "/api/nodes", None).await;
+            let on = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["node_id"] == id_b.as_str() && n["online"] == true);
+            assert!(on, "b is reported offline while its data arrives");
+        }
+    };
+    tokio::select! {
+        (s, got) = download => {
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(got.len(), data.len(), "whole");
+        }
+        () = watch => {}
+    }
+}
+
 async fn read_public(n: &N, path: &str) -> Option<Vec<u8>> {
     let (s, b) = raw(n, "GET", &format!("/api/files/public/content?path={path}")).await;
     (s == StatusCode::OK).then_some(b)

@@ -10,6 +10,7 @@ pub mod recovery;
 pub mod relay;
 pub mod relay_client;
 pub mod session;
+mod window;
 
 pub use error::{NetError, Result};
 
