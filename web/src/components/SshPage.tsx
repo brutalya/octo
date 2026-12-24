@@ -6,9 +6,11 @@ import { btn, card } from '../lib/cardStyles';
 import { formatAddress, shortKey } from '../lib/sshAddress';
 import { useNodesStore } from '../stores/nodes';
 import { sshLine, sshOf, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
+import { usePortsStore } from '../stores/ports';
 import { useTerminalsStore } from '../stores/terminals';
 import { useViewStore, type DeviceTab } from '../stores/view';
 import { DeviceTabs } from './DeviceTabs';
+import { WebPorts } from './WebPorts';
 import type { NodeInfo } from '../api/types';
 
 const reload = (from: NodeInfo) => void useSshStore.getState().loadFrom(from);
@@ -17,6 +19,7 @@ async function remove(d: SshDevice): Promise<void> {
   await api.sshRemove(viaOf(d.from), d.host.id);
   useSshStore.getState().drop(d.from, d.host.id);
   useTerminalsStore.getState().forget(d.key);
+  usePortsStore.getState().forget(d.key);
 }
 
 function SshRows({ d }: { d: SshDevice }) {
@@ -52,6 +55,7 @@ export function SshPage({ d, tab }: { d: SshDevice; tab: DeviceTab }) {
             <Row label="Relay">no</Row>
             <SshRows d={d} />
           </section>
+          <WebPorts key={formatAddress(d.host)} d={d} />
           <RemoveButton
             label="Remove..."
             question={`Remove ${d.host.name}? ${d.from.name} forgets its address, sign-in and key. Nothing changes on the server.`}

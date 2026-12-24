@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 
 /** True inside the Octo app (set by its init script), where the app opens web links in the
  *  system browser from a plain navigation; Android has no new-window handler for _blank. */
@@ -6,9 +6,13 @@ function inApp(): boolean {
   return (window as { __OCTO_APP__?: boolean }).__OCTO_APP__ === true;
 }
 
-export function ExternalLink({ href, children }: { href?: string; children: ReactNode }) {
+/** The address of an open web port's page for the system browser. The app's own frames show such
+ *  pages too, so its guard knows this one by the ending (`OUTSIDE` in octo-desktop). */
+export const outside = (url: string): string => (inApp() ? `${url.split('#')[0]}#octo-outside` : url);
+
+export function ExternalLink({ href, children, ...rest }: { href?: string; children: ReactNode } & Pick<ComponentProps<'a'>, 'className' | 'aria-label'>) {
   return (
-    <a href={href} target={inApp() ? undefined : '_blank'} rel="noopener noreferrer">
+    <a href={href} target={inApp() ? undefined : '_blank'} rel="noopener noreferrer" {...rest}>
       {children}
     </a>
   );

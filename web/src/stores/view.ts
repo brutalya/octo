@@ -1,10 +1,13 @@
 import { create } from 'zustand';
 import { moveTo } from '../lib/screens';
 
-export type DeviceTab = 'overview' | 'chats' | `terminal:${string}`;
+export type DeviceTab = 'overview' | 'chats' | `terminal:${string}` | `port:${string}`;
 
 /** The tab of the terminal `key` (see the terminals store). */
 export const terminalTab = (key: string): DeviceTab => `terminal:${key}`;
+
+/** The tab of the web port `key` (see the ports store). */
+export const portTab = (key: string): DeviceTab => `port:${key}`;
 
 /** A device page in the main area; `keeper`: the device is known to hold Private copies. */
 export interface DevicePageRef {

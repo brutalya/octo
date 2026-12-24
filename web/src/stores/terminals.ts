@@ -1,16 +1,15 @@
 import { create } from 'zustand';
 import { api, ApiError, type TerminalSize } from '../api/client';
 import { errMsg } from '../lib/format';
+import { failure, type NotSignedIn } from '../lib/sshFailure';
 import { terminalOf, terminalWindow, usePinsStore } from './pins';
-import { useSshStore, viaOf, type SshDevice } from './ssh';
-import type { SshCheck, TerminalEnd } from '../api/types';
+import { authOf, viaOf, type SshDevice } from './ssh';
+import type { TerminalEnd } from '../api/types';
 
 export type TerminalState =
   /** On its way to the server, or back to the device that holds it. */
   | { kind: 'connecting' }
-  | { kind: 'secret'; what: 'password' | 'passphrase'; wrong: boolean }
-  /** `access`: how the server is signed in to has to change first. */
-  | { kind: 'failed'; problem: string; access: boolean }
+  | NotSignedIn
   | { kind: 'open' }
   /** It is read somewhere else now. */
   | { kind: 'taken' }
@@ -91,29 +90,6 @@ let keys = 0;
 /** Grows per device when a terminal is opened or closed: a list asked for before is old. */
 const changes = new Map<string, number>();
 const changed = (from: string) => changes.set(from, (changes.get(from) ?? 0) + 1);
-
-/** `password`: one was given for this once. */
-function failure(c: SshCheck, password: boolean): TerminalState {
-  const failed = (problem: string, access = true): TerminalState => ({ kind: 'failed', problem, access });
-  switch (c.state) {
-    case 'needs_password':
-      return { kind: 'secret', what: 'password', wrong: false };
-    case 'needs_passphrase':
-      return { kind: 'secret', what: 'passphrase', wrong: c.wrong };
-    case 'auth_failed':
-      return password ? { kind: 'secret', what: 'password', wrong: true } : failed('The server did not accept this sign-in');
-    case 'unknown_key':
-      return failed('The key of this server is not confirmed yet');
-    case 'changed_key':
-      return failed('The server has a different key than the one saved');
-    case 'key_unreadable':
-      return failed('The key file is missing or is not a private key');
-    case 'unreachable':
-      return failed(c.error, false);
-    case 'ok':
-      return failed('The server gives no terminal', false);
-  }
-}
 
 const pause = (ms: number, signal: AbortSignal) =>
   new Promise<void>((done) => {
@@ -348,8 +324,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
           r.id = o.id;
           state = { kind: 'open' };
         } else {
-          const auth = useSshStore.getState().hosts[r.from]?.find((h) => h.id === r.host)?.auth.kind;
-          state = failure(o.check, secret !== undefined && auth !== 'key');
+          state = failure(o.check, secret !== undefined && authOf(r.from, r.host) !== 'key', 'The server gives no terminal');
         }
       } catch (e) {
         state = { kind: 'failed', problem: errMsg(e), access: false };
