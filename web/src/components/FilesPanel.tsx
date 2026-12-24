@@ -13,6 +13,7 @@ import { attachDisableReason, baseName, mergedSpaceEntries, nodeName } from '../
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import type { AttachmentRef, Space } from '../api/types';
+import { useBack } from '../lib/back';
 
 /** Most files, bytes per file and total bytes one message can carry (the server's limits). */
 const MAX_ATTACH = 10;
@@ -493,6 +494,7 @@ export function FilesPanel({
 /** The open file over the page, big enough to read; Escape or a click outside closes it. */
 function PreviewDialog() {
   const preview = useFilesStore((s) => s.preview);
+  useBack(preview !== null, () => useFilesStore.getState().closePreview());
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') useFilesStore.getState().closePreview();

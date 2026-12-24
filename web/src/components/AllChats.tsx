@@ -7,6 +7,8 @@ import { usePinsStore } from '../stores/pins';
 import { useDeviceChats } from '../lib/deviceChats';
 import { shortCwd } from '../lib/format';
 import type { NodeInfo, ProviderKind, SessionSummary, Thread } from '../api/types';
+import { useBack } from '../lib/back';
+import { moveTo } from '../lib/screens';
 
 /** Agents whose own sessions (started outside Octo) can be continued here. */
 const OUTSIDE: { kind: ProviderKind; label: string }[] = [
@@ -56,6 +58,7 @@ export function AllChats({
   onBack: () => void;
   onNavigate?: () => void;
 }) {
+  useBack(true, onBack);
   const { selfId, multi, order, reachable, listOf, goTo } = useDeviceChats();
   const pins = usePinsStore((s) => s.pins);
   const isPinned = (device: string, id: string) => pins.some((p) => p.device_id === device && p.kind === 'chat' && p.ref === id);
@@ -125,15 +128,19 @@ export function AllChats({
   }
 
   const openChat = (n: NodeInfo | undefined, id: string) => {
-    goTo(n);
-    useThreadsStore.getState().select(id);
-    useViewStore.getState().closePage();
+    moveTo(() => {
+      goTo(n);
+      useThreadsStore.getState().select(id);
+      useViewStore.getState().closePage();
+    });
     onNavigate?.();
   };
   const openSession = (n: NodeInfo, kind: ProviderKind, id: string) => {
-    goTo(n);
-    void useThreadsStore.getState().importSession(kind, id);
-    useViewStore.getState().closePage();
+    moveTo(() => {
+      goTo(n);
+      useViewStore.getState().closePage();
+      return useThreadsStore.getState().importSession(kind, id);
+    });
     onNavigate?.();
   };
 

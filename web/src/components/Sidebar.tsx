@@ -11,6 +11,7 @@ import { useDeviceChats } from '../lib/deviceChats';
 import { usePinsStore } from '../stores/pins';
 import { Logo } from './Logo';
 import type { NetworkView, Window as Pin } from '../api/types';
+import { moveTo } from '../lib/screens';
 
 const COLLAPSED = 'octo.collapsed';
 const DEVICES = 'group:devices';
@@ -108,9 +109,11 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
       offline,
       active: here && activeId === p.ref && !page,
       open: () => {
-        goTo(n);
-        useThreadsStore.getState().select(p.ref);
-        useViewStore.getState().closePage();
+        moveTo(() => {
+          goTo(n);
+          useThreadsStore.getState().select(p.ref);
+          useViewStore.getState().closePage();
+        });
       },
     };
   };

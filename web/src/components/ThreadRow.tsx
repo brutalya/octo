@@ -12,6 +12,7 @@ import { relativeTime } from '../lib/format';
 import { useClickOutside } from '../lib/useClickOutside';
 import { friendlyError } from '../lib/deviceError';
 import type { NodeInfo, PinPlace, Thread } from '../api/types';
+import { moveTo } from '../lib/screens';
 
 function shortModel(id: string): string {
   return (id.split('/').pop() ?? id).replace(/:latest$/, '');
@@ -168,9 +169,11 @@ export function useChatRow(onNavigate?: () => void) {
   const now = useNow();
 
   const open = (n: NodeInfo | undefined, id: string) => {
-    goTo(n);
-    useThreadsStore.getState().select(id);
-    useViewStore.getState().closePage();
+    moveTo(() => {
+      goTo(n);
+      useThreadsStore.getState().select(id);
+      useViewStore.getState().closePage();
+    });
     onNavigate?.();
   };
 

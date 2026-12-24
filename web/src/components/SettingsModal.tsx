@@ -6,6 +6,7 @@ import { Files } from './Files';
 import { errMsg } from '../lib/format';
 import type { UIEvent } from 'react';
 import type { ProviderKind, SettingsView, SettingsPatch } from '../api/types';
+import { useBack } from '../lib/back';
 
 type Result = { ok: true; count: number } | { ok: false; error: string };
 
@@ -65,6 +66,7 @@ const SECTIONS = [
 ];
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
+  useBack(true, onClose);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [url, setUrl] = useState('');
   const [key, setKey] = useState('');
