@@ -425,17 +425,16 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let allowed = allowed.clone();
             async move {
-                match req.headers().get(header::HOST) {
-                    None => next.run(req).await,
-                    Some(h) if h.to_str().ok().is_some_and(|h| host_allowed(h, &allowed)) => {
-                        next.run(req).await
-                    }
-                    Some(_) => (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({"error": "host not allowed"})),
-                    )
-                        .into_response(),
-                }
+                let host = req.headers().get(header::HOST);
+                let refuse =
+                    if host.is_some_and(|h| !h.to_str().is_ok_and(|h| host_allowed(h, &allowed))) {
+                        "host not allowed"
+                    } else if !req.method().is_safe() && from_another_page(req.headers()) {
+                        "origin not allowed"
+                    } else {
+                        return next.run(req).await;
+                    };
+                (StatusCode::FORBIDDEN, Json(json!({"error": refuse}))).into_response()
             }
         }))
     } else {
@@ -453,6 +452,20 @@ async fn no_store(mut resp: Response) -> Response {
         header::HeaderValue::from_static("no-store"),
     );
     resp
+}
+
+/// True when a browser sends the request for a page that is not Octo's own. Every port of this
+/// device is another page: a web port tab shows what a server sends.
+fn from_another_page(headers: &header::HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let origin = origin.to_str().ok().and_then(|o| o.split_once("://"));
+    !matches!((origin, host), (Some((_, o)), Some(h)) if o.eq_ignore_ascii_case(h))
 }
 
 /// Host header value (optionally with port) against the allowed host names.
