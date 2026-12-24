@@ -31,7 +31,10 @@ export function Network() {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [net, setNet] = useState<NetworkView | null>(null);
   const guestNote = useId();
-  const [view, setView] = useState<View>('choose');
+  // The Add device dialog sends here to create a network, with the relay code it was given.
+  const [sent] = useState(() => useViewStore.getState().relayCode);
+  useEffect(() => useViewStore.setState({ relayCode: null }), []);
+  const [view, setView] = useState<View>(sent === null ? 'choose' : 'create');
   // Just got back in with the recovery phrase: offer the stores to restore from.
   const [backIn, setBackIn] = useState(false);
   // The device it came in through, once it is seen to hold copies: a store whose level no
@@ -42,7 +45,7 @@ export function Network() {
   const [showKey, setShowKey] = useState(false);
   const [status, setStatus] = useState<RelayStatus | null>(null);
   const [checked, setChecked] = useState<Checked>(null);
-  const [relayCode, setRelayCode] = useState('');
+  const [relayCode, setRelayCode] = useState(sent ?? '');
   const [netName, setNetName] = useState('');
   const [creating, setCreating] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -317,6 +320,8 @@ export function Network() {
           </div>
           <textarea
             aria-label="Relay code"
+            // Settings opens at its top: focus brings the form into view.
+            autoFocus={sent !== null}
             placeholder="relay.example.com?key=..."
             rows={3}
             value={relayCode}
@@ -650,10 +655,7 @@ export function Network() {
           <button
             disabled={!named || net.guest}
             aria-describedby={net.guest ? guestNote : undefined}
-            onClick={() => {
-              setAdding(true);
-              if (!pairing.active) void pairing.invite();
-            }}
+            onClick={() => setAdding(true)}
             className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"
           >
             <Plus size={17} />

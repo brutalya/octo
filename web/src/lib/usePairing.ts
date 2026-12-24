@@ -35,8 +35,19 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
   const seen = useRef(false);
 
   useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
     // The page or dialog may have been closed while pairing: show the running invite or join again.
-    api.pairingState().then((st) => {
+    const resume = async () => {
+      const st = await api.pairingState().catch(() => null);
+      if (stopped) return;
+      if (st?.stage === 'inviting' && !st.invite) {
+        // Its code is still being made.
+        timer = setTimeout(() => void resume(), 500);
+        return;
+      }
+      setKnown(true);
+      if (!st) return;
       if (st.stage !== 'idle') setTried(true);
       if (st.invite && (st.stage === 'inviting' || st.stage === 'confirm')) {
         setLeft(st.invite.expires_at * 1000 - Date.now());
@@ -50,12 +61,25 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
       } else if (st.error) {
         setError(st.error);
       }
-    }).catch(() => {}).finally(() => setKnown(true));
+    };
+    void resume();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   const active = mode.kind !== 'idle';
   const finishing = mode.kind === 'finishing';
   const expires = mode.kind === 'invite' ? mode.expires : 0;
+
+  /** Forgets the pairing, and what was going to be allowed: the next one may be another device. */
+  const reset = () => {
+    setPending(null);
+    setTrustPrivate(false);
+    setAllowAgents(false);
+    setMode({ kind: 'idle' });
+  };
 
   useEffect(() => {
     if (!active) return;
@@ -83,8 +107,7 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
         const ended = st?.stage === 'idle' && (seen.current || finishing || st.error);
         if (ended) {
           seen.current = false;
-          setPending(null);
-          setMode({ kind: 'idle' });
+          reset();
           setError(st.error);
           void useNodesStore.getState().load();
           onEnd(st.error);
@@ -107,6 +130,7 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
 
   const invite = async () => {
     setAsking(true);
+    setError(null);
     try {
       const i = await api.pairingInvite();
       setLeft(i.expires_at * 1000 - Date.now());
@@ -132,28 +156,28 @@ export function usePairing({ setError, onJoining = () => {}, onEnd }: Options) {
     }
   };
 
-  /** Forgets the pairing here (the network was left). */
-  const reset = () => {
-    setPending(null);
-    setMode({ kind: 'idle' });
-  };
-
   const cancel = async () => {
     try {
       await api.pairingCancel();
-      setError(null);
     } catch (e) {
+      // The code may still be valid: keep showing it.
       setError(errMsg(e));
+      return false;
     }
+    setError(null);
     reset();
+    return true;
   };
 
   const answer = async (ok: boolean) => {
     try {
       await (ok ? api.pairingConfirm(trustPrivate, allowAgents) : api.pairingReject());
     } catch (e) {
+      // Not answered: the numbers stay.
       setError(errMsg(e));
+      return;
     }
+    setError(null);
     setPending(null);
     setTrustPrivate(false);
     setAllowAgents(false);

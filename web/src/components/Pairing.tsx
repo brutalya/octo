@@ -28,7 +28,9 @@ export function PairingCard({
 }) {
   const { mode, pending, left, trustPrivate, allowAgents } = pairing;
   const frame = bare ? '' : `${card} p-4`;
-  const cancel = () => void pairing.cancel().then(onCancelled);
+  const cancel = async () => {
+    if (await pairing.cancel()) onCancelled();
+  };
   if (pending) {
     const peer = pending.peer_name || 'The new device';
     return (
@@ -111,7 +113,7 @@ export function PairingCard({
         </div>
         <div className="flex items-center gap-3 border-t border-slate-200 pt-3">
           <span className="text-xs text-slate-400">Waiting for the other device</span>
-          <button onClick={cancel} className={cancelBtn}>
+          <button onClick={() => void cancel()} className={cancelBtn}>
             Cancel
           </button>
         </div>
@@ -123,7 +125,7 @@ export function PairingCard({
     return (
       <div className={`${frame} flex items-center gap-3 text-sm text-slate-500`}>
         Connecting to the other device
-        <button onClick={cancel} className={cancelBtn}>
+        <button onClick={() => void cancel()} className={cancelBtn}>
           Cancel
         </button>
       </div>

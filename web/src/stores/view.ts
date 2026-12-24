@@ -18,6 +18,8 @@ interface ViewState {
   settings: boolean;
   /** The Add device dialog is open. */
   adding: boolean;
+  /** Settings opens on Create a network with this relay code (may be empty). */
+  relayCode: string | null;
   openDevice: (device: string, tab?: DeviceTab, keeper?: boolean) => void;
   /** Opens a device page without a step for back (it is where back returns to). */
   showPage: (device: string, tab: DeviceTab, keeper?: boolean) => void;
@@ -25,12 +27,14 @@ interface ViewState {
   closePage: () => void;
   openSettings: (open: boolean) => void;
   openAdd: (open: boolean) => void;
+  openCreate: (relayCode: string) => void;
 }
 
 export const useViewStore = create<ViewState>((set, get) => ({
   page: null,
   settings: false,
   adding: false,
+  relayCode: null,
   openDevice: (device, tab = 'overview', keeper) => moveTo(() => get().showPage(device, tab, keeper)),
   showPage: (device, tab, keeper) =>
     set({ page: { device, tab, keeper, seq: (get().page?.seq ?? 0) + 1 }, settings: false }),
@@ -41,4 +45,5 @@ export const useViewStore = create<ViewState>((set, get) => ({
   closePage: () => set({ page: null }),
   openSettings: (open) => set({ settings: open }),
   openAdd: (open) => set({ adding: open }),
+  openCreate: (relayCode) => set({ adding: false, settings: true, relayCode }),
 }));

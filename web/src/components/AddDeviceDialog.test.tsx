@@ -18,6 +18,9 @@ let network: Record<string, unknown>;
 let pairing: Record<string, unknown>;
 let pending: unknown;
 let expires: number;
+let named: string | null;
+/** Paths that fail once each with 500. */
+let failing: string[];
 const calls = (m: string, u: string) =>
   f.mock.calls.filter((c) => c[0] === u && ((c[1] as RequestInit | undefined)?.method ?? 'GET') === m);
 const body = (c: unknown[]) => JSON.parse((c[1] as RequestInit).body as string) as unknown;
@@ -25,15 +28,22 @@ const dialog = () => screen.findByRole('dialog', { name: 'Add device' });
 const open = () => act(() => useViewStore.getState().openAdd(true));
 
 beforeEach(() => {
-  useViewStore.setState({ page: null, settings: false, adding: false });
+  useViewStore.setState({ page: null, settings: false, adding: false, relayCode: null });
   useNodesStore.setState({ nodes: nodes as never });
   network = { joined: true, name: 'Home net', relay_host: 'r', devices: 2, removed_by: null, guest: false };
   pairing = { stage: 'idle', invite: null, error: null };
   pending = null;
   expires = soon();
+  named = 'Home';
+  failing = [];
   f = vi.fn(async (url: string, init?: RequestInit) => {
+    if (failing.includes(url)) {
+      failing = failing.filter((x) => x !== url);
+      return json({ error: 'the node did not answer' }, 500);
+    }
     if (url === '/api/network') return json(network);
-    if (url === '/api/settings') return json({ ollama_url: '', openrouter_api_key: null, relay_url: 'ws://r/relay', node_name: 'Home', network_name: null, suggested_name: 'devbox' });
+    if (url === '/api/settings' && init?.method === 'PATCH') named = (JSON.parse(init.body as string) as { node_name: string }).node_name;
+    if (url === '/api/settings') return json({ ollama_url: '', openrouter_api_key: null, relay_url: 'ws://r/relay', node_name: named, network_name: null, suggested_name: 'devbox' });
     if (url === '/api/nodes') return json(nodes);
     if (url === '/api/pairing') return json(pairing);
     if (url === '/api/pairing/invite') return json({ code: 'ws://r/relay#TOK', expires_at: expires });
@@ -41,7 +51,7 @@ beforeEach(() => {
     if (url === '/api/pairing/join' && init?.method === 'POST') return json({}, 202);
     if (url === '/api/relay') return json({ configured: true, active: true, online: true, error: null });
     if (url === '/api/recovery') return json({ key: null, recovery: null, listens: false });
-    if (url.startsWith('/api/pairing/')) return json({}, 204);
+    if (url.startsWith('/api/pairing/')) return new Response(null, { status: 204 });
     return json({}, 404);
   });
   vi.stubGlobal('fetch', f);
@@ -143,6 +153,84 @@ describe('AddDeviceDialog', () => {
     open();
     await userEvent.click(await screen.findByRole('button', { name: 'Create a network' }));
     expect(useViewStore.getState()).toMatchObject({ adding: false, settings: true });
+  });
+});
+
+describe('AddDeviceDialog: when something goes wrong', () => {
+  it('opened while the code is still being made, it waits for that code', async () => {
+    pairing = { stage: 'inviting', invite: null, error: null };
+    render(<AddDeviceDialog />);
+    open();
+    expect(await screen.findByText('Getting a code')).toBeInTheDocument();
+    await act(async () => {});
+    expect(screen.queryByText('Connecting to the other device')).toBeNull();
+    pairing = { stage: 'inviting', invite: { code: 'ws://r/relay#OLD', expires_at: soon() }, error: null };
+    expect(await screen.findByText('ws://r/relay#OLD', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(calls('POST', '/api/pairing/invite')).toHaveLength(0);
+  });
+
+  it('what was allowed for a device that failed is not allowed for the next one', async () => {
+    render(<AddDeviceDialog />);
+    open();
+    pending = { sas: '111111', peer_name: 'Phone' };
+    await screen.findByText('111111', {}, { timeout: 4000 });
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Trust private' }));
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Allow agents' }));
+    pending = null;
+    pairing = { stage: 'idle', invite: null, error: 'Rejected on the other device' };
+    await userEvent.click(await screen.findByRole('button', { name: 'New code' }, { timeout: 4000 }));
+    pending = { sas: '222222', peer_name: 'Tablet' };
+    await screen.findByText('222222', {}, { timeout: 4000 });
+    expect(screen.getByRole('checkbox', { name: 'Trust private' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Allow agents' })).not.toBeChecked();
+  });
+
+  it('a Cancel that fails keeps the code on screen and says so', async () => {
+    failing = ['/api/pairing/cancel'];
+    render(<AddDeviceDialog />);
+    open();
+    await screen.findByText('ws://r/relay#TOK');
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('the node did not answer');
+    expect(screen.getByText('ws://r/relay#TOK')).toBeInTheDocument();
+  });
+
+  it('a Confirm that fails keeps the numbers, to answer again', async () => {
+    failing = ['/api/pairing/confirm'];
+    pending = { sas: '123456', peer_name: 'Phone' };
+    render(<AddDeviceDialog />);
+    open();
+    await screen.findByText('123456', {}, { timeout: 4000 });
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Trust private' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('the node did not answer');
+    expect(screen.getByText('123456')).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Trust private' })).toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText('Waiting for the other device')).toBeInTheDocument();
+  });
+
+  it('a device without a chosen name is named first', async () => {
+    named = null;
+    render(<AddDeviceDialog />);
+    open();
+    expect(await screen.findByLabelText('Node name')).toHaveValue('devbox');
+    expect(calls('POST', '/api/pairing/invite')).toHaveLength(0);
+    await userEvent.click(screen.getByRole('button', { name: 'Save name' }));
+    expect(await screen.findByText('ws://r/relay#TOK')).toBeInTheDocument();
+  });
+
+  it('a relay code goes on to Create a network in Settings', async () => {
+    network = { joined: false, name: null, relay_host: null, devices: 1, removed_by: null, guest: false };
+    const { unmount } = render(<AddDeviceDialog />);
+    open();
+    await userEvent.type(await screen.findByLabelText('Code from the other device'), 'relay.example.com?key=abc');
+    await userEvent.click(screen.getByRole('button', { name: 'Create a network with it' }));
+    expect(useViewStore.getState()).toMatchObject({ adding: false, settings: true });
+    unmount();
+    render(<SettingsModal onClose={() => {}} />);
+    expect(await screen.findByLabelText('Relay code')).toHaveValue('relay.example.com?key=abc');
+    expect(useViewStore.getState().relayCode).toBeNull();
   });
 });
 

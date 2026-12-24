@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { useViewStore } from '../stores/view';
+import { NameForm } from './DeviceName';
 import { JoinForm, PairingCard } from './Pairing';
 import { useBack } from '../lib/back';
 import { errMsg } from '../lib/format';
@@ -19,10 +20,12 @@ interface Props {
   members: NodeInfo[];
   error: string | null;
   onClose: () => void;
+  /** Comes first: shown instead, and no code is asked for. */
+  children?: ReactNode;
 }
 
 /** The dialog itself. Closing it leaves a code that is out valid; Cancel ends it. */
-export function AddDevice({ pairing, net, selfName, members, error, onClose }: Props) {
+export function AddDevice({ pairing, net, selfName, members, error, onClose, children }: Props) {
   useBack(true, onClose);
   const box = useRef<HTMLDivElement>(null);
 
@@ -45,13 +48,24 @@ export function AddDevice({ pairing, net, selfName, members, error, onClose }: P
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
-  const toCreate = () => {
+  // In a network the code is what the dialog is for: ask for one unless a pairing already runs.
+  const asked = useRef(false);
+  const ready = !children && net !== null && net.joined && !net.guest && pairing.known;
+  useEffect(() => {
+    if (!ready || asked.current) return;
+    asked.current = true;
+    if (!pairing.active) void pairing.invite();
+  }, [ready, pairing]);
+
+  const toCreate = (code: string) => {
     onClose();
-    useViewStore.getState().openSettings(true);
+    useViewStore.getState().openCreate(code);
   };
 
-  let content = null;
-  if (pairing.active) {
+  let content: ReactNode = null;
+  if (children) {
+    content = children;
+  } else if (pairing.active) {
     content = <PairingCard bare pairing={pairing} selfName={selfName} members={members} onCancelled={onClose} />;
   } else if (net?.guest) {
     content = <p className="text-sm text-slate-500">{GUEST_NOTE}</p>;
@@ -67,12 +81,14 @@ export function AddDevice({ pairing, net, selfName, members, error, onClose }: P
         <JoinForm onJoin={(c) => pairing.join(c, selfName)} onRelayCode={toCreate} />
         <p className="text-sm text-slate-500">
           Is this your first device?{' '}
-          <button onClick={toCreate} className="text-indigo-500 underline-offset-2 hover:underline">
+          <button onClick={() => toCreate('')} className="text-indigo-500 underline-offset-2 hover:underline">
             Create a network
           </button>
         </p>
       </>
     );
+  } else if (net?.joined) {
+    content = <p className="text-sm text-slate-500">Getting a code</p>;
   }
 
   return (
@@ -136,15 +152,6 @@ function Standalone() {
     }).catch((e: unknown) => setError(errMsg(e)));
   }, []);
 
-  // In a network the code is what the dialog is for: ask for one unless a pairing already runs.
-  const asked = useRef(false);
-  const ready = net !== null && net.joined && !net.guest && pairing.known;
-  useEffect(() => {
-    if (!ready || asked.current) return;
-    asked.current = true;
-    if (!pairing.active) void pairing.invite();
-  }, [ready, pairing]);
-
   const self = nodes.find((n) => n.is_self);
   return (
     <AddDevice
@@ -154,6 +161,18 @@ function Standalone() {
       members={nodes.filter((n) => !n.is_self)}
       error={error}
       onClose={close}
-    />
+    >
+      {settings?.node_name === null && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs text-slate-500">This device, as others see it</span>
+          <NameForm
+            initial={settings.suggested_name}
+            label="Node name"
+            submit="Save name"
+            onSave={async (n) => setSettings(await api.patchSettings({ node_name: n }))}
+          />
+        </div>
+      )}
+    </AddDevice>
   );
 }
