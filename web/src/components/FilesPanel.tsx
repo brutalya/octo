@@ -458,7 +458,7 @@ export function FilesPanel({
           <span className="min-w-0 flex-1 truncate">
             {names(offline)} {offline.length === 1 ? 'is' : 'are'} offline
           </span>
-          <button onClick={reconnect} className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 max-md:py-2">
+          <button onClick={reconnect} className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 max-md:h-11">
             Reconnect
           </button>
         </div>
