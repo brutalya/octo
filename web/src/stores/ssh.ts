@@ -19,6 +19,8 @@ interface SshState {
   /** Asks this device and every online one that lets this device use its servers. */
   load: () => Promise<void>;
   loadFrom: (n: NodeInfo) => Promise<void>;
+  /** The server was removed on `n`. */
+  drop: (n: NodeInfo, id: string) => void;
 }
 
 /** The id the API wants for `n`: null is this device. */
@@ -29,22 +31,42 @@ export function connectors(nodes: NodeInfo[], access: Record<string, { private_f
   return nodes.filter((n) => n.is_self || (n.online && access[n.node_id]?.private_files === true));
 }
 
+/** Grows per device with every request and change: an older answer does not replace a newer one. */
+const asked = new Map<string, number>();
+const next = (id: string): number => {
+  const n = (asked.get(id) ?? 0) + 1;
+  asked.set(id, n);
+  return n;
+};
+
 export const useSshStore = create<SshState>((set, get) => ({
   hosts: {},
   load: async () => {
     const { nodes } = useNodesStore.getState();
-    await Promise.all(connectors(nodes, useDevicesStore.getState().access).map((n) => get().loadFrom(n)));
+    const { access } = useDevicesStore.getState();
+    // A device that took its full access back is not asked any more: its servers go.
+    const { hosts } = get();
+    const kept = Object.entries(hosts).filter(([id]) => access[id]?.private_files !== false);
+    if (kept.length < Object.keys(hosts).length) set({ hosts: Object.fromEntries(kept) });
+    await Promise.all(connectors(nodes, access).map((n) => get().loadFrom(n)));
   },
   loadFrom: async (n) => {
+    const mine = next(n.node_id);
     try {
       const list = await api.sshHosts(viaOf(n));
+      if (asked.get(n.node_id) !== mine) return;
       set({ hosts: { ...get().hosts, [n.node_id]: list } });
     } catch (e) {
       // Turned away: its servers are not for this device any more. Otherwise the last answer stays.
-      if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
+      if (asked.get(n.node_id) === mine && e instanceof ApiError && (e.status === 403 || e.status === 404)) {
         set({ hosts: { ...get().hosts, [n.node_id]: [] } });
       }
     }
+  },
+  drop: (n, id) => {
+    next(n.node_id);
+    const { hosts } = get();
+    set({ hosts: { ...hosts, [n.node_id]: (hosts[n.node_id] ?? []).filter((h) => h.id !== id) } });
   },
 }));
 

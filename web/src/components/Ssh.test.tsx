@@ -25,6 +25,11 @@ let server: Server;
 let kept: Record<string, (SshHost & { secret?: string })[]>;
 let suggestions: unknown[];
 let guest: boolean;
+let pending: unknown;
+let pairing: unknown;
+let pcFull: boolean;
+/** Answers held back, by method and path, until released. */
+let held: Record<string, Promise<void>>;
 let f: ReturnType<typeof vi.fn>;
 interface Sent { password?: string; path?: string; kind: string }
 
@@ -52,7 +57,7 @@ function ssh(prefix: string, path: string, method: string, body: Record<string, 
   if (path === '/hosts') {
     const auth = body.auth as Sent;
     const h = {
-      ...(body as unknown as SshHost), id: `h${list.length + 1}`, secret: auth.password,
+      ...(body as unknown as SshHost), id: `h${list.length + 1}`, name: (body.name as string) || `${String(body.user)}@${String(body.host)}`, secret: auth.password,
       auth: auth.kind === 'key' ? { kind: 'key' as const, path: auth.path ?? '' } : { kind: 'password' as const, saved: auth.password !== undefined },
     };
     list.push(h);
@@ -113,16 +118,25 @@ beforeEach(() => {
   kept = {};
   suggestions = [];
   guest = false;
+  pending = null;
+  pairing = { stage: 'idle', invite: null, error: null };
+  pcFull = true;
+  held = {};
   f = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const m = /^\/api(\/nodes\/pc|\/nodes\/vps)?\/ssh(\/.+)$/.exec(url);
-    if (m) return m[1] === '/nodes/vps' ? json({ error: 'forbidden' }, 403) : ssh(m[1] ?? '', m[2], method, JSON.parse((init?.body as string | undefined) ?? '{}') as Record<string, unknown>);
+    if (m) {
+      const answer = m[1] === '/nodes/vps' ? json({ error: 'forbidden' }, 403) : ssh(m[1] ?? '', m[2], method, JSON.parse((init?.body as string | undefined) ?? '{}') as Record<string, unknown>);
+      await held[`${method} ${url}`];
+      return answer;
+    }
     if (url === '/api/nodes') return json(nodes);
-    if (url === '/api/nodes/pc/access') return json({ agents: true, private_files: true });
+    if (url === '/api/nodes/pc/access') return json({ agents: true, private_files: pcFull });
     if (url === '/api/nodes/vps/access') return json({ agents: false, private_files: false });
     if (url === '/api/network') return json({ joined: true, name: 'Home net', relay_host: 'r', devices: 3, removed_by: null, guest });
     if (url === '/api/settings') return json({ ollama_url: '', openrouter_api_key: null, relay_url: 'ws://r/relay', node_name: 'Home', network_name: null, suggested_name: 'devbox' });
-    if (url === '/api/pairing') return json({ stage: 'idle', invite: null, error: null });
+    if (url === '/api/pairing') return json(pairing);
+    if (url === '/api/pairing/pending') return pending ? json(pending) : json({}, 404);
     if (url === '/api/pairing/invite') return json({ code: 'ws://r/relay#TOK', expires_at: Math.floor(Date.now() / 1000) + 300 });
     if (/\/(threads|providers|windows\/pins|files|vault\/.*)$/.test(url)) return json([]);
     return json({}, 404);
@@ -238,6 +252,44 @@ describe('Add device by SSH', () => {
     expect(screen.getByRole('button', { name: 'Check' })).toBeDisabled();
   });
 
+  it('the picked device goes offline while its key is asked about: the password goes nowhere else', async () => {
+    await openSsh();
+    await userEvent.selectOptions(await screen.findByLabelText('Connect from'), 'Pc');
+    await fillIn('root@192.0.2.7');
+    await userEvent.type(screen.getByLabelText('Password'), 'pw');
+    await click('Check');
+    await button('Trust and connect');
+    act(() => useNodesStore.setState({ nodes: nodes.map((n) => (n.node_id === 'pc' ? { ...n, online: false } : n)) as never }));
+    expect(screen.queryByRole('button', { name: 'Trust and connect' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check' })).toBeDisabled();
+    expect(sent('POST', '/api/ssh/check')).toHaveLength(0);
+  });
+
+  it('a device that pairs meanwhile is announced, and its end does not close the form', async () => {
+    await openSsh();
+    await fillIn('root@192.0.2.7');
+    pending = { sas: '123456', peer_name: 'Phone' };
+    expect(await screen.findByText('Phone is waiting for your answer', {}, { timeout: 4000 })).toBeInTheDocument();
+    pending = null;
+    await waitFor(() => expect(screen.queryByText('Phone is waiting for your answer')).toBeNull(), { timeout: 4000 });
+    expect(screen.getByLabelText('Address')).toHaveValue('root@192.0.2.7');
+  });
+
+  it('closed while the server is being added: the page does not jump there later', async () => {
+    await openSsh();
+    await fillIn('root@192.0.2.7');
+    await userEvent.type(screen.getByLabelText('Password'), 'pw');
+    await click('Check');
+    await click('Trust and connect');
+    let release = () => {};
+    held['POST /api/ssh/hosts'] = new Promise((r) => { release = r; });
+    await click('Add as SSH only');
+    await click('Close');
+    release();
+    expect(await button('root@192.0.2.7, SSH only')).toBeInTheDocument();
+    expect(useViewStore.getState().page).toBeNull();
+  });
+
   it('a guest cannot invite but can add a server', async () => {
     guest = true;
     render(<App />);
@@ -285,6 +337,33 @@ describe('SSH device page', () => {
     expect(kept[''][0]).toMatchObject({ host_key: KEY_B, secret: 'pw' });
   });
 
+  it('closed while the new key is being trusted: Save does not bring the old key back', async () => {
+    kept[''] = [saved()];
+    server.key = KEY_B;
+    await openPage();
+    await click('Edit');
+    await click('Check');
+    let release = () => {};
+    held['POST /api/ssh/hosts/h1/trust-key'] = new Promise((r) => { release = r; });
+    await click('Trust the new key');
+    const d = screen.getByRole('dialog', { name: 'gpu-box has a different key' });
+    await userEvent.click(within(d).getByText('Close', { selector: 'button' }));
+    release();
+    await act(async () => {});
+    await click('Check');
+    await click('Save');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(kept[''][0].host_key).toBe(KEY_B);
+  });
+
+  it('an emptied name is not a change', async () => {
+    kept[''] = [saved()];
+    await openPage();
+    await click('Edit');
+    await userEvent.clear(screen.getByLabelText('Name'));
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+
   it('moved to another address: the new key and password are saved with it', async () => {
     kept[''] = [saved()];
     server = { key: KEY_B, password: 'new' };
@@ -311,6 +390,33 @@ describe('SSH device page', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'gpu-box, SSH only' })).toBeNull());
     expect(screen.queryByRole('region', { name: 'Connection' })).toBeNull();
     expect(kept['']).toEqual([]);
+  });
+});
+
+describe('SSH devices of another device', () => {
+  it('go when it takes its full access back', async () => {
+    kept['/nodes/pc'] = [saved()];
+    render(<App />);
+    await button('gpu-box, SSH only');
+    pcFull = false;
+    await act(() => useDevicesStore.getState().refresh('pc'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'gpu-box, SSH only' })).toBeNull());
+  });
+
+  it('an older answer does not replace a newer list', async () => {
+    render(<App />);
+    await button('Pc, online');
+    await waitFor(() => expect(useSshStore.getState().hosts.me).toEqual([]));
+    const me = useNodesStore.getState().nodes[0];
+    let release = () => {};
+    held['GET /api/ssh/hosts'] = new Promise((r) => { release = r; });
+    const old = useSshStore.getState().loadFrom(me);
+    delete held['GET /api/ssh/hosts'];
+    kept[''] = [saved()];
+    await act(() => useSshStore.getState().loadFrom(me));
+    release();
+    await act(() => old);
+    expect(await button('gpu-box, SSH only')).toBeInTheDocument();
   });
 });
 

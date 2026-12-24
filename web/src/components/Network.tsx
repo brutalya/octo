@@ -6,7 +6,7 @@ import { NameForm } from './DeviceName';
 import { AccessFlags } from './DeviceControls';
 import { useViewStore } from '../stores/view';
 import { errMsg } from '../lib/format';
-import { AddDevice } from './AddDeviceDialog';
+import { AddDevice, type Way } from './AddDeviceDialog';
 import { JoinForm, PairingCard } from './Pairing';
 import { RecoveryPhrase } from './RecoveryPhrase';
 import { Recover } from './Recover';
@@ -56,6 +56,7 @@ export function Network() {
   const nodes = useNodesStore((s) => s.nodes);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [way, setWay] = useState<Way>('relay');
 
   const menuRef = useRef<HTMLDivElement>(null);
   const closeMenu = useCallback(() => setMenu(false), []);
@@ -69,7 +70,7 @@ export function Network() {
     onEnd: (failed) => {
       void loadNet();
       void loadSettings();
-      if (!failed) setAdding(false);
+      if (!failed && way === 'relay') setAdding(false);
     },
   });
   const toChoice = () => {
@@ -655,7 +656,10 @@ export function Network() {
           <button
             disabled={!named || net.guest}
             aria-describedby={net.guest ? guestNote : undefined}
-            onClick={() => setAdding(true)}
+            onClick={() => {
+              setWay('relay');
+              setAdding(true);
+            }}
             className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"
           >
             <Plus size={17} />
@@ -676,6 +680,8 @@ export function Network() {
             members={members}
             error={error}
             onClose={() => setAdding(false)}
+            way={way}
+            setWay={setWay}
           />
         )}
         {net && !net.guest && <RecoveryPhrase nodes={nodes} selfName={selfName} />}

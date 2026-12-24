@@ -1,11 +1,11 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api/client';
 import { Dialog } from './Dialog';
 import { Segmented } from './Segmented';
 import { errMsg } from '../lib/format';
 import { formatAddress, parseAddress } from '../lib/sshAddress';
 import { btn as smallBtn, input as smallInput, primary as smallPrimary } from '../lib/styles';
-import { asSaved, useSshCheck, type Draft } from '../lib/useSshCheck';
+import { asSaved, useSshCheck, type Draft, type Step } from '../lib/useSshCheck';
 import { useDevicesStore } from '../stores/devices';
 import { useNodesStore } from '../stores/nodes';
 import { connectors, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
@@ -56,7 +56,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   const [picked, setPicked] = useState<string | null>(null);
   // A picked device that went offline is not replaced by another: the password was meant for it.
   const node = picked === null ? from[0] : from.find((n) => n.node_id === picked);
-  const via = node ? viaOf(node) : null;
+  const via = node && viaOf(node);
   const where = !node || node.is_self ? 'this device' : node.name;
   const saved = edit?.host ?? null;
 
@@ -67,21 +67,34 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   const [password, setPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [remember, setRemember] = useState(saved?.auth.kind === 'password' ? saved.auth.saved : true);
-  const [suggested, setSuggested] = useState<SshSuggestion[]>([]);
+  const [config, setConfig] = useState<{ of: string; list: SshSuggestion[] } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { step, busy, hostKey, check, reset, back } = useSshCheck(via, saved);
+  const { step: asked, busy, hostKey, check, reset, back } = useSshCheck(via, saved);
+  // Without the device that connects there is nothing to answer to.
+  const step: Step = node ? asked : { kind: 'form' };
 
   const known = node?.node_id;
   const editing = saved !== null;
   useEffect(() => {
-    if (editing || known === undefined) return;
+    if (editing || known === undefined || via === undefined) return;
     let live = true;
-    api.sshSuggestions(via).then((s) => live && setSuggested(s)).catch(() => live && setSuggested([]));
+    api.sshSuggestions(via).then((list) => live && setConfig({ of: known, list })).catch(() => {});
     return () => {
       live = false;
     };
   }, [via, known, editing]);
+
+  // Not those of the device picked before: its keys are not here.
+  const suggested = config && config.of === known ? config.list : [];
+
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const parsed = parseAddress(address);
   const draft: Draft | null = parsed && { address: parsed, kind, path, password };
@@ -89,7 +102,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   const forgets = saved?.auth.kind === 'password' && saved.auth.saved && !remember;
   /** Only the name (or forgetting the password) is new: there is nothing to try. */
   const untouched = saved !== null && draft !== null && step.kind === 'form' && asSaved(draft, saved);
-  const dirty = saved !== null && (name.trim() !== saved.name || forgets);
+  const dirty = saved !== null && name.trim() !== '' && (name.trim() !== saved.name || forgets);
 
   const edited = <T,>(set: (v: T) => void, server: 'same' | 'other' = 'same') => (v: T) => {
     set(v);
@@ -107,7 +120,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   };
 
   const save = async () => {
-    if (!draft || !node) return;
+    if (!draft || !node || via === undefined) return;
     setSaving(true);
     setError(null);
     try {
@@ -131,7 +144,8 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
         });
       }
       await useSshStore.getState().loadFrom(node);
-      onSaved(node, host);
+      // Closed meanwhile: the user is elsewhere.
+      if (mounted.current) onSaved(node, host);
     } catch (e) {
       setError(errMsg(e));
       setSaving(false);
@@ -139,9 +153,15 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   };
 
   const server = name.trim() || parsed?.host || '';
-  const submit = (f: () => void) => (e: FormEvent) => {
+  const submitSecret = (e: FormEvent) => {
     e.preventDefault();
-    f();
+    if (draft) void check(draft, step.kind === 'passphrase' ? { passphrase } : {});
+  };
+  const submitForm = (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft || !complete || !node || busy || saving) return;
+    if (step.kind === 'ok' || (untouched && dirty)) void save();
+    else void check(draft);
   };
 
   if (step.kind === 'trust' && draft) {
@@ -186,7 +206,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
     const value = phrase ? passphrase : password;
     return (
       <Dialog title={phrase ? 'Passphrase for the key' : `Password for ${draft.address.user}@${server}`} onClose={onClose}>
-        <form onSubmit={submit(() => void check(draft, phrase ? { passphrase } : {}))} className="flex flex-col gap-4">
+        <form onSubmit={submitSecret} className="flex flex-col gap-4">
           <Field name={phrase ? 'Passphrase' : 'Password'}>
             <input
               type="password"
@@ -214,11 +234,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
     <Dialog title={title} onClose={onClose}>
       {top}
       <form
-        onSubmit={submit(() => {
-          if (!draft || !complete || !node || busy || saving) return;
-          if (found || (untouched && dirty)) void save();
-          else void check(draft);
-        })}
+        onSubmit={submitForm}
         className="flex flex-col gap-4"
       >
         {suggested.length > 0 && (

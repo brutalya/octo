@@ -13,7 +13,7 @@ const reload = (from: NodeInfo) => void useSshStore.getState().loadFrom(from);
 
 async function remove(d: SshDevice): Promise<void> {
   await api.sshRemove(viaOf(d.from), d.host.id);
-  await useSshStore.getState().loadFrom(d.from);
+  useSshStore.getState().drop(d.from, d.host.id);
 }
 
 function SshRows({ d }: { d: SshDevice }) {

@@ -10,12 +10,12 @@ import { Segmented } from './Segmented';
 import { SshForm } from './SshForm';
 import { errMsg } from '../lib/format';
 import { GUEST_NOTE } from '../lib/pairing';
-import { primary } from '../lib/styles';
+import { btn, primary } from '../lib/styles';
 import { usePairing, type Pairing } from '../lib/usePairing';
 import type { NetworkView, NodeInfo, SettingsView } from '../api/types';
 
 const TITLE = 'Add device';
-type Way = 'relay' | 'ssh';
+export type Way = 'relay' | 'ssh';
 const WAYS: { value: Way; label: string }[] = [{ value: 'relay', label: 'Relay' }, { value: 'ssh', label: 'SSH' }];
 
 interface Props {
@@ -26,14 +26,14 @@ interface Props {
   members: NodeInfo[];
   error: string | null;
   onClose: () => void;
+  way: Way;
+  setWay: (way: Way) => void;
   /** Comes first: shown instead, and no code is asked for. */
   children?: ReactNode;
 }
 
 /** The dialog itself. Closing it leaves a code that is out valid; Cancel ends it. */
-export function AddDevice({ pairing, net, selfName, members, error, onClose, children }: Props) {
-  const [way, setWay] = useState<Way>('relay');
-
+export function AddDevice({ pairing, net, selfName, members, error, onClose, way, setWay, children }: Props) {
   // In a network the code is what the dialog is for: ask for one unless a pairing already runs.
   const asked = useRef(false);
   const ready = !children && net !== null && net.joined && !net.guest && pairing.known;
@@ -84,7 +84,19 @@ export function AddDevice({ pairing, net, selfName, members, error, onClose, chi
     return (
       <SshForm
         title={TITLE}
-        top={ways}
+        top={
+          <>
+            {ways}
+            {pairing.pending && (
+              <div role="status" className="flex items-center gap-3 rounded-lg border border-indigo-500 p-3 text-sm text-slate-800">
+                <span className="min-w-0 flex-1 break-words">{pairing.pending.peer_name || 'The new device'} is waiting for your answer</span>
+                <button onClick={() => setWay('relay')} className={`${btn} max-md:h-11`}>
+                  Show
+                </button>
+              </div>
+            )}
+          </>
+        }
         onClose={onClose}
         onSaved={(from, host) => {
           onClose();
@@ -119,10 +131,12 @@ function Standalone() {
   const [net, setNet] = useState<NetworkView | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [way, setWay] = useState<Way>('relay');
   const pairing = usePairing({
     setError,
     onEnd: (failed) => {
-      if (!failed) close();
+      // On the SSH way it would take the form along.
+      if (!failed && way === 'relay') close();
     },
   });
 
@@ -142,6 +156,8 @@ function Standalone() {
       members={nodes.filter((n) => !n.is_self)}
       error={error}
       onClose={close}
+      way={way}
+      setWay={setWay}
     >
       {settings?.node_name === null && (
         <div className="flex flex-col gap-1">

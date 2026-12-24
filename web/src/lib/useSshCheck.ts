@@ -27,11 +27,14 @@ const sameServer = (a: Address, h: SshHost) => a.host === h.host && a.port === h
 export const asSaved = (d: Draft, h: SshHost) => sameServer(d.address, h) && d.address.user === h.user
   && (d.kind === 'key' ? h.auth.kind === 'key' && h.auth.path === d.path.trim() : h.auth.kind === 'password' && d.password === '');
 
-/** Connects as the form says, from `via`, asking what is missing; nothing is saved by it. */
-export function useSshCheck(via: string | null, saved: SshHost | null) {
+/**
+ * Connects as the form says, from `via` (`undefined`: that device is gone, so nothing is sent),
+ * asking what is missing. Only a new key for an unchanged entry is saved by it.
+ */
+export function useSshCheck(via: string | null | undefined, saved: SshHost | null) {
   const [step, setStep] = useState<Step>({ kind: 'form' });
   const [busy, setBusy] = useState(false);
-  /** The key the user confirmed for the server of the last check. */
+  /** The key the user confirmed here for the server of the last check. */
   const [hostKey, setHostKey] = useState<string | null>(null);
   /** The key its entry has now. */
   const [storedKey, setStoredKey] = useState(saved?.host_key ?? null);
@@ -50,8 +53,10 @@ export function useSshCheck(via: string | null, saved: SshHost | null) {
   };
 
   const check = async (d: Draft, opts: { trust?: string; passphrase?: string } = {}) => {
+    if (via === undefined) return;
     const mine = ++run.current;
-    const key = opts.trust ?? hostKey ?? (saved && sameServer(d.address, saved) ? storedKey : null);
+    const confirmed = opts.trust ?? hostKey;
+    const key = confirmed ?? (saved && sameServer(d.address, saved) ? storedKey : null);
     setBusy(true);
     let next: Step;
     try {
@@ -59,8 +64,8 @@ export function useSshCheck(via: string | null, saved: SshHost | null) {
       const own = saved !== null && asSaved(d, saved) ? saved : null;
       if (own && key !== null && key !== storedKey) {
         await api.sshTrust(via, own.id, key, storedKey ?? undefined);
-        if (run.current !== mine) return;
         setStoredKey(key);
+        if (run.current !== mine) return;
       }
       const auth: SshAuthInput = d.kind === 'key' ? { kind: 'key', path: d.path.trim() } : { kind: 'password', password: d.password || undefined };
       const r = own
@@ -71,7 +76,7 @@ export function useSshCheck(via: string | null, saved: SshHost | null) {
       next = { kind: 'form', problem: errMsg(e) };
     }
     if (run.current !== mine) return;
-    setHostKey(key);
+    setHostKey(confirmed);
     setStep(next);
     setBusy(false);
   };
