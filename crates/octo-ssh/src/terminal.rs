@@ -457,8 +457,10 @@ impl Terminals {
     }
 
     async fn send(&self, id: &str, i: Input) -> bool {
-        let Some((tx, out)) =
-            lock(&self.table).open.get(id).map(|x| (x.input.clone(), x.out.clone()))
+        let Some((tx, out)) = lock(&self.table)
+            .open
+            .get(id)
+            .map(|x| (x.input.clone(), x.out.clone()))
         else {
             return false;
         };
