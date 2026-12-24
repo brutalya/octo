@@ -5,6 +5,7 @@ mod actor;
 mod liveness;
 mod master;
 mod pairing_flow;
+mod port_stream;
 mod pull;
 mod recover;
 mod restore;
@@ -264,6 +265,8 @@ struct Shared {
     hub: Arc<Hub>,
     opts: NodeOpts,
     router: OnceLock<Router>,
+    /// Web ports of this device's SSH hosts, for members with `RemoteShell`.
+    ports: OnceLock<Arc<crate::ssh_api::SshPorts>>,
     pair: Mutex<PairSlot>,
     cmd: mpsc::Sender<Cmd>,
     ts_path: std::path::PathBuf,
@@ -555,6 +558,7 @@ impl Node {
             hub,
             opts,
             router: OnceLock::new(),
+            ports: OnceLock::new(),
             pair: Mutex::new(PairSlot {
                 gen_: 0,
                 st: Pair::Idle,
@@ -609,6 +613,12 @@ impl Node {
             task,
             hint_task,
         }))
+    }
+
+    /// What members reach web ports through (set once by the server).
+    pub(crate) fn set_ports(&self, p: Arc<crate::ssh_api::SshPorts>) {
+        let fresh = self.sh.ports.set(p).is_ok();
+        debug_assert!(fresh, "set_ports called twice");
     }
 
     /// The router that tunneled requests are dispatched into (set once by the server).

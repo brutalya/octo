@@ -3,7 +3,8 @@ import type { PinPlace } from "./PinPlace";
 import type { WindowKind } from "./WindowKind";
 
 /**
- * A pinned window. `ref` is the thread id, `<server id>/<terminal name>` or the port number.
+ * A pinned window. `ref` is the thread id, `<server id>/<terminal name>` or
+ * `<server id>/<port>`; `device_id` of the last two is the device that connects to the server.
  */
 export type Window = { device_id: string, kind: WindowKind, ref: string, 
 /**

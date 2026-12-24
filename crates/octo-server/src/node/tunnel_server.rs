@@ -190,6 +190,10 @@ pub(super) async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) 
         }
         return;
     }
+    if let Some((host, port)) = policy::port_stream(&head.method, &head.uri) {
+        port_stream::serve(&sh, peer, f, host, port).await;
+        return;
+    }
     if (policy::is_upload(&head.method, &head.uri) && !shares::is_share_route(&head.uri))
         || vault::streams(&head)
     {

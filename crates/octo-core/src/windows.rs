@@ -28,7 +28,8 @@ pub enum PinPlace {
     Device,
 }
 
-/// A pinned window. `ref` is the thread id, `<server id>/<terminal name>` or the port number.
+/// A pinned window. `ref` is the thread id, `<server id>/<terminal name>` or
+/// `<server id>/<port>`; `device_id` of the last two is the device that connects to the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Window {
@@ -83,6 +84,11 @@ pub fn tag(pins: &[Window]) -> String {
     format!("\"{hex}\"")
 }
 
+fn is_port_ref(r: &str) -> bool {
+    r.split_once('/')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
 /// Checks a whole pin list as the UI sends it: titles and labels made one line, an empty label dropped, a
 /// window pinned twice kept once (first place wins), order kept.
 pub fn normalize(pins: Vec<Window>) -> Result<Vec<Window>, &'static str> {
@@ -100,8 +106,8 @@ pub fn normalize(pins: Vec<Window>) -> Result<Vec<Window>, &'static str> {
         if w.reference.is_empty() || !plain(&w.reference, MAX_REF) {
             return Err("pin ref is empty, too long or has control characters");
         }
-        if w.kind == WindowKind::Port && !w.reference.parse::<u16>().is_ok_and(|p| p > 0) {
-            return Err("pin ref of a port must be a port number");
+        if w.kind == WindowKind::Port && !is_port_ref(&w.reference) {
+            return Err("pin ref of a port must be a server id and a port number");
         }
         w.title = one_line(&w.title, MAX_TITLE);
         w.label = w
@@ -142,14 +148,14 @@ mod tests {
     fn keeps_order_and_drops_a_second_pin_of_the_same_window() {
         let pins = vec![
             w("a1", WindowKind::Chat, "x", PinPlace::Device),
-            w("b2", WindowKind::Port, "3000", PinPlace::Pinned),
+            w("b2", WindowKind::Port, "h1/3000", PinPlace::Pinned),
             w("a1", WindowKind::Chat, "x", PinPlace::Pinned),
             w("a1", WindowKind::Terminal, "x", PinPlace::Pinned),
         ];
         let out = normalize(pins).unwrap();
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].place, PinPlace::Device);
-        assert_eq!(out[1].reference, "3000");
+        assert_eq!(out[1].reference, "h1/3000");
         assert_eq!(out[2].kind, WindowKind::Terminal);
     }
 
@@ -173,9 +179,11 @@ mod tests {
             w("a/b", WindowKind::Chat, "x", PinPlace::Pinned),
             w("a1", WindowKind::Chat, "", PinPlace::Pinned),
             w("a1", WindowKind::Chat, "a\nb", PinPlace::Pinned),
-            w("a1", WindowKind::Port, "http", PinPlace::Pinned),
-            w("a1", WindowKind::Port, "0", PinPlace::Pinned),
-            w("a1", WindowKind::Port, "70000", PinPlace::Pinned),
+            w("a1", WindowKind::Port, "h1/http", PinPlace::Pinned),
+            w("a1", WindowKind::Port, "h1/0", PinPlace::Pinned),
+            w("a1", WindowKind::Port, "h1/70000", PinPlace::Pinned),
+            w("a1", WindowKind::Port, "3000", PinPlace::Pinned),
+            w("a1", WindowKind::Port, "/3000", PinPlace::Pinned),
         ];
         for b in bad {
             assert!(normalize(vec![b.clone()]).is_err(), "{b:?}");
@@ -213,7 +221,7 @@ mod tests {
         let pins = vec![
             w("a1", WindowKind::Chat, "x", PinPlace::Device),
             w("gone", WindowKind::Chat, "y", PinPlace::Pinned),
-            w("b2", WindowKind::Port, "8080", PinPlace::Pinned),
+            w("b2", WindowKind::Port, "h1/8080", PinPlace::Pinned),
         ];
         let out = prune(&pins, &["a1".into(), "b2".into()]);
         assert_eq!(out.len(), 2);
@@ -222,10 +230,11 @@ mod tests {
 
     #[test]
     fn json_uses_ref_and_omits_an_absent_label() {
-        let v = serde_json::to_value(w("a1", WindowKind::Port, "3000", PinPlace::Device)).unwrap();
+        let v =
+            serde_json::to_value(w("a1", WindowKind::Port, "h1/3000", PinPlace::Device)).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"device_id": "a1", "kind": "port", "ref": "3000", "title": "t 3000", "place": "device"})
+            serde_json::json!({"device_id": "a1", "kind": "port", "ref": "h1/3000", "title": "t h1/3000", "place": "device"})
         );
     }
 }

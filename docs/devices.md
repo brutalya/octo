@@ -20,11 +20,12 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 
 ## Pins
 
-- A pin is `{device_id, kind: chat | terminal | port, ref, title, label?, place: pinned | device}`; `ref` is the thread id, `<server id>/<terminal name>` or port number (`device_id` of a terminal is the device that connects to the server), `title` the window's title when pinned (shown while its device is offline), `label` the user's name for the pin.
+- A pin is `{device_id, kind: chat | terminal | port, ref, title, label?, place: pinned | device}`; `ref` is the thread id, `<server id>/<terminal name>` or `<server id>/<port>` (`device_id` of the last two is the device that connects to the server), `title` the window's title when pinned (shown while its device is offline), `label` the user's name for the pin.
 - A chat row's menu offers "Pin to Pinned" and "Pin to <device>"; a pin's menu (its button, right click, or a long press on the phone) offers Unpin, "Pin to <device> instead" / "Pin to Pinned instead" and Rename.
 - Pins live in this device's `settings.json` (`pins`), read and replaced with `GET` / `PUT /api/windows/pins` (the whole list; at most 200; titles and labels are made one line and cut to 200 characters). `GET` and `PUT` answer with an `ETag`; a `PUT` with `If-Match` is refused with 409 if the list changed since (another window saved), and the UI then reloads it and makes its change again. The UI saves nothing before it has loaded the list. The route is local only: not reachable through the tunnel. Pins of a device that is no longer this one or a member are dropped on the next read or write. Pins kept by the browser before (`localStorage` `octo.pins`) move to the device once, under their device. Syncing pins between own devices is a follow-up.
-- A pinned chat opens the thread; a pinned terminal its open tab, or a new shell of that name. It shows under the device its server is. A pinned port opens its device page until those tabs exist.
+- A pinned chat opens the thread; a pinned terminal its open tab, or a new shell of that name; a pinned port its tab. Both show under the device their server is.
 
+## SSH
 
 - SSH runs in the node of the device that connects ("Connect from"), including the Android app. Another own device uses those hosts through `/api/nodes/{id}/ssh/...`.
 - Remote use needs `Action::RemoteShell` in `octo-net::access`: the device itself, or a caller that manages others and has Private `full`.
@@ -67,6 +68,34 @@ A terminal is a shell (`xterm-256color`) over an SSH connection of its own, owne
 One reader at a time: a new one takes over, but with `resume` (after a lost link) only if no reader of another `reader` name came since; else it gets `taken`. While it lags, the server is held back, so nothing is lost; without a reader the newest 256 KB are kept (in memory only, never on disk) and `from` goes on where the reader was. A terminal is closed by `DELETE`, when its host is removed or gets another user or address (also while it is opening: 409), when the server misses three keepalives (15 s apart), after 10 minutes without a reader, input, resize or `keep`, and when the node stops. Any device with `RemoteShell` can read and use the terminals of this one.
 
 In the UI every terminal is a tab of its device's page, also one opened from another device. Only the tab on screen reads (a browser allows few open connections per address); a hidden one goes on where it was, and is kept open while the app runs. A second window that shows it takes it over ("Use here" takes it back). After a lost link the tab reconnects by itself; after the end, Reconnect starts a new shell. The emulator (`@xterm/xterm`) is bundled and loaded with the first terminal. Ctrl+Shift+C copies, Ctrl+Shift+V pastes. On a phone a key row has Esc, Tab, Ctrl, Alt, arrows, `|`, `~`, `/`; text cannot be selected by touch.
+
+### Web ports
+
+A web port tab shows a page that a server serves to itself. As with `ssh -L`, the device you look at listens on its own `127.0.0.1` and what connects there reaches the port on the server; it is a port of its own and not a path of Octo, so pages with absolute addresses work. Only the server's loopback address is reached (`127.0.0.1`, else `::1`), never another machine. All ports of a server share one SSH connection, which closes 3 minutes after its last use.
+
+On the device that connects to the server (`RemoteShell` for others):
+
+| Route | What |
+|---|---|
+| `POST /api/ssh/hosts/{id}/ports` | `{secret?}`; `{state: "ok", ports: [{port, process}]}` or `{state: "failed", check}`. Listening ports from `ss`, `netstat` or `lsof`, without well-known services that are no web pages (SSH, mail, databases); `process` is `null` when the server does not tell |
+| `POST /api/ssh/hosts/{id}/ports/{port}` | `{secret?}`; `state` is `ok`, `refused` (nothing answers), `forbidden` (the server allows no forwarding) or `failed` (`check`) |
+| `POST .../{port}/keep` | The connection is still wanted. 404 when there is none |
+
+On the device you look at. Local only: not reachable through the tunnel, so no device opens listeners on another one:
+
+| Route | What |
+|---|---|
+| `POST /api/windows/ports` | `{device_id?, host_id, port, secret?, local?}`; `device_id` is the device that connects, absent for this one; `local` the number to have again. `{state: "open", id, local, embeds}` or a `state` as above. 409 with 32 open |
+| `POST /api/windows/ports/{id}/check` | `{secret?}`; whether it still answers, signing in again if needed |
+| `POST /api/windows/ports/{id}/keep` | The tab is still open. 404 once it was closed |
+| `DELETE /api/windows/ports/{id}` | Closes it and every connection on it |
+
+- `local` is the server's own port number when that is free here (and at least 1024), else any. `embeds` is false when the page's headers forbid frames (`X-Frame-Options`, `frame-ancestors`): then the tab offers only "Open in browser".
+- A port closes with its tab, when nobody asked for it in 5 minutes, and when the node stops.
+- Through another device each connection is one raw stream of the encrypted tunnel (`CONNECT /api/ssh/hosts/{id}/ports/{port}`, served by the node itself). It ends within 15 seconds after that device takes the access back, and nothing passes in between.
+- While a port is open, other programs on the same device (on a phone: other apps) can use its address too; the network cannot. The app's own sign-in, if it has one, still applies. Browsers keep cookies per host and not per port, so pages opened this way share them with each other and with local pages on `127.0.0.1`.
+- The tab is a sandboxed frame: the page cannot replace Octo or reach its token. Octo cannot see where links in the page lead, so the address is empty after one is followed, and Reload loads the last address entered. The page stays loaded while the device's page is open.
+- Ports open only on the device Octo runs on: in a browser on another machine `127.0.0.1` is that machine. Pages over HTTPS on the server are not supported.
 
 ## Adding a device
 

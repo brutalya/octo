@@ -50,6 +50,19 @@ pub fn is_upload(method: &str, path: &str) -> bool {
     method == "POST" && matches!(segments(path).as_slice(), ["files", "public" | "private"])
 }
 
+/// Server id and port of a member's raw stream to a web port
+/// (`CONNECT /api/ssh/hosts/{id}/ports/{port}`). There is no such HTTP route: the node serves it
+/// itself, and only with [`Action::RemoteShell`].
+pub fn port_stream<'a>(method: &str, path: &'a str) -> Option<(&'a str, u16)> {
+    match segments(path).as_slice() {
+        ["ssh", "hosts", id, "ports", port] if method == "CONNECT" && !id.is_empty() => {
+            let port = port.parse().ok().filter(|p| *p > 0)?;
+            Some((id, port))
+        }
+        _ => None,
+    }
+}
+
 /// Collects every share unit id referenced in `attachments` of a `POST /api/threads/{id}/messages`
 /// JSON body. Fails closed (`None`) if the body is not a JSON object, `attachments` is present and
 /// not an array, or any attachment's `unit` field is not null/string.

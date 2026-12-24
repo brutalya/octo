@@ -12,6 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
 use octo_core::CoreError;
+use octo_ssh::ports::{Host, ListeningPort, PortError, PortStream, Ports};
 use octo_ssh::store::{self, HostStore, StoreError};
 use octo_ssh::terminal::{Event, Info, OpenError, Size, Terminals};
 use octo_ssh::{CheckResult, HostPatch, HostView, NewHost, Secret, Suggestion, Target, client};
@@ -28,15 +29,125 @@ struct Ctx {
     store: Arc<HostStore>,
     checks: Arc<Semaphore>,
     terminals: Arc<Terminals>,
+    ports: Arc<SshPorts>,
 }
 
-pub(crate) fn routes(data_dir: &std::path::Path) -> Router {
+/// The web ports of this device's SSH hosts; used by the routes here, by this device's own
+/// port tabs and by those of members (`Action::RemoteShell`).
+pub(crate) struct SshPorts {
+    store: Arc<HostStore>,
+    ports: Ports,
+}
+
+/// Whether a port answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub(crate) enum PortCheck {
+    Ok,
+    /// Nothing listens there.
+    Refused,
+    /// The server's SSH setup allows no forwarding.
+    Forbidden,
+    /// The sign-in did not work out.
+    Failed {
+        check: CheckResult,
+    },
+}
+
+impl SshPorts {
+    pub(crate) fn new(data_dir: &std::path::Path) -> Self {
+        Self {
+            store: Arc::new(HostStore::new(data_dir)),
+            ports: Ports::default(),
+        }
+    }
+
+    /// The host, signed in. A page that needs many streams at once waits for one sign-in.
+    async fn host(
+        &self,
+        id: &str,
+        secret: Option<Secret>,
+    ) -> ApiResult<Result<Arc<Host>, PortError>> {
+        // Asked for before its data is read: a change after this point is noticed.
+        let host = self.ports.host(id);
+        if host.connected() {
+            return Ok(Ok(host));
+        }
+        let (store, name) = (self.store.clone(), id.to_owned());
+        let target = match blocking(move || store.target(&name)).await {
+            Ok(t) => t,
+            Err(e) => {
+                self.ports.close_host(id);
+                return Err(e);
+            }
+        };
+        let done = host.connect(target, secret, client::Timeouts::default());
+        Ok(done.await.map(|()| host))
+    }
+
+    /// A stream to `port` of the server itself; signs in (again) when that takes no question.
+    pub(crate) async fn dial(
+        &self,
+        id: &str,
+        port: u16,
+        secret: Option<Secret>,
+    ) -> ApiResult<Result<PortStream, PortError>> {
+        for last in [false, true] {
+            let host = match self.host(id, secret.clone()).await? {
+                Ok(h) => h,
+                Err(e) => return Ok(Err(e)),
+            };
+            match host.dial(port).await {
+                // The connection broke since it was used last.
+                Err(PortError::Lost) if !last => {}
+                r => return Ok(r),
+            }
+        }
+        Ok(Err(PortError::Lost))
+    }
+
+    pub(crate) async fn check(
+        &self,
+        id: &str,
+        port: u16,
+        secret: Option<Secret>,
+    ) -> ApiResult<PortCheck> {
+        Ok(match self.dial(id, port, secret).await? {
+            Ok(_) => PortCheck::Ok,
+            Err(PortError::Refused) => PortCheck::Refused,
+            Err(PortError::Forbidden) => PortCheck::Forbidden,
+            Err(e) => PortCheck::Failed { check: outcome(e)? },
+        })
+    }
+
+    /// The connection is still wanted. False when there is none.
+    pub(crate) fn keep(&self, id: &str) -> bool {
+        self.ports.host(id).keep()
+    }
+}
+
+/// What the user is told about a connection that did not come about.
+fn outcome(e: PortError) -> ApiResult<CheckResult> {
+    match e {
+        PortError::Check(c) => Ok(c),
+        PortError::Changed => Err(CoreError::Conflict("the server was changed or removed").into()),
+        _ => Ok(CheckResult::Unreachable {
+            error: "the connection was lost".into(),
+        }),
+    }
+}
+
+pub(crate) fn routes(ports: Arc<SshPorts>) -> Router {
     Router::new()
         .route("/ssh/hosts", get(list).post(add))
         .route("/ssh/hosts/{id}", patch(change).delete(remove))
         .route("/ssh/hosts/{id}/check", post(check))
         .route("/ssh/hosts/{id}/trust-key", post(trust_key))
         .route("/ssh/hosts/{id}/terminals", post(open_terminal))
+        .route("/ssh/hosts/{id}/ports", post(list_ports))
+        .route("/ssh/hosts/{id}/ports/{port}", post(check_port))
+        .route("/ssh/hosts/{id}/ports/{port}/keep", post(keep_port))
         .route("/ssh/terminals", get(list_terminals))
         .route(
             "/ssh/terminals/{id}",
@@ -49,9 +160,10 @@ pub(crate) fn routes(data_dir: &std::path::Path) -> Router {
         .route("/ssh/check", post(check_draft))
         .route("/ssh/suggestions", get(suggestions))
         .with_state(Ctx {
-            store: Arc::new(HostStore::new(data_dir)),
+            store: ports.store.clone(),
             checks: Arc::new(Semaphore::new(MAX_CHECKS)),
             terminals: Arc::default(),
+            ports,
         })
 }
 
@@ -95,6 +207,7 @@ async fn change(
         // Another server or user: a terminal opened before is not on it.
         if before != Some(of(&view)) {
             c.terminals.close_host(&id);
+            c.ports.ports.close_host(&id);
         }
         Ok::<_, StoreError>(view)
     })
@@ -106,6 +219,7 @@ async fn remove(State(c): State<Ctx>, Path(id): Path<String>) -> ApiResult<Statu
     blocking(move || {
         c.store.remove(&id)?;
         c.terminals.close_host(&id);
+        c.ports.ports.close_host(&id);
         Ok::<_, StoreError>(())
     })
     .await?;
@@ -333,6 +447,50 @@ async fn terminal_size(
 /// A window has it in a hidden tab: it is still wanted.
 async fn keep_terminal(State(c): State<Ctx>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     done(c.terminals.keep(&id))
+}
+
+/// The ports a server listens on, or why the connection did not get there.
+#[derive(Serialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+enum PortList {
+    Ok { ports: Vec<ListeningPort> },
+    Failed { check: CheckResult },
+}
+
+/// Looks on the server; nothing is opened. The connection stays for a while for what follows.
+async fn list_ports(
+    State(c): State<Ctx>,
+    Path(id): Path<String>,
+    body: Option<Json<CheckBody>>,
+) -> ApiResult<Json<PortList>> {
+    let secret = body.and_then(|Json(b)| b.secret);
+    let found = match c.ports.host(&id, secret).await? {
+        Ok(h) => h.listening().await,
+        Err(e) => Err(e),
+    };
+    Ok(Json(match found {
+        Ok(ports) => PortList::Ok { ports },
+        Err(e) => PortList::Failed { check: outcome(e)? },
+    }))
+}
+
+/// Whether the port can be opened; it also signs in with what the user typed.
+async fn check_port(
+    State(c): State<Ctx>,
+    Path((id, port)): Path<(String, u16)>,
+    body: Option<Json<CheckBody>>,
+) -> ApiResult<Json<PortCheck>> {
+    let secret = body.and_then(|Json(b)| b.secret);
+    Ok(Json(c.ports.check(&id, port, secret).await?))
+}
+
+/// A tab with the port is open: the connection is still wanted.
+async fn keep_port(
+    State(c): State<Ctx>,
+    Path((id, _)): Path<(String, u16)>,
+) -> ApiResult<StatusCode> {
+    done(c.ports.keep(&id))
 }
 
 async fn suggestions() -> ApiResult<Json<Vec<Suggestion>>> {

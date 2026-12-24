@@ -461,6 +461,10 @@ fn ssh_routes_need_the_remote_shell_action() {
         ("POST", "/api/ssh/hosts/h1/check"),
         ("POST", "/api/ssh/check"),
         ("POST", "/api/ssh/hosts/h1/terminals"),
+        ("POST", "/api/ssh/hosts/h1/ports"),
+        ("POST", "/api/ssh/hosts/h1/ports/3000"),
+        ("POST", "/api/ssh/hosts/h1/ports/3000/keep"),
+        ("CONNECT", "/api/ssh/hosts/h1/ports/3000"),
         ("GET", "/api/ssh/terminals"),
         ("PATCH", "/api/ssh/terminals/t1"),
         ("DELETE", "/api/ssh/terminals/t1"),
@@ -501,4 +505,24 @@ fn ssh_routes_need_the_remote_shell_action() {
     }
     assert!(!path_allowed("/api/ssh/%68osts"));
     assert!(!path_allowed("/api/sshx/hosts"));
+}
+
+#[test]
+fn a_raw_stream_names_a_server_and_a_port() {
+    use octo_server::policy::port_stream;
+    let path = "/api/ssh/hosts/h1/ports/3000";
+    assert_eq!(port_stream("CONNECT", path), Some(("h1", 3000)));
+    assert_eq!(port_stream("POST", path), None);
+    for bad in [
+        "/api/ssh/hosts/h1/ports/0",
+        "/api/ssh/hosts/h1/ports/70000",
+        "/api/ssh/hosts/h1/ports/192.0.2.1:80",
+        "/api/ssh/hosts//ports/80",
+        "/api/ssh/hosts/h1/ports/80/keep",
+        "/api/threads/h1/ports/80",
+    ] {
+        assert_eq!(port_stream("CONNECT", bad), None, "{bad}");
+    }
+    // Opening ports for tabs is each device's own business.
+    assert!(!path_allowed("/api/windows/ports"));
 }

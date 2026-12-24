@@ -1,6 +1,7 @@
 #![cfg(unix)] // uses tests/fixtures/fake_cli.sh
 #[path = "../../octo-ssh/tests/common/mod.rs"]
 mod ssh;
+mod web;
 
 use axum::Router;
 use axum::body::Body;
@@ -1011,7 +1012,7 @@ async fn pins_are_local_and_go_when_their_device_leaves_the_network() {
     let pins = json!([
         {"device_id": id_a, "kind": "chat", "ref": "t1", "title": "Mine", "place": "device"},
         {"device_id": id_b, "kind": "chat", "ref": "t2", "title": "Theirs", "place": "pinned"},
-        {"device_id": id_b, "kind": "port", "ref": "3000", "title": ":3000", "place": "device"},
+        {"device_id": id_b, "kind": "port", "ref": "h1/3000", "title": ":3000", "place": "device"},
     ]);
     let (s, v) = a.json("PUT", "/api/windows/pins", Some(pins.clone())).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -4348,4 +4349,44 @@ async fn a_terminal_through_another_device_until_it_takes_its_access_back() {
     if let Ok(body) = rest.expect("the stream went on") {
         assert!(!String::from_utf8_lossy(&body.to_bytes()).contains("event: output"));
     }
+}
+
+#[tokio::test]
+async fn a_web_port_through_another_device_until_it_takes_its_access_back() {
+    let (a, b, id_b) = paired_trust(None, None, Some(true)).await;
+    let id_a = a.id().await;
+    let s = ssh::serve(ssh::new_key(), None, ssh::Exec::Canned(vec![])).await;
+    let new = json!({"user": ssh::USER, "host": "127.0.0.1", "port": s.addr.port(),
+                     "host_key": s.fingerprint,
+                     "auth": {"kind": "password", "password": ssh::PASSWORD}});
+    let (_, h) = b.json("POST", "/api/ssh/hosts", Some(new)).await;
+    let port = web::serve("").await;
+    let open = json!({"device_id": id_b, "host_id": h["id"], "port": port});
+
+    println!("[Step 1/3] a opens a port that b reaches; the listener is on a");
+    let (st, v) = a
+        .json("POST", "/api/windows/ports", Some(open.clone()))
+        .await;
+    assert_eq!((st, &v["state"]), (StatusCode::OK, &json!("open")), "{v}");
+    let local = v["local"].as_u64().unwrap() as u16;
+    assert!(web::get(local, "/x").await.ends_with("page /x"));
+    let mut ws = web::upgrade(local).await;
+    web::echoes(&mut ws, &"both ways ".repeat(20_000)).await;
+    let all = futures_util::future::join_all((0..20).map(|_| web::get(local, "/y"))).await;
+    assert!(all.iter().all(|r| r.ends_with("page /y")));
+
+    println!("[Step 2/3] nobody opens listeners on another device");
+    let there = format!("/api/nodes/{id_b}/windows/ports");
+    let here = json!({"host_id": h["id"], "port": port});
+    let (st, _) = a.json("POST", &there, Some(here)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    println!("[Step 3/3] b takes a out of Private: open streams end, new ones get nowhere");
+    let trust = format!("/api/nodes/{id_a}/trust");
+    b.json("PATCH", &trust, Some(json!({"trust": "public"})))
+        .await;
+    web::ends(ws).await;
+    assert_eq!(web::get(local, "/x").await, "");
+    let (st, _) = a.json("POST", "/api/windows/ports", Some(open)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
 }

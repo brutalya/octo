@@ -1,5 +1,6 @@
 mod bridge;
 mod files_root_api;
+mod local_ports;
 mod mcp;
 pub mod node;
 pub mod policy;
@@ -35,6 +36,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 pub use files_root_api::{NativeFolders, OpenFolder, PickFolder};
+pub use local_ports::LocalPorts;
 
 type Shared = Arc<Hub>;
 
@@ -169,6 +171,9 @@ pub fn healthcheck(addr: &str) -> std::io::Result<()> {
 enum ApiError {
     Core(CoreError),
     Upload(MultipartError),
+    Node(NodeError),
+    /// Another device's answer, passed on as it is.
+    Passed(Box<Response>),
 }
 
 impl From<CoreError> for ApiError {
@@ -180,6 +185,12 @@ impl From<CoreError> for ApiError {
 impl From<MultipartError> for ApiError {
     fn from(e: MultipartError) -> Self {
         Self::Upload(e)
+    }
+}
+
+impl From<NodeError> for ApiError {
+    fn from(e: NodeError) -> Self {
+        Self::Node(e)
     }
 }
 
@@ -197,6 +208,8 @@ impl IntoResponse for ApiError {
                 let body = Json(json!({"error": e.body_text()}));
                 return (e.status(), body).into_response();
             }
+            ApiError::Node(e) => return e.into_response(),
+            ApiError::Passed(r) => return *r,
         };
         let space = match &err {
             CoreError::Files(f) | CoreError::Share(octo_core::shares::ShareError::Files(f)) => {
@@ -319,6 +332,8 @@ pub struct AppConfig {
     pub allowed_host: Option<String>,
     /// Native folder picker and file manager of the device (desktop app only).
     pub folders: NativeFolders,
+    /// Web ports open for this device's tabs; the desktop app shows their pages.
+    pub ports: Arc<LocalPorts>,
 }
 
 /// The one router builder used by the binary, the desktop app and the tests.
@@ -329,6 +344,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         node,
         allowed_host,
         folders,
+        ports,
     } = cfg;
     let mcp = Router::new()
         .route("/mcp/{token}", post(mcp::handle))
@@ -336,7 +352,9 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     let files_root = files_root_api::routes(hub.clone(), folders);
     let windows = windows_api::routes(hub.clone(), node.clone());
     // SSH hosts are used by this device and, through the tunnel, by callers allowed `RemoteShell`
-    let ssh = ssh_api::routes(hub.data_dir());
+    let ssh_ports = Arc::new(ssh_api::SshPorts::new(hub.data_dir()));
+    let local_ports = local_ports::routes(ports, ssh_ports.clone(), node.clone());
+    let ssh = ssh_api::routes(ssh_ports.clone());
     let local = local_api(hub).merge(ssh);
     let api = match node {
         Some(n) => {
@@ -360,6 +378,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
                         shares_api::fetch(State(n), path).await
                     }),
                 );
+            n.set_ports(ssh_ports);
             n.set_router(Router::new().nest("/api", local.clone().merge(fetch)));
             local
                 .merge(node_routes(n.clone()))
@@ -368,7 +387,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         None => local,
     };
     // not in `local`: member nodes never reach these through the tunnel
-    let api = api.merge(files_root).merge(windows);
+    let api = api.merge(files_root).merge(windows).merge(local_ports);
     // an unknown /api path is an API error, never the web UI
     let api = api.fallback(api_not_found);
     let guard_host = token.is_none();
@@ -463,9 +482,10 @@ pub enum WebAssets {
 
 pub type EmbeddedLookup = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
-/// Headers for everything the web UI serves: no inline script, no foreign origins.
+/// Headers for everything the web UI serves: no inline script, no foreign origins. Frames show
+/// web ports, which open on this device's loopback address.
 const WEB_CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; \
-style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'";
+style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'";
 
 fn web_headers(mut resp: Response) -> Response {
     let h = resp.headers_mut();

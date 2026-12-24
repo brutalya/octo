@@ -26,6 +26,8 @@ pub struct Server {
     hub: Arc<Hub>,
     /// Keeps the node service (relay link, pairing, sync, tunnel) alive.
     _node: Arc<octo_server::node::Node>,
+    /// Web ports open in tabs: their pages may load inside the app's page.
+    pub ports: Arc<octo_server::LocalPorts>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -59,10 +61,28 @@ pub fn is_app_url(url: &tauri::Url, addr: SocketAddr) -> bool {
         && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip == addr.ip())
 }
 
+/// Ends the address of a web port that the user opens in the system browser: some webviews
+/// do not tell the guard whether a page loads in a tab's frame or in place of the app.
+pub const OUTSIDE: &str = "octo-outside";
+
+/// True for a page of a web port that is open in a tab; the app shows it in a frame.
+pub fn is_port_page(url: &tauri::Url, open: impl Fn(u16) -> bool) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST)
+        && url.fragment() != Some(OUTSIDE)
+        && url.port_or_known_default().is_some_and(open)
+}
+
 /// The address to hand to the system browser: web links that are not pages of the app.
 pub fn external_link(url: &tauri::Url, addr: SocketAddr) -> Option<String> {
-    (matches!(url.scheme(), "http" | "https") && !is_app_url(url, addr))
-        .then(|| url.as_str().to_string())
+    if !matches!(url.scheme(), "http" | "https") || is_app_url(url, addr) {
+        return None;
+    }
+    let mut url = url.clone();
+    if url.fragment() == Some(OUTSIDE) {
+        url.set_fragment(None);
+    }
+    Some(url.into())
 }
 
 /// Runs `open` on its own thread. The navigation guard is called on Android's UI thread, and
@@ -104,6 +124,7 @@ pub async fn start_server_with(
     let hub = Arc::new(hub);
     let node = octo_server::node::Node::start(hub.clone(), &data_dir, Default::default())
         .context("start node")?;
+    let ports = Arc::<octo_server::LocalPorts>::default();
     let app = octo_server::app(
         hub.clone(),
         octo_server::AppConfig {
@@ -112,6 +133,7 @@ pub async fn start_server_with(
             node: Some(node.clone()),
             allowed_host: None,
             folders,
+            ports: ports.clone(),
         },
     );
     let (stop, rx) = oneshot::channel::<()>();
@@ -123,6 +145,7 @@ pub async fn start_server_with(
         token,
         hub,
         _node: node,
+        ports,
         stop: Some(stop),
         task,
     })

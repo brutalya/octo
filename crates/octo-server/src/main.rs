@@ -195,6 +195,7 @@ async fn main() -> Result<()> {
             node: Some(node),
             allowed_host,
             folders: Default::default(),
+            ports: Default::default(),
         },
     );
     println!("Octo: http://{}", listener.local_addr()?);
