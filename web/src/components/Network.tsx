@@ -1,53 +1,31 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Copy, Eye, EyeOff, KeyRound, Lock, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, SquareTerminal, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Eye, EyeOff, KeyRound, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, X } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
 import { AccessFlags } from './DeviceControls';
 import { useViewStore } from '../stores/view';
-import { Permission } from './Permission';
 import { errMsg } from '../lib/format';
+import { AddDevice } from './AddDeviceDialog';
+import { JoinForm, PairingCard } from './Pairing';
 import { RecoveryPhrase } from './RecoveryPhrase';
 import { Recover } from './Recover';
 import { classifyCode, codeHost, joinRelay, relayFromCode, splitRelay } from '../lib/relay';
 import { useClickOutside } from '../lib/useClickOutside';
-import type { NetworkView, PairingPending, RelayStatus, SettingsView } from '../api/types';
+import type { NetworkView, RelayStatus, SettingsView } from '../api/types';
 import { useBack } from '../lib/back';
-
-type Mode =
-  | { kind: 'idle' }
-  | { kind: 'invite'; code: string; expires: number }
-  | { kind: 'joining' }
-  /** This side decided; waiting for the other device to finish. */
-  | { kind: 'finishing' };
+import { usePairing } from '../lib/usePairing';
+import { GUEST_NOTE } from '../lib/pairing';
+import { area, btn, card, input, primary } from '../lib/styles';
 
 /** Result of the last "Check", shown until the relay fields change. */
 type Checked = { ok: boolean; error: string | null } | 'checking' | null;
 
-const input =
-  'h-10 w-full min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-500';
-/** Quiet text action at the end of a pairing card. */
-const cancelBtn = 'ml-auto -my-1.5 rounded px-2 py-1.5 text-xs text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline';
-const btn =
-  'flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-40';
-const primary =
-  'flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 text-sm font-semibold text-slate-50 hover:bg-indigo-400 disabled:opacity-40';
-const card = 'rounded-xl border border-slate-200 bg-white';
 const h2 = 'text-xl font-semibold text-slate-800';
-const area =
-  'w-full min-w-0 resize-none rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-500';
 const choice = 'flex min-h-[76px] w-full items-center gap-3.5 rounded-xl border p-3.5 text-left';
 const menuItem = 'flex h-11 w-full items-center rounded-lg px-3 text-left text-sm hover:bg-slate-100';
 
 type View = 'choose' | 'join' | 'create' | 'recover';
-
-const privateIcon = <Lock size={13} className="text-violet-300" />;
-const agentsIcon = <SquareTerminal size={13} className="text-indigo-500" />;
-
-function clock(ms: number): string {
-  const s = Math.max(0, Math.ceil(ms / 1000));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
 
 export function Network() {
   const [settings, setSettings] = useState<SettingsView | null>(null);
@@ -64,7 +42,6 @@ export function Network() {
   const [showKey, setShowKey] = useState(false);
   const [status, setStatus] = useState<RelayStatus | null>(null);
   const [checked, setChecked] = useState<Checked>(null);
-  const [code, setCode] = useState('');
   const [relayCode, setRelayCode] = useState('');
   const [netName, setNetName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -74,24 +51,29 @@ export function Network() {
   const [showRelay, setShowRelay] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const nodes = useNodesStore((s) => s.nodes);
-  const [mode, setMode] = useState<Mode>({ kind: 'idle' });
-  const [pending, setPending] = useState<PairingPending | null>(null);
-  const [left, setLeft] = useState(0);
-  const [trustPrivate, setTrustPrivate] = useState(false);
-  const [allowAgents, setAllowAgents] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
 
-  const seen = useRef(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const closeMenu = useCallback(() => setMenu(false), []);
   useClickOutside(menuRef, menu, closeMenu);
   useBack(renaming, () => setRenaming(false));
   useBack(confirmLeave, () => setConfirmLeave(false));
+  const pairing = usePairing({
+    setError,
+    // A joiner's outcome (a failure) belongs on the join form; a host in a network ignores it.
+    onJoining: () => setView('join'),
+    onEnd: (failed) => {
+      void loadNet();
+      void loadSettings();
+      if (!failed) setAdding(false);
+    },
+  });
   const toChoice = () => {
     setView('choose');
     setError(null);
   };
-  useBack(net !== null && !net.joined && view !== 'choose' && mode.kind === 'idle', toChoice);
+  useBack(net !== null && !net.joined && view !== 'choose' && !pairing.active, toChoice);
 
   const reload = () => void useNodesStore.getState().load();
   const loadNet = () =>
@@ -108,22 +90,6 @@ export function Network() {
     void loadSettings();
     void loadNet();
     void useNodesStore.getState().load();
-    // Settings may have been closed while pairing: show the running invite or join again.
-    api.pairingState().then((st) => {
-      if (st.invite && (st.stage === 'inviting' || st.stage === 'confirm')) {
-        setLeft(st.invite.expires_at * 1000 - Date.now());
-        setMode({ kind: 'invite', code: st.invite.code, expires: st.invite.expires_at });
-      } else if (st.stage === 'finishing') {
-        setMode({ kind: 'finishing' });
-        // A joiner's outcome (a failure) belongs on the join form; a host in a network ignores it.
-        setView('join');
-      } else if (st.stage !== 'idle') {
-        setMode({ kind: 'joining' });
-        setView('join');
-      } else if (st.error) {
-        setError(st.error);
-      }
-    }).catch(() => {});
   }, []);
 
   // A new member is listed only once the host stored it: count it when the device list does.
@@ -165,84 +131,9 @@ export function Network() {
       setChecked({ ok: false, error: errMsg(e) });
     }
   };
-  const active = mode.kind !== 'idle';
-  const finishing = mode.kind === 'finishing';
-  const expires = mode.kind === 'invite' ? mode.expires : 0;
-
-  useEffect(() => {
-    if (!active) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    seen.current = false;
-    const tick = async () => {
-      if (expires) {
-        const ms = expires * 1000 - Date.now();
-        setLeft(ms);
-        if (ms <= 0 && !seen.current) {
-          setMode({ kind: 'idle' });
-          return;
-        }
-      }
-      const p = finishing ? null : await api.pairingPending().catch(() => undefined);
-      if (stopped) return;
-      if (p) {
-        seen.current = true;
-        setPending(p);
-      } else if (p === null) {
-        // No numbers (any more): the pairing ended here or this side is finishing it.
-        const st = await api.pairingState().catch(() => null);
-        if (stopped) return;
-        const ended = st?.stage === 'idle' && (seen.current || finishing || st.error);
-        if (ended) {
-          seen.current = false;
-          setPending(null);
-          setMode({ kind: 'idle' });
-          setError(st.error);
-          void useNodesStore.getState().load();
-          void loadNet();
-          void loadSettings();
-          return;
-        }
-        if (st?.stage === 'finishing' && seen.current) {
-          setPending(null);
-          setMode({ kind: 'finishing' });
-          return;
-        }
-      }
-      timer = setTimeout(() => void tick(), 1000);
-    };
-    timer = setTimeout(() => void tick(), 1000);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [active, expires, finishing]);
-
   const save = async (patch: { node_name?: string; relay_url?: string; network_name?: string }) => {
     try {
       setSettings(await api.patchSettings(patch));
-      setError(null);
-    } catch (e) {
-      setError(errMsg(e));
-    }
-  };
-
-  const invite = async () => {
-    try {
-      const i = await api.pairingInvite();
-      setLeft(i.expires_at * 1000 - Date.now());
-      setMode({ kind: 'invite', code: i.code, expires: i.expires_at });
-      setError(null);
-    } catch (e) {
-      setError(errMsg(e));
-    }
-  };
-
-  const join = async (c: string) => {
-    try {
-      await api.pairingJoin(c.trim(), settings?.node_name ?? '');
-      setMode({ kind: 'joining' });
-      setCode('');
       setError(null);
     } catch (e) {
       setError(errMsg(e));
@@ -302,8 +193,7 @@ export function Network() {
     }
     setConfirmLeave(false);
     setShowRelay(false);
-    setPending(null);
-    setMode({ kind: 'idle' });
+    pairing.reset();
     setView('choose');
     void loadNet();
     void loadSettings();
@@ -315,30 +205,6 @@ export function Network() {
     if (rename.trim() === (net?.name ?? '')) return;
     await save({ network_name: rename });
     void loadNet();
-  };
-
-  const cancel = async () => {
-    try {
-      await api.pairingCancel();
-      setError(null);
-    } catch (e) {
-      setError(errMsg(e));
-    }
-    setPending(null);
-    setMode({ kind: 'idle' });
-  };
-
-  const answer = async (ok: boolean) => {
-    try {
-      await (ok ? api.pairingConfirm(trustPrivate, allowAgents) : api.pairingReject());
-    } catch (e) {
-      setError(errMsg(e));
-    }
-    setPending(null);
-    setTrustPrivate(false);
-    setAllowAgents(false);
-    // The outcome (a new device or why it failed) comes when the other side is done.
-    setMode({ kind: 'finishing' });
   };
 
   const act = async (f: () => Promise<void>) => {
@@ -355,7 +221,6 @@ export function Network() {
   const selfName = settings?.node_name || self?.name || 'this device';
   const members = nodes.filter((n) => !n.is_self);
   const stores = members.filter((n) => n.private === 'stores' || n.node_id === keeper);
-  const peer = pending?.peer_name || 'The new device';
   const named = settings?.node_name != null;
   const deviceCard = settings && (
     <div className={`${card} flex items-center gap-3 p-3`}>
@@ -380,100 +245,6 @@ export function Network() {
   );
   const errorLine = error && <span className="text-sm text-red-500">{error}</span>;
 
-  const pairingCard = pending ? (
-    <div className={`${card} flex flex-col gap-4 border-indigo-500 p-4`}>
-      <div className="flex flex-col gap-1">
-        <h3 className="font-semibold text-slate-800">Check and allow</h3>
-        <p className="text-sm text-slate-500">Both screens must show the same number.</p>
-      </div>
-      <span className="text-center font-mono text-3xl tracking-[0.3em] text-slate-800">{pending.sas}</span>
-      <div className="flex flex-col gap-2">
-        <span className="text-xs font-semibold text-slate-500">What {peer} may do on {selfName}</span>
-        {mode.kind === 'invite' && (
-          <Permission
-            icon={privateIcon}
-            title="Mine"
-            detail={`Private folders can be shared with ${peer}`}
-            label="Trust private"
-            checked={trustPrivate}
-            onChange={setTrustPrivate}
-          />
-        )}
-        <Permission
-          icon={agentsIcon}
-          title="Run agents here"
-          detail={`${peer} can start Claude and Antigravity on ${selfName}`}
-          label="Allow agents"
-          checked={allowAgents}
-          onChange={setAllowAgents}
-        />
-      </div>
-      {mode.kind === 'invite' && members.length > 0 && (
-        <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-          <span className="font-semibold text-slate-600">{peer} will also meet</span>
-          <ul aria-label={`${peer} will also meet`} className="flex flex-col gap-1">
-            {members.map((n) => (
-              <li key={n.node_id} className="flex justify-between gap-3 text-slate-500">
-                <span className="truncate text-slate-700">{n.name}</span>
-                {trustPrivate && n.trust === 'full' ? (
-                  <span className="text-violet-300">private files</span>
-                ) : (
-                  <span>public files only</span>
-                )}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      <div className="flex gap-2">
-        <button aria-label="Reject" onClick={() => void answer(false)} className={`${btn} flex-1`}>
-          Numbers differ
-        </button>
-        <button aria-label="Confirm" onClick={() => void answer(true)} className={`${primary} flex-1`}>
-          Confirm
-        </button>
-      </div>
-    </div>
-  ) : mode.kind === 'invite' ? (
-    <div className={`${card} flex flex-col gap-3 border-indigo-500 p-4`}>
-      <div className="flex flex-col gap-1">
-        <h3 className="font-semibold text-slate-800">Add a device to {net?.name ?? 'the network'}</h3>
-        <p className="text-sm text-slate-500">
-          On the new device open Settings, Network, Join a network and paste this code. It works once.
-        </p>
-      </div>
-      <code className="select-all break-all rounded-lg bg-slate-50 p-3 font-mono text-xs text-slate-800">{mode.code}</code>
-      <div className="flex items-center gap-3">
-        <button
-          aria-label="Copy code"
-          onClick={() => void navigator.clipboard?.writeText(mode.code)}
-          className={primary}
-        >
-          <Copy size={14} />
-          Copy code
-        </button>
-        <span className="ml-auto text-xs text-slate-500">
-          Expires in <span className="tabular-nums">{clock(left)}</span>
-        </span>
-      </div>
-      <div className="flex items-center gap-3">
-        <span className="text-xs text-slate-400">Waiting for the other device</span>
-        <button onClick={() => void cancel()} className={cancelBtn}>
-          Cancel
-        </button>
-      </div>
-    </div>
-  ) : mode.kind === 'finishing' ? (
-    <div className={`${card} p-4 text-sm text-slate-500`}>Waiting for the other device</div>
-  ) : mode.kind === 'joining' ? (
-    <div className={`${card} flex items-center gap-3 p-4 text-sm text-slate-500`}>
-      Connecting to the other device
-      <button onClick={() => void cancel()} className={cancelBtn}>
-        Cancel
-      </button>
-    </div>
-  ) : null;
-
   if (!net) return <section aria-labelledby="settings-network" className="flex flex-col gap-4">{errorLine}</section>;
 
   if (!net.joined) {
@@ -487,55 +258,23 @@ export function Network() {
         Back
       </button>
     );
-    if (view === 'join' || pairingCard) {
-      const kind = classifyCode(code);
+    if (view === 'join' || pairing.active) {
       return (
         <section aria-labelledby="settings-network" className="flex max-w-xl flex-col gap-4">
-          {!pairingCard && back}
+          {!pairing.active && back}
           <h2 id="settings-network" className={h2}>
             Join a network
           </h2>
-          {pairingCard ?? (
-            <>
-              <ol className="flex flex-col gap-2.5 text-sm text-slate-600">
-                <li className="flex gap-2.5">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-800">1</span>
-                  On a device already in the network open Settings, Network, Add device.
-                </li>
-                <li className="flex gap-2.5">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-800">2</span>
-                  Copy the code it shows and paste it here.
-                </li>
-              </ol>
-              <textarea
-                aria-label="Code from the other device"
-                placeholder="Code from the other device"
-                rows={3}
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                className={area}
-              />
-              {kind === 'device' && <span className="text-sm text-slate-500">Joins the network on {codeHost(code)}</span>}
-              {kind === 'invalid' && <span className="text-sm text-slate-500">This is not a code from Octo.</span>}
-              {kind === 'relay' && (
-                <span className="flex flex-wrap items-center gap-x-2 text-sm text-slate-500">
-                  This is a relay code.
-                  <button
-                    onClick={() => {
-                      setRelayCode(code);
-                      setCode('');
-                      setView('create');
-                    }}
-                    className="text-indigo-500 underline-offset-2 hover:underline"
-                  >
-                    Create a network with it
-                  </button>
-                </span>
-              )}
-              <button disabled={kind !== 'device'} onClick={() => void join(code)} className={primary}>
-                Join
-              </button>
-            </>
+          {pairing.active ? (
+            <PairingCard pairing={pairing} selfName={selfName} members={members} />
+          ) : (
+            <JoinForm
+              onJoin={(c) => pairing.join(c, settings?.node_name ?? '')}
+              onRelayCode={(c) => {
+                setRelayCode(c);
+                setView('create');
+              }}
+            />
           )}
           {errorLine}
         </section>
@@ -905,23 +644,38 @@ export function Network() {
           </ul>
         )}
 
-        {pairingCard ?? (
+        {pairing.active && !adding ? (
+          <PairingCard pairing={pairing} selfName={selfName} members={members} />
+        ) : (
           <button
-            disabled={!named || net?.guest === true}
-            aria-describedby={net?.guest ? guestNote : undefined}
-            onClick={() => void invite()}
+            disabled={!named || net.guest}
+            aria-describedby={net.guest ? guestNote : undefined}
+            onClick={() => {
+              setAdding(true);
+              if (!pairing.active) void pairing.invite();
+            }}
             className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"
           >
             <Plus size={17} />
             Add device
           </button>
         )}
-        {!pairingCard && net?.guest && (
+        {net.guest && !pairing.active && (
           <span id={guestNote} className="text-sm text-slate-500">
-            Only a device with full access to Private can add devices
+            {GUEST_NOTE}
           </span>
         )}
-        {errorLine}
+        {!adding && errorLine}
+        {adding && (
+          <AddDevice
+            pairing={pairing}
+            net={net}
+            selfName={selfName}
+            members={members}
+            error={error}
+            onClose={() => setAdding(false)}
+          />
+        )}
         {net && !net.guest && <RecoveryPhrase nodes={nodes} selfName={selfName} />}
       </section>
     </>

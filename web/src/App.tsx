@@ -6,6 +6,7 @@ import { Feed } from './components/Feed';
 import { FilesPanel } from './components/FilesPanel';
 import { ThreadHeader } from './components/ThreadHeader';
 import { NewThreadDialog } from './components/NewThreadDialog';
+import { AddDeviceDialog } from './components/AddDeviceDialog';
 import { ChatInput } from './components/ChatInput';
 import { NamePrompt } from './components/DeviceName';
 import { useThreadsStore } from './stores/threads';
@@ -245,6 +246,7 @@ export function App() {
         </div>
         <FilesPanel />
         <NewThreadDialog />
+        <AddDeviceDialog />
         <NamePrompt />
       </div>
     );
@@ -294,6 +296,7 @@ export function App() {
       )}
       {sheet && <FilesPanel sheet onClose={dismiss} onNavigate={() => setSheet(false)} />}
       <NewThreadDialog />
+      <AddDeviceDialog />
       <NamePrompt />
     </div>
   );

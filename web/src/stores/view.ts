@@ -16,17 +16,21 @@ interface ViewState {
   /** The open device page; null shows the open chat. */
   page: DevicePageRef | null;
   settings: boolean;
+  /** The Add device dialog is open. */
+  adding: boolean;
   openDevice: (device: string, tab?: DeviceTab, keeper?: boolean) => void;
   /** Opens a device page without a step for back (it is where back returns to). */
   showPage: (device: string, tab: DeviceTab, keeper?: boolean) => void;
   setTab: (tab: DeviceTab) => void;
   closePage: () => void;
   openSettings: (open: boolean) => void;
+  openAdd: (open: boolean) => void;
 }
 
 export const useViewStore = create<ViewState>((set, get) => ({
   page: null,
   settings: false,
+  adding: false,
   openDevice: (device, tab = 'overview', keeper) => moveTo(() => get().showPage(device, tab, keeper)),
   showPage: (device, tab, keeper) =>
     set({ page: { device, tab, keeper, seq: (get().page?.seq ?? 0) + 1 }, settings: false }),
@@ -36,4 +40,5 @@ export const useViewStore = create<ViewState>((set, get) => ({
   },
   closePage: () => set({ page: null }),
   openSettings: (open) => set({ settings: open }),
+  openAdd: (open) => set({ adding: open }),
 }));

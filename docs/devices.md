@@ -52,7 +52,7 @@ Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-
 
 ## Adding a device
 
-"Add device" offers Relay (pairing code, as today), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH.
+"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today that is Relay.
 
 ## Tasks, in order
 

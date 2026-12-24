@@ -285,7 +285,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                   })}
                   <li>
                     <button
-                      onClick={() => useViewStore.getState().openSettings(true)}
+                      onClick={() => useViewStore.getState().openAdd(true)}
                       className="flex h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-slate-500 hover:bg-slate-100/60 hover:text-slate-800 max-md:h-11"
                     >
                       <Plus size={14} />
