@@ -23,6 +23,8 @@ const AGAIN: Duration = Duration::from_secs(5);
 /// stays below the 30 s a tunneled request waits for its answer.
 const DIAL: Duration = Duration::from_secs(5);
 const LIST: Duration = Duration::from_secs(8);
+/// What got no answer in time is asked about: a connection that answers this one is not lost.
+const PING: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PortError {
@@ -116,6 +118,7 @@ impl Host {
         {
             return Err(PortError::Check(why.clone()));
         }
+        let once = given.is_some();
         let done = sign_in_to(target, given, times, Stay::Ports).await;
         let mut s = self.state();
         if s.gone {
@@ -131,10 +134,27 @@ impl Host {
                 Ok(())
             }
             Err(why) => {
-                s.failed = Some((Instant::now(), why.clone()));
+                // What the user typed once says nothing about the next try.
+                if !once {
+                    s.failed = Some((Instant::now(), why.clone()));
+                }
                 Err(PortError::Check(why))
             }
         }
+    }
+
+    /// Whether the connection still answers; one that does not is let go of. It takes a while to
+    /// notice by itself, after a sleep say.
+    async fn answers(&self, c: &Arc<Connection>) -> bool {
+        let answered = timeout(PING, c.session.send_ping()).await;
+        if matches!(answered, Ok(Ok(()))) && !c.session.is_closed() {
+            return true;
+        }
+        let mut s = self.state();
+        if s.conn.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
+            s.conn = None;
+        }
+        false
     }
 
     /// The ports the server listens on; none when it has no way to tell.
@@ -151,6 +171,7 @@ impl Host {
         };
         match timeout(LIST, look).await {
             Ok(Some(p)) => Ok(p),
+            _ if self.answers(&c).await => Ok(Vec::new()),
             _ => Err(PortError::Lost),
         }
     }
@@ -176,7 +197,8 @@ impl Host {
                 ))) => return Err(PortError::Forbidden),
                 Ok(Err(Error::ChannelOpenFailure(_))) => {}
                 Ok(Err(_)) => return Err(PortError::Lost),
-                Err(_) => break,
+                Err(_) if self.answers(&c).await => break,
+                Err(_) => return Err(PortError::Lost),
             }
         }
         Err(PortError::Refused)
@@ -281,6 +303,13 @@ impl Ports {
             .entry(id.into())
             .or_insert_with(|| Arc::new(Host::new(self.idle)));
         h.clone()
+    }
+
+    /// How the host is signed in to was changed: the next try does not wait.
+    pub fn try_again(&self, id: &str) {
+        if let Some(h) = self.hosts().get(id) {
+            h.state().failed = None;
+        }
     }
 
     /// The host was removed, or is another server now.

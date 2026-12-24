@@ -18,7 +18,7 @@ use octo_ssh::{CheckResult, Secret};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +27,7 @@ use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 use ts_rs::TS;
+use url::{Position, Url};
 
 const MAX_OPEN: usize = 32;
 /// Connections at a time over all ports: each through another device takes a tunnel stream.
@@ -41,6 +42,8 @@ const MAX_HEAD: usize = 32 * 1024;
 struct Open {
     /// Its number here.
     local: u16,
+    /// The device that connects to the server; none: this one.
+    via: Option<String>,
     way: Way,
     host: String,
     port: u16,
@@ -206,8 +209,16 @@ async fn listen(wanted: u16) -> std::io::Result<TcpListener> {
     let at = |p: u16| (Ipv4Addr::LOCALHOST, p);
     if wanted >= 1024 {
         // Windows lets two programs listen on one port: what answers there already is left alone.
-        let taken = timeout(Duration::from_millis(300), TcpStream::connect(at(wanted))).await;
-        if !matches!(taken, Ok(Ok(_)))
+        // So is what listens on the IPv6 one only: `localhost` in a browser may mean either.
+        let taken = async {
+            TcpStream::connect(at(wanted)).await.is_ok()
+                || TcpStream::connect((Ipv6Addr::LOCALHOST, wanted))
+                    .await
+                    .is_ok()
+        };
+        if !timeout(Duration::from_millis(300), taken)
+            .await
+            .unwrap_or(false)
             && let Ok(l) = TcpListener::bind(at(wanted)).await
         {
             return Ok(l);
@@ -221,17 +232,26 @@ async fn open_port(State(c): State<Ctx>, Json(b): Json<OpenBody>) -> ApiResult<J
     if b.port == 0 || !plain(&b.host_id) {
         return Err(CoreError::Invalid("no such port").into());
     }
-    let way = match (b.device_id, &c.node) {
+    let own = c.node.as_ref().map(|n| n.node_id().to_string());
+    let via = b.device_id.filter(|id| Some(id) != own.as_ref());
+    let way = match (&via, &c.node) {
         (None, _) => Way::Here(c.ssh.clone()),
-        (Some(id), Some(n)) if id == n.node_id().to_string() => Way::Here(c.ssh.clone()),
-        (Some(id), Some(n)) => Way::Through(Arc::downgrade(n), id),
+        (Some(id), Some(n)) => Way::Through(Arc::downgrade(n), id.clone()),
         (Some(_), None) => return Err(NodeError::UnknownNode.into()),
     };
-    match way.check(&b.host_id, b.port, b.secret).await? {
-        PortCheck::Ok => {}
-        PortCheck::Refused => return Ok(Json(PortOpen::Refused)),
-        PortCheck::Forbidden => return Ok(Json(PortOpen::Forbidden)),
-        PortCheck::Failed { check } => return Ok(Json(PortOpen::Failed { check })),
+    if let Some(no) = refusal(way.check(&b.host_id, b.port, b.secret).await?) {
+        return Ok(Json(no));
+    }
+    // Open already, for this page before it was reloaded or for another window.
+    let here = c.open.all().iter().find_map(|(id, o)| {
+        let same = o.via == via && o.host == b.host_id && o.port == b.port;
+        same.then(|| {
+            *o.wanted.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            (id.clone(), o.local)
+        })
+    });
+    if let Some((id, local)) = here {
+        return Ok(Json(opened(id, local).await));
     }
     let listener = listen(b.local.unwrap_or(b.port)).await;
     let listener = listener.map_err(CoreError::Io)?;
@@ -256,6 +276,7 @@ async fn open_port(State(c): State<Ctx>, Json(b): Json<OpenBody>) -> ApiResult<J
             id.clone(),
             Open {
                 local,
+                via,
                 way,
                 host: b.host_id,
                 port: b.port,
@@ -265,8 +286,21 @@ async fn open_port(State(c): State<Ctx>, Json(b): Json<OpenBody>) -> ApiResult<J
         );
     }
     // A caller that goes away now leaves it open until nobody asked for it in a while.
+    Ok(Json(opened(id, local).await))
+}
+
+fn refusal(c: PortCheck) -> Option<PortOpen> {
+    match c {
+        PortCheck::Ok => None,
+        PortCheck::Refused => Some(PortOpen::Refused),
+        PortCheck::Forbidden => Some(PortOpen::Forbidden),
+        PortCheck::Failed { check } => Some(PortOpen::Failed { check }),
+    }
+}
+
+async fn opened(id: String, local: u16) -> PortOpen {
     let embeds = timeout(PROBE, embeds(local)).await.unwrap_or(true);
-    Ok(Json(PortOpen::Open { id, local, embeds }))
+    PortOpen::Open { id, local, embeds }
 }
 
 /// Runs one open port until it is closed or its tab is gone.
@@ -335,13 +369,18 @@ async fn check_port(
     State(c): State<Ctx>,
     Path(id): Path<String>,
     Json(b): Json<CheckBody>,
-) -> ApiResult<Json<PortCheck>> {
+) -> ApiResult<Json<PortOpen>> {
     let at = c.open.all().get(&id).map(|o| {
         *o.wanted.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        (o.way.clone(), o.host.clone(), o.port)
+        (o.way.clone(), o.host.clone(), o.port, o.local)
     });
-    let (way, host, port) = at.ok_or(CoreError::NotFound)?;
-    Ok(Json(way.check(&host, port, b.secret).await?))
+    let (way, host, port, local) = at.ok_or(CoreError::NotFound)?;
+    Ok(Json(
+        match refusal(way.check(&host, port, b.secret).await?) {
+            Some(no) => no,
+            None => opened(id, local).await,
+        },
+    ))
 }
 
 /// The tab is still open. 404: the port was closed meanwhile.
@@ -355,16 +394,19 @@ async fn keep_port(State(c): State<Ctx>, Path(id): Path<String>) -> ApiResult<St
 /// Whether the page of a local port may be shown in a tab of Octo, by the headers it sends.
 /// True when that cannot be told.
 async fn embeds(local: u16) -> bool {
-    let mut path = "/".to_string();
+    let Ok(mut at) = Url::parse(&format!("http://127.0.0.1:{local}/")) else {
+        return true;
+    };
     for _ in 0..3 {
-        let Some(head) = head_of(local, &path).await else {
+        let path = &at[Position::BeforePath..Position::AfterQuery];
+        let Some(head) = head_of(local, path).await else {
             return true;
         };
         if !allows_frame(&head) {
             return false;
         }
-        match redirect(&head) {
-            Some(p) => path = p,
+        match redirect(&head, &at) {
+            Some(to) => at = to,
             None => break,
         }
     }
@@ -429,13 +471,14 @@ fn allows_frame(head: &[String]) -> bool {
         })
 }
 
-/// Where a redirect within the page's own site goes.
-fn redirect(head: &[String]) -> Option<String> {
+/// Where a redirect of the page `at` goes, within its own site.
+fn redirect(head: &[String], at: &Url) -> Option<Url> {
     let status = head.first()?.split(' ').nth(1)?;
-    let to = values(head, "location").next()?;
-    let own =
-        to.starts_with('/') && !to.starts_with("//") && to.bytes().all(|b| b.is_ascii_graphic());
-    (status.starts_with('3') && own).then(|| to.to_string())
+    let to = at.join(values(head, "location").next()?).ok()?;
+    let own = to.scheme() == "http"
+        && matches!(to.host_str(), Some("127.0.0.1" | "localhost"))
+        && to.port_or_known_default() == at.port_or_known_default();
+    (status.starts_with('3') && own).then_some(to)
 }
 
 #[cfg(test)]
@@ -468,11 +511,10 @@ mod tests {
 
     #[test]
     fn only_redirects_within_the_site_are_followed() {
+        let at = Url::parse("http://127.0.0.1:4000/app/").unwrap();
         let to = |s: &str, l: &str| {
-            redirect(&head(&[
-                &format!("HTTP/1.1 {s} X"),
-                &format!("Location: {l}"),
-            ]))
+            let head = head(&[&format!("HTTP/1.1 {s} X"), &format!("Location: {l}")]);
+            redirect(&head, &at).map(|u| u[Position::BeforePath..Position::AfterQuery].to_string())
         };
         assert_eq!(
             to("302", "/login?next=%2F").as_deref(),
@@ -481,6 +523,11 @@ mod tests {
         assert_eq!(to("200", "/login"), None);
         assert_eq!(to("302", "//example.com/"), None);
         assert_eq!(to("302", "https://example.com/"), None);
-        assert_eq!(to("302", "/a b"), None);
+        assert_eq!(to("302", "http://127.0.0.1:4001/"), None);
+        assert_eq!(to("302", "login").as_deref(), Some("/app/login"));
+        let full = "http://127.0.0.1:4000/login#x";
+        assert_eq!(to("302", full).as_deref(), Some("/login"));
+        // Nothing gets into the request line.
+        assert_eq!(to("302", "/a\u{1} b").as_deref(), Some("/a%01%20b"));
     }
 }

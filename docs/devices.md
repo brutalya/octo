@@ -85,8 +85,8 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 
 | Route | What |
 |---|---|
-| `POST /api/windows/ports` | `{device_id?, host_id, port, secret?, local?}`; `device_id` is the device that connects, absent for this one; `local` the number to have again. `{state: "open", id, local, embeds}` or a `state` as above. 409 with 32 open |
-| `POST /api/windows/ports/{id}/check` | `{secret?}`; whether it still answers, signing in again if needed |
+| `POST /api/windows/ports` | `{device_id?, host_id, port, secret?, local?}`; `device_id` is the device that connects, absent for this one; `local` the number to have again. `{state: "open", id, local, embeds}` or a `state` as above. A port that is open already is given again. 409 with 32 open |
+| `POST /api/windows/ports/{id}/check` | `{secret?}`; asks the server again, signing in if needed. Answers as above |
 | `POST /api/windows/ports/{id}/keep` | The tab is still open. 404 once it was closed |
 | `DELETE /api/windows/ports/{id}` | Closes it and every connection on it |
 
@@ -94,8 +94,8 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 - A port closes with its tab, when nobody asked for it in 5 minutes, and when the node stops.
 - Through another device each connection is one raw stream of the encrypted tunnel (`CONNECT /api/ssh/hosts/{id}/ports/{port}`, served by the node itself). It ends within 15 seconds after that device takes the access back, and nothing passes in between.
 - While a port is open, other programs on the same device (on a phone: other apps) can use its address too; the network cannot. The app's own sign-in, if it has one, still applies. Browsers keep cookies per host and not per port, so pages opened this way share them with each other and with local pages on `127.0.0.1`.
-- The tab is a sandboxed frame: the page cannot replace Octo or reach its token. Octo cannot see where links in the page lead, so the address is empty after one is followed, and Reload loads the last address entered. The page stays loaded while the device's page is open.
-- Ports open only on the device Octo runs on: in a browser on another machine `127.0.0.1` is that machine. Pages over HTTPS on the server are not supported.
+- The tab is a sandboxed frame: the page cannot replace Octo or reach its token, and a node without a token refuses changes asked for by a page of another origin, other ports included (403). Octo cannot see where links in the page lead, so the address is empty after one is followed, and Reload loads the last address entered. Back is off when another tab or Octo went somewhere since. In the app a page's links to other sites open only when they ask for a new window, and frames of other sites stay empty on Linux and macOS. The page stays loaded while the device's page is open.
+- Ports open only on the device Octo runs on: in a browser on another machine `127.0.0.1` is that machine. Octo tells by the address it is opened at, so a node reached at `localhost` through `ssh -L` or a published Docker port is taken for this device and the tab shows the wrong port, or nothing. Pages over HTTPS on the server are not supported.
 
 ## Adding a device
 

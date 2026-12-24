@@ -408,7 +408,9 @@ async fn a_web_port_from_the_list_to_the_closed_tab() {
     let two = format!("/api/windows/ports/{}", v2["id"].as_str().unwrap());
     let check = format!("{two}/check");
     let (_, v) = call(&app, "POST", &check, Some(json!({}))).await;
-    assert_eq!(v, json!({"state": "ok"}));
+    assert_eq!(v, v2);
+    // Opened again, as after a reload of Octo: the same one, so the page keeps its address.
+    assert_eq!(open_port(&app, &id, framed).await, v2);
 
     println!("[Step 5/5] so does the end of the node");
     drop(app);

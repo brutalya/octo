@@ -1,6 +1,6 @@
 use crate::{
-    Server, external_link, folders, init_script, is_app_url, is_port_page, open_detached,
-    start_server_with,
+    Server, external_link, folders, init_script, is_app_url, is_followed, is_port_page,
+    open_detached, start_server_with,
 };
 use anyhow::{Context, Result};
 use octo_core::Config;
@@ -58,7 +58,10 @@ fn setup(app: &mut tauri::App) -> Result<()> {
         .title("Octo")
         .on_navigation(move |u| {
             // On some platforms the guard is asked about frames too.
-            is_port_page(u, |p| ports.is_open(p)) || open_outside(&nav_handle, u, addr)
+            is_port_page(u, |p| ports.is_open(p))
+                || is_app_url(u, addr)
+                || matches!(u.as_str(), "about:blank" | "about:srcdoc")
+                || (is_followed(u) && open_outside(&nav_handle, u, addr))
         })
         .on_new_window(move |u, _| {
             // `target=_blank` links: never a second webview, always the system browser.

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { octoMoved } from './frames';
 
 /**
  * What back (Android's back button goes back in the webview) undoes, oldest first: open overlays
@@ -34,6 +35,7 @@ function sync(): void {
   while (depth < layers.length) {
     depth += 1;
     window.history.pushState({ octoBack: depth }, '');
+    octoMoved();
   }
   const extra = depth - layers.length;
   if (extra === 0) return;
@@ -49,6 +51,7 @@ function sync(): void {
 }
 
 function onPop(): void {
+  octoMoved();
   depth = position();
   const until = popping === undefined ? layers.length : goal;
   clearTimeout(popping);

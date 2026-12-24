@@ -105,8 +105,13 @@ fn pages_of_open_web_ports_load_unless_meant_for_the_browser() {
     let page = |u: &str| octo_desktop::is_port_page(&u.parse().unwrap(), |p| p == 3000 || p == 80);
     assert!(page("http://127.0.0.1:3000/a?b=1#c"));
     assert!(page("http://127.0.0.1/"));
+    assert!(page("http://localhost:3000/login"));
+    assert!(page("blob:http://127.0.0.1:3000/0f"));
     for no in [
         "http://127.0.0.1:3001/",
+        "http://localhost:3001/",
+        "blob:http://127.0.0.1:3001/0f",
+        "blob:https://example.com/0f",
         "https://127.0.0.1:3000/",
         "http://example.com:3000/",
         "http://127.0.0.1:3000/a#octo-outside",
@@ -117,6 +122,19 @@ fn pages_of_open_web_ports_load_unless_meant_for_the_browser() {
     assert_eq!(
         octo_desktop::external_link(&out, addr).as_deref(),
         Some("http://127.0.0.1:3000/a")
+    );
+    // A frame that a page loads by itself opens no browser.
+    let followed = |u: &str| octo_desktop::is_followed(&u.parse().unwrap());
+    assert!(followed("https://example.com/#octo-outside"));
+    assert!(!followed("https://example.com/#a"));
+    // The page's own fragment stays.
+    let out = "http://127.0.0.1:3000/#/users#octo-outside"
+        .parse()
+        .unwrap();
+    assert!(!page("http://127.0.0.1:3000/#/users#octo-outside"));
+    assert_eq!(
+        octo_desktop::external_link(&out, addr).as_deref(),
+        Some("http://127.0.0.1:3000/#/users")
     );
 }
 

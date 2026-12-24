@@ -135,6 +135,36 @@ async fn a_port_that_cannot_be_reached_says_why() {
     assert!(matches!(h.dial(1).await, Err(PortError::Forbidden)));
 }
 
+/// The network went away without a word, as after a sleep.
+#[tokio::test]
+async fn a_silent_connection_is_lost_and_not_a_closed_port() {
+    let s = server().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut t = target(&s, Some(PASSWORD));
+    t.port = l.local_addr().unwrap().port();
+    let (cut, mut is_cut) = tokio::sync::watch::channel(false);
+    let to = s.addr;
+    tokio::spawn(async move {
+        let (mut a, _) = l.accept().await.unwrap();
+        let mut b = tokio::net::TcpStream::connect(to).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+            _ = is_cut.wait_for(|c| *c) => {}
+        }
+        std::future::pending::<()>().await;
+        drop((a, b));
+    });
+    let ports = Ports::default();
+    let h = ports.host("h1");
+    h.connect(t, None, Timeouts::default()).await.unwrap();
+    let port = echo().await;
+    h.dial(port).await.unwrap();
+    cut.send(true).unwrap();
+    assert!(matches!(h.dial(port).await, Err(PortError::Lost)));
+    // The next one signs in again.
+    assert!(!h.connected());
+}
+
 #[tokio::test]
 async fn a_failed_sign_in_is_not_repeated_for_every_request() {
     let s = server().await;
@@ -146,6 +176,18 @@ async fn a_failed_sign_in_is_not_repeated_for_every_request() {
         assert_eq!(r, Err(PortError::Check(CheckResult::AuthFailed)));
     }
     assert_eq!(s.auths.load(Ordering::SeqCst), 1);
+    // Changed in the settings: tried at once.
+    ports.try_again("h1");
+    let r = h.connect(target(&s, Some("nope")), None, times).await;
+    assert_eq!(r, Err(PortError::Check(CheckResult::AuthFailed)));
+    assert_eq!(s.auths.load(Ordering::SeqCst), 2);
+    ports.try_again("h1");
+    // A wrong one typed once: the next try asks again.
+    let given = Some(Secret::new("typo"));
+    let r = h.connect(target(&s, None), given, times).await;
+    assert_eq!(r, Err(PortError::Check(CheckResult::AuthFailed)));
+    let r = h.connect(target(&s, None), None, times).await;
+    assert_eq!(r, Err(PortError::Check(CheckResult::NeedsPassword)));
     // A password the user gives is tried at once.
     let given = Some(Secret::new(PASSWORD));
     h.connect(target(&s, None), given, times).await.unwrap();

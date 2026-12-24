@@ -2,8 +2,9 @@ import { create } from 'zustand';
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import { failure, type NotSignedIn } from '../lib/sshFailure';
-import { authOf, viaOf, type SshDevice } from './ssh';
-import type { PortCheck } from '../api/types';
+import { authOf, useSshStore, viaOf, type SshDevice } from './ssh';
+import { useNodesStore } from './nodes';
+import type { PortOpen } from '../api/types';
 
 export type PortState =
   | { kind: 'connecting' }
@@ -58,25 +59,25 @@ export const usePortsStore = create<PortsState>((set, get) => {
   const tab = (key: string) => get().ports.find((p) => p.key === key);
   const become = (key: string, state: PortState) => set({ ports: get().ports.map((p) => (p.key === key ? { ...p, state } : p)) });
 
+  const took = (r: Run, o: PortOpen) => {
+    if (o.state === 'open') Object.assign(r, { id: o.id, local: o.local, embeds: o.embeds });
+  };
+
   /** Opens the port here, on its earlier number if that is free. */
-  const start = async (key: string, r: Run, secret?: string): Promise<PortCheck> => {
+  const start = async (key: string, r: Run, secret?: string): Promise<PortOpen> => {
     const port = tab(key)?.port ?? 0;
     const o = await api.portOpen({ via: r.via, host: r.host, port, secret, local: r.local });
-    if (o.state !== 'open') return o;
-    if (runs.get(key) !== r) {
-      // Closed meanwhile.
-      void api.portClose(o.id).catch(() => {});
-      return { state: 'ok' };
-    }
-    Object.assign(r, { id: o.id, local: o.local, embeds: o.embeds });
-    return { state: 'ok' };
+    // Closed meanwhile. A tab opened since has the same one.
+    if (o.state === 'open' && !runs.has(key)) void api.portClose(o.id).catch(() => {});
+    took(r, o);
+    return o;
   };
 
   const shown = (r: Run): PortState => ({ kind: 'open', local: r.local ?? 0, embeds: r.embeds, load: r.loads });
 
-  const say = (key: string, r: Run, c: PortCheck, password: boolean): PortState => {
+  const say = (key: string, r: Run, c: PortOpen, password: boolean): PortState => {
     switch (c.state) {
-      case 'ok':
+      case 'open':
         return shown(r);
       case 'refused':
         return { kind: 'failed', problem: `Nothing answers on port ${tab(key)?.port}`, access: false };
@@ -153,16 +154,17 @@ export const usePortsStore = create<PortsState>((set, get) => {
       become(key, { kind: 'connecting' });
       let state: PortState;
       try {
-        let c: PortCheck | null = null;
+        let c: PortOpen | null = null;
         if (r.id !== null) {
           c = await api.portCheck(r.id, secret).catch((e: unknown) => {
             if (e instanceof ApiError && e.status === 404) return null;
             throw e;
           });
           if (c === null) r.id = null;
+          else took(r, c);
         }
         c ??= await start(key, r, secret);
-        if (c.state === 'ok') r.loads += 1;
+        if (c.state === 'open') r.loads += 1;
         state = say(key, r, c, secret !== undefined && authOf(r.from, r.host) !== 'key');
       } catch (e) {
         state = { kind: 'failed', problem: errMsg(e), access: false };
@@ -177,3 +179,18 @@ export const usePortsStore = create<PortsState>((set, get) => {
     },
   };
 });
+
+/** A port whose server is gone, however that came, has no tab any more: it closes here. */
+function sweep() {
+  const { nodes } = useNodesStore.getState();
+  const { hosts } = useSshStore.getState();
+  // Not loaded yet.
+  if (nodes.length === 0) return;
+  const { ports, forget } = usePortsStore.getState();
+  for (const { key, server } of ports) {
+    const r = runs.get(key);
+    if (r && !(nodes.some((n) => n.node_id === r.from) && hosts[r.from]?.some((h) => h.id === r.host))) forget(server);
+  }
+}
+useSshStore.subscribe(sweep);
+useNodesStore.subscribe(sweep);

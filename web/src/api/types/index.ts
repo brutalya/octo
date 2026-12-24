@@ -40,7 +40,6 @@ export type { Window } from './Window';
 export type { WindowKind } from './WindowKind';
 export type { PinPlace } from './PinPlace';
 export type { ListeningPort } from './ListeningPort';
-export type { PortCheck } from './PortCheck';
 export type { PortList } from './PortList';
 export type { PortOpen } from './PortOpen';
 export type { SshAuth } from './SshAuth';

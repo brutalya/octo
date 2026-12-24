@@ -67,10 +67,23 @@ pub const OUTSIDE: &str = "octo-outside";
 
 /// True for a page of a web port that is open in a tab; the app shows it in a frame.
 pub fn is_port_page(url: &tauri::Url, open: impl Fn(u16) -> bool) -> bool {
+    if url.scheme() == "blob" {
+        // A page's own blob: `blob:http://127.0.0.1:3000/<id>`.
+        return url
+            .path()
+            .parse()
+            .is_ok_and(|u: tauri::Url| u.scheme() == "http" && is_port_page(&u, open));
+    }
     url.scheme() == "http"
-        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST)
-        && url.fragment() != Some(OUTSIDE)
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && !is_followed(url)
         && url.port_or_known_default().is_some_and(open)
+}
+
+/// True for a link the user followed in Octo itself (see `ExternalLink.tsx`). Where the guard is
+/// asked about frames too, it cannot tell a link from a frame that a page loads by itself.
+pub fn is_followed(url: &tauri::Url) -> bool {
+    url.fragment().is_some_and(|f| f.ends_with(OUTSIDE))
 }
 
 /// The address to hand to the system browser: web links that are not pages of the app.
@@ -79,8 +92,9 @@ pub fn external_link(url: &tauri::Url, addr: SocketAddr) -> Option<String> {
         return None;
     }
     let mut url = url.clone();
-    if url.fragment() == Some(OUTSIDE) {
-        url.set_fragment(None);
+    if let Some(own) = url.fragment().and_then(|f| f.strip_suffix(OUTSIDE)) {
+        let own = own.strip_suffix('#').map(String::from);
+        url.set_fragment(own.as_deref());
     }
     Some(url.into())
 }

@@ -20,7 +20,9 @@ pub const UNIX: &str = concat!(
     "if command -v ss >/dev/null 2>&1; then ss -ltnp 2>/dev/null; ",
     "elif [ \"$(uname -s)\" = Linux ]; then netstat -ltnp 2>/dev/null || netstat -ltn 2>/dev/null; ",
     "elif command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; ",
-    "else netstat -an 2>/dev/null; fi",
+    // lsof tells only the user's own processes.
+    "netstat -an 2>/dev/null | grep LISTEN; ",
+    "else netstat -an 2>/dev/null | grep LISTEN; fi",
     "'"
 );
 

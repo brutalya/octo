@@ -1,14 +1,16 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useCallback, useRef, useState, type FormEvent } from 'react';
 import { ChevronLeft, ExternalLink as OpenIcon, RotateCw } from 'lucide-react';
-import { ExternalLink, outside } from './ExternalLink';
+import { ExternalLink } from './ExternalLink';
 import { SecretDialog } from './SecretDialog';
 import { Spinner } from './Spinner';
 import { SshForm } from './SshForm';
 import { btn } from '../lib/cardStyles';
+import { frameBack, frameMoved, frameStarted, useCanGoBack } from '../lib/frames';
 import { useSshStore, type SshDevice } from '../stores/ssh';
 import { usePortsStore, type PortTab } from '../stores/ports';
 
 const store = usePortsStore.getState;
+let views = 0;
 const icon = 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 disabled:text-slate-300 disabled:hover:bg-transparent max-md:h-11 max-md:w-11';
 
 /** What the page may do. It must not replace Octo itself: top navigation is left out. */
@@ -21,17 +23,21 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
   /** What the address shows; null once the page went elsewhere by itself: Octo cannot see where. */
   const [typed, setTyped] = useState<string | null>('/');
   const [visit, setVisit] = useState(0);
-  const [steps, setSteps] = useState(0);
   const [editing, setEditing] = useState(false);
-  /** The next load is the first of this frame, or a step back. */
-  const expected = useRef<'first' | 'back' | null>('first');
+  const [view] = useState(() => ++views);
+  /** The next load is the first of this frame. */
+  const first = useRef(true);
+  const born = useCallback((el: HTMLIFrameElement | null) => {
+    if (el) first.current = true;
+  }, []);
 
   const load = `${state.kind === 'open' ? state.load : 0}-${visit}`;
+  const frame = `${view}-${load}`;
+  const canGoBack = useCanGoBack(frame);
   const [shown, setShown] = useState(load);
   if (shown !== load) {
     // A new frame: it starts over at `path`.
     setShown(load);
-    setSteps(0);
     setTyped(path);
   }
   const go = (e: FormEvent) => {
@@ -42,10 +48,12 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
     setVisit((v) => v + 1);
   };
   const loaded = () => {
-    const was = expected.current;
-    expected.current = null;
-    if (was === 'first') return;
-    setSteps((n) => Math.max(0, n + (was === 'back' ? -1 : 1)));
+    if (first.current) {
+      first.current = false;
+      frameStarted();
+      return;
+    }
+    frameMoved(frame);
     setTyped(null);
   };
   const base = state.kind === 'open' ? `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:${state.local}` : null;
@@ -55,11 +63,8 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
       <div className="flex shrink-0 items-center gap-1.5 border-b border-slate-200 bg-white px-3 py-1.5 max-md:px-1">
         <button
           aria-label="Back"
-          disabled={steps === 0}
-          onClick={() => {
-            expected.current = 'back';
-            window.history.back();
-          }}
+          disabled={!canGoBack}
+          onClick={frameBack}
           className={icon}
         >
           <ChevronLeft size={16} />
@@ -81,7 +86,7 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
           <span className="shrink-0 font-sans text-slate-400 max-md:hidden">through SSH</span>
         </form>
         {base && (
-          <ExternalLink href={outside(base + path)} aria-label="Open in browser" className={`${btn} gap-1.5 max-md:w-11 max-md:px-0`}>
+          <ExternalLink href={base + path} aria-label="Open in browser" className={`${btn} gap-1.5 max-md:w-11 max-md:px-0`}>
             <OpenIcon size={14} />
             <span className="max-md:hidden">Open in browser</span>
           </ExternalLink>
@@ -90,9 +95,7 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
       {state.kind === 'open' && state.embeds && (
         <iframe
           key={load}
-          ref={(el) => {
-            if (el) expected.current = 'first';
-          }}
+          ref={born}
           title={`Port ${port} of ${d.host.name}`}
           src={`${base}${path}`}
           sandbox={SANDBOX}

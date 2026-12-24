@@ -40,9 +40,8 @@ pub(crate) struct SshPorts {
 }
 
 /// Whether a port answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-#[ts(export)]
 pub(crate) enum PortCheck {
     Ok,
     /// Nothing listens there.
@@ -100,6 +99,24 @@ impl SshPorts {
             };
             match host.dial(port).await {
                 // The connection broke since it was used last.
+                Err(PortError::Lost) if !last => {}
+                r => return Ok(r),
+            }
+        }
+        Ok(Err(PortError::Lost))
+    }
+
+    async fn listening(
+        &self,
+        id: &str,
+        secret: Option<Secret>,
+    ) -> ApiResult<Result<Vec<ListeningPort>, PortError>> {
+        for last in [false, true] {
+            let host = match self.host(id, secret.clone()).await? {
+                Ok(h) => h,
+                Err(e) => return Ok(Err(e)),
+            };
+            match host.listening().await {
                 Err(PortError::Lost) if !last => {}
                 r => return Ok(r),
             }
@@ -209,6 +226,7 @@ async fn change(
             c.terminals.close_host(&id);
             c.ports.ports.close_host(&id);
         }
+        c.ports.ports.try_again(&id);
         Ok::<_, StoreError>(view)
     })
     .await?;
@@ -287,8 +305,11 @@ async fn trust_key(
 ) -> ApiResult<Json<HostView>> {
     Ok(Json(
         blocking(move || {
-            c.store
-                .trust_key(&id, &b.fingerprint, b.replaces.as_deref())
+            let view = c
+                .store
+                .trust_key(&id, &b.fingerprint, b.replaces.as_deref())?;
+            c.ports.ports.try_again(&id);
+            Ok::<_, StoreError>(view)
         })
         .await?,
     ))
@@ -465,11 +486,7 @@ async fn list_ports(
     body: Option<Json<CheckBody>>,
 ) -> ApiResult<Json<PortList>> {
     let secret = body.and_then(|Json(b)| b.secret);
-    let found = match c.ports.host(&id, secret).await? {
-        Ok(h) => h.listening().await,
-        Err(e) => Err(e),
-    };
-    Ok(Json(match found {
+    Ok(Json(match c.ports.listening(&id, secret).await? {
         Ok(ports) => PortList::Ok { ports },
         Err(e) => PortList::Failed { check: outcome(e)? },
     }))

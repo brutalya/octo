@@ -3,7 +3,7 @@ import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
-  PortCheck, PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshSuggestion, TerminalInfo, TerminalOpen,
+  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
@@ -229,14 +229,13 @@ export const api = {
   sshRemove: async (via: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
-  /** Terminals held by a device (`null`: this one), on any of its servers. */
   /** The ports a server listens on; `secret` as for a check. */
   sshPorts: async (via: string | null, host: string, secret?: string): Promise<PortList> =>
     (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(host)}/ports`, jsonInit('POST', { secret }))).json(),
   /** Opens a server's port on this device; `via` connects to the server, `local` is its number here before. */
   portOpen: async (o: { via: string | null; host: string; port: number; secret?: string; local?: number }): Promise<PortOpen> =>
     (await requestAt(LOCAL, '/windows/ports', jsonInit('POST', { device_id: o.via, host_id: o.host, port: o.port, secret: o.secret, local: o.local }))).json(),
-  portCheck: async (id: string, secret?: string): Promise<PortCheck> =>
+  portCheck: async (id: string, secret?: string): Promise<PortOpen> =>
     (await requestAt(LOCAL, `/windows/ports/${encodeURIComponent(id)}/check`, jsonInit('POST', { secret }))).json(),
   portKeep: async (id: string): Promise<void> => {
     await requestAt(LOCAL, `/windows/ports/${encodeURIComponent(id)}/keep`, { method: 'POST' });
@@ -244,6 +243,7 @@ export const api = {
   portClose: async (id: string): Promise<void> => {
     await requestAt(LOCAL, `/windows/ports/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
+  /** Terminals held by a device (`null`: this one), on any of its servers. */
   terminals: async (via: string | null): Promise<TerminalInfo[]> => (await requestAt(baseOf(via), '/ssh/terminals')).json(),
   /** `secret`: the password or key passphrase, for this once. */
   terminalOpen: async (via: string | null, host: string, opts: TerminalSize & { name: string; secret?: string }): Promise<TerminalOpen> =>
