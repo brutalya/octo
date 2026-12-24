@@ -28,7 +28,7 @@ pub enum PinPlace {
     Device,
 }
 
-/// A pinned window. `ref` is the thread id, the terminal name or the port number.
+/// A pinned window. `ref` is the thread id, `<server id>/<terminal name>` or the port number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Window {

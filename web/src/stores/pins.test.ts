@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { usePinsStore, chatWindow } from './pins';
+import { usePinsStore, chatWindow, terminalWindow } from './pins';
 import type { Window as Pin } from '../api/types';
 
 let saved: Pin[];
@@ -149,6 +149,17 @@ describe('pins store', () => {
     expect(saved.map((p) => p.ref)).toEqual(['other', 'mine']);
     expect(pins().map((p) => p.ref)).toEqual(['other', 'mine']);
     expect(usePinsStore.getState().error).toBeNull();
+  });
+
+  it('a pin another window moved already is not lost when this one moves it too', async () => {
+    const s = usePinsStore.getState();
+    const [old, renamed] = [terminalWindow('me', 'h1', 'Terminal 1'), terminalWindow('me', 'h1', 'build')];
+    await s.pin(old, 'pinned');
+    saved = [{ ...renamed, place: 'pinned' }];
+    rev += 1;
+    await s.move(old, renamed);
+    expect(saved).toEqual([{ ...renamed, place: 'pinned' }]);
+    expect(pins()).toEqual(saved);
   });
 
   it('bad or extra browser pins are skipped and the device list is still shown', async () => {

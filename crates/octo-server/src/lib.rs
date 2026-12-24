@@ -38,14 +38,30 @@ pub use files_root_api::{NativeFolders, OpenFolder, PickFolder};
 
 type Shared = Arc<Hub>;
 
+/// Told to the handlers of a served app when it stops: a stream without an end of its own ends.
+#[derive(Clone)]
+pub(crate) struct Stopping(tokio::sync::watch::Receiver<bool>);
+
+impl Stopping {
+    pub(crate) async fn wait(mut self) {
+        // An error: the server is gone.
+        let _ = self.0.wait_for(|stop| *stop).await;
+    }
+}
+
 /// Serves `app` on `listener` until `shutdown` resolves, then drains connections.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let app = app.layer(axum::Extension(Stopping(stopping)));
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            stop.send_replace(true);
+        })
         .await
 }
 

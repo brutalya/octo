@@ -205,3 +205,144 @@ async fn a_server_is_checked_before_it_is_added_and_nothing_is_kept() {
     let (st, _) = call(&app, "POST", check, Some(draft)).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+/// Adds the server to `app`, its key trusted.
+async fn added(app: &Router, s: &ssh::TestServer, password: Option<&str>) -> String {
+    let new = json!({
+        "user": ssh::USER, "host": "127.0.0.1", "port": s.addr.port(), "host_key": s.fingerprint,
+        "auth": {"kind": "password", "password": password},
+    });
+    let (st, h) = call(app, "POST", "/api/ssh/hosts", Some(new)).await;
+    assert_eq!(st, StatusCode::CREATED, "{h}");
+    h["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_terminal_is_opened_with_a_password_listed_renamed_and_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let s = ssh::serve(ssh::new_key(), None, linux()).await;
+    let host = added(&app, &s, None).await;
+    let open = format!("/api/ssh/hosts/{host}/terminals");
+    let size = json!({"cols": 80, "rows": 24, "name": "Terminal 1"});
+
+    println!("[Step 1/4] the password is asked for, as for a check");
+    let (st, v) = call(&app, "POST", &open, Some(size.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"state": "failed", "check": {"state": "needs_password"}})
+    );
+    let mut with = size.clone();
+    with["secret"] = json!(ssh::PASSWORD);
+    let (_, v) = call(&app, "POST", &open, Some(with.clone())).await;
+    assert_eq!(
+        (&v["state"], &v["name"]),
+        (&json!("open"), &json!("Terminal 1")),
+        "{v}"
+    );
+    let one = format!("/api/ssh/terminals/{}", v["id"].as_str().unwrap());
+
+    println!("[Step 2/4] listed and renamed");
+    let name = Some(json!({"name": "logs"}));
+    assert_eq!(
+        call(&app, "PATCH", &one, name).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, l) = call(&app, "GET", "/api/ssh/terminals", None).await;
+    assert_eq!(l[0]["name"], "logs");
+    assert_eq!(
+        (&l[0]["host_id"], &l[0]["ended"]),
+        (&json!(host), &Value::Null)
+    );
+
+    println!("[Step 3/4] closed: every route says it is gone");
+    assert_eq!(
+        call(&app, "DELETE", &one, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    for (m, uri, body) in [
+        ("DELETE", one.clone(), None),
+        ("GET", format!("{one}/output"), None),
+        ("POST", format!("{one}/input"), Some(json!({"data": "x"}))),
+        ("POST", format!("{one}/size"), Some(size)),
+    ] {
+        assert_eq!(
+            call(&app, m, &uri, body).await.0,
+            StatusCode::NOT_FOUND,
+            "{m} {uri}"
+        );
+    }
+
+    println!("[Step 4/4] renaming the host keeps its terminals; another user or removal ends them");
+    let list = "/api/ssh/terminals";
+    let url = format!("/api/ssh/hosts/{host}");
+    call(&app, "POST", &open, Some(with.clone())).await;
+    call(&app, "PATCH", &url, Some(json!({"name": "box"}))).await;
+    assert_eq!(
+        call(&app, "GET", list, None)
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    call(&app, "PATCH", &url, Some(json!({"user": "bob"}))).await;
+    assert_eq!(call(&app, "GET", list, None).await.1, json!([]));
+    call(&app, "PATCH", &url, Some(json!({"user": ssh::USER}))).await;
+    let (_, v) = call(&app, "POST", &open, Some(with)).await;
+    assert_eq!(v["state"], "open", "{v}");
+    call(&app, "DELETE", &url, None).await;
+    assert_eq!(call(&app, "GET", list, None).await.1, json!([]));
+}
+
+#[tokio::test]
+async fn the_node_stops_with_a_terminal_on_screen_and_leaves_no_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let s = ssh::serve(ssh::new_key(), None, linux()).await;
+    let host = added(&app, &s, Some(ssh::PASSWORD)).await;
+    let size = json!({"cols": 80, "rows": 24});
+    let (_, v) = call(
+        &app,
+        "POST",
+        &format!("/api/ssh/hosts/{host}/terminals"),
+        Some(size),
+    )
+    .await;
+    let uri = format!("/api/ssh/terminals/{}/output", v["id"].as_str().unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    // A runtime of its own, gone after the server as in the real process.
+    let node = std::thread::spawn(move || {
+        let l = l.into_std().unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::from_std(l).unwrap();
+                octo_server::serve(l, app, async { drop(stopped.await) })
+                    .await
+                    .unwrap();
+            });
+    });
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(format!("GET {uri} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while !String::from_utf8_lossy(&got).contains("event: output") {
+        assert!(c.read_buf(&mut got).await.unwrap() > 0);
+    }
+    stop.send(()).unwrap();
+    let t = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || node.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(8),
+        "the stream held the node"
+    );
+}

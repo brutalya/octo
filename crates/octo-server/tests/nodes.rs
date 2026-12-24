@@ -1,4 +1,7 @@
 #![cfg(unix)] // uses tests/fixtures/fake_cli.sh
+#[path = "../../octo-ssh/tests/common/mod.rs"]
+mod ssh;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
@@ -4261,4 +4264,88 @@ async fn ssh_hosts_of_another_device_need_full_private_access() {
         assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}");
     }
     assert_eq!(b.json("GET", "/api/ssh/hosts", None).await.1, json!([h]));
+}
+
+/// Reads the event stream until it holds `want`; the output is decoded.
+async fn terminal_until(r: &mut Response<Body>, want: &str) -> String {
+    use base64::Engine;
+    let (mut raw, mut all) = (String::new(), String::new());
+    while !all.contains(want) {
+        let f = tokio::time::timeout(Duration::from_secs(5), r.body_mut().frame());
+        let f = f
+            .await
+            .expect("nothing to read")
+            .expect("stream ended")
+            .unwrap();
+        raw += &String::from_utf8_lossy(f.data_ref().unwrap());
+        while let Some((e, rest)) = raw.split_once("\n\n") {
+            if let Some(d) = e.strip_prefix("event: output\ndata: ") {
+                let v: Value = serde_json::from_str(d).unwrap();
+                let b = base64::engine::general_purpose::STANDARD
+                    .decode(v["data"].as_str().unwrap())
+                    .unwrap();
+                all += &String::from_utf8_lossy(&b);
+            } else if !e.starts_with("event: start\n") {
+                all += e;
+            }
+            raw = rest.to_string();
+        }
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_terminal_through_another_device_until_it_takes_its_access_back() {
+    let (a, b, id_b) = paired_trust(None, None, Some(true)).await;
+    let id_a = a.id().await;
+    let s = ssh::serve(ssh::new_key(), None, ssh::Exec::Canned(vec![])).await;
+    let base = format!("/api/nodes/{id_b}/ssh");
+    let new = json!({"user": ssh::USER, "host": "127.0.0.1", "port": s.addr.port(),
+                     "host_key": s.fingerprint,
+                     "auth": {"kind": "password", "password": ssh::PASSWORD}});
+    let (_, h) = a.json("POST", &format!("{base}/hosts"), Some(new)).await;
+
+    println!("[Step 1/3] a types into a shell that b holds");
+    let open = format!("{base}/hosts/{}/terminals", h["id"].as_str().unwrap());
+    let (_, t) = a
+        .json("POST", &open, Some(json!({"cols": 80, "rows": 24})))
+        .await;
+    assert_eq!(t["state"], "open", "{t}");
+    let one = format!("{base}/terminals/{}", t["id"].as_str().unwrap());
+    let mut out = a.call("GET", &format!("{one}/output"), None).await;
+    assert_eq!(out.headers()["content-type"], "text/event-stream");
+    terminal_until(&mut out, "$ ").await;
+    let input = format!("{one}/input");
+    let (st, _) = a.json("POST", &input, Some(json!({"data": "hello"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    terminal_until(&mut out, "hello").await;
+    a.json(
+        "POST",
+        &format!("{one}/size"),
+        Some(json!({"cols": 90, "rows": 30})),
+    )
+    .await;
+    terminal_until(&mut out, "[resized 90x30]").await;
+
+    println!("[Step 2/3] a comes back later and goes on from where it was");
+    drop(out);
+    a.json("POST", &input, Some(json!({"data": "again"}))).await;
+    let mut out = a.call("GET", &format!("{one}/output?from=7"), None).await;
+    let got = terminal_until(&mut out, "again").await;
+    assert_eq!(got, "[resized 90x30]again");
+
+    println!("[Step 3/3] b takes a out of Private: no input, and no more output");
+    let trust = format!("/api/nodes/{id_a}/trust");
+    b.json("PATCH", &trust, Some(json!({"trust": "public"})))
+        .await;
+    let (st, _) = a
+        .json("POST", &input, Some(json!({"data": "secret"})))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let own = input.replace(&format!("/nodes/{id_b}"), "");
+    b.json("POST", &own, Some(json!({"data": "secret"}))).await;
+    let rest = tokio::time::timeout(Duration::from_secs(5), out.into_body().collect()).await;
+    if let Ok(body) = rest.expect("the stream went on") {
+        assert!(!String::from_utf8_lossy(&body.to_bytes()).contains("event: output"));
+    }
 }

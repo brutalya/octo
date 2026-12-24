@@ -100,7 +100,7 @@ impl Host {
 }
 
 /// One line of display text, cut to `MAX_NAME` characters.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let spaced: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { Globe, MessageSquare, MoreHorizontal, SquareTerminal } from 'lucide-react';
 import { usePinsStore } from '../stores/pins';
 import { useClickOutside } from '../lib/useClickOutside';
-import { useBack } from '../lib/back';
 import { useLongPress } from '../lib/useLongPress';
 import { pinChoices } from './ThreadRow';
+import { RenameBox } from './RenameBox';
 import type { Window as Pin } from '../api/types';
 
 const icons = { chat: MessageSquare, terminal: SquareTerminal, port: Globe };
@@ -37,6 +37,7 @@ export function PinnedRow({
     return (
       <li ref={ref}>
         <RenameBox
+          label="Pin name"
           initial={pin.label ?? title}
           onDone={(name) => {
             setRenaming(false);
@@ -111,37 +112,5 @@ export function PinnedRow({
         </div>
       )}
     </li>
-  );
-}
-
-/** Enter (or leaving the box) saves, Escape cancels (`null`). */
-function RenameBox({ initial, onDone }: { initial: string; onDone: (name: string | null) => void }) {
-  const [value, setValue] = useState(initial);
-  const done = useRef(false);
-  const box = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    box.current?.focus();
-    box.current?.select();
-  }, []);
-  const finish = (name: string | null) => {
-    if (done.current) return;
-    done.current = true;
-    onDone(name);
-  };
-  useBack(true, () => finish(null));
-  return (
-    <input
-      ref={box}
-      aria-label="Pin name"
-      value={value}
-      maxLength={200}
-      onChange={(e) => setValue(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') finish(value);
-        if (e.key === 'Escape') finish(null);
-      }}
-      onBlur={() => finish(value)}
-      className="h-9 w-full rounded-lg border border-indigo-500 bg-white px-2 text-sm text-slate-800 outline-none max-md:h-11"
-    />
   );
 }

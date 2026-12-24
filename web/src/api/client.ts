@@ -1,9 +1,9 @@
-import { readAgentEvents } from './sse';
+import { readAgentEvents, readTerminalEvents, type TerminalEvent } from './sse';
 import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
-  Window as PinnedWindow, SshCheck, SshHost, SshServer, SshSuggestion,
+  Window as PinnedWindow, SshCheck, SshHost, SshServer, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
@@ -26,6 +26,11 @@ export type RestoreStatus = {
   status: number | null;
 };
 export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
+
+/** Names this window among the readers of a terminal. */
+const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+export interface TerminalSize { cols: number; rows: number }
 
 const LOCAL = '/api';
 let base = LOCAL;
@@ -223,6 +228,33 @@ export const api = {
     (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}/trust-key`, jsonInit('POST', { fingerprint, replaces }))).json(),
   sshRemove: async (via: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  /** Terminals held by a device (`null`: this one), on any of its servers. */
+  terminals: async (via: string | null): Promise<TerminalInfo[]> => (await requestAt(baseOf(via), '/ssh/terminals')).json(),
+  /** `secret`: the password or key passphrase, for this once. */
+  terminalOpen: async (via: string | null, host: string, opts: TerminalSize & { name: string; secret?: string }): Promise<TerminalOpen> =>
+    (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(host)}/terminals`, jsonInit('POST', opts))).json(),
+  terminalRename: async (via: string | null, id: string, name: string): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}`, jsonInit('PATCH', { name }));
+  },
+  terminalClose: async (via: string | null, id: string): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  /** What it writes, from byte `from` on. Another window that reads it is cut off, with `resume` this one if there is one. */
+  terminalOutput: async (via: string | null, id: string, from: number, resume: boolean, signal: AbortSignal): Promise<AsyncGenerator<TerminalEvent>> => {
+    const res = await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/output?from=${from}&reader=${READER}&resume=${resume}`, { signal });
+    if (!res.body) throw new Error('no output');
+    return readTerminalEvents(res.body);
+  },
+  terminalInput: async (via: string | null, id: string, data: string): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/input`, jsonInit('POST', { data }));
+  },
+  /** It is still wanted, though nobody reads it. */
+  terminalKeep: async (via: string | null, id: string): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/keep`, { method: 'POST' });
+  },
+  terminalSize: async (via: string | null, id: string, size: TerminalSize): Promise<void> => {
+    await requestAt(baseOf(via), `/ssh/terminals/${encodeURIComponent(id)}/size`, jsonInit('POST', size));
   },
   pairingInvite: async (): Promise<PairingInvite> =>
     (await request('/pairing/invite', { method: 'POST' }, true)).json(),

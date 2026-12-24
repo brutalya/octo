@@ -33,6 +33,8 @@ pub struct TestServer {
     /// Passwords and keys tried.
     pub auths: Arc<AtomicUsize>,
     pub commands: Arc<Mutex<Vec<String>>>,
+    /// Bytes `flood` got rid of.
+    pub flooded: Arc<AtomicUsize>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -70,7 +72,9 @@ pub async fn serve_at(
     let open = Arc::new(AtomicUsize::new(0));
     let auths = Arc::new(AtomicUsize::new(0));
     let commands = Arc::new(Mutex::new(Vec::new()));
+    let flooded = Arc::new(AtomicUsize::new(0));
     let (o, a, c) = (open.clone(), auths.clone(), commands.clone());
+    let f = flooded.clone();
     let accept = tokio::spawn(async move {
         while let Ok((s, _)) = l.accept().await {
             let h = Conn {
@@ -78,6 +82,8 @@ pub async fn serve_at(
                 exec: exec.clone(),
                 auths: a.clone(),
                 commands: c.clone(),
+                size: String::new(),
+                flooded: f.clone(),
             };
             let (config, open) = (config.clone(), o.clone());
             tokio::spawn(async move {
@@ -95,6 +101,7 @@ pub async fn serve_at(
         open,
         auths,
         commands,
+        flooded,
         accept,
     }
 }
@@ -104,6 +111,8 @@ struct Conn {
     exec: Exec,
     auths: Arc<AtomicUsize>,
     commands: Arc<Mutex<Vec<String>>>,
+    size: String,
+    flooded: Arc<AtomicUsize>,
 }
 
 fn verdict(ok: bool) -> Auth {
@@ -139,6 +148,78 @@ impl server::Handler for Conn {
     ) -> Result<(), Self::Error> {
         reply.accept().await;
         Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        ch: ChannelId,
+        term: &str,
+        cols: u32,
+        rows: u32,
+        _pw: u32,
+        _ph: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if matches!(self.exec, Exec::Hang) {
+            return session.channel_failure(ch);
+        }
+        self.size = format!("{term} {cols}x{rows}");
+        session.channel_success(ch)
+    }
+
+    /// A shell of sorts: `size`, `exit N`, `flood` and `drop` do that, anything else comes back.
+    async fn shell_request(
+        &mut self,
+        ch: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(ch)?;
+        session.data(ch, "$ ")
+    }
+
+    async fn window_change_request(
+        &mut self,
+        ch: ChannelId,
+        cols: u32,
+        rows: u32,
+        _pw: u32,
+        _ph: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.size = format!("resized {cols}x{rows}");
+        session.data(ch, format!("[{}]", self.size))
+    }
+
+    async fn data(
+        &mut self,
+        ch: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let line = String::from_utf8_lossy(data).trim().to_owned();
+        match line.split_once(' ').unwrap_or((&line, "")) {
+            ("size", _) => session.data(ch, format!("[{}]", self.size)),
+            ("exit", code) => {
+                session.exit_status_request(ch, code.parse().unwrap_or(0))?;
+                session.close(ch)
+            }
+            ("drop", _) => Err(russh::Error::Disconnect),
+            ("flood", n) => {
+                let (h, n) = (session.handle(), n.parse::<usize>().unwrap_or(0));
+                let sent = self.flooded.clone();
+                tokio::spawn(async move {
+                    for i in 0..n {
+                        if h.data(ch, format!("{i:07}\n").into_bytes()).await.is_err() {
+                            return;
+                        }
+                        sent.fetch_add(8, Ordering::SeqCst);
+                    }
+                });
+                Ok(())
+            }
+            _ => session.data(ch, data.to_vec()),
+        }
     }
 
     async fn exec_request(
