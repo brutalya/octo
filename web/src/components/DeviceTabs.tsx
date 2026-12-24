@@ -1,13 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { MessageSquare, MoreHorizontal, Plus, SquareTerminal } from 'lucide-react';
+import { Globe, MessageSquare, MoreHorizontal, Plus, SquareTerminal, type LucideIcon } from 'lucide-react';
+import { PortView } from './PortView';
 import { RenameBox } from './RenameBox';
 import { pinChoices } from './ThreadRow';
 import { useClickOutside } from '../lib/useClickOutside';
 import { useLongPress } from '../lib/useLongPress';
-import { terminalWindow, usePinsStore } from '../stores/pins';
-import type { SshDevice } from '../stores/ssh';
-import { useTerminalsStore, type Term } from '../stores/terminals';
-import { terminalTab, useViewStore, type DeviceTab } from '../stores/view';
+import { portWindow, terminalWindow, usePinsStore, type WindowRef } from '../stores/pins';
+import { usePortsStore } from '../stores/ports';
+import { bestWay, type SshDevice } from '../stores/ssh';
+import { useTerminalsStore } from '../stores/terminals';
+import { portTab, terminalTab, useViewStore, type DeviceTab } from '../stores/view';
 
 // The emulator is large and most pages do not need it.
 const TerminalView = lazy(() => import('./TerminalView'));
@@ -19,7 +21,7 @@ const tabClass = (on: boolean) =>
   }`;
 
 /**
- * The page of a device: its name, a tab per thing it offers and one per terminal on it.
+ * The page of a device: its name, a tab per thing it offers and one per terminal and web port on it.
  * `ways`: how it is reached by SSH.
  */
 export function DeviceTabs({ name, how, tabs, tab, ways, children }: {
@@ -33,7 +35,14 @@ export function DeviceTabs({ name, how, tabs, tab, ways, children }: {
   const all = useTerminalsStore((s) => s.terms);
   const terms = all.filter((t) => ways.some((w) => w.key === t.server));
   const term = terms.find((t) => terminalTab(t.key) === tab);
-  const way = ways.find((w) => w.key === term?.server);
+  const wayOf = (server?: string) => ways.find((w) => w.key === server);
+  const way = wayOf(term?.server);
+  const ports = usePortsStore((s) => s.ports).filter((p) => ways.some((w) => w.key === p.server));
+  const port = ports.find((p) => portTab(p.key) === tab);
+  // A page shown once stays loaded while the device's page is open.
+  const [seen, setSeen] = useState<string[]>([]);
+  if (port && !seen.includes(port.key)) setSeen([...seen, port.key]);
+  const other = term !== undefined || port !== undefined;
   const plain = tabs.find((t) => t === tab) ?? 'overview';
 
   // Terminals opened from another device show up here too.
@@ -52,8 +61,8 @@ export function DeviceTabs({ name, how, tabs, tab, ways, children }: {
 
   const go = (t: DeviceTab) => useViewStore.getState().setTab(t);
   const add = () => {
-    const d = ways.find((w) => w.from.is_self) ?? ways.find((w) => w.from.online) ?? ways[0];
-    go(terminalTab(useTerminalsStore.getState().open(d)));
+    const d = bestWay(ways);
+    if (d) go(terminalTab(useTerminalsStore.getState().open(d)));
   };
 
   return (
@@ -64,14 +73,44 @@ export function DeviceTabs({ name, how, tabs, tab, ways, children }: {
         <div className="-mb-px mt-1.5 flex items-center">
           <div role="tablist" aria-label={name} className="flex min-w-0 gap-1 overflow-x-auto [scrollbar-width:none]">
             {tabs.map((t) => (
-              <button key={t} role="tab" aria-selected={!term && plain === t} onClick={() => go(t)} className={tabClass(!term && plain === t)}>
+              <button key={t} role="tab" aria-selected={!other && plain === t} onClick={() => go(t)} className={tabClass(!other && plain === t)}>
                 {t === 'chats' && <MessageSquare size={14} />}
                 {LABEL[t]}
               </button>
             ))}
-            {terms.map((t) => (
-              <TerminalTab key={t.key} t={t} d={ways.find((w) => w.key === t.server) as SshDevice} device={name} on={t === term} onOpen={() => go(terminalTab(t.key))} />
-            ))}
+            {terms.map((t) => {
+              const d = wayOf(t.server) as SshDevice;
+              return (
+                <WindowTab
+                  key={t.key}
+                  what="Terminal"
+                  icon={SquareTerminal}
+                  name={t.name}
+                  window={terminalWindow(d.from.node_id, d.host.id, t.name)}
+                  device={name}
+                  on={t === term}
+                  onOpen={() => go(terminalTab(t.key))}
+                  onRename={(to) => useTerminalsStore.getState().rename(t.key, to)}
+                  onClose={() => useTerminalsStore.getState().close(t.key)}
+                />
+              );
+            })}
+            {ports.map((p) => {
+              const d = wayOf(p.server) as SshDevice;
+              return (
+                <WindowTab
+                  key={p.key}
+                  what="Port"
+                  icon={Globe}
+                  name={`:${p.port}`}
+                  window={portWindow(d.from.node_id, d.host.id, p.port)}
+                  device={name}
+                  on={p === port}
+                  onOpen={() => go(portTab(p.key))}
+                  onClose={() => usePortsStore.getState().close(p.key)}
+                />
+              );
+            })}
           </div>
           {ways.length > 0 && (
             <button aria-label="New terminal" onClick={add} className="flex h-10 w-10 shrink-0 items-center justify-center text-slate-500 hover:text-slate-800">
@@ -80,7 +119,10 @@ export function DeviceTabs({ name, how, tabs, tab, ways, children }: {
           )}
         </div>
       </div>
-      {term && way ? (
+      {ports.filter((p) => p === port || seen.includes(p.key)).map((p) => (
+        <PortView key={p.key} tab={p} d={wayOf(p.server) as SshDevice} hidden={p !== port} />
+      ))}
+      {port ? null : term && way ? (
         <div role="tabpanel" aria-label={term.name} className="flex min-h-0 flex-1 flex-col">
           <Suspense fallback={null}>
             <TerminalView key={term.key} term={term} d={way} />
@@ -98,8 +140,18 @@ export function DeviceTabs({ name, how, tabs, tab, ways, children }: {
 const item = 'flex h-10 items-center rounded-lg px-3 text-left text-sm text-slate-800 hover:bg-slate-100';
 const MENU_WIDTH = 224;
 
-/** The tab of a terminal; its menu pins, renames and closes it. */
-function TerminalTab({ t, d, device, on, onOpen }: { t: Term; d: SshDevice; device: string; on: boolean; onOpen: () => void }) {
+/** The tab of a terminal or a web port; its menu pins, renames and closes it. */
+function WindowTab({ what, icon: Icon, name, window: w, device, on, onOpen, onRename, onClose }: {
+  what: 'Terminal' | 'Port';
+  icon: LucideIcon;
+  name: string;
+  window: WindowRef;
+  device: string;
+  on: boolean;
+  onOpen: () => void;
+  onRename?: (name: string) => void;
+  onClose: () => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   /** Where the menu is: the row of tabs scrolls and would cut it off. */
   const [menu, setMenu] = useState<{ left: number; top: number } | null>(null);
@@ -111,7 +163,6 @@ function TerminalTab({ t, d, device, on, onOpen }: { t: Term; d: SshDevice; devi
     if (r) setMenu({ left: Math.max(8, Math.min(r.left, window.innerWidth - MENU_WIDTH - 8)), top: r.bottom + 4 });
   };
   const press = useLongPress(show);
-  const w = terminalWindow(d.from.node_id, d.host.id, t.name);
   const pin = usePinsStore((s) => s.pins.find((p) => p.device_id === w.device_id && p.kind === w.kind && p.ref === w.ref));
 
   useEffect(() => {
@@ -121,13 +172,13 @@ function TerminalTab({ t, d, device, on, onOpen }: { t: Term; d: SshDevice; devi
   if (renaming) {
     return (
       <RenameBox
-        label="Terminal name"
-        initial={t.name}
+        label={`${what} name`}
+        initial={name}
         maxLength={64}
         className="w-40"
-        onDone={(name) => {
+        onDone={(to) => {
           setRenaming(false);
-          if (name !== null) useTerminalsStore.getState().rename(t.key, name);
+          if (to !== null) onRename?.(to);
         }}
       />
     );
@@ -151,12 +202,12 @@ function TerminalTab({ t, d, device, on, onOpen }: { t: Term; d: SshDevice; devi
         {...press.handlers}
         className={`${tabClass(on)} ${on ? 'pr-8' : ''}`}
       >
-        <SquareTerminal size={14} />
-        <span className="max-w-40 truncate">{t.name}</span>
+        <Icon size={14} />
+        <span className="max-w-40 truncate">{name}</span>
       </button>
       {on && (
         <button
-          aria-label="Terminal actions"
+          aria-label={`${what} actions`}
           aria-haspopup="menu"
           aria-expanded={menu !== null}
           onClick={() => (menu ? close() : show())}
@@ -168,7 +219,7 @@ function TerminalTab({ t, d, device, on, onOpen }: { t: Term; d: SshDevice; devi
       {menu && (
         <div
           role="menu"
-          aria-label="Terminal actions"
+          aria-label={`${what} actions`}
           style={{ left: menu.left, top: menu.top, width: MENU_WIDTH }}
           className="fixed z-20 flex flex-col rounded-xl border border-slate-200 bg-white p-1 shadow-lg"
         >
@@ -185,11 +236,11 @@ function TerminalTab({ t, d, device, on, onOpen }: { t: Term; d: SshDevice; devi
               <span className="truncate">{c.label}</span>
             </button>
           ))}
-          <button role="menuitem" onClick={choose(() => setRenaming(true))} className={item}>Rename</button>
+          {onRename && <button role="menuitem" onClick={choose(() => setRenaming(true))} className={item}>Rename</button>}
           <button
             role="menuitem"
             onClick={choose(() => {
-              useTerminalsStore.getState().close(t.key);
+              onClose();
               if (on) useViewStore.getState().leaveTab();
             })}
             className="flex h-10 items-center rounded-lg px-3 text-left text-sm text-red-400 hover:bg-red-50"

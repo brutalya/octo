@@ -17,8 +17,9 @@ import { Row } from './Card';
 import { btn, card } from '../lib/cardStyles';
 import { SshAccess } from './SshPage';
 import { DeviceTabs } from './DeviceTabs';
+import { WebPorts } from './WebPorts';
 import { formatAddress } from '../lib/sshAddress';
-import { sshOf, useSshStore } from '../stores/ssh';
+import { bestWay, sshOf, useSshStore, type SshDevice } from '../stores/ssh';
 import type { NodeInfo, RelayStatus, SettingsView } from '../api/types';
 
 function Dot({ on }: { on: boolean }) {
@@ -54,12 +55,12 @@ export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: Devi
 
   return (
     <DeviceTabs name={n.name} how={how} tabs={tabs} tab={tab} ways={ways}>
-      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} keeper={keeper} /> : <Chats n={n} />)}
+      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} keeper={keeper} way={bestWay(ways)} /> : <Chats n={n} />)}
     </DeviceTabs>
   );
 }
 
-function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
+function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: SshDevice }) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [relay, setRelay] = useState<RelayStatus | null>(null);
   const [guest, setGuest] = useState<boolean | null>(null);
@@ -158,6 +159,7 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
         </Row>
         {!n.is_self && <SshAccess n={n} />}
       </section>
+      {way && <WebPorts key={`${way.key} ${formatAddress(way.host)}`} d={way} />}
     </>
   );
 }

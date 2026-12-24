@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp } from 'lucide-react';
-import { Dialog } from './Dialog';
+import { SecretDialog } from './SecretDialog';
 import { Spinner } from './Spinner';
 import { SshForm } from './SshForm';
-import { btn, input, primary } from '../lib/styles';
 import { arrow, NO_MODS, typed, type Arrow, type Mods } from '../lib/termKeys';
 import { screenOf } from '../lib/termScreen';
 import { useIsPhone } from '../lib/viewport';
@@ -68,7 +67,7 @@ export default function TerminalView({ term, d }: { term: Term; d: SshDevice }) 
         <Keys mods={mods} onMods={setMods} onPress={press} onArrow={(a) => press(arrow(a, mods, screenOf(key).application()))} />
       )}
       <Status term={term} d={d} size={size} onEdit={() => setEditing(true)} />
-      {state.kind === 'secret' && <Secret key={`${state.what}-${String(state.wrong)}`} asked={state} d={d} term={key} />}
+      {state.kind === 'secret' && <SecretDialog key={`${state.what}-${String(state.wrong)}`} asked={state} d={d} onSubmit={(v) => void store().connect(key, v)} onClose={() => store().dismiss(key)} />}
       {editing && (
         <SshForm
           title={`SSH access to ${d.host.name}`}
@@ -122,41 +121,6 @@ function Status({ term, d, size, onEdit }: { term: Term; d: SshDevice; size: Ter
       )}
       {s.kind === 'open' && size && <span className="ml-auto shrink-0 font-mono">{size.cols}×{size.rows}</span>}
     </div>
-  );
-}
-
-function Secret({ asked, d, term }: { asked: Extract<TerminalState, { kind: 'secret' }>; d: SshDevice; term: string }) {
-  const [value, setValue] = useState('');
-  const phrase = asked.what === 'passphrase';
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (value) void store().connect(term, value);
-  };
-  return (
-    <Dialog title={phrase ? 'Passphrase for the key' : `Password for ${d.host.user}@${d.host.name}`} onClose={() => store().dismiss(term)}>
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        <label className="flex min-w-0 flex-col gap-1.5">
-          <span className="text-xs text-slate-500">{phrase ? 'Passphrase' : 'Password'}</span>
-          <input
-            type="password"
-            autoFocus
-            autoComplete="off"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            className={`${input} max-md:h-12 max-md:text-base`}
-          />
-        </label>
-        {asked.wrong && (
-          <p role="alert" className="text-sm text-red-500">
-            {phrase ? 'This passphrase does not open the key' : 'The server did not accept this password'}
-          </p>
-        )}
-        <div className="flex justify-end gap-2">
-          <button type="button" onClick={() => store().dismiss(term)} className={`${btn} max-md:h-12`}>Cancel</button>
-          <button type="submit" disabled={value === ''} className={`${primary} max-md:h-12`}>Connect</button>
-        </div>
-      </form>
-    </Dialog>
   );
 }
 

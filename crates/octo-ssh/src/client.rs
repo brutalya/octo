@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 const MAX_KEY_FILE: u64 = 64 * 1024;
 /// Most output kept of a command.
-const MAX_OUTPUT: usize = 16 * 1024;
+const MAX_OUTPUT: usize = 64 * 1024;
 /// A connection nothing passes through is closed after this.
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -25,6 +25,15 @@ const ALIVE: Duration = Duration::from_secs(15);
 
 /// Longest wait for one address of a server.
 const PER_ADDRESS: Duration = Duration::from_secs(4);
+
+/// What a connection is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stay {
+    /// One look: it closes when nothing passes through it.
+    No,
+    Terminal,
+    Ports,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
@@ -135,9 +144,8 @@ async fn dial(addrs: &[SocketAddr], each: Duration) -> std::io::Result<TcpStream
 }
 
 impl Connection {
-    /// Connects and checks the host key; nothing about the user is sent yet. `stay`: the
-    /// connection is kept while nothing passes through it.
-    async fn open(t: &Target, stay: bool) -> Result<Self, CheckResult> {
+    /// Connects and checks the host key; nothing about the user is sent yet.
+    async fn open(t: &Target, stay: Stay) -> Result<Self, CheckResult> {
         let mut addrs = tokio::net::lookup_host((t.host.as_str(), t.port))
             .await
             .map_err(|_| unreachable("host not found"))?
@@ -157,13 +165,16 @@ impl Connection {
             refused: refused.clone(),
         };
         let mut config = client::Config::default();
-        if stay {
-            config.keepalive_interval = Some(ALIVE);
-            // Output on its way is still drawn after Ctrl+C: little of it, and no delay for keys.
+        match stay {
+            Stay::No => config.inactivity_timeout = Some(IDLE),
+            Stay::Terminal | Stay::Ports => {
+                config.keepalive_interval = Some(ALIVE);
+                config.nodelay = true;
+            }
+        }
+        if stay == Stay::Terminal {
+            // Output on its way is still drawn after Ctrl+C: little of it.
             config.window_size = 256 * 1024;
-            config.nodelay = true;
-        } else {
-            config.inactivity_timeout = Some(IDLE);
         }
         match client::connect_stream(Arc::new(config), ours, verify).await {
             Ok(session) => Ok(Self {
@@ -222,7 +233,7 @@ impl Connection {
     }
 
     /// The start of what `command` prints; `None` when it could not be run.
-    async fn output(&self, command: &str) -> Option<String> {
+    pub(crate) async fn output(&self, command: &str) -> Option<String> {
         let mut ch = self.session.channel_open_session().await.ok()?;
         ch.exec(true, command).await.ok()?;
         let mut out = Vec::new();
@@ -296,7 +307,7 @@ pub(crate) async fn sign_in_to(
     target: Target,
     given: Option<Secret>,
     limits: Timeouts,
-    stay: bool,
+    stay: Stay,
 ) -> Result<Connection, CheckResult> {
     let end = Instant::now() + limits.total;
     let mut c = timeout(limits.connect, Connection::open(&target, stay))
@@ -312,7 +323,7 @@ pub(crate) async fn sign_in_to(
 /// returns or is dropped. `given` is a password or passphrase for this attempt only.
 pub async fn check(target: Target, given: Option<Secret>, limits: Timeouts) -> CheckResult {
     let end = Instant::now() + limits.total;
-    let c = match sign_in_to(target, given, limits, false).await {
+    let c = match sign_in_to(target, given, limits, Stay::No).await {
         Ok(c) => c,
         Err(r) => return r,
     };

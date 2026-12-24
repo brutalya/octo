@@ -1,6 +1,7 @@
 //! The SSH routes on this device, against a real SSH server.
 #[path = "../../octo-ssh/tests/common/mod.rs"]
 mod ssh;
+mod web;
 
 use axum::Router;
 use axum::body::Body;
@@ -345,4 +346,118 @@ async fn the_node_stops_with_a_terminal_on_screen_and_leaves_no_connection() {
         t.elapsed() < std::time::Duration::from_secs(8),
         "the stream held the node"
     );
+}
+
+async fn open_port(app: &Router, host: &str, port: u16) -> Value {
+    let body = json!({"host_id": host, "port": port});
+    let (st, v) = call(app, "POST", "/api/windows/ports", Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+#[tokio::test]
+async fn a_web_port_from_the_list_to_the_closed_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let ss = "octo-ports\nLISTEN 0 5 127.0.0.1:3000 0.0.0.0:* users:((\"node\",pid=7,fd=1))\n";
+    let s = ssh::serve(ssh::new_key(), None, ssh::Exec::Canned(vec![("sh -c", ss)])).await;
+    let id = added(&app, &s, Some(ssh::PASSWORD)).await;
+
+    println!("[Step 1/5] the ports of the server");
+    let list = format!("/api/ssh/hosts/{id}/ports");
+    let (_, v) = call(&app, "POST", &list, None).await;
+    let node = json!([{"port": 3000, "process": "node"}]);
+    assert_eq!(v, json!({"state": "ok", "ports": node}));
+
+    println!("[Step 2/5] open: a page and a WebSocket through this device's own port");
+    let port = web::serve("").await;
+    let v = open_port(&app, &id, port).await;
+    assert_eq!((&v["state"], &v["embeds"]), (&json!("open"), &json!(true)));
+    let local = v["local"].as_u64().unwrap() as u16;
+    assert_ne!(local, port, "the port was taken here");
+    assert!(web::get(local, "/a?b=1").await.ends_with("page /a?b=1"));
+    let mut ws = web::upgrade(local).await;
+    web::echoes(&mut ws, "over the wire").await;
+    assert_eq!(s.auths.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    println!("[Step 3/5] a second tab has its own; pages that refuse frames are told");
+    let framed = web::serve("X-Frame-Options: DENY\r\n").await;
+    let v2 = open_port(&app, &id, framed).await;
+    assert_eq!(v2["embeds"], json!(false));
+    let local2 = v2["local"].as_u64().unwrap() as u16;
+
+    println!("[Step 4/5] closing a tab closes its port and what was open on it");
+    let one = format!("/api/windows/ports/{}", v["id"].as_str().unwrap());
+    let keep = format!("{one}/keep");
+    assert_eq!(
+        call(&app, "POST", &keep, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, "DELETE", &one, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    web::ends(ws).await;
+    web::closed(local).await;
+    assert_eq!(
+        call(&app, "POST", &keep, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(web::get(local2, "/").await.ends_with("page /"));
+
+    let two = format!("/api/windows/ports/{}", v2["id"].as_str().unwrap());
+    let check = format!("{two}/check");
+    let (_, v) = call(&app, "POST", &check, Some(json!({}))).await;
+    assert_eq!(v, v2);
+    // Opened again, as after a reload of Octo: the same one, so the page keeps its address.
+    assert_eq!(open_port(&app, &id, framed).await, v2);
+
+    println!("[Step 5/5] so does the end of the node");
+    drop(app);
+    web::closed(local2).await;
+}
+
+#[tokio::test]
+async fn a_web_port_that_does_not_open_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let s = ssh::serve(ssh::new_key(), None, ssh::Exec::Canned(vec![])).await;
+    let id = added(&app, &s, None).await;
+    let port = web::serve("").await;
+
+    let v = open_port(&app, &id, port).await;
+    let asks = json!({"state": "failed", "check": {"state": "needs_password"}});
+    assert_eq!(v, asks);
+    let body = json!({"host_id": id, "port": port, "secret": ssh::PASSWORD});
+    let (_, v) = call(&app, "POST", "/api/windows/ports", Some(body)).await;
+    let local = v["local"].as_u64().unwrap() as u16;
+    assert!(web::get(local, "/").await.ends_with("page /"));
+    // The connection is there: nothing is asked again.
+    assert_eq!(open_port(&app, &id, 1).await, json!({"state": "forbidden"}));
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = free.local_addr().unwrap().port();
+    drop(free);
+    assert_eq!(
+        open_port(&app, &id, nobody).await,
+        json!({"state": "refused"})
+    );
+
+    let no_host = json!({"host_id": "nope", "port": 80});
+    let (st, _) = call(&app, "POST", "/api/windows/ports", Some(no_host)).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    for bad in [
+        json!({"host_id": "a/b", "port": 80}),
+        json!({"host_id": id, "port": 0}),
+    ] {
+        let (st, _) = call(&app, "POST", "/api/windows/ports", Some(bad)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    // Removed: its open port leads nowhere.
+    let url = format!("/api/ssh/hosts/{id}");
+    assert_eq!(
+        call(&app, "DELETE", &url, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(web::get(local, "/").await, "");
 }

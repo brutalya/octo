@@ -99,6 +99,45 @@ fn only_web_links_outside_the_app_go_to_the_browser() {
     }
 }
 
+#[test]
+fn pages_of_open_web_ports_load_unless_meant_for_the_browser() {
+    let addr: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+    let page = |u: &str| octo_desktop::is_port_page(&u.parse().unwrap(), |p| p == 3000 || p == 80);
+    assert!(page("http://127.0.0.1:3000/a?b=1#c"));
+    assert!(page("http://127.0.0.1/"));
+    assert!(page("http://localhost:3000/login"));
+    assert!(page("blob:http://127.0.0.1:3000/0f"));
+    for no in [
+        "http://127.0.0.1:3001/",
+        "http://localhost:3001/",
+        "blob:http://127.0.0.1:3001/0f",
+        "blob:https://example.com/0f",
+        "https://127.0.0.1:3000/",
+        "http://example.com:3000/",
+        "http://127.0.0.1:3000/a#octo-outside",
+    ] {
+        assert!(!page(no), "{no}");
+    }
+    let out = "http://127.0.0.1:3000/a#octo-outside".parse().unwrap();
+    assert_eq!(
+        octo_desktop::external_link(&out, addr).as_deref(),
+        Some("http://127.0.0.1:3000/a")
+    );
+    // A frame that a page loads by itself opens no browser.
+    let followed = |u: &str| octo_desktop::is_followed(&u.parse().unwrap());
+    assert!(followed("https://example.com/#octo-outside"));
+    assert!(!followed("https://example.com/#a"));
+    // The page's own fragment stays.
+    let out = "http://127.0.0.1:3000/#/users#octo-outside"
+        .parse()
+        .unwrap();
+    assert!(!page("http://127.0.0.1:3000/#/users#octo-outside"));
+    assert_eq!(
+        octo_desktop::external_link(&out, addr).as_deref(),
+        Some("http://127.0.0.1:3000/#/users")
+    );
+}
+
 /// On Android the navigation guard runs on the UI thread and the opener waits for that same
 /// thread: opening inline hangs the app (ANR). The open must not need the calling thread.
 #[test]

@@ -372,15 +372,15 @@ describe('Sidebar in a network', () => {
   it('a port pin, and a terminal pin of a device that has not answered, open the device page; a terminal of a removed server is hidden', async () => {
     network3();
     await seedPins([
-      pin('lap', 'h1/Terminal 1', 'pinned', 'terminal', 'Terminal 1'), pin('lin', 'gone/Old', 'pinned', 'terminal', 'Old'), pin('lin', '3000', 'device', 'port', ':3000'),
+      pin('lap', 'h1/Terminal 1', 'pinned', 'terminal', 'Terminal 1'), pin('lin', 'gone/Old', 'pinned', 'terminal', 'Old'), pin('lap', 'h1/3000', 'device', 'port', ':3000'),
     ]);
     render(<Sidebar />);
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Old' })).toBeNull());
     await userEvent.click(within(screen.getByRole('list', { name: 'Pinned' })).getByRole('button', { name: 'Terminal 1' }));
     expect(useViewStore.getState().page?.device).toBe('lap');
     useViewStore.setState({ page: null });
-    await userEvent.click(within(screen.getByRole('list', { name: 'Pinned on linux' })).getByRole('button', { name: ':3000' }));
-    expect(useViewStore.getState().page?.device).toBe('lin');
+    await userEvent.click(within(screen.getByRole('list', { name: 'Pinned on laptop' })).getByRole('button', { name: ':3000' }));
+    expect(useViewStore.getState().page?.device).toBe('lap');
   });
 
   it('pins of an offline device stay with their last title; pins of a device that left go', async () => {

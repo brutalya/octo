@@ -153,3 +153,57 @@ async fn host_header_is_not_checked_when_a_token_is_set() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn a_page_of_another_origin_changes_nothing_without_a_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = Config::new(Some(tmp.path().to_path_buf()));
+    let app = octo_server::app(
+        Arc::new(Hub::new(cfg, "test-node").unwrap()),
+        Default::default(),
+    );
+    let post = |headers: &[(&'static str, &'static str)]| {
+        let mut b = Request::post("/api/files/public/dir?path=x").header("host", "127.0.0.1:7878");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(b.body(Body::empty()).unwrap()).await;
+            r.unwrap().status()
+        }
+    };
+    let own = ("origin", "http://127.0.0.1:7878");
+    let port_page = ("origin", "http://127.0.0.1:3000");
+    for bad in [
+        &[port_page, ("sec-fetch-site", "same-site")][..],
+        &[
+            ("origin", "https://evil.example"),
+            ("sec-fetch-site", "cross-site"),
+        ],
+        // A browser that does not send Sec-Fetch-Site, and a sandboxed page.
+        &[port_page],
+        &[("origin", "null")],
+    ] {
+        assert_eq!(post(bad).await, StatusCode::FORBIDDEN, "{bad:?}");
+    }
+    for ok in [
+        &[own, ("sec-fetch-site", "same-origin")][..],
+        &[own],
+        // Vite's development proxy: its own origin, our Host.
+        &[
+            ("origin", "http://localhost:5173"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        // Not a browser.
+        &[],
+    ] {
+        assert_ne!(post(ok).await, StatusCode::FORBIDDEN, "{ok:?}");
+    }
+    // A link to Octo on another page opens it.
+    let r = Request::get("/healthz")
+        .header("host", "127.0.0.1:7878")
+        .header("sec-fetch-site", "cross-site");
+    let r = app.oneshot(r.body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}

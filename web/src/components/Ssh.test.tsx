@@ -72,6 +72,7 @@ function ssh(prefix: string, path: string, method: string, body: Record<string, 
     h.host_key = body.fingerprint as string;
     return json(view(h));
   }
+  if (act === 'ports') return json({ state: 'ok', ports: [] });
   if (method === 'DELETE') {
     kept[prefix] = list.filter((x) => x !== h);
     return new Response(null, { status: 204 });

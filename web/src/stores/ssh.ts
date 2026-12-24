@@ -70,6 +70,12 @@ export const useSshStore = create<SshState>((set, get) => ({
   },
 }));
 
+/** How the server `host` of the device `from` is signed in to. */
+export const authOf = (from: string, host: string) => useSshStore.getState().hosts[from]?.find((h) => h.id === host)?.auth.kind;
+
+/** The way to take when there are several: from this device, else from one that is online. */
+export const bestWay = (ways: SshDevice[]): SshDevice | undefined => ways.find((w) => w.from.is_self) ?? ways.find((w) => w.from.online) ?? ways[0];
+
 /** Names a server in the view store, where network devices go by their node id. */
 export const sshKey = (from: NodeInfo, host: SshHost): string => `ssh:${from.node_id}:${host.id}`;
 

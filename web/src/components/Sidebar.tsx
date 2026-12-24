@@ -10,7 +10,8 @@ import { useThreadsStore } from '../stores/threads';
 import { useDevicesStore } from '../stores/devices';
 import { connectors, sshKey, sshOnly, useSshStore, type SshDevice } from '../stores/ssh';
 import { useTerminalsStore } from '../stores/terminals';
-import { terminalTab, useViewStore } from '../stores/view';
+import { usePortsStore } from '../stores/ports';
+import { portTab, terminalTab, useViewStore } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { terminalOf, usePinsStore } from '../stores/pins';
 import { Logo } from './Logo';
@@ -94,8 +95,8 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
   const servers = sshOnly(nodes, hosts);
   const terms = useTerminalsStore((s) => s.terms);
 
-  /** The server of a pinned terminal and the page it is on; null when it is not known (any more). */
-  const terminalAt = (p: Pin): { d: SshDevice; page: string; device: string } | null => {
+  /** The server of a pinned terminal or port and the page it is on; null when it is not known (any more). */
+  const serverAt = (p: Pin): { d: SshDevice; page: string; device: string } | null => {
     const from = nodes.find((x) => x.node_id === p.device_id);
     const host = hosts[p.device_id]?.find((h) => h.id === terminalOf(p.ref).host);
     if (!from || !host) return null;
@@ -105,7 +106,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
   };
   /** The page a pin is on. */
   const pageOf = (p: Pin): string | undefined =>
-    p.kind !== 'terminal' || hosts[p.device_id] === undefined ? p.device_id : terminalAt(p)?.page;
+    p.kind === 'chat' || hosts[p.device_id] === undefined ? p.device_id : serverAt(p)?.page;
 
   const collapse = (id: string) => {
     const next = collapsed.includes(id) ? collapsed.filter((x) => x !== id) : [...collapsed, id];
@@ -122,14 +123,25 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
     const n = nodes.find((x) => x.node_id === p.device_id);
     if (!n) return null;
     const offline = !n.is_self && !n.online;
-    if (p.kind === 'terminal') {
-      const at = terminalAt(p);
+    if (p.kind !== 'chat') {
+      const at = serverAt(p);
       if (!at) {
         // Its device has not told its servers yet, or the server was removed.
         if (hosts[p.device_id] !== undefined) return null;
         return { p, device: n.name, title: p.label ?? p.title, offline, active: false, open: () => useViewStore.getState().openDevice(n.node_id) };
       }
       const { name } = terminalOf(p.ref);
+      if (p.kind === 'port') {
+        const port = Number(name);
+        return {
+          p,
+          device: at.device,
+          title: p.label ?? `:${port}`,
+          offline,
+          active: page?.device === at.page && page.tab === portTab(`${at.d.key}/${port}`),
+          open: () => useViewStore.getState().openDevice(at.page, portTab(usePortsStore.getState().open(at.d, port))),
+        };
+      }
       const t = terms.find((x) => x.server === at.d.key && x.name === name);
       return {
         p,
@@ -143,10 +155,6 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
             useViewStore.getState().showPage(at.page, terminalTab(key));
           }),
       };
-    }
-    if (p.kind === 'port') {
-      const title = p.label ?? (p.title || `:${p.ref}`);
-      return { p, device: n.name, title, offline, active: false, open: () => useViewStore.getState().openDevice(n.node_id) };
     }
     // Chats of a device that no longer lets this one run agents stay pinned but hidden.
     if (multi && !allowed(n)) return null;

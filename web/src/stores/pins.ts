@@ -26,7 +26,15 @@ export const terminalWindow = (from: string, host: string, name: string): Window
   title: name,
 });
 
-/** The server and the name in the ref of a pinned terminal. */
+/** So does a web port; it goes by its number. */
+export const portWindow = (from: string, host: string, port: number): WindowRef => ({
+  device_id: from,
+  kind: 'port',
+  ref: `${host}/${port}`,
+  title: `:${port}`,
+});
+
+/** The server and the name (or number) in the ref of a pinned terminal or port. */
 export function terminalOf(ref: string): { host: string; name: string } {
   const i = ref.indexOf('/');
   return { host: ref.slice(0, i), name: ref.slice(i + 1) };

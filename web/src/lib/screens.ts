@@ -4,7 +4,8 @@ import { useNodesStore } from '../stores/nodes';
 import { useThreadsStore } from '../stores/threads';
 import { sshOnly, useSshStore } from '../stores/ssh';
 import { useTerminalsStore } from '../stores/terminals';
-import { terminalTab, useViewStore, type DeviceTab } from '../stores/view';
+import { usePortsStore } from '../stores/ports';
+import { portTab, terminalTab, useViewStore, type DeviceTab } from '../stores/view';
 import { pushLayer, sweepLayers } from './back';
 
 /** What the main area shows: a device page, or a chat of a device (`null`: this one). */
@@ -16,9 +17,10 @@ function isDevice(id: string): boolean {
   return nodes.some((n) => n.node_id === id) || sshOnly(nodes, useSshStore.getState().hosts).some((d) => d.key === id);
 }
 
-/** False for a terminal that was closed. */
+/** False for a terminal or port that was closed. */
 const isTab = (tab: DeviceTab): boolean =>
-  tab === 'overview' || tab === 'chats' || useTerminalsStore.getState().terms.some((t) => terminalTab(t.key) === tab);
+  tab === 'overview' || tab === 'chats' || useTerminalsStore.getState().terms.some((t) => terminalTab(t.key) === tab) ||
+  usePortsStore.getState().ports.some((p) => portTab(p.key) === tab);
 
 /** The screen shown now; null when none is (nothing open yet, a list still loading). */
 function here(): Screen | null {
@@ -115,7 +117,7 @@ export function moveTo(go: () => void | Promise<void>): void {
 /** Keeps back from standing on screens that are gone or shown already; used once, by App. */
 export function useScreenSweep(): void {
   useEffect(() => {
-    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore, useSshStore, useTerminalsStore].map((s) => s.subscribe(sweepLayers));
+    const stop = [useThreadsStore, useNodesStore, useViewStore, useDevicesStore, useSshStore, useTerminalsStore, usePortsStore].map((s) => s.subscribe(sweepLayers));
     return () => stop.forEach((f) => f());
   }, []);
 }
