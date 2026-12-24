@@ -142,6 +142,43 @@ async fn key_sign_in_with_and_without_a_passphrase() {
 }
 
 #[tokio::test]
+async fn an_encrypted_pkcs8_key_asks_for_its_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = new_key();
+    let s = serve(new_key(), Some(key.public_key().clone()), linux()).await;
+    let mut pem = Vec::new();
+    russh::keys::encode_pkcs8_pem_encrypted(&key, b"open sesame", 100, &mut pem).unwrap();
+    let p = dir.path().join("k8");
+    std::fs::write(&p, pem).unwrap();
+    let t = || {
+        target(
+            &s,
+            Auth::Key(p.to_str().unwrap().into()),
+            Some(&s.fingerprint),
+        )
+    };
+    let r = check(t(), None, quick()).await;
+    assert_eq!(r, CheckResult::NeedsPassphrase { wrong: false });
+    let r = check(t(), Some(Secret::new("bad")), quick()).await;
+    assert_eq!(r, CheckResult::NeedsPassphrase { wrong: true });
+    let r = check(t(), Some(Secret::new("open sesame")), quick()).await;
+    assert!(matches!(r, CheckResult::Ok(_)), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_rsa_key_signs_in() {
+    use russh::keys::ssh_key::{Algorithm, PrivateKey};
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap();
+    let s = serve(new_key(), Some(key.public_key().clone()), linux()).await;
+    let p = dir.path().join("rsa");
+    std::fs::write(&p, key.to_openssh(Default::default()).unwrap().as_bytes()).unwrap();
+    let auth = Auth::Key(p.to_str().unwrap().into());
+    let r = check(target(&s, auth, Some(&s.fingerprint)), None, quick()).await;
+    assert!(matches!(r, CheckResult::Ok(_)), "{r:?}");
+}
+
+#[tokio::test]
 async fn an_unusable_key_file_never_says_why_beyond_that() {
     let dir = tempfile::tempdir().unwrap();
     let s = serve(new_key(), None, linux()).await;
@@ -249,7 +286,7 @@ async fn windows_is_detected() {
         None,
         Exec::Canned(vec![(
             "cmd /c",
-            "octo-probe\r\narch=AMD64\r\nC:\\Users\\ann\\octo-server.exe\r\n\r\nocto-server.exe   4242 Console   1   20,000 K\r\n",
+            "octo-probe\r\narch=AMD64\r\nC:\\Users\\ann\\octo-server.exe\r\n\r\nocto-server.exe   4242 Console   1   20,000 K\r\nocto-done\r\n",
         )]),
     )
     .await;

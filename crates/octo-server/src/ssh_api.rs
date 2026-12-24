@@ -82,8 +82,8 @@ struct CheckBody {
     secret: Option<Secret>,
 }
 
-/// Connects once and says how it went; the connection is closed before the answer, or as soon
-/// as the caller goes away.
+/// Connects once and says how it went; the connection is closed before the answer. A caller
+/// here that goes away ends it at once; one on another device leaves it to its time limit.
 async fn check(
     State(c): State<Ctx>,
     Path(id): Path<String>,

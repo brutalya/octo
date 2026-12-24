@@ -19,8 +19,10 @@ pub const UNIX: &str = concat!(
     "'"
 );
 
+/// For `cmd` and PowerShell as the login shell: no quotes inside, PowerShell would end the
+/// argument there.
 pub const WINDOWS: &str = "cmd /c \"echo octo-probe& echo arch=%PROCESSOR_ARCHITECTURE%& \
-where octo-server 2>nul& tasklist /nh /fi \"imagename eq octo-server.exe\"\"";
+where octo-server 2>nul& tasklist /nh | findstr /b /i octo-server.exe& echo octo-done\"";
 
 fn body(out: &str) -> Option<impl Iterator<Item = &str>> {
     let mut lines = out.lines().map(str::trim);
@@ -72,15 +74,17 @@ pub fn parse_unix(out: &str) -> Option<Detected> {
 pub fn parse_windows(out: &str) -> Option<Detected> {
     let mut d = Detected {
         os: "Windows".into(),
-        octo_running: Some(false),
         ..Default::default()
     };
+    let mut running = false;
     for l in body(out)? {
         let low = l.to_ascii_lowercase();
         if let Some(a) = low.strip_prefix("arch=") {
             d.arch = arch(a);
         } else if low.starts_with("octo-server.exe ") {
-            d.octo_running = Some(true);
+            running = true;
+        } else if low == "octo-done" {
+            d.octo_running = Some(running);
         } else if low.contains("\\octo-server") {
             d.octo_installed = true;
         }
@@ -127,10 +131,38 @@ mod tests {
     #[test]
     fn windows_without_octo() {
         let d = parse_windows(
-            "octo-probe\r\narch=ARM64\r\nINFO: No tasks are running which match the specified criteria.\r\n",
+            "octo-probe\r\narch=ARM64\r\nINFO: No tasks are running which match the specified criteria.\r\nocto-done\r\n",
         )
         .unwrap();
         assert_eq!(d.arch, "aarch64");
         assert!(!d.octo_installed && d.octo_running == Some(false));
+    }
+
+    #[test]
+    fn windows_probe_cut_short_does_not_know_what_runs() {
+        let d = parse_windows("octo-probe\r\narch=AMD64\r\n").unwrap();
+        assert_eq!(d.octo_running, None);
+    }
+
+    /// The probe as OpenSSH for Windows starts it, with either default shell.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_probe_runs_in_cmd_and_powershell() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let cmd = Command::new("cmd.exe")
+            .raw_arg(format!("/c \"{WINDOWS}\""))
+            .output()
+            .unwrap();
+        let ps = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", WINDOWS])
+            .output()
+            .unwrap();
+        for (shell, o) in [("cmd", cmd), ("powershell", ps)] {
+            let out = String::from_utf8_lossy(&o.stdout);
+            let d = parse_windows(&out).unwrap_or_else(|| panic!("{shell}: {out}"));
+            assert!(!d.arch.is_empty(), "{shell}: {out}");
+            assert_eq!(d.octo_running, Some(false), "{shell}: {out}");
+        }
     }
 }

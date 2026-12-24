@@ -113,8 +113,16 @@ fn plain(s: &str, max: usize) -> bool {
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// An IPv6 address may be typed in brackets; it is kept without them.
+fn bare(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .filter(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(host)
+}
+
 fn check_server(user: &str, host: &str, port: u16) -> Result<()> {
-    if !plain(host, MAX_HOST) {
+    if !plain(host, MAX_HOST) || host.contains(['[', ']']) {
         return Err(StoreError::Invalid("host is not a host name or address"));
     }
     if !plain(user, MAX_USER) {
@@ -227,7 +235,8 @@ impl HostStore {
         Ok(self.load()?.hosts.iter().map(Host::view).collect())
     }
 
-    pub fn add(&self, new: NewHost) -> Result<HostView> {
+    pub fn add(&self, mut new: NewHost) -> Result<HostView> {
+        new.host = bare(&new.host).to_string();
         check_server(&new.user, &new.host, new.port)?;
         let name = one_line(new.name.as_deref().unwrap_or_default());
         let mut h = Host {
@@ -260,7 +269,9 @@ impl HostStore {
     pub fn patch(&self, id: &str, p: HostPatch) -> Result<HostView> {
         self.change(id, |h| {
             let user = p.user.unwrap_or_else(|| h.user.clone());
-            let host = p.host.unwrap_or_else(|| h.host.clone());
+            let host = p
+                .host
+                .map_or_else(|| h.host.clone(), |n| bare(&n).to_string());
             let port = p.port.unwrap_or(h.port);
             check_server(&user, &host, port)?;
             let moved = host != h.host || port != h.port;

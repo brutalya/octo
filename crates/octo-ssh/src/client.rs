@@ -5,6 +5,7 @@ use russh::ChannelMsg;
 use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use std::io::{ErrorKind, Read};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +18,9 @@ const MAX_KEY_FILE: u64 = 64 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024;
 /// A connection nothing passes through is closed after this.
 const IDLE: Duration = Duration::from_secs(60);
+
+/// Longest wait for one address of a server.
+const PER_ADDRESS: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
@@ -112,6 +116,20 @@ fn ssh_reason(e: &russh::Error) -> CheckResult {
     }
 }
 
+/// The first of `addrs` that answers; each gets `each`, so one that drops packets does not
+/// use up the time of the others.
+async fn dial(addrs: &[SocketAddr], each: Duration) -> std::io::Result<TcpStream> {
+    let mut last = ErrorKind::NotFound.into();
+    for a in addrs {
+        match timeout(each, TcpStream::connect(a)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(last)
+}
+
 impl Connection {
     /// Connects and checks the host key; nothing about the user is sent yet.
     async fn open(t: &Target) -> Result<Self, CheckResult> {
@@ -120,7 +138,7 @@ impl Connection {
             .map_err(|_| unreachable("host not found"))?
             .collect::<Vec<_>>();
         addrs.dedup();
-        let mut tcp = TcpStream::connect(addrs.as_slice())
+        let mut tcp = dial(&addrs, PER_ADDRESS)
             .await
             .map_err(|e| unreachable(io_reason(&e)))?;
         let _ = tcp.set_nodelay(true);
@@ -162,14 +180,26 @@ impl Connection {
                 let key = tokio::task::spawn_blocking(move || load_key(&path, given.as_ref()))
                     .await
                     .map_err(|_| CheckResult::KeyUnreadable)??;
-                let hash = if key.algorithm().is_rsa() {
+                let hashes = if key.algorithm().is_rsa() {
                     let best = self.session.best_supported_rsa_hash().await;
-                    best.map_err(|e| ssh_reason(&e))?.flatten()
+                    match best.map_err(|e| ssh_reason(&e))? {
+                        Some(h) => vec![h],
+                        // The server does not say: SHA-2 first, SHA-1 for old ones.
+                        None => vec![Some(HashAlg::Sha512), None],
+                    }
                 } else {
-                    None
+                    vec![None]
                 };
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-                self.session.authenticate_publickey(user, key).await
+                let key = Arc::new(key);
+                let mut last = Err(russh::Error::NoAuthMethod);
+                for h in hashes {
+                    let key = PrivateKeyWithHashAlg::new(key.clone(), h);
+                    last = self.session.authenticate_publickey(user, key).await;
+                    if !matches!(&last, Ok(r) if !r.success()) {
+                        break;
+                    }
+                }
+                last
             }
         };
         match result {
@@ -208,6 +238,20 @@ impl Connection {
     }
 }
 
+/// Formats whose decoder does not say that a passphrase is missing.
+fn is_sealed(text: &str) -> bool {
+    let first = text.trim_start().lines().next().unwrap_or_default();
+    let has = |f: fn(&str) -> bool| text.lines().take(8).any(f);
+    if first.starts_with("PuTTY-User-Key-File-") {
+        return has(|l| {
+            l.strip_prefix("Encryption:")
+                .is_some_and(|e| e.trim() != "none")
+        });
+    }
+    first.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY")
+        || (first.starts_with("-----BEGIN ") && has(|l| l.starts_with("Proc-Type: 4,ENCRYPTED")))
+}
+
 /// Reads the user's key file. Why it cannot be used is not told apart: the path may come
 /// from another device, which must not learn about this one's files.
 fn load_key(path: &str, passphrase: Option<&Secret>) -> Result<PrivateKey, CheckResult> {
@@ -222,13 +266,11 @@ fn load_key(path: &str, passphrase: Option<&Secret>) -> Result<PrivateKey, Check
         Some(text)
     };
     let text = read().ok_or(CheckResult::KeyUnreadable)?;
-    let encrypted = match decode_secret_key(&text, None) {
+    match decode_secret_key(&text, None) {
         Ok(k) if !k.is_encrypted() => return Ok(k),
-        Ok(_) | Err(Error::KeyIsEncrypted | Error::SshKey(ssh_key::Error::Encrypted)) => true,
-        Err(_) => false,
-    };
-    if !encrypted {
-        return Err(CheckResult::KeyUnreadable);
+        Ok(_) | Err(Error::KeyIsEncrypted | Error::SshKey(ssh_key::Error::Encrypted)) => {}
+        Err(_) if is_sealed(&text) => {}
+        Err(_) => return Err(CheckResult::KeyUnreadable),
     }
     let Some(p) = passphrase else {
         return Err(CheckResult::NeedsPassphrase { wrong: false });
@@ -253,4 +295,34 @@ pub async fn check(target: Target, given: Option<Secret>, limits: Timeouts) -> C
     }
     let found = timeout_at(end, c.detect()).await;
     CheckResult::Ok(found.ok().flatten().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_address_that_does_not_answer_does_not_hide_the_next() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // TEST-NET-1: dropped or refused, never answered.
+        let dead = "192.0.2.1:22".parse().unwrap();
+        let addrs = [dead, l.local_addr().unwrap()];
+        let s = dial(&addrs, Duration::from_millis(300)).await.unwrap();
+        assert_eq!(s.peer_addr().unwrap(), addrs[1]);
+        assert!(dial(&[], Duration::from_millis(300)).await.is_err());
+    }
+
+    #[test]
+    fn sealed_key_files_are_told_by_their_header() {
+        let ppk =
+            |e: &str| format!("PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: {e}\nComment: x\n");
+        assert!(is_sealed(&ppk("aes256-cbc")));
+        assert!(!is_sealed(&ppk("none")));
+        assert!(is_sealed("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA\n"));
+        assert!(is_sealed(
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+        ));
+        assert!(!is_sealed("-----BEGIN PRIVATE KEY-----\nAA\n"));
+        assert!(!is_sealed("my diary: Encryption: aes"));
+    }
 }

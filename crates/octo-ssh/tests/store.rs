@@ -156,6 +156,22 @@ fn a_changed_key_is_accepted_only_by_naming_the_one_it_replaces() {
     }
 }
 
+#[test]
+fn an_ipv6_address_loses_its_brackets() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let v = s.add(with_password("[2001:db8::1]")).unwrap();
+    assert_eq!(v.host, "2001:db8::1");
+    let p = HostPatch {
+        host: Some("[2001:db8::1]".into()),
+        ..Default::default()
+    };
+    let v = s.patch(&v.id, p).unwrap();
+    assert_eq!(v.host, "2001:db8::1");
+    assert_eq!(v.auth, AuthView::Password { saved: true }, "same address");
+    assert!(s.add(with_password("[srv]")).is_err());
+}
+
 type Spoil = fn(&mut NewHost);
 
 #[test]
