@@ -152,9 +152,15 @@ export function FilesPanel({
   }, [space, shown, othersKey]);
 
   const error = filesError ?? (space === 'private' ? sharesError : null);
-  const offline = Object.entries(links ?? {})
-    .filter(([, l]) => l.state === 'offline')
-    .map(([, l]) => l.name);
+  const trying = useNodesStore((s) => s.trying);
+  const away = Object.entries(links ?? {}).filter(([, l]) => l.state === 'offline');
+  const offline = away.filter(([id]) => !trying.includes(id));
+  const tried = away.filter(([id]) => trying.includes(id));
+  const names = (of: typeof away) => of.map(([, l]) => l.name).join(', ');
+  const reconnect = () => {
+    for (const [id] of offline) useNodesStore.getState().reconnect(id);
+    void pull(space, true);
+  };
 
   const select = (paths: string[], on: boolean) => {
     setReason(null);
@@ -427,13 +433,14 @@ export function FilesPanel({
         />
       </div>
       {error && <div className="px-3 py-1 text-xs text-red-500">{error}</div>}
+      {tried.length > 0 && <div className="truncate px-3 py-1 text-xs text-slate-500">Connecting to {names(tried)}</div>}
       {offline.length > 0 && (
         <div className="flex items-center gap-2 px-3 py-1 text-xs text-slate-500">
           <span className="min-w-0 flex-1 truncate">
-            {offline.join(', ')} {offline.length === 1 ? 'is' : 'are'} offline
+            {names(offline)} {offline.length === 1 ? 'is' : 'are'} offline
           </span>
-          <button onClick={() => void pull(space, true)} className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 max-md:py-2">
-            Retry
+          <button onClick={reconnect} className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 max-md:py-2">
+            Reconnect
           </button>
         </div>
       )}

@@ -33,6 +33,8 @@ export function App() {
   const page = useViewStore((s) => s.page);
   const pageNode = useNodesStore((s) => (page ? s.nodes.find((n) => n.node_id === page.device) : undefined));
 
+  const pageTried = useNodesStore((s) => page !== null && s.trying.includes(page.device));
+
   const phone = useIsPhone();
   const vvHeight = useVisualViewportHeight(phone);
   const [drawer, setDrawer] = useState(false);
@@ -262,7 +264,7 @@ export function App() {
           <div className="max-w-full truncate text-sm font-semibold text-slate-800">
             {page && pageNode ? pageNode.name : active ? active.title || 'Untitled' : ''}
           </div>
-          {page && pageNode && <div className="max-w-full truncate text-xs text-slate-400">{deviceLink(pageNode)}</div>}
+          {page && pageNode && <div className="max-w-full truncate text-xs text-slate-400">{deviceLink(pageNode, pageTried)}</div>}
           {!(page && pageNode) && (remote || active) && (
             <div className="flex max-w-full items-center gap-1.5 truncate text-xs text-slate-400">
               {remote && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${offline ? 'bg-slate-300' : 'bg-emerald-500'}`} />}

@@ -11,6 +11,7 @@ import type { DeviceTab } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { errMsg } from '../lib/format';
 import { deviceLink } from '../lib/deviceLink';
+import { Spinner } from './Spinner';
 import { DeviceControls } from './DeviceControls';
 import { NameForm } from './DeviceName';
 import { useChatRow } from './ThreadRow';
@@ -59,7 +60,8 @@ export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: Devi
   }, [n.node_id, n.is_self, n.online, seq]);
   const tabs = tabsOf(n, allowed(n));
   const shown = tabs.includes(tab) ? tab : 'overview';
-  const how = deviceLink(n);
+  const tried = useNodesStore((s) => s.trying.includes(n.node_id));
+  const how = deviceLink(n, tried);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -99,6 +101,7 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
   const [renaming, setRenaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const self = useNodesStore((s) => s.nodes.find((x) => x.is_self));
+  const tried = useNodesStore((s) => s.trying.includes(n.node_id));
 
   useEffect(() => {
     let live = true;
@@ -123,7 +126,7 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
   };
 
   const relayLine = (() => {
-    if (!n.is_self) return n.online ? 'connected' : 'offline';
+    if (!n.is_self) return n.online ? 'connected' : tried ? 'connecting' : 'offline';
     if (!relay?.active) return 'not in a network';
     return relay.online ? 'connected' : (relay.error ?? 'connecting');
   })();
@@ -177,8 +180,15 @@ function Overview({ n, keeper }: { n: NodeInfo; keeper?: boolean }) {
       )}
       <section aria-label="Connection" className={card}>
         <h2 className="font-semibold text-slate-800">Connection</h2>
-        <Row label="Relay">
-          <Dot on={relayOn} />
+        <Row
+          label="Relay"
+          action={
+            !n.is_self && !n.online && !tried && (
+              <button onClick={() => useNodesStore.getState().reconnect(n.node_id)} className={btn}>Reconnect</button>
+            )
+          }
+        >
+          {tried && !relayOn ? <Spinner /> : <Dot on={relayOn} />}
           <span className="min-w-0 break-words">{relayLine}</span>
         </Row>
       </section>
@@ -201,6 +211,7 @@ function Chats({ n }: { n: NodeInfo }) {
   const q = query.trim().toLowerCase();
   const chats = q ? all.filter((t) => (t.title || 'Untitled').toLowerCase().includes(q)) : all;
   const online = reachable(n);
+  const tried = useNodesStore((s) => s.trying.includes(n.node_id));
 
   return (
     <>
@@ -224,7 +235,7 @@ function Chats({ n }: { n: NodeInfo }) {
           New chat on {n.name}
         </button>
       </div>
-      {!online && <span className="text-sm text-slate-500">{n.name} is offline{all.length > 0 ? '; these are the last known chats.' : '.'}</span>}
+      {!online && <span className="text-sm text-slate-500">{tried ? `Connecting to ${n.name}` : `${n.name} is offline`}{all.length > 0 ? '; these are the last known chats.' : '.'}</span>}
       {chats.length > 0 ? (
         <ul aria-label={`Chats on ${n.name}`} className="flex flex-col gap-0.5 rounded-xl border border-slate-200 bg-white p-1">
           {chats.map((t) => row(n, t))}

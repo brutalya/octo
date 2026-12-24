@@ -504,4 +504,23 @@ describe('Device page: Chats', () => {
     expect(screen.getByText('Laptop is offline.')).toBeInTheDocument();
     expect(screen.queryByRole('list', { name: 'Chats on Laptop' })).toBeNull();
   });
+
+  it('Connection of an offline device offers Reconnect; while it is tried it says connecting', async () => {
+    const reconnect = vi.fn();
+    useNodesStore.setState({ reconnect, trying: [] });
+    await open('lap');
+    const card = screen.getByRole('region', { name: 'Connection' });
+    expect(card).toHaveTextContent('offline');
+    await userEvent.click(within(card).getByRole('button', { name: 'Reconnect' }));
+    expect(reconnect).toHaveBeenCalledWith('lap');
+    act(() => useNodesStore.setState({ trying: ['lap'] }));
+    expect(card).toHaveTextContent('connecting');
+    expect(within(card).queryByRole('button', { name: 'Reconnect' })).toBeNull();
+    expect(screen.getByText('relay · connecting')).toBeInTheDocument();
+  });
+
+  it('an online device and this one offer no Reconnect', async () => {
+    await open('pc');
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
 });

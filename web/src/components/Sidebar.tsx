@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Plus, Search, Settings, X } from 'lucide-react';
 import { SettingsModal } from './SettingsModal';
+import { Spinner } from './Spinner';
+import { useNodesStore } from '../stores/nodes';
 import { AllChats } from './AllChats';
 import { PinnedRow } from './PinnedRow';
 import { api } from '../api/client';
@@ -43,6 +45,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
   const error = useThreadsStore((s) => s.error);
   const pinError = usePinsStore((s) => s.error);
   const { nodes, self, multi, allowed, listOf, goTo, openId } = useDeviceChats();
+  const trying = useNodesStore((s) => s.trying);
   const pins = usePinsStore((s) => s.pins);
   const lists = useDevicesStore((s) => s.lists);
   const activeId = useThreadsStore((s) => s.activeId);
@@ -229,7 +232,8 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                 <ul aria-label="Devices" className="flex flex-col gap-0.5">
                   {devices.map((n) => {
                     const offline = !n.is_self && !n.online;
-                    const state = n.is_self ? 'this device' : n.online ? 'online' : 'offline';
+                    const tried = offline && trying.includes(n.node_id);
+                    const state = n.is_self ? 'this device' : n.online ? 'online' : tried ? 'connecting' : 'offline';
                     const shut = collapsed.includes(n.node_id);
                     const pinned = rows(pins.filter((p) => p.place === 'device' && p.device_id === n.node_id), false);
                     const current = page?.device === n.node_id;
@@ -250,11 +254,26 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
                               {n.name}
                             </span>
                             {n.is_self && <span className="truncate text-xs text-slate-400">this device</span>}
-                            <span
-                              aria-hidden="true"
-                              className={`ml-auto h-1.5 w-1.5 shrink-0 rounded-full ${offline ? 'bg-slate-300' : 'bg-emerald-500'}`}
-                            />
+                            {tried && (
+                              <span className="ml-auto flex shrink-0 items-center gap-1.5 text-xs text-slate-400">
+                                <Spinner />
+                                connecting
+                              </span>
+                            )}
+                            {!offline && <span aria-hidden="true" className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />}
                           </button>
+                          {offline && !tried && (
+                            <>
+                              <button
+                                aria-label={`Reconnect ${n.name}`}
+                                onClick={() => useNodesStore.getState().reconnect(n.node_id)}
+                                className="flex h-9 shrink-0 items-center px-2 text-xs text-slate-600 hover:text-slate-800 max-md:h-11 max-md:text-sm"
+                              >
+                                Reconnect
+                              </button>
+                              <span aria-hidden="true" className="ml-1 mr-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-300" />
+                            </>
+                          )}
                         </div>
                         {!shut && pinned.length > 0 && (
                           <ul aria-label={`Pinned on ${n.name}`} className="flex flex-col gap-0.5 pl-4">
