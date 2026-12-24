@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { FilesPanel } from './FilesPanel';
 import { useFilesStore } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
-import { useNodesStore } from '../stores/nodes';
+import { TRY_MS, useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
 import { useSharesStore } from '../stores/shares';
 import { useTransfersStore } from '../stores/transfers';
@@ -474,13 +474,27 @@ describe('FilesPanel', () => {
       expect(screen.queryByText(/offline|unreachable/)).toBeNull();
     });
 
-    it('names an offline device and retries on request, asking even a device marked offline', async () => {
+    it('names an offline device and reconnects on request, asking even a device marked offline', async () => {
+      const reconnect = vi.fn();
+      useNodesStore.setState({ reconnect, trying: [] });
       useFilesStore.setState({ links: { lin: { name: 'linux', state: 'offline' } } });
       render(<FilesPanel />);
       expect(screen.getByText('linux is offline')).toBeInTheDocument();
       loadOthers.mockClear();
-      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+      expect(reconnect).toHaveBeenCalledWith('lin');
       expect(loadOthers).toHaveBeenCalledWith('public', [{ id: 'lin', name: 'linux', online: true }]);
+    });
+
+    it('says it is connecting while the device is tried, without Reconnect', () => {
+      useFilesStore.setState({ links: { lin: { name: 'linux', state: 'offline' } } });
+      useNodesStore.setState({ trying: ['lin'] });
+      render(<FilesPanel />);
+      expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+      expect(screen.queryByText(/offline/)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+      act(() => useNodesStore.setState({ trying: [] }));
+      expect(screen.getByText('linux is offline')).toBeInTheDocument();
     });
 
     it('the line is gone once the device answers', () => {
@@ -488,6 +502,203 @@ describe('FilesPanel', () => {
       render(<FilesPanel />);
       act(() => useFilesStore.setState({ links: { lin: { name: 'linux', state: 'online' } } }));
       expect(screen.queryByText(/offline/)).toBeNull();
+    });
+  });
+
+  describe('Reconnect with the real file requests', () => {
+    const me = { node_id: 'me', name: 'phone', is_self: true, online: true, trust: null, agents: null };
+    const lin = { node_id: 'lin', name: 'linux', is_self: false, online: true, trust: 'full' as const, agents: true };
+    const realReconnect = useNodesStore.getInitialState().reconnect;
+    /** Answers of the device's file list: null = 502, otherwise a list; a promise keeps it waiting. */
+    let files: () => Promise<FileEntry[] | null>;
+    const asked = vi.fn();
+    /** Requests kept waiting by `hang`, let go after the test. */
+    let hung: (() => void)[] = [];
+    const hang = () => new Promise<null>((r) => hung.push(() => r(null)));
+    beforeEach(() => {
+      asked.mockClear();
+      files = async () => null;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/nodes') return new Response(JSON.stringify(useNodesStore.getState().nodes));
+          if (url === '/api/nodes/lin/files/public') {
+            asked();
+            const list = await files();
+            return list ? new Response(JSON.stringify(list)) : new Response('node unreachable', { status: 502 });
+          }
+          return new Response('[]');
+        }),
+      );
+      useNodesStore.setState({ nodes: [me, lin], selectedId: null, trying: [], reconnect: realReconnect });
+      useFilesStore.setState({ loadOthers: realLoadOthers, links: {}, others: { private: [], public: [] }, error: null });
+    });
+    afterEach(async () => {
+      hung.forEach((go) => go());
+      hung = [];
+      await act(async () => {});
+      useNodesStore.setState({ nodes: [], trying: [] });
+      vi.unstubAllGlobals();
+    });
+
+    it('an offline device stays named as connecting for the whole try and is not asked for files', async () => {
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }] });
+      render(<FilesPanel />);
+      await screen.findByText('linux is offline');
+      await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+      await act(async () => {});
+      expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+      expect(asked).not.toHaveBeenCalled();
+      useNodesStore.setState({ nodes: [me, lin] });
+      await act(() => useNodesStore.getState().load()); // ends the try
+    });
+
+    it('an online device whose files failed is asked again and shown as connecting', async () => {
+      const devices = [{ id: 'lin', name: 'linux', online: true }];
+      for (let i = 0; i < 3; i++) await realLoadOthers('public', devices);
+      render(<FilesPanel />);
+      await screen.findByText('linux is offline');
+      await act(async () => {});
+      asked.mockClear();
+      let answer: (v: FileEntry[]) => void = () => {};
+      files = () => new Promise((r) => (answer = r));
+      await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+      expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+      expect(screen.queryByText(/is offline/)).toBeNull();
+      expect(asked).toHaveBeenCalledTimes(1);
+      await act(async () => answer([{ path: 'x.md', kind: 'file', size: 1, modified: 1 }]));
+      expect(await screen.findByText('x.md')).toBeInTheDocument();
+      expect(screen.queryByText('Connecting to linux')).toBeNull();
+    });
+
+    it('a device that came back is not called offline while its files load', async () => {
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }] });
+      render(<FilesPanel />);
+      await screen.findByText('linux is offline');
+      files = hang;
+      await act(async () => useNodesStore.setState({ nodes: [me, lin] }));
+      expect(asked).toHaveBeenCalled();
+      expect(screen.queryByText('linux is offline')).toBeNull();
+      expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+    });
+
+    it('a device that is online but never answers is offline again after the try, with Reconnect', async () => {
+      vi.useFakeTimers();
+      try {
+        const devices = [{ id: 'lin', name: 'linux', online: true }];
+        for (let i = 0; i < 3; i++) await realLoadOthers('public', devices);
+        render(<FilesPanel />);
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        files = hang;
+        fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+        await act(() => vi.advanceTimersByTimeAsync(TRY_MS - 100));
+        expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+        await act(() => vi.advanceTimersByTimeAsync(200));
+        expect(screen.getByText('linux is offline')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('a try that ran out while nothing was asked does not call the device offline when it is asked again', async () => {
+      vi.useFakeTimers();
+      try {
+        const devices = [{ id: 'lin', name: 'linux', online: true }];
+        for (let i = 0; i < 3; i++) await realLoadOthers('public', devices);
+        render(<FilesPanel />);
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        fireEvent.click(screen.getByRole('button', { name: 'Reconnect' })); // one more miss
+        await act(() => vi.advanceTimersByTimeAsync(100));
+        fireEvent.click(screen.getByRole('tab', { name: 'Private' }));
+        await act(() => vi.advanceTimersByTimeAsync(TRY_MS + 100));
+        files = hang;
+        fireEvent.click(screen.getByRole('tab', { name: 'Public' }));
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        expect(screen.queryByText('linux is offline')).toBeNull();
+        expect(screen.getByText('Connecting to linux')).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('Private says a device went offline even if its last Public request succeeded', async () => {
+      useThreadsStore.setState({ activeId: 'b' });
+      useFilesStore.setState({ links: { lin: { name: 'linux', state: 'online' } } });
+      render(<FilesPanel />);
+      await act(async () => {});
+      act(() => useNodesStore.setState({ nodes: [me, { ...lin, online: false }] }));
+      expect(screen.getByText('linux is offline')).toBeInTheDocument();
+    });
+
+    it('attaching names only the holders being tried as connecting', async () => {
+      const lap = { ...lin, node_id: 'lap', name: 'laptop', online: false };
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }, lap], trying: ['lin'] });
+      const entries: FileEntry[] = [{ path: 'b.png', kind: 'file', size: 1, modified: 1 }];
+      useFilesStore.setState({
+        others: {
+          private: [],
+          public: [
+            { id: 'lin', name: 'linux', entries, stale: 'offline' },
+            { id: 'lap', name: 'laptop', entries, stale: 'offline' },
+          ],
+        },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select b.png' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      expect(screen.getByRole('status').textContent).toBe('b.png: connecting to linux');
+    });
+
+    it('Private follows the device itself, not a Public request left unfinished', async () => {
+      useThreadsStore.setState({ activeId: 'b' });
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }] });
+      useFilesStore.setState({ links: { lin: { name: 'linux', state: 'connecting', retried: true } } });
+      render(<FilesPanel />);
+      await act(async () => {});
+      expect(screen.getByText('linux is offline')).toBeInTheDocument();
+      act(() => useNodesStore.setState({ nodes: [me] })); // removed from the network
+      expect(screen.queryByText('linux is offline')).toBeNull();
+    });
+
+    it('Private refreshes at the normal pace while a Public request is left unfinished', async () => {
+      vi.useFakeTimers();
+      try {
+        useThreadsStore.setState({ activeId: 'b' });
+        useFilesStore.setState({ links: { lin: { name: 'linux', state: 'connecting' } } });
+        render(<FilesPanel />);
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        load.mockClear();
+        await act(() => vi.advanceTimersByTimeAsync(15_000));
+        expect(load).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('attaching a file of a device being tried says it is connecting', async () => {
+      useNodesStore.setState({ nodes: [me, { ...lin, online: false }], trying: ['lin'] });
+      useFilesStore.setState({
+        others: {
+          private: [],
+          public: [{ id: 'lin', name: 'linux', entries: [{ path: 'b.png', kind: 'file', size: 1, modified: 1 }], stale: 'offline' }],
+        },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select b.png' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      expect(screen.getByRole('status')).toHaveTextContent('b.png: connecting to linux');
+    });
+
+    it('Private does not call an online device offline because its Public files failed', async () => {
+      useFilesStore.setState({ links: { lin: { name: 'linux', state: 'offline' } } });
+      useThreadsStore.setState({ activeId: 'b' });
+      render(<FilesPanel />);
+      await act(async () => {});
+      expect(screen.queryByText('linux is offline')).toBeNull();
+      act(() => useNodesStore.setState({ nodes: [me, { ...lin, online: false }] }));
+      expect(screen.getByText('linux is offline')).toBeInTheDocument();
     });
   });
 

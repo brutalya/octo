@@ -57,6 +57,25 @@ describe('NewThreadDialog', () => {
     expect(dialog()).toBeInTheDocument();
   });
 
+  it('an offline device being tried is listed as connecting, still not selectable', () => {
+    const node = { trust: 'full' as const, agents: true, is_self: false };
+    useNodesStore.setState({
+      nodes: [
+        { ...node, node_id: 'me', name: 'phone', is_self: true, online: true, trust: null, agents: null },
+        { ...node, node_id: 'pc', name: 'pc', online: false },
+        { ...node, node_id: 'lin', name: 'linux', online: false },
+      ],
+      trying: ['pc'],
+    });
+    const agents = { full: true, agents: true } as never;
+    useDevicesStore.setState({ access: { pc: agents, lin: agents } });
+    render(<NewThreadDialog />);
+    expect(screen.getByRole('option', { name: 'pc · connecting' })).toBeDisabled();
+    expect(screen.getByRole('option', { name: 'linux · offline' })).toBeDisabled();
+    useNodesStore.setState({ trying: [] });
+    useDevicesStore.setState({ access: {} });
+  });
+
   it('lists only installed assistants with a plain description', () => {
     useThreadsStore.setState({ providers: [providers[0], { ...providers[1], installed: false }] });
     render(<NewThreadDialog />);

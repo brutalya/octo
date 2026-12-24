@@ -133,6 +133,27 @@ describe('Sidebar on one device', () => {
 describe('Sidebar in a network', () => {
   beforeEach(network3);
 
+  it('an offline device has Reconnect in its row; it tries that device and does not open it', async () => {
+    network3();
+    const reconnect = vi.fn();
+    useNodesStore.setState({ reconnect, trying: [] });
+    render(<Sidebar />);
+    expect(screen.getAllByRole('button', { name: /^Reconnect/ })).toHaveLength(1);
+    await userEvent.click(screen.getByRole('button', { name: 'Reconnect laptop' }));
+    expect(reconnect).toHaveBeenCalledWith('lap');
+    expect(useViewStore.getState().page).toBeNull();
+  });
+
+  it('while a device is tried its row says connecting, without Reconnect', async () => {
+    network3();
+    useNodesStore.setState({ trying: ['lap'] });
+    render(<Sidebar />);
+    expect(await screen.findByRole('button', { name: 'laptop, connecting' })).toHaveTextContent('connecting');
+    expect(screen.queryByRole('button', { name: /^Reconnect/ })).toBeNull();
+    act(() => useNodesStore.setState({ trying: [] }));
+    expect(screen.getByRole('button', { name: 'laptop, offline' })).toBeInTheDocument();
+  });
+
   it('names the network; Devices lists this device first, then online, then offline', async () => {
     render(<Sidebar />);
     expect(await screen.findByText('Home · 3 devices')).toBeInTheDocument();

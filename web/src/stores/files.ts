@@ -3,6 +3,7 @@ import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import { uniqueName } from '../lib/files';
 import { putCache, pruneCache, readCache } from '../lib/filesCache';
+import { TRY_MS } from '../lib/deviceLink';
 import type { Holder, Reach, SharedEntry } from '../lib/shared';
 import { useTransfersStore } from './transfers';
 import type { FileEntry, Space } from '../api/types';
@@ -30,6 +31,8 @@ const unreachable = (e: unknown) =>
 export interface DeviceLink {
   name: string;
   state: Reach;
+  /** Was offline and is asked again (Reconnect, or it came back); for `TRY_MS` at most. */
+  retried?: boolean;
 }
 
 interface FilesState {
@@ -55,6 +58,8 @@ interface FilesState {
   others: Record<Space, Holder[]>;
   /** `online: false` = not asked now (its last list is kept). */
   loadOthers: (space: Space, devices: { id: string; name: string; online?: boolean }[]) => Promise<void>;
+  /** Forgets that these devices did not answer: they are connecting again until the next load settles. */
+  retry: (ids: string[]) => void;
   /** Has this device pull files that are only on other devices into the same folders; returns how many started. */
   getHere: (space: Space, items: SharedEntry[]) => Promise<number>;
   /** False when any device could not delete it; the failure is in `error`. */
@@ -98,6 +103,29 @@ export const useFilesStore = create<FilesState>((set, get) => {
     const n = (misses.get(key) ?? 0) + 1;
     misses.set(key, n);
     return n >= RETRIES ? 'offline' : 'connecting';
+  };
+  /** Requests for a device's files under way. */
+  const pending = new Map<string, number>();
+  const limits = new Map<string, ReturnType<typeof setTimeout>>();
+  /** A device asked again is offline once more when it has not answered in `TRY_MS`, even if a request still hangs. */
+  const limitRetry = (id: string) => {
+    clearTimeout(limits.get(id));
+    limits.set(
+      id,
+      setTimeout(() => {
+        limits.delete(id);
+        const l = get().links[id];
+        if (l?.state !== 'connecting' || !l.retried) return;
+        // Nothing is asking it (the panel was left): the next ask starts afresh.
+        if (pending.get(id)) misses.set(id, RETRIES);
+        else misses.delete(id);
+        const off = (hs: Holder[]) => hs.map((h): Holder => (h.id === id && h.stale ? { ...h, stale: 'offline' } : h));
+        set((s) => ({
+          links: { ...s.links, [id]: { name: l.name, state: 'offline' } },
+          others: { private: off(s.others.private), public: off(s.others.public) },
+        }));
+      }, TRY_MS),
+    );
   };
 
   const fail = (e: unknown) => set({ error: unreachable(e) ? UNREACHABLE : errMsg(e) });
@@ -242,25 +270,43 @@ export const useFilesStore = create<FilesState>((set, get) => {
     openWith: (space, path, blob) => run(() => showBlob(space, path, blob)),
     closePreview: () => setPreview(null),
     others: { private: [], public: [] },
+    retry: (ids) => {
+      for (const id of ids) misses.delete(id);
+      set((s) => ({
+        links: Object.fromEntries(
+          Object.entries(s.links).map(([id, l]) => [id, ids.includes(id) ? { name: l.name, state: 'connecting', retried: true } : l]),
+        ),
+      }));
+      ids.forEach(limitRetry);
+    },
     loadOthers: async (space, devices) => {
       // Only Public is ever cached; Private lives in memory for the session.
       const cache = space === 'public' ? readCache() : {};
+      const again: string[] = [];
       // Right away: what is known (shown or cached) while the devices are asked.
       set((s) => {
         const before = new Map(s.others[space].map((h) => [h.id, h]));
+        // Offline only because it was not asked, and asked now: connecting until it answers.
+        const back = (d: (typeof devices)[number]) => d.online !== false && (misses.get(d.id) ?? 0) < RETRIES;
         const next = devices
           .map((d): Holder | null => {
             const kept = before.get(d.id);
             const cached = cache[d.id];
+            if (kept?.stale === 'offline' && back(d)) return { ...kept, stale: 'connecting' };
             return kept ?? (cached ? { id: d.id, name: d.name, entries: cached, stale: 'connecting' } : null);
           })
           .filter((h): h is Holder => h !== null);
         const links: Record<string, DeviceLink> = {};
         for (const d of devices) {
-          links[d.id] = s.links[d.id] ?? { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
+          const link = s.links[d.id];
+          if (link?.state === 'offline' && back(d)) {
+            links[d.id] = { name: d.name, state: 'connecting', retried: true };
+            again.push(d.id);
+          } else links[d.id] = link ?? { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
         }
         return { others: { ...s.others, [space]: next }, links };
       });
+      again.forEach(limitRetry);
       for (const k of [...misses.keys()]) if (!devices.some((d) => d.id === k)) misses.delete(k);
       if (space === 'public') pruneCache(devices.map((d) => d.id));
 
@@ -275,8 +321,11 @@ export const useFilesStore = create<FilesState>((set, get) => {
         if (entries) {
           misses.delete(d.id);
           state = 'online';
+        } else if (entries === undefined) {
+          misses.delete(d.id); // not asked is no miss
+          state = 'offline';
         } else {
-          state = entries === undefined ? 'offline' : miss(d.id);
+          state = miss(d.id);
         }
         set((s) => {
           if (!(d.id in s.links)) return s; // left the network while it was asked
@@ -293,7 +342,9 @@ export const useFilesStore = create<FilesState>((set, get) => {
             const rank = (h: Holder) => devices.findIndex((x) => x.id === h.id);
             next = [...next, holder].sort((a, b) => rank(a) - rank(b));
           }
-          return { others: { ...s.others, [space]: next }, links: { ...s.links, [d.id]: { name: d.name, state } } };
+          const link: DeviceLink = { name: d.name, state };
+          if (state === 'connecting' && s.links[d.id].retried) link.retried = true;
+          return { others: { ...s.others, [space]: next }, links: { ...s.links, [d.id]: link } };
         });
         if (entries && space === 'public') putCache(d.id, entries);
       };
@@ -302,11 +353,13 @@ export const useFilesStore = create<FilesState>((set, get) => {
         devices.map(async (d) => {
           if (d.online === false) return settle(d, undefined); // not asked
           let entries: FileEntry[] | null;
+          pending.set(d.id, (pending.get(d.id) ?? 0) + 1);
           try {
             entries = await api.filesOn(d.id, space);
           } catch {
             entries = null; // no answer this time
           }
+          pending.set(d.id, (pending.get(d.id) ?? 1) - 1);
           settle(d, entries);
         }),
       );

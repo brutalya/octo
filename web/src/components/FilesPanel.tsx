@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { FolderPlus, Loader2, Lock, PanelRightClose, PanelRightOpen, Upload, X } from 'lucide-react';
-import { useFilesStore } from '../stores/files';
+import { useFilesStore, type DeviceLink } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
@@ -33,12 +33,12 @@ const RETRY_MS = 3_000;
 
 /**
  * Loads this device's files and, for Public, the other devices'; for Private, this device's shared
- * folders and files. `force` asks even those marked offline.
+ * folders and files.
  */
-async function pull(space: Space, force: boolean) {
+async function pull(space: Space) {
   const st = useFilesStore.getState();
   const all = useNodesStore.getState().nodes;
-  const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: force || n.online }));
+  const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: n.online }));
   // An empty node list means it is not loaded yet: nothing may be dropped from the cache for that.
   await Promise.all([
     st.load(space),
@@ -132,6 +132,8 @@ export function FilesPanel({
     );
   };
 
+  /** Bumped by Reconnect to start the refresh loop anew. */
+  const [round, setRound] = useState(0);
   useEffect(() => {
     if (!shown) return;
     let live = true;
@@ -139,9 +141,10 @@ export function FilesPanel({
     // Files change on other devices (and arrive by sync): the open panel follows every 20 s,
     // and a device that has not answered is tried again every few seconds.
     const tick = async () => {
-      await pull(space, false);
+      await pull(space);
       if (!live) return;
-      const waiting = Object.values(useFilesStore.getState().links ?? {}).some((l) => l.state === 'connecting');
+      const waiting =
+        space === 'public' && Object.values(useFilesStore.getState().links ?? {}).some((l) => l.state === 'connecting');
       timer = setTimeout(() => void tick(), waiting ? RETRY_MS : REFRESH_MS);
     };
     void tick();
@@ -149,12 +152,30 @@ export function FilesPanel({
       live = false;
       clearTimeout(timer);
     };
-  }, [space, shown, othersKey]);
+  }, [space, shown, othersKey, round]);
 
   const error = filesError ?? (space === 'private' ? sharesError : null);
-  const offline = Object.entries(links ?? {})
-    .filter(([, l]) => l.state === 'offline')
-    .map(([, l]) => l.name);
+  const trying = useNodesStore((s) => s.trying);
+  const nodeOnline = (id: string) => nodes.find((n) => n.node_id === id)?.online === true;
+  // Only Public asks the other devices for files; on Private a device is as reachable as its node.
+  const state = (id: string, l: DeviceLink): 'tried' | 'offline' | null => {
+    const n = nodes.find((x) => x.node_id === id);
+    if (space === 'private') return !n || n.online ? null : trying.includes(id) ? 'tried' : 'offline';
+    if (l.state !== 'online' && trying.includes(id)) return 'tried';
+    if (l.state === 'offline') return 'offline';
+    return l.state === 'connecting' && l.retried ? 'tried' : null;
+  };
+  const inState = (want: 'tried' | 'offline') => Object.entries(links ?? {}).filter(([id, l]) => state(id, l) === want);
+  const offline = inState('offline');
+  const tried = inState('tried');
+  const names = (of: typeof offline) => of.map(([, l]) => l.name).join(', ');
+  const reconnect = () => {
+    const ids = offline.map(([id]) => id);
+    for (const id of ids) useNodesStore.getState().reconnect(id);
+    // An online device only failed to answer: ask it again now. An offline one is asked once it is back.
+    useFilesStore.getState().retry(ids.filter(nodeOnline));
+    setRound((n) => n + 1);
+  };
 
   const select = (paths: string[], on: boolean) => {
     setReason(null);
@@ -184,6 +205,13 @@ export function FilesPanel({
     const ready: SharedEntry[] = [];
     const failures: string[] = [];
     const toFetch: { entry: SharedEntry; fromIds: string[]; label: string }[] = [];
+    /** Why a file cannot be fetched now: its holders are being tried, or are offline. */
+    const unreachable = (e: SharedEntry, ids: string[], names: string[]) => {
+      const who = names.length ? names.join(', ') : chatDeviceName;
+      const tried = names.filter((_, i) => trying.includes(ids[i]));
+      if (tried.length) return `${baseName(e.path)}: connecting to ${tried.join(', ')}`;
+      return `${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`;
+    };
     const over = attachLimit(items.map((e) => e.size));
     if (over) {
       setReason(over);
@@ -214,8 +242,7 @@ export function FilesPanel({
           : [];
         if (onlineHolders.length === 0) {
           const names = otherHolders.map((h) => (h === me ? device : nodeName(h, nodes)));
-          const who = names.length ? names.join(', ') : chatDeviceName;
-          failures.push(`${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`);
+          failures.push(unreachable(e, otherHolders, names));
         } else {
           const label = onlineHolders.map((h) => (h === me ? device : nodeName(h, nodes))).join(', ');
           toFetch.push({ entry: e, fromIds: onlineHolders, label });
@@ -228,9 +255,7 @@ export function FilesPanel({
         }
         const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
         if (onlineHolders.length === 0) {
-          const names = candidates.map((c) => c.name);
-          const who = names.length ? names.join(', ') : chatDeviceName;
-          failures.push(`${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`);
+          failures.push(unreachable(e, candidates.map((c) => c.id), candidates.map((c) => c.name)));
         } else {
           toFetch.push({
             entry: e,
@@ -427,13 +452,14 @@ export function FilesPanel({
         />
       </div>
       {error && <div className="px-3 py-1 text-xs text-red-500">{error}</div>}
+      {tried.length > 0 && <div className="truncate px-3 py-1 text-xs text-slate-500">Connecting to {names(tried)}</div>}
       {offline.length > 0 && (
         <div className="flex items-center gap-2 px-3 py-1 text-xs text-slate-500">
           <span className="min-w-0 flex-1 truncate">
-            {offline.join(', ')} {offline.length === 1 ? 'is' : 'are'} offline
+            {names(offline)} {offline.length === 1 ? 'is' : 'are'} offline
           </span>
-          <button onClick={() => void pull(space, true)} className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 max-md:py-2">
-            Retry
+          <button onClick={reconnect} className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 max-md:h-11">
+            Reconnect
           </button>
         </div>
       )}
