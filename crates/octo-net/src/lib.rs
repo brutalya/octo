@@ -18,3 +18,4 @@ pub const XX_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
 /// Largest Noise message (and buffer) in bytes.
 pub(crate) const NOISE_MAX: usize = 65_535;
+mod window;

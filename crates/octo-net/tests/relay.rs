@@ -222,14 +222,23 @@ async fn a_flood_to_an_unreachable_peer_is_cut() {
 }
 
 #[test]
-fn default_message_rate_carries_the_byte_rate_in_mux_frames() {
+fn the_message_rate_carries_the_byte_rate_in_mux_frames() {
     // Each relay message carries one mux frame of up to 16 KiB; the message limit must not
-    // cap a transfer below the byte limit.
-    let l = RelayLimits::default();
-    assert!(
-        l.msgs_per_sec * 16_384.0 >= l.bytes_per_sec * 2.0,
-        "{} msgs/s",
-        l.msgs_per_sec
+    // cap a transfer below the byte limit, whatever that is set to.
+    for l in [
+        RelayLimits::default(),
+        RelayLimits::with_max_rate(1),
+        RelayLimits::with_max_rate(200),
+    ] {
+        assert!(
+            l.msgs_per_sec * 16_384.0 >= l.bytes_per_sec * 2.0,
+            "{} msgs/s",
+            l.msgs_per_sec
+        );
+    }
+    assert_eq!(
+        RelayLimits::with_max_rate(200).bytes_per_sec,
+        200.0 * 1024.0 * 1024.0
     );
 }
 

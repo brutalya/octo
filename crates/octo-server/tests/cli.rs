@@ -151,3 +151,20 @@ fn private_relay_prints_its_relay_code() {
     );
     assert!(e.contains("relay-public-url"), "{e}");
 }
+
+#[test]
+fn the_relay_rate_is_an_option_within_bounds() {
+    let relay = ["--relay-only", "--relay-addr", "127.0.0.1:0"];
+    let line = stdout_line(
+        &[&relay[..], &["--relay-max-rate", "100"]].concat(),
+        "Octo relay",
+    );
+    assert!(line.starts_with("Octo relay: ws://"), "{line}");
+    let d = tempfile::tempdir().unwrap();
+    for bad in ["0", "1025", "fast"] {
+        let e = fails(&[&relay[..], &["--relay-max-rate", bad]].concat(), d.path());
+        assert!(e.contains("--relay-max-rate"), "{e}");
+    }
+    let e = fails(&["--relay-max-rate", "8"], d.path());
+    assert!(e.contains("--relay-addr"), "{e}");
+}

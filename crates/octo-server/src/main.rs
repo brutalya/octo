@@ -49,6 +49,11 @@ struct Args {
     /// proxy); only printed in the relay code. Default: the local listener.
     #[arg(long, requires = "relay_addr")]
     relay_public_url: Option<String>,
+    /// Most the relay takes from one device, in MiB per second; faster senders are slowed down.
+    #[arg(long, requires = "relay_addr", value_name = "MIB_PER_SEC",
+        default_value_t = octo_net::relay::DEFAULT_MAX_RATE,
+        value_parser = clap::value_parser!(u32).range(1..=1024))]
+    relay_max_rate: u32,
 }
 
 /// Resolves on Ctrl-C or SIGTERM.
@@ -145,7 +150,10 @@ async fn main() -> Result<()> {
                 let public = args.relay_public_url.as_deref().unwrap_or(&local);
                 println!("Octo relay code: {public}?key={key}");
             }
-            let relay = octo_net::relay::Relay::with_secret(Default::default(), secret)?;
+            let relay = octo_net::relay::Relay::with_secret(
+                octo_net::relay::RelayLimits::with_max_rate(args.relay_max_rate),
+                secret,
+            )?;
             let app = octo_server::relay_app(relay);
             let stop = stop_rx.clone();
             Some(tokio::spawn(async move {
