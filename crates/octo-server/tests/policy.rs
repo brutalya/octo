@@ -448,3 +448,49 @@ fn a_managed_device_gets_nothing_through_the_tunnel() {
         );
     }
 }
+
+#[test]
+fn ssh_routes_need_the_remote_shell_action() {
+    use octo_net::access::{Action, Caller, PrivateAccess};
+    use octo_server::policy::{tunnel_actions, tunnel_allows_caller};
+    let routes = [
+        ("GET", "/api/ssh/hosts"),
+        ("POST", "/api/ssh/hosts"),
+        ("PATCH", "/api/ssh/hosts/h1"),
+        ("DELETE", "/api/ssh/hosts/h1"),
+        ("POST", "/api/ssh/hosts/h1/check"),
+        ("POST", "/api/ssh/hosts/h1/trust-key"),
+        ("GET", "/api/ssh/suggestions"),
+        ("POST", "/api/ssh"),
+    ];
+    let caller = |private, manages, agents| Caller {
+        private,
+        manages,
+        agents,
+    };
+    for (m, path) in routes {
+        let r = req(m, path);
+        assert!(path_allowed(path), "{path}");
+        assert_eq!(tunnel_actions(&r), vec![Action::RemoteShell], "{m} {path}");
+        for agents in [false, true] {
+            assert!(tunnel_allows_caller(
+                caller(PrivateAccess::Full, true, agents),
+                &r
+            ));
+            assert!(!tunnel_allows_caller(
+                caller(PrivateAccess::Full, false, agents),
+                &r
+            ));
+            assert!(!tunnel_allows_caller(
+                caller(PrivateAccess::Stores, true, agents),
+                &r
+            ));
+            assert!(!tunnel_allows_caller(
+                caller(PrivateAccess::None, true, agents),
+                &r
+            ));
+        }
+    }
+    assert!(!path_allowed("/api/ssh/%68osts"));
+    assert!(!path_allowed("/api/sshx/hosts"));
+}

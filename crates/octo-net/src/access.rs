@@ -38,6 +38,8 @@ pub enum Action {
     ChangePrivate,
     /// Changes another device's access or management, or removes it from the network.
     Manage,
+    /// Uses the SSH hosts of this device: a shell on the servers it reaches, with its keys.
+    RemoteShell,
 }
 
 impl Caller {
@@ -71,7 +73,7 @@ pub fn authorize(caller: Caller, action: Action) -> bool {
     match action {
         Action::ReadPublic | Action::ChangePublic => true,
         Action::RunAgent => caller.agents,
-        Action::ReadPrivate | Action::ChangePrivate | Action::Manage => {
+        Action::ReadPrivate | Action::ChangePrivate | Action::Manage | Action::RemoteShell => {
             caller.private == PrivateAccess::Full
         }
     }

@@ -1,0 +1,182 @@
+//! A real SSH server in the test process: password and key auth, `exec` runs the command.
+#![allow(dead_code)]
+use russh::keys::ssh_key::{Algorithm, PrivateKey, PublicKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const USER: &str = "ann";
+pub const PASSWORD: &str = "correct horse";
+
+/// What `exec` does.
+#[derive(Clone)]
+pub enum Exec {
+    /// Runs it in `sh` with this `HOME` and nothing but the system's `PATH`.
+    #[cfg(unix)]
+    Shell { home: PathBuf },
+    /// Answers by the start of the command; anything else fails with 1.
+    Canned(Vec<(&'static str, &'static str)>),
+    /// Never answers.
+    Hang,
+    /// Sends output without end.
+    Flood,
+}
+
+pub struct TestServer {
+    pub addr: SocketAddr,
+    pub fingerprint: String,
+    /// Connections open now.
+    pub open: Arc<AtomicUsize>,
+    /// Passwords and keys tried.
+    pub auths: Arc<AtomicUsize>,
+    pub commands: Arc<Mutex<Vec<String>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+pub fn new_key() -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+}
+
+pub fn fingerprint(k: &PublicKey) -> String {
+    k.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+}
+
+pub async fn serve(host_key: PrivateKey, user_key: Option<PublicKey>, exec: Exec) -> TestServer {
+    serve_at("127.0.0.1:0".parse().unwrap(), host_key, user_key, exec).await
+}
+
+pub async fn serve_at(
+    addr: SocketAddr,
+    host_key: PrivateKey,
+    user_key: Option<PublicKey>,
+    exec: Exec,
+) -> TestServer {
+    let fingerprint = fingerprint(host_key.public_key());
+    let mut config = server::Config::default();
+    config.keys = vec![host_key];
+    config.auth_rejection_time = std::time::Duration::ZERO;
+    let config = Arc::new(config);
+    let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let open = Arc::new(AtomicUsize::new(0));
+    let auths = Arc::new(AtomicUsize::new(0));
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (o, a, c) = (open.clone(), auths.clone(), commands.clone());
+    let accept = tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let h = Conn {
+                user_key: user_key.clone(),
+                exec: exec.clone(),
+                auths: a.clone(),
+                commands: c.clone(),
+            };
+            let (config, open) = (config.clone(), o.clone());
+            tokio::spawn(async move {
+                open.fetch_add(1, Ordering::SeqCst);
+                if let Ok(run) = server::run_stream(config, s, h).await {
+                    let _ = run.await;
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    TestServer {
+        addr,
+        fingerprint,
+        open,
+        auths,
+        commands,
+        accept,
+    }
+}
+
+struct Conn {
+    user_key: Option<PublicKey>,
+    exec: Exec,
+    auths: Arc<AtomicUsize>,
+    commands: Arc<Mutex<Vec<String>>>,
+}
+
+fn verdict(ok: bool) -> Auth {
+    if ok { Auth::Accept } else { Auth::reject() }
+}
+
+impl server::Handler for Conn {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.auths.fetch_add(1, Ordering::SeqCst);
+        Ok(verdict(user == USER && password == PASSWORD))
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.auths.fetch_add(1, Ordering::SeqCst);
+        let known = self
+            .user_key
+            .as_ref()
+            .is_some_and(|k| k.key_data() == key.public_key.key_data());
+        Ok(verdict(user == USER && known))
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        ch: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data).into_owned();
+        self.commands.lock().unwrap().push(cmd.clone());
+        session.channel_success(ch)?;
+        let (out, code) = match &self.exec {
+            Exec::Hang => return Ok(()),
+            Exec::Flood => {
+                let h = session.handle();
+                tokio::spawn(async move { while h.data(ch, vec![b'x'; 4096]).await.is_ok() {} });
+                return Ok(());
+            }
+            Exec::Canned(answers) => match answers.iter().find(|(c, _)| cmd.starts_with(c)) {
+                Some((_, out)) => (out.as_bytes().to_vec(), 0),
+                None => (Vec::new(), 1),
+            },
+            #[cfg(unix)]
+            Exec::Shell { home } => {
+                let o = tokio::process::Command::new("/bin/sh")
+                    .args(["-c", &cmd])
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("PATH", "/usr/bin:/bin")
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                (o.stdout, o.status.code().unwrap_or(1) as u32)
+            }
+        };
+        session.data(ch, out)?;
+        session.exit_status_request(ch, code)?;
+        session.eof(ch)?;
+        session.close(ch)
+    }
+}

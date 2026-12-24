@@ -33,6 +33,23 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 - Octo never changes a server's SSH setup, users or firewall.
 - Installing a node over SSH puts the headless `octo-server` in the user's home as a user service (or Docker), bound to `127.0.0.1`, and adds it to the network by relay pairing with the SAS check.
 
+### SSH hosts: store and API
+
+Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) of the device that connects. A saved password is sealed with the at-rest key (`keys/private.key`) and bound to the entry's id, user, host and port, so it opens for no other server. Changing the host or port drops the trusted key and the saved password; changing the user drops the saved password.
+
+| Route | What |
+|---|---|
+| `GET /api/ssh/hosts` | `[{id, name, user, host, port, auth, host_key}]`; `auth` is `{kind: "key", path}` or `{kind: "password", saved}`. A password is never returned |
+| `POST /api/ssh/hosts` | `{name?, user, host, port = 22, auth}`, 201. `auth`: `{kind: "key", path}` (absolute or `~/...`) or `{kind: "password", password?}` (saved only when given) |
+| `PATCH`, `DELETE /api/ssh/hosts/{id}` | Changes the given fields; removes the host |
+| `POST /api/ssh/hosts/{id}/check` | `{secret?}`: password or key passphrase for this attempt. Connects once, 200 with `state` (below) |
+| `POST /api/ssh/hosts/{id}/trust-key` | `{fingerprint, replaces?}`. Replacing a trusted key needs the old fingerprint in `replaces`, else 409 |
+| `GET /api/ssh/suggestions` | Hosts of `~/.ssh/config` (`Host`, `HostName`, `User`, `Port`, `IdentityFile`; patterns, `Match` and `Include` are skipped) |
+
+`state` of a check: `ok` (with `os`, `arch`, `octo_installed`, `octo_running`, `octo_version`), `unknown_key` (`fingerprint`), `changed_key` (`trusted`, `fingerprint`), `needs_password`, `needs_passphrase` (`wrong`), `key_unreadable`, `auth_failed`, `unreachable` (`error`). The host key is checked before anything about the user is sent. A check takes at most 20 s, at most 8 run at a time, and its connection closes with it.
+
+Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-interactive and two-step sign-in, SSH agents and jump hosts are not supported. A device with `RemoteShell` can make this one connect to any address and try any key file path (it learns only whether the key worked).
+
 ## Adding a device
 
 "Add device" offers Relay (pairing code, as today), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH.

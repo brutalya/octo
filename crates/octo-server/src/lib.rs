@@ -4,6 +4,7 @@ mod mcp;
 pub mod node;
 pub mod policy;
 mod shares_api;
+mod ssh_api;
 mod tunnel;
 mod windows_api;
 
@@ -318,7 +319,9 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         .with_state(hub.clone());
     let files_root = files_root_api::routes(hub.clone(), folders);
     let windows = windows_api::routes(hub.clone(), node.clone());
-    let local = local_api(hub);
+    // SSH hosts are used by this device and, through the tunnel, by callers allowed `RemoteShell`
+    let ssh = ssh_api::routes(hub.data_dir());
+    let local = local_api(hub).merge(ssh);
     let api = match node {
         Some(n) => {
             // Weak<Node> avoids an Arc<Node> <-> Router cycle in Node::set_router so Node::drop still runs.
