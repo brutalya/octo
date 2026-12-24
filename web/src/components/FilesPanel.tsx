@@ -33,12 +33,12 @@ const RETRY_MS = 3_000;
 
 /**
  * Loads this device's files and, for Public, the other devices'; for Private, this device's shared
- * folders and files. `force` asks even those marked offline.
+ * folders and files.
  */
-async function pull(space: Space, force: boolean) {
+async function pull(space: Space) {
   const st = useFilesStore.getState();
   const all = useNodesStore.getState().nodes;
-  const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: force || n.online }));
+  const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: n.online }));
   // An empty node list means it is not loaded yet: nothing may be dropped from the cache for that.
   await Promise.all([
     st.load(space),
@@ -132,6 +132,8 @@ export function FilesPanel({
     );
   };
 
+  /** Bumped by Reconnect to start the refresh loop anew. */
+  const [round, setRound] = useState(0);
   useEffect(() => {
     if (!shown) return;
     let live = true;
@@ -139,7 +141,7 @@ export function FilesPanel({
     // Files change on other devices (and arrive by sync): the open panel follows every 20 s,
     // and a device that has not answered is tried again every few seconds.
     const tick = async () => {
-      await pull(space, false);
+      await pull(space);
       if (!live) return;
       const waiting = Object.values(useFilesStore.getState().links ?? {}).some((l) => l.state === 'connecting');
       timer = setTimeout(() => void tick(), waiting ? RETRY_MS : REFRESH_MS);
@@ -149,17 +151,23 @@ export function FilesPanel({
       live = false;
       clearTimeout(timer);
     };
-  }, [space, shown, othersKey]);
+  }, [space, shown, othersKey, round]);
 
   const error = filesError ?? (space === 'private' ? sharesError : null);
   const trying = useNodesStore((s) => s.trying);
-  const away = Object.entries(links ?? {}).filter(([, l]) => l.state === 'offline');
-  const offline = away.filter(([id]) => !trying.includes(id));
-  const tried = away.filter(([id]) => trying.includes(id));
+  const away = Object.entries(links ?? {}).filter(([, l]) => l.state !== 'online');
+  const isTried = ([id, l]: (typeof away)[number]) => trying.includes(id) || (l.state === 'connecting' && l.retried);
+  const nodeOnline = (id: string) => nodes.find((n) => n.node_id === id)?.online === true;
+  // Only Public asks the other devices for files: elsewhere a failed answer of an online one says nothing.
+  const offline = away.filter((e) => e[1].state === 'offline' && !isTried(e) && (space === 'public' || !nodeOnline(e[0])));
+  const tried = away.filter((e) => isTried(e) && (space === 'public' || !nodeOnline(e[0])));
   const names = (of: typeof away) => of.map(([, l]) => l.name).join(', ');
   const reconnect = () => {
-    for (const [id] of offline) useNodesStore.getState().reconnect(id);
-    void pull(space, true);
+    const ids = offline.map(([id]) => id);
+    for (const id of ids) useNodesStore.getState().reconnect(id);
+    // An online device only failed to answer: ask it again now. An offline one is asked once it is back.
+    useFilesStore.getState().retry(ids.filter(nodeOnline));
+    setRound((n) => n + 1);
   };
 
   const select = (paths: string[], on: boolean) => {

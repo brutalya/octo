@@ -11,7 +11,7 @@ import { attachDisableReason, folderDisableReason, mergedSpaceEntries, nodeName,
 import type { ShareDetails, ShareUnit } from '../api/shares';
 import { useClickOutside } from '../lib/useClickOutside';
 import { buildTree, type TreeNode } from '../lib/tree';
-import { missingUnder, type Reach, type SharedEntry } from '../lib/shared';
+import { missingUnder, type SharedEntry } from '../lib/shared';
 import type { FileEntry, Space } from '../api/types';
 
 export const DRAG_TYPE = 'application/x-octo-file';
@@ -101,6 +101,8 @@ function Pick({
 
 const fmtSize = (n: number) =>
   n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+type Held = SharedEntry['on'][number];
 
 /**
  * One tree of the space across devices, seen from this device (`device`): files that are
@@ -195,6 +197,7 @@ export function FileTree({
   const units = useSharesStore((s) => s.units);
   const unitFiles = useSharesStore((s) => s.files);
   const nodes = useNodesStore((s) => s.nodes);
+  const trying = useNodesStore((s) => s.trying);
   const me = nodes.find((n) => n.is_self)?.node_id ?? null;
   const chatDeviceName = chatNode ? nodeName(chatNode, nodes) : device;
   // Private: the shared folders and files sit in place in the same tree.
@@ -260,14 +263,16 @@ export function FileTree({
   const silent = (e: SharedEntry) => e.on.filter((h) => h.stale);
   /** A copy can be fetched from a device that answered. */
   const fetchable = (e: SharedEntry) => e.on.some((h) => !h.stale);
+  /** Does not answer and is not being tried either. */
+  const isOffline = (h: Held) => h.stale === 'offline' && !(h.id && trying.includes(h.id));
   /** Devices that stand in the way: a message naming them, or null when nothing does. */
-  const blocker = (hs: { name: string; stale?: Reach }[]): string | null => {
+  const blocker = (hs: Held[]): string | null => {
     if (hs.length === 0) return null;
-    const off = hs.filter((h) => h.stale === 'offline').map((h) => h.name);
+    const off = hs.filter(isOffline).map((h) => h.name);
     return off.length > 0 ? `${off.join(', ')} ${off.length === 1 ? 'is' : 'are'} offline` : `Connecting to ${hs.map((h) => h.name).join(', ')}`;
   };
   /** Runs `f` unless a device in `hs` is in the way; then says which. */
-  const unless = (hs: { name: string; stale?: Reach }[], f: () => void) => () => {
+  const unless = (hs: Held[], f: () => void) => () => {
     const why = blocker(hs);
     if (!why) return f();
     closeMenu();
@@ -279,7 +284,7 @@ export function FileTree({
   const elsewhere = (e: SharedEntry) => {
     if (e.here) return null;
     const names = e.on.map((h) => h.name).join(', ');
-    const offline = cachedOnly(e) && e.on.every((h) => h.stale === 'offline');
+    const offline = cachedOnly(e) && e.on.every(isOffline);
     return (
       <span className="flex shrink-0 items-center gap-1 text-xs text-slate-400" title={`Only on ${names}`}>
         {!cachedOnly(e) ? (
@@ -481,7 +486,7 @@ export function FileTree({
   );
 
   /** A device name, marked when it is offline. */
-  const holderName = (h: { name: string; stale?: Reach }) => (h.stale === 'offline' ? `${h.name} (offline)` : h.name);
+  const holderName = (h: Held) => (isOffline(h) ? `${h.name} (offline)` : h.name);
 
   /** The menu of a shared folder or file, or of an entry inside a shared folder. */
   const sharedBody = (e: SharedEntry, share: NonNullable<SharedEntry['share']>) => {

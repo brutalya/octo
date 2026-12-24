@@ -30,6 +30,8 @@ const unreachable = (e: unknown) =>
 export interface DeviceLink {
   name: string;
   state: Reach;
+  /** Asked again by the user (Reconnect) and not settled yet. */
+  retried?: boolean;
 }
 
 interface FilesState {
@@ -55,6 +57,8 @@ interface FilesState {
   others: Record<Space, Holder[]>;
   /** `online: false` = not asked now (its last list is kept). */
   loadOthers: (space: Space, devices: { id: string; name: string; online?: boolean }[]) => Promise<void>;
+  /** Forgets that these devices did not answer: they are connecting again until the next load settles. */
+  retry: (ids: string[]) => void;
   /** Has this device pull files that are only on other devices into the same folders; returns how many started. */
   getHere: (space: Space, items: SharedEntry[]) => Promise<number>;
   /** False when any device could not delete it; the failure is in `error`. */
@@ -242,22 +246,37 @@ export const useFilesStore = create<FilesState>((set, get) => {
     openWith: (space, path, blob) => run(() => showBlob(space, path, blob)),
     closePreview: () => setPreview(null),
     others: { private: [], public: [] },
+    retry: (ids) => {
+      for (const id of ids) misses.delete(id);
+      set((s) => ({
+        links: Object.fromEntries(
+          Object.entries(s.links).map(([id, l]) => [id, ids.includes(id) ? { name: l.name, state: 'connecting', retried: true } : l]),
+        ),
+      }));
+    },
     loadOthers: async (space, devices) => {
       // Only Public is ever cached; Private lives in memory for the session.
       const cache = space === 'public' ? readCache() : {};
       // Right away: what is known (shown or cached) while the devices are asked.
       set((s) => {
         const before = new Map(s.others[space].map((h) => [h.id, h]));
+        // Offline only because it was not asked, and asked now: connecting until it answers.
+        const back = (d: (typeof devices)[number]) => d.online !== false && (misses.get(d.id) ?? 0) < RETRIES;
         const next = devices
           .map((d): Holder | null => {
             const kept = before.get(d.id);
             const cached = cache[d.id];
+            if (kept?.stale === 'offline' && back(d)) return { ...kept, stale: 'connecting' };
             return kept ?? (cached ? { id: d.id, name: d.name, entries: cached, stale: 'connecting' } : null);
           })
           .filter((h): h is Holder => h !== null);
         const links: Record<string, DeviceLink> = {};
         for (const d of devices) {
-          links[d.id] = s.links[d.id] ?? { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
+          const link = s.links[d.id];
+          links[d.id] =
+            link && !(link.state === 'offline' && back(d))
+              ? link
+              : { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
         }
         return { others: { ...s.others, [space]: next }, links };
       });
@@ -275,8 +294,11 @@ export const useFilesStore = create<FilesState>((set, get) => {
         if (entries) {
           misses.delete(d.id);
           state = 'online';
+        } else if (entries === undefined) {
+          misses.delete(d.id); // not asked is no miss
+          state = 'offline';
         } else {
-          state = entries === undefined ? 'offline' : miss(d.id);
+          state = miss(d.id);
         }
         set((s) => {
           if (!(d.id in s.links)) return s; // left the network while it was asked
@@ -293,7 +315,9 @@ export const useFilesStore = create<FilesState>((set, get) => {
             const rank = (h: Holder) => devices.findIndex((x) => x.id === h.id);
             next = [...next, holder].sort((a, b) => rank(a) - rank(b));
           }
-          return { others: { ...s.others, [space]: next }, links: { ...s.links, [d.id]: { name: d.name, state } } };
+          const link: DeviceLink = { name: d.name, state };
+          if (state === 'connecting' && s.links[d.id].retried) link.retried = true;
+          return { others: { ...s.others, [space]: next }, links: { ...s.links, [d.id]: link } };
         });
         if (entries && space === 'public') putCache(d.id, entries);
       };

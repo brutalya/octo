@@ -164,7 +164,7 @@ Spec: `docs/private-folders.md`. Continues from S1 (A, B, C all `full`) unless s
 | U4 | Pair A and B entirely through the UI (Add device, Join a network, SAS card on both) | Same result as P1; both UIs show the other device without a reload |
 | U5 | UI pairing where one side fails | The failing side shows an error; the other side does not show a new device |
 | U6 | Settings, Network: open a device row, change "Access to Private" (turning it on asks a confirm) and agents, reload | Values persist and match the API |
-| U7 | Files panel with A, B, C and one of them offline | One Public list, markers per device, "… is offline · Retry" line |
+| U7 | Files panel with A, B, C and one of them offline | One Public list, markers per device, "… is offline · Reconnect" line; "Connecting to …" while it is tried |
 | U8 | Mobile width (390 px) for U1, U2, U7 | Usable, no overflow |
 
 ## Reporting

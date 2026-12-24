@@ -180,6 +180,7 @@ function Body({ onClose }: { onClose: () => void }) {
   const all = useThreadsStore((s) => s.providers);
   const allNodes = useNodesStore((s) => s.nodes);
   const selectedId = useNodesStore((s) => s.selectedId);
+  const trying = useNodesStore((s) => s.trying);
   const access = useDevicesStore((s) => s.access);
   // Devices that let this one run agents (this device always may; the open one stays listed).
   const nodes = allNodes.filter(
@@ -280,7 +281,7 @@ function Body({ onClose }: { onClose: () => void }) {
             className="h-11 rounded-lg border border-slate-300 bg-slate-50 px-3 text-sm text-slate-800 outline-none focus:border-indigo-500"
           >
             {nodes.map((n) => {
-              const state = n.is_self ? 'this device' : n.online ? 'online' : 'offline';
+              const state = n.is_self ? 'this device' : n.online ? 'online' : trying.includes(n.node_id) ? 'connecting' : 'offline';
               return (
                 <option key={n.node_id} value={n.node_id} disabled={!n.is_self && !n.online}>
                   {`${n.name} · ${state}`}

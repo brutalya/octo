@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { FileTree } from './FileTree';
 import { useFilesStore } from '../stores/files';
+import { useNodesStore } from '../stores/nodes';
 import { useTransfersStore } from '../stores/transfers';
 import type { TransferView } from '../api/transfers';
 
@@ -300,6 +301,18 @@ describe('FileTree', () => {
       expect(screen.getByRole('img', { name: 'Connecting' })).toBeInTheDocument();
       expect(screen.getByText('b.png').closest('div')).toHaveClass('opacity-60');
       expect(screen.queryByText(/unreachable/)).toBeNull();
+    });
+
+    it('an offline device being tried counts as connecting', async () => {
+      showRemote('offline');
+      useNodesStore.setState({ trying: ['lin'] });
+      render(<FileTree space="public" />);
+      await userEvent.click(screen.getByText('design'));
+      expect(screen.getByRole('img', { name: 'Connecting' })).toBeInTheDocument();
+      await userEvent.click(screen.getByText('b.png'));
+      expect(screen.getByRole('status')).toHaveTextContent('Connecting to linux');
+      act(() => useNodesStore.setState({ trying: [] }));
+      expect(screen.getByRole('img', { name: 'Offline' })).toBeInTheDocument();
     });
 
     it('a confirmed device shows the plain cloud marker', async () => {
