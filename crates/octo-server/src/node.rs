@@ -99,7 +99,7 @@ const UNREACHABLE_EVENT: &[u8] =
 pub struct NodeOpts {
     /// How long a request waits for a session with the target node.
     pub connect_timeout: Duration,
-    /// Sending a request: a piece of it (head, 1 MB of body, end) that does not go out within
+    /// Sending a request: a piece of it (head, 256 KiB of body, end) that does not go out within
     /// this long means the session stalled (a lost frame); the request is sent again once.
     pub stall_timeout: Duration,
     /// How long a pairing waits for the other device while it is away (an app in the
@@ -137,7 +137,7 @@ const VAULT_EVERY: Duration = Duration::from_secs(10 * 60);
 const VAULT_RETRY: Duration = Duration::from_secs(30);
 
 /// Request bodies go out in pieces this size, each within `stall_timeout`.
-const SEND_PIECE: usize = 1 << 20;
+const SEND_PIECE: usize = 256 << 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {

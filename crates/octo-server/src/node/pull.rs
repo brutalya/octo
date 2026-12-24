@@ -162,8 +162,8 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
     let outcome: Result<(), PullError> = loop {
         tokio::select! {
             _ = &mut cancelled => break Err(PullError::Cancelled),
-            r = tokio::time::timeout(CHUNK_TIMEOUT, f.next_body()) => match r {
-                Ok(Ok(Some(c))) => {
+            r = sh.next_chunk(&peer, &mut f) => match r {
+                Ok(Some(c)) => {
                     got += c.len() as u64;
                     if total.is_some_and(|t| got > t) {
                         break Err(PullError::Cut);
@@ -173,13 +173,13 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
                     }
                     progress.done.store(got, Ordering::Relaxed);
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     if total.is_some_and(|t| got != t) {
                         break Err(PullError::Cut);
                     }
                     break Ok(());
                 }
-                _ => break Err(lost(got > 0).await),
+                Err(_) => break Err(lost(got > 0).await),
             },
         }
     };

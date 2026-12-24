@@ -169,7 +169,7 @@ pub(super) async fn peer_get(
     cap: usize,
 ) -> Option<Vec<u8>> {
     let (stream, link) = sh.open(peer).await.ok()?;
-    let r = read_response(stream, uri, cap).await;
+    let r = read_response(sh, &peer, stream, uri, cap).await;
     if matches!(r, Err(true)) {
         let _ = sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
     }
@@ -177,7 +177,13 @@ pub(super) async fn peer_get(
 }
 
 /// `Err(true)` = transport failure (the session may be dead), `Err(false)` = refused or too big.
-async fn read_response(stream: Stream, uri: &str, cap: usize) -> Result<Vec<u8>, bool> {
+async fn read_response(
+    sh: &Shared,
+    peer: &NodeId,
+    stream: Stream,
+    uri: &str,
+    cap: usize,
+) -> Result<Vec<u8>, bool> {
     let mut f = Framed::new(stream);
     let head = ReqHead {
         method: "GET".into(),
@@ -194,11 +200,7 @@ async fn read_response(stream: Stream, uri: &str, cap: usize) -> Result<Vec<u8>,
         return Err(false);
     }
     let mut out = Vec::new();
-    while let Some(c) = tokio::time::timeout(CHUNK_TIMEOUT, f.next_body())
-        .await
-        .map_err(|_| true)?
-        .map_err(|_| true)?
-    {
+    while let Some(c) = sh.next_chunk(peer, &mut f).await.map_err(|_| true)? {
         out.extend_from_slice(&c);
         if out.len() > cap {
             return Err(false);

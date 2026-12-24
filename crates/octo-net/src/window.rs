@@ -22,6 +22,8 @@ const MAX_MEASURE: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(1);
 /// A window that takes over `MAX_MEASURE` to arrive shrinks to what arrives in this many seconds.
 const SHRINK_TO: f64 = 0.5;
+/// No stream read this much in `MAX_MEASURE`: no transfer is running.
+const LIGHT: u64 = 32 * 1024;
 const MIN_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(8);
 
@@ -116,13 +118,18 @@ impl Tuner {
         }
         let rate = self.got as f64 / took.as_secs_f64();
         let fastest = self.most as f64 / took.as_secs_f64();
+        let light = self.most < LIGHT;
         self.next_round(now);
+        if !whole && light {
+            return; // chats and events only: says nothing about the link
+        }
         if !whole && self.size == self.min {
             // Slow even with the smallest window: a larger one only makes others wait.
-            self.rate = rate;
-            self.kept = self.min;
-            self.settling = false;
-            self.rest(now);
+            if matches!(self.step, Step::Smaller) {
+                self.rate = rate;
+                self.kept = self.min;
+                self.rest(now);
+            }
             return;
         }
         if !whole {
@@ -246,6 +253,25 @@ mod tests {
             run(&mut t, &mut now, 20e6, 0.1, 20) >= 1024 * K,
             "a better link"
         );
+    }
+
+    #[test]
+    fn a_transfer_after_light_traffic_grows_at_once() {
+        // An open event stream: 100 bytes every 200 ms for a minute.
+        let mut t = Tuner::new(256 * K, 2048 * K);
+        let mut now = Instant::now();
+        let mut events = Mark::default();
+        for _ in 0..300 {
+            now += Duration::from_millis(200);
+            t.on_read(now, 100, 256 * K, &mut events);
+        }
+        assert!(run(&mut t, &mut now, 20e6, 0.1, 2) >= 1024 * K);
+        // The transfer ends, the events go on: the window waits for the next one.
+        for _ in 0..300 {
+            now += Duration::from_millis(200);
+            t.on_read(now, 100, 256 * K, &mut events);
+        }
+        assert!(run(&mut t, &mut now, 20e6, 0.1, 2) >= 1024 * K);
     }
 
     #[test]
