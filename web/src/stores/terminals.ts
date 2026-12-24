@@ -79,6 +79,9 @@ interface TerminalsState {
 
 /** A device closes a terminal nobody uses for 10 minutes: hidden tabs say they are there. */
 export const KEEP_MS = 4 * 60_000;
+const SIZE_AGAIN_MS = 2000;
+/** Output handed to the screen and not shown yet; with more the device is not read. */
+const AHEAD = 256 * 1024;
 const MAX_NAME = 64;
 const MAX_INPUT = 16_384;
 const LOST: TerminalEnd = { reason: 'lost' };
@@ -177,8 +180,11 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       try {
         await api.terminalSize(r.via, r.id, size);
       } catch {
-        // Sent again when its output comes again.
+        // Again soon: the output can go on without a break. After one it is sent anyway.
         r.sent = null;
+        setTimeout(() => {
+          if (r.reading) void sendSize(r);
+        }, SIZE_AGAIN_MS);
         break;
       }
     }
@@ -209,6 +215,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     const { signal } = ctl;
     r.reading = ctl;
     let resume = false;
+    let ahead = 0;
     const stop = (state: TerminalState) => {
       if (signal.aborted) return;
       r.reading = null;
@@ -232,8 +239,12 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
           } else if (e.type === 'output') {
             const fresh = e.data.subarray(Math.max(0, r.at - e.at));
             r.at = Math.max(r.at, e.at + e.data.length);
-            // The next part is asked for only when this one is shown.
-            await screen.write(fresh, e.at < seen);
+            // Many small parts one by one would take a timer tick each.
+            ahead += fresh.length;
+            const drawn = screen.write(fresh, e.at < seen).then(() => {
+              ahead -= fresh.length;
+            });
+            if (ahead > AHEAD) await drawn;
           } else if (e.type === 'ended') {
             stop({ kind: 'ended', end: e.end });
             return;

@@ -188,11 +188,12 @@ export const usePinsStore = create<PinsState>((set, get) => {
       );
     },
     move: (from, to) =>
-      change((pins) =>
-        pins
-          .filter((p) => !same(p, to.device_id, to.kind, to.ref) || same(p, from.device_id, from.kind, from.ref))
-          .map((p) => (same(p, from.device_id, from.kind, from.ref) ? { ...p, ...to } : p)),
-      ),
+      change((pins) => {
+        const old = pins.find((p) => same(p, from.device_id, from.kind, from.ref));
+        // Another window moved it already.
+        if (!old) return pins;
+        return pins.filter((p) => p === old || !same(p, to.device_id, to.kind, to.ref)).map((p) => (p === old ? { ...p, ...to } : p));
+      }),
     forgetDevices: (known) => {
       devices = known;
       show();

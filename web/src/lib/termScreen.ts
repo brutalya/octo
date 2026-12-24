@@ -98,7 +98,8 @@ function make(): TermScreen & { dispose: () => void } {
           done();
         });
       }),
-    reset: () => term.reset(),
+    // In line behind what is still being written.
+    reset: () => term.write('', () => term.reset()),
     dispose: () => {
       el.remove();
       term.dispose();

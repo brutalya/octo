@@ -348,6 +348,18 @@ describe('Terminal tabs', () => {
     await waitFor(() => expect(s.sizes.at(-1)).toEqual({ cols: 100, rows: 40 }), { timeout: 4000 });
   });
 
+  it('a size that did not arrive is sent again also when the output goes on', async () => {
+    await openServer();
+    await click('button', 'New terminal');
+    const s = await running();
+    down = true;
+    await act(async () => useTerminalsStore.getState().resize(useTerminalsStore.getState().terms[0].key, { cols: 100, rows: 40 }));
+    down = false;
+    expect(s.sizes.at(-1)).not.toEqual({ cols: 100, rows: 40 });
+    await waitFor(() => expect(s.sizes.at(-1)).toEqual({ cols: 100, rows: 40 }), { timeout: 4000 });
+    expect(s.from).toHaveLength(1);
+  });
+
   it('a key the server refuses is not taken for a wrong password', async () => {
     hosts[''] = [host({ auth: { kind: 'key', path: '~/k' } })];
     refuse = (secret) => (secret === undefined ? { state: 'needs_passphrase', wrong: false } : { state: 'auth_failed' });
