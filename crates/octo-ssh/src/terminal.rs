@@ -3,7 +3,7 @@
 //! A terminal lives in [`Terminals`] until it is closed. Its output goes to one reader at a
 //! time; without one it is kept up to a limit, so that a reader that comes back (a tab shown
 //! again, a phone unlocked) goes on where it was. One nobody reads for a while is closed.
-use crate::client::{Connection, Timeouts, sign_in_to};
+use crate::client::{Connection, Stay, Timeouts, sign_in_to};
 use crate::{CheckResult, Secret, Target};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client::Msg};
 use serde::{Deserialize, Serialize};
@@ -543,7 +543,7 @@ async fn connect(
     times: Timeouts,
 ) -> Result<(Connection, Halves), CheckResult> {
     let end = Instant::now() + times.total;
-    let conn = sign_in_to(target, given, times, true).await?;
+    let conn = sign_in_to(target, given, times, Stay::Terminal).await?;
     let none = |error: &str| CheckResult::Unreachable {
         error: error.into(),
     };

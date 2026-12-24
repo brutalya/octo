@@ -84,6 +84,7 @@ pub async fn serve_at(
                 commands: c.clone(),
                 size: String::new(),
                 flooded: f.clone(),
+                forwards: Vec::new(),
             };
             let (config, open) = (config.clone(), o.clone());
             tokio::spawn(async move {
@@ -113,6 +114,8 @@ struct Conn {
     commands: Arc<Mutex<Vec<String>>>,
     size: String,
     flooded: Arc<AtomicUsize>,
+    /// Channels that are forwarded: their data is not typed into a shell.
+    forwards: Vec<ChannelId>,
 }
 
 fn verdict(ok: bool) -> Auth {
@@ -147,6 +150,39 @@ impl server::Handler for Conn {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
+        Ok(())
+    }
+
+    /// Forwards to loopback, like `sshd`; port 1 is refused by the server's rules.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _from: &str,
+        _from_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let to = format!("{host} {port}");
+        self.commands.lock().unwrap().push(format!("forward {to}"));
+        if port == 1 {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        match tokio::net::TcpStream::connect((host, port as u16)).await {
+            Ok(mut tcp) => {
+                reply.accept().await;
+                self.forwards.push(channel.id());
+                tokio::spawn(async move {
+                    let mut s = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut tcp).await;
+                });
+            }
+            Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
         Ok(())
     }
 
@@ -197,6 +233,9 @@ impl server::Handler for Conn {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.forwards.contains(&ch) {
+            return Ok(());
+        }
         let line = String::from_utf8_lossy(data).trim().to_owned();
         match line.split_once(' ').unwrap_or((&line, "")) {
             ("size", _) => session.data(ch, format!("[{}]", self.size)),
