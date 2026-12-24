@@ -160,9 +160,8 @@ export function FilesPanel({
   // Only Public asks the other devices for files; on Private a device is as reachable as its node.
   const state = (id: string, l: DeviceLink): 'tried' | 'offline' | null => {
     const n = nodes.find((x) => x.node_id === id);
-    if (space === 'private' && (!n || n.online)) return null;
+    if (space === 'private') return !n || n.online ? null : trying.includes(id) ? 'tried' : 'offline';
     if (l.state !== 'online' && trying.includes(id)) return 'tried';
-    if (space === 'private') return l.state === 'online' ? null : 'offline';
     if (l.state === 'offline') return 'offline';
     return l.state === 'connecting' && l.retried ? 'tried' : null;
   };
@@ -209,7 +208,8 @@ export function FilesPanel({
     /** Why a file cannot be fetched now: its holders are being tried, or are offline. */
     const unreachable = (e: SharedEntry, ids: string[], names: string[]) => {
       const who = names.length ? names.join(', ') : chatDeviceName;
-      if (ids.some((id) => trying.includes(id))) return `${baseName(e.path)}: connecting to ${who}`;
+      const tried = names.filter((_, i) => trying.includes(ids[i]));
+      if (tried.length) return `${baseName(e.path)}: connecting to ${tried.join(', ')}`;
       return `${baseName(e.path)}: ${who} ${names.length > 1 ? 'are' : 'is'} offline`;
     };
     const over = attachLimit(items.map((e) => e.size));

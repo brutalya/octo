@@ -104,6 +104,8 @@ export const useFilesStore = create<FilesState>((set, get) => {
     misses.set(key, n);
     return n >= RETRIES ? 'offline' : 'connecting';
   };
+  /** Requests for a device's files under way. */
+  const pending = new Map<string, number>();
   const limits = new Map<string, ReturnType<typeof setTimeout>>();
   /** A device asked again is offline once more when it has not answered in `TRY_MS`, even if a request still hangs. */
   const limitRetry = (id: string) => {
@@ -114,7 +116,9 @@ export const useFilesStore = create<FilesState>((set, get) => {
         limits.delete(id);
         const l = get().links[id];
         if (l?.state !== 'connecting' || !l.retried) return;
-        misses.set(id, RETRIES);
+        // Nothing is asking it (the panel was left): the next ask starts afresh.
+        if (pending.get(id)) misses.set(id, RETRIES);
+        else misses.delete(id);
         const off = (hs: Holder[]) => hs.map((h): Holder => (h.id === id && h.stale ? { ...h, stale: 'offline' } : h));
         set((s) => ({
           links: { ...s.links, [id]: { name: l.name, state: 'offline' } },
@@ -349,11 +353,13 @@ export const useFilesStore = create<FilesState>((set, get) => {
         devices.map(async (d) => {
           if (d.online === false) return settle(d, undefined); // not asked
           let entries: FileEntry[] | null;
+          pending.set(d.id, (pending.get(d.id) ?? 0) + 1);
           try {
             entries = await api.filesOn(d.id, space);
           } catch {
             entries = null; // no answer this time
           }
+          pending.set(d.id, (pending.get(d.id) ?? 1) - 1);
           settle(d, entries);
         }),
       );
