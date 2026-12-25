@@ -68,6 +68,20 @@ jobs:
           grep -q '<application' "$manifest" || { echo "<application> not found in $manifest"; exit 1; }
           sed -i '0,/<application/s##<application android:requestLegacyExternalStorage="true"#' "$manifest"
           echo "--- manifest:"; cat "$manifest"
+      # File transfers go on in the background: a foreground service with a notification
+      # (src/transfers.rs), its permissions and the wake lock it holds while it runs.
+      - name: Use our transfer service
+        working-directory: crates/octo-desktop
+        run: |
+          cp android/TransferPlugin.kt android/TransferService.kt gen/android/app/src/main/java/com/octo/app/
+          manifest=gen/android/app/src/main/AndroidManifest.xml
+          for p in FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC POST_NOTIFICATIONS WAKE_LOCK; do
+            sed -i "0,/<uses-permission/s##<uses-permission android:name=\"android.permission.$p\" />\n    <uses-permission#" "$manifest"
+          done
+          sed -i 's#</application>#    <service android:name=".TransferService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="dataSync" />\n    </application>#' "$manifest"
+          test "$(grep -cE 'FOREGROUND_SERVICE"|FOREGROUND_SERVICE_DATA_SYNC"|POST_NOTIFICATIONS"|WAKE_LOCK"|TransferService' "$manifest")" = 5 ||
+            { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
+          echo "--- manifest:"; cat "$manifest"
       # Our launcher icon (adaptive, with a themed monochrome layer). The generated launcher icons
       # are removed first so no ic_launcher resource is defined twice (.png next to .webp).
       - name: Use our launcher icon

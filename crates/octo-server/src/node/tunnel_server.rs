@@ -134,7 +134,8 @@ pub(super) async fn dispatch(
     };
     let mut b = Request::builder().method(method).uri(&head.uri);
     for (k, v) in &head.headers {
-        if REQ_HEADERS.contains(&k.to_ascii_lowercase().as_str())
+        let name = k.to_ascii_lowercase();
+        if (REQ_HEADERS.contains(&name.as_str()) || RESUME_HEADERS.contains(&name.as_str()))
             && let (Ok(k), Ok(v)) = (
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),

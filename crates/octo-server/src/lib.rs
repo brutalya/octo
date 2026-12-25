@@ -14,7 +14,7 @@ pub use axum::Router;
 use axum::extract::multipart::MultipartError;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::handler::Handler;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -901,18 +901,46 @@ async fn file_content(
     State(h): State<Shared>,
     Path(space): Path<Space>,
     Query(q): Query<PathQuery>,
-) -> ApiResult<impl IntoResponse> {
-    let (size, reader) = files_blocking(&h, move |f| f.open_read(space, &q.path)).await?;
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let resume = resume_from(&headers);
+    let file = files_blocking(&h, move |f| {
+        f.open_from(space, &q.path, |size, version| match &resume {
+            Some((from, tag)) if *tag == format!("\"{version}\"") && *from < size => *from,
+            _ => 0,
+        })
+    })
+    .await?;
     // Never rendered by the browser: user files share the app's origin.
-    Ok((
+    let mut resp = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CONTENT_LENGTH, (file.size - file.start).to_string()),
+            (header::ETAG, format!("\"{}\"", file.version)),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
         ],
-        bridge::reader_body(reader),
-    ))
+        bridge::reader_body(file.reader),
+    )
+        .into_response();
+    if file.start > 0 {
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        let range = format!("bytes {}-{}/{}", file.start, file.size - 1, file.size);
+        if let Ok(v) = range.parse() {
+            resp.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
+    Ok(resp)
+}
+
+/// Where a cut transfer goes on and the version it needs (`Range: bytes=N-` with `If-Range`).
+/// Any other range is ignored: the whole file is a valid answer to it.
+fn resume_from(headers: &HeaderMap) -> Option<(u64, String)> {
+    let text = |h| headers.get(h)?.to_str().ok();
+    let from = text(header::RANGE)?
+        .strip_prefix("bytes=")?
+        .strip_suffix('-')?;
+    Some((from.parse().ok()?, text(header::IF_RANGE)?.to_string()))
 }
 
 /// Bytes a new file may take in `space` (free disk space less the safety margin).

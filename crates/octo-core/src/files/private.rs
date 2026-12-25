@@ -232,19 +232,24 @@ impl PrivateFiles {
         self.root.join(id)
     }
 
-    /// Opens blob `id` (format `v`) for reading. One-shot (v1) blobs are decrypted whole.
-    fn open_blob(&self, id: &str, v: u8) -> Result<BlobReader, FilesError> {
+    /// Opens blob `id` (format `v`) for reading from plaintext byte `at`. One-shot (v1) blobs
+    /// are decrypted whole.
+    fn open_blob(&self, id: &str, v: u8, at: u64) -> Result<BlobReader, FilesError> {
         let f = std::fs::File::open(self.blob(id))?;
         if v < BLOB_V2 {
             let mut ct = Vec::new();
             std::io::BufReader::new(f).read_to_end(&mut ct)?;
             let plain = decrypt(&self.key, &ct, id.as_bytes())?;
-            return Ok(Box::new(std::io::Cursor::new(plain)));
+            let mut r = std::io::Cursor::new(plain);
+            r.set_position(at);
+            return Ok(Box::new(r));
         }
         let r = std::io::BufReader::with_capacity(128 * 1024, f);
-        Ok(Box::new(
-            Decryptor::new(&self.key, id.as_bytes(), r).map_err(stream_err)?,
-        ))
+        let mut r = Decryptor::new(&self.key, id.as_bytes(), r).map_err(stream_err)?;
+        if at > 0 {
+            r.skip_to(at).map_err(stream_err)?;
+        }
+        Ok(Box::new(r))
     }
 
     /// Encrypts `src` into a new chunked blob; returns its id, the plaintext hash and size.
@@ -423,6 +428,17 @@ impl PrivateFiles {
     /// The plaintext size and a reader that decrypts as it goes (bounded memory for chunked
     /// blobs). A read error of kind `InvalidData` means tampered or truncated data.
     pub fn open_read(&self, path: &str) -> Result<(u64, BlobReader), FilesError> {
+        self.open_version(path, |_, _| 0)
+            .map(|(size, _, _, r)| (size, r))
+    }
+
+    /// [`open_read`](Self::open_read) with a tag of the file's version (its blob's random id,
+    /// new with every write), read from the byte that `start` picks.
+    pub(super) fn open_version(
+        &self,
+        path: &str,
+        start: impl Fn(u64, &str) -> u64,
+    ) -> Result<(u64, String, u64, BlobReader), FilesError> {
         let path = non_root(path)?;
         let mut attempt = 0;
         loop {
@@ -434,7 +450,8 @@ impl PrivateFiles {
                 }
                 (e.id.clone(), e.v, e.size)
             };
-            match self.open_blob(&id, v) {
+            let from = start(size, &id).min(size);
+            match self.open_blob(&id, v, from) {
                 // The file was replaced between lookup and open (its old blob is gone):
                 // look it up again once.
                 Err(FilesError::Io(e))
@@ -442,7 +459,7 @@ impl PrivateFiles {
                 {
                     attempt += 1;
                 }
-                r => return r.map(|r| (size, r)),
+                r => return r.map(|r| (size, id, from, r)),
             }
         }
     }

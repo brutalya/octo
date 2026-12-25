@@ -1,7 +1,7 @@
 //! Pulling one file from a peer: a tunneled GET streamed into the file store (temp file,
 //! then an atomic rename), with progress and cancellation. Memory stays bounded whatever the
 //! size; a pull that does not finish leaves nothing behind.
-use super::{CHUNK_TIMEOUT, Cmd, HEAD_TIMEOUT, Shared};
+use super::{CHUNK_TIMEOUT, Cmd, HEAD_TIMEOUT, Link, Shared};
 use crate::bridge;
 use crate::tunnel::{Framed, ReqHead, RespHead};
 use octo_core::files::{FileEntry, FilesError};
@@ -10,10 +10,18 @@ use octo_core::storage::Space;
 use octo_net::identity::NodeId;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Largest error body read from a refusing peer.
 const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Pause between two tries to reach a holder that went away.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
+
+/// How often a transfer that waits looks whether the store is needed.
+const FROZEN_EVERY: Duration = Duration::from_millis(200);
 
 /// Bytes moved so far and the size announced by the holder (0 until known).
 #[derive(Default)]
@@ -35,6 +43,8 @@ pub(crate) enum PullError {
     },
     /// The body ended before (or went past) the announced size.
     Cut,
+    /// The transfer was cut, and the holder has another version of the file now.
+    Changed,
     Cancelled,
     Files(FilesError),
     /// A share blob that did not unseal or verify, or could not be stored.
@@ -53,6 +63,7 @@ impl PullError {
             Self::Refused { msg: Some(m), .. } => format!("{name}: {m}"),
             Self::Refused { status, .. } => format!("{name} answered {status}"),
             Self::Cut => format!("the file from {name} arrived incomplete"),
+            Self::Changed => format!("the file changed on {name}"),
             Self::Cancelled => "cancelled".into(),
             Self::Files(FilesError::NoSpace { needed, free }) => {
                 format!("not enough space here: {needed} bytes needed, {free} free")
@@ -76,6 +87,8 @@ pub(crate) fn content_uri(space: Space, path: &str) -> String {
 }
 
 /// GETs `uri` from `peer` and stores it as `path` in `space`. `cancel` turning true stops it.
+/// Cut on the way, it goes on where it stopped if the holder is back within `wait`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn pull_file(
     sh: &Arc<Shared>,
     peer: NodeId,
@@ -84,18 +97,22 @@ pub(crate) async fn pull_file(
     path: &str,
     progress: &Progress,
     cancel: watch::Receiver<bool>,
+    wait: Duration,
 ) -> Result<FileEntry, PullError> {
     let files = sh.hub.files().clone();
     let dest = path.to_string();
-    pull_stream(sh, peer, uri, progress, cancel, move |total, mut reader| {
+    // A move of the Public folder waits for writes to end, so none may wait for a holder.
+    let store = files.clone();
+    let frozen = move || space == Space::Public && store.public_moving();
+    let sink = move |total: Option<u64>, mut reader: bridge::ChannelReader| {
         if let Some(t) = total {
             files.ensure_space(space, t).map_err(PullError::Files)?;
         }
         files
             .write_new_from(space, &dest, &mut reader)
             .map_err(PullError::Files)
-    })
-    .await
+    };
+    pull_resuming(sh, peer, uri, progress, cancel, (wait, frozen), sink).await
 }
 
 /// GETs `uri` from `peer` and hands the body to `sink` on a blocking thread, with the
@@ -106,49 +123,127 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
     peer: NodeId,
     uri: &str,
     progress: &Progress,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     sink: impl FnOnce(Option<u64>, bridge::ChannelReader) -> Result<T, PullError> + Send + 'static,
 ) -> Result<T, PullError> {
+    let once = (Duration::ZERO, || false);
+    pull_resuming(sh, peer, uri, progress, cancel, once, sink).await
+}
+
+/// The answer to a GET: its stream, the session it came on, and what its head says.
+struct Answer {
+    f: Framed,
+    link: Link,
+    status: u16,
+    len: Option<u64>,
+    /// The version of the file, if the holder tells it (older ones do not).
+    etag: Option<String>,
+}
+
+/// Sends the GET; `from` = go on at this byte of that version.
+async fn ask(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    uri: &str,
+    from: Option<(u64, &str)>,
+) -> Result<Answer, PullError> {
     let (stream, link) = sh
         .open(peer)
         .await
         .map_err(|_| PullError::Offline { moved: false })?;
-    let lost = |moved: bool| {
-        let sh = sh.clone();
-        let link = link.clone();
-        async move {
-            let _ = sh.cmd.send(Cmd::Reset(peer, Some(link))).await;
-            PullError::Offline { moved }
-        }
-    };
     let mut f = Framed::new(stream);
     let head = ReqHead {
         method: "GET".into(),
         uri: uri.into(),
-        headers: vec![],
+        headers: from.map_or(vec![], |(at, etag)| {
+            vec![
+                ("range".into(), format!("bytes={at}-")),
+                ("if-range".into(), etag.into()),
+            ]
+        }),
     };
     if f.send_head(&head).await.is_err() || f.finish().await.is_err() {
-        return Err(lost(false).await);
+        return Err(lost(sh, peer, &link, false).await);
     }
     let resp: RespHead = match tokio::time::timeout(HEAD_TIMEOUT, f.read_head()).await {
         Ok(Ok(h)) => h,
-        _ => return Err(lost(false).await),
+        _ => return Err(lost(sh, peer, &link, false).await),
     };
-    if resp.status != 200 {
+    if !matches!(resp.status, 200 | 206) {
         let msg = error_message(&mut f).await;
         return Err(PullError::Refused {
             status: resp.status,
             msg,
         });
     }
-    let total = resp
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<u64>().ok());
+    let header = |name: &str| {
+        let h = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name));
+        h.map(|(_, v)| v.clone())
+    };
+    Ok(Answer {
+        f,
+        link,
+        status: resp.status,
+        len: header("content-length").and_then(|v| v.parse().ok()),
+        etag: header("etag"),
+    })
+}
+
+/// Drops the session a transfer broke on.
+async fn lost(sh: &Shared, peer: NodeId, link: &Link, moved: bool) -> PullError {
+    let _ = sh.cmd.send(Cmd::Reset(peer, Some(link.clone()))).await;
+    PullError::Offline { moved }
+}
+
+/// Asks for the rest of a file from byte `got` until the holder answers or time is up.
+async fn ask_rest(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    uri: &str,
+    (got, total, etag): (u64, u64, &str),
+    give_up: Instant,
+) -> Result<Answer, PullError> {
+    loop {
+        match ask(sh, peer, uri, Some((got, etag))).await {
+            Ok(a) if a.status == 206 && a.len == Some(total - got) => return Ok(a),
+            Ok(a) => {
+                a.f.reset().await;
+                return Err(PullError::Changed);
+            }
+            Err(PullError::Offline { .. }) if Instant::now() < give_up => {
+                tokio::time::sleep(ASK_AGAIN).await;
+            }
+            Err(PullError::Offline { .. }) => return Err(PullError::Offline { moved: true }),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`pull_stream`] that goes on where it stopped when the holder is back within `wait`.
+/// `sink` keeps what it has and waits for the rest, unless
+/// `frozen` (the store is needed for something else). Not after a restart of this app.
+async fn pull_resuming<T: Send + 'static>(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    uri: &str,
+    progress: &Progress,
+    mut cancel: watch::Receiver<bool>,
+    (wait, frozen): (Duration, impl Fn() -> bool),
+    sink: impl FnOnce(Option<u64>, bridge::ChannelReader) -> Result<T, PullError> + Send + 'static,
+) -> Result<T, PullError> {
+    let mut a = ask(sh, peer, uri, None).await?;
+    if a.status != 200 {
+        a.f.reset().await;
+        return Err(PullError::Cut);
+    }
+    let total = a.len;
     if let Some(t) = total {
         progress.total.store(t, Ordering::Relaxed);
     }
+    let version = total.zip(a.etag.take()).filter(|_| !wait.is_zero());
     let (feed, reader) = bridge::channel();
     let writer = tokio::task::spawn_blocking(move || sink(total, reader));
     let cancelled = async {
@@ -158,11 +253,20 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
         }
     };
     tokio::pin!(cancelled);
+    let freeze = async {
+        while !frozen() {
+            tokio::time::sleep(FROZEN_EVERY).await;
+        }
+    };
+    tokio::pin!(freeze);
     let mut got = 0u64;
+    // Where the last cut was and until when to wait: only bytes that arrived buy more time.
+    let mut cut: Option<(u64, Instant)> = None;
     let outcome: Result<(), PullError> = loop {
         tokio::select! {
             _ = &mut cancelled => break Err(PullError::Cancelled),
-            r = sh.next_chunk(&peer, &mut f) => match r {
+            _ = &mut freeze => break Err(PullError::Files(FilesError::Moving)),
+            r = sh.next_chunk(&peer, &mut a.f) => match r {
                 Ok(Some(c)) => {
                     got += c.len() as u64;
                     if total.is_some_and(|t| got > t) {
@@ -179,7 +283,34 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
                     }
                     break Ok(());
                 }
-                Err(_) => break Err(lost(got > 0).await),
+                Err(_) => {
+                    let gone = lost(sh, peer, &a.link, got > 0).await;
+                    let Some((t, etag)) = version.as_ref().filter(|v| got > 0 && got < v.0) else {
+                        break Err(gone);
+                    };
+                    let (again, give_up) = match cut {
+                        Some((at, until)) if at == got => (true, until),
+                        _ => (false, Instant::now() + wait),
+                    };
+                    cut = Some((got, give_up));
+                    if again && Instant::now() >= give_up {
+                        break Err(gone);
+                    }
+                    let rest = async {
+                        if again {
+                            tokio::time::sleep(ASK_AGAIN).await;
+                        }
+                        ask_rest(sh, peer, uri, (got, *t, etag), give_up).await
+                    };
+                    a = tokio::select! {
+                        _ = &mut cancelled => break Err(PullError::Cancelled),
+                        _ = &mut freeze => break Err(PullError::Files(FilesError::Moving)),
+                        r = rest => match r {
+                            Ok(a) => a,
+                            Err(e) => break Err(e),
+                        },
+                    };
+                }
             },
         }
     };
@@ -189,7 +320,7 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
             writer.await.map_err(|_| PullError::Internal)?
         }
         Err(e) => {
-            f.reset().await;
+            a.f.reset().await;
             feed.fail("transfer stopped").await;
             let _ = writer.await; // removes the temp file
             Err(e)

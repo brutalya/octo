@@ -234,6 +234,70 @@ async fn pair(a: &N, b: &N, full: bool) {
     panic!("peer never online");
 }
 
+/// A TCP proxy before the relay whose connections can be cut and refused for a while.
+struct Wire {
+    url: String,
+    up: tokio::sync::watch::Sender<bool>,
+}
+
+async fn wire(relay_url: &str) -> Wire {
+    let to = relay_url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/relay")
+        .to_string();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/relay", l.local_addr().unwrap());
+    let (up, state) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let (to, mut state) = (to.clone(), state.clone());
+            tokio::spawn(async move {
+                if !*state.borrow() {
+                    return;
+                }
+                let mut s = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {}
+                    _ = state.wait_for(|up| !*up) => {}
+                }
+            });
+        }
+    });
+    Wire { url, up }
+}
+
+/// Two paired devices; the first reaches the relay through a [`Wire`].
+async fn two_wired(full: bool, resume_wait: Duration) -> (N, N, String, Wire) {
+    let url = relay().await;
+    let w = wire(&url).await;
+    let opts = NodeOpts {
+        connect_timeout: Duration::from_millis(1500),
+        resume_wait,
+        ..Default::default()
+    };
+    let a = start_with(&w.url, "alpha", opts).await;
+    let b = start(&url, "beta").await;
+    pair(&a, &b, full).await;
+    let id_b = b.id().await;
+    (a, b, id_b, w)
+}
+
+impl N {
+    /// Waits until a transfer has moved some bytes, and returns how many.
+    async fn moving(&self, id: &str) -> u64 {
+        for _ in 0..1000 {
+            let t = self.transfer(id).await;
+            assert_eq!(t["reason"], Value::Null, "{t}");
+            let done = t["bytes_done"].as_u64().unwrap_or(0);
+            if done > 0 {
+                return done;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("transfer {id} never moved");
+    }
+}
+
 async fn two(full: bool) -> (N, N, String) {
     let url = relay().await;
     let a = start(&url, "alpha").await;
@@ -416,8 +480,197 @@ async fn private_files_never_land_in_public() {
 }
 
 #[tokio::test]
+async fn a_cut_transfer_goes_on_where_it_stopped() {
+    for space in ["public", "private"] {
+        let (a, b, id_b, w) = two_wired(true, Duration::from_secs(60)).await;
+        let data = sample(BIG);
+        let s = b
+            .upload_to(&format!("/api/files/{space}"), "big.bin", &data)
+            .await;
+        assert!(s.is_success());
+        let id = fetch(
+            &a,
+            json!({"space": space, "path": "big.bin", "from": [id_b]}),
+        )
+        .await;
+        a.moving(&id).await;
+        w.up.send_replace(false);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let cut = a.transfer(&id).await;
+        assert_eq!(cut["state"], "running", "it waits: {cut}");
+        let before = cut["bytes_done"].as_u64().unwrap();
+        assert!(before > 0 && before < BIG as u64, "cut on the way: {cut}");
+        w.up.send_replace(true);
+        let seen = a.settle(&id).await;
+        assert_eq!(seen.last().unwrap()["state"], "done", "{:?}", seen.last());
+        assert!(
+            seen.iter()
+                .all(|t| t["bytes_done"].as_u64().unwrap() >= before),
+            "{space}: it never starts over"
+        );
+        let (_, got) = a
+            .raw(&format!("/api/files/{space}/content?path=big.bin"))
+            .await;
+        assert!(got == data, "{space}: the file is whole");
+        assert!(leftovers(a.dir.path()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_cut_transfer_never_joins_two_versions_of_a_file() {
+    let (a, b, id_b, w) = two_wired(false, Duration::from_secs(60)).await;
+    b.upload_to("/api/files/public", "big.bin", &sample(BIG))
+        .await;
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    a.moving(&id).await;
+    w.up.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let r = b
+        .call("DELETE", "/api/files/public?path=big.bin", None)
+        .await;
+    assert!(r.status().is_success());
+    let s = b
+        .upload_to("/api/files/public", "big.bin", &vec![7; BIG])
+        .await;
+    assert!(s.is_success());
+    w.up.send_replace(true);
+    let last = a.settle(&id).await.pop().unwrap();
+    assert_eq!(last["state"], "failed", "{last}");
+    assert_eq!(last["reason"], "the file changed on beta", "{last}");
+    let (s, _) = a.raw("/api/files/public/content?path=big.bin").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(leftovers(a.dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_transfer_waiting_for_its_holder_can_be_cancelled() {
+    let (a, b, id_b, w) = two_wired(false, Duration::from_secs(60)).await;
+    b.upload_to("/api/files/public", "big.bin", &sample(BIG))
+        .await;
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    a.moving(&id).await;
+    w.up.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let r = a
+        .call("DELETE", &format!("/api/transfers/{id}"), None)
+        .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let last = tokio::time::timeout(Duration::from_secs(5), a.settle(&id))
+        .await
+        .expect("cancelled at once")
+        .pop()
+        .unwrap();
+    assert_eq!(last["state"], "cancelled", "{last}");
+    assert!(leftovers(a.dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_transfer_waiting_for_its_holder_gives_way_to_a_move_of_the_public_folder() {
+    let (a, b, id_b, w) = two_wired(false, Duration::from_secs(60)).await;
+    b.upload_to("/api/files/public", "big.bin", &sample(BIG))
+        .await;
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    a.moving(&id).await;
+    w.up.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let files = a.hub.files().clone();
+    let frozen = tokio::task::spawn_blocking(move || files.set_public_moving(true));
+    tokio::time::timeout(Duration::from_secs(5), frozen)
+        .await
+        .expect("the move does not wait for the holder")
+        .unwrap();
+    let last = a.settle(&id).await.pop().unwrap();
+    assert_eq!(last["state"], "failed", "{last}");
+}
+
+#[tokio::test]
+async fn a_holder_that_cannot_read_on_ends_the_transfer() {
+    let (a, b, id_b, _w) = two_wired(true, Duration::from_secs(3)).await;
+    b.upload_to("/api/files/private", "big.bin", &sample(BIG))
+        .await;
+    // One damaged byte in the middle of the encrypted file.
+    let mut dirs = vec![b.dir.path().to_path_buf()];
+    let mut blob = None;
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let e = e.unwrap();
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            } else if e.metadata().unwrap().len() > BIG as u64 {
+                blob = Some(e.path());
+            }
+        }
+    }
+    let blob = blob.expect("the encrypted file");
+    let mut raw = std::fs::read(&blob).unwrap();
+    raw[BIG / 2] ^= 1;
+    std::fs::write(&blob, raw).unwrap();
+    let id = fetch(
+        &a,
+        json!({"space": "private", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    let last = tokio::time::timeout(Duration::from_secs(25), a.settle(&id))
+        .await
+        .expect("it does not ask for ever")
+        .pop()
+        .unwrap();
+    assert_eq!(last["state"], "failed", "{last}");
+    assert!(leftovers(a.dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn only_a_resume_of_the_same_version_gets_the_rest() {
+    let (a, _b, _) = two(false).await;
+    let data = sample(300_000);
+    for space in ["public", "private"] {
+        a.upload_to(&format!("/api/files/{space}"), "f.bin", &data)
+            .await;
+        let get = |range: Option<(&'static str, String)>| {
+            let mut b = Request::builder().uri(format!("/api/files/{space}/content?path=f.bin"));
+            if let Some((r, tag)) = range {
+                b = b.header("range", r).header("if-range", tag);
+            }
+            a.app.clone().oneshot(b.body(Body::empty()).unwrap())
+        };
+        let tag = get(None).await.unwrap().headers()["etag"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let r = get(Some(("bytes=70001-", tag.clone()))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers()["content-range"], "bytes 70001-299999/300000");
+        assert_eq!(r.headers()["content-length"], "229999");
+        let rest = r.into_body().collect().await.unwrap().to_bytes();
+        assert!(rest[..] == data[70_001..], "{space}");
+        for (range, tag) in [
+            ("bytes=70001-", "\"other\"".to_string()),
+            ("bytes=300000-", tag.clone()),
+            ("bytes=1-5", tag),
+        ] {
+            let r = get(Some((range, tag))).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{range}");
+            let all = r.into_body().collect().await.unwrap().to_bytes();
+            assert!(all[..] == data[..], "{space} {range}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_interrupted_transfer_ends_failed_with_a_reason_and_leaves_nothing() {
-    let (a, b, id_b) = two(false).await;
+    let (a, b, id_b, _wire) = two_wired(false, Duration::from_secs(1)).await;
     b.upload_to("/api/files/public", "big.bin", &sample(BIG))
         .await;
     let id = fetch(

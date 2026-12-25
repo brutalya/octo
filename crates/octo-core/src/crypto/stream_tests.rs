@@ -149,3 +149,37 @@ fn a_reader_with_tiny_reads_works() {
     d.read_to_end(&mut out).unwrap();
     assert_eq!(out, plain);
 }
+
+#[test]
+fn reading_goes_on_from_any_byte_and_still_checks_what_it_reads() {
+    let key = Key([7; 32]);
+    for len in [1, SEGMENT, SEGMENT + 1, 3 * SEGMENT, 3 * SEGMENT + 5] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut w = Encryptor::new(&key, b"aad", Vec::new()).unwrap();
+        w.write_all(&data).unwrap();
+        let ct = w.finish().unwrap();
+        for at in [0, 1, SEGMENT - 1, SEGMENT, SEGMENT + 1, len - 1, len] {
+            if at > len {
+                continue;
+            }
+            let mut r = Decryptor::new(&key, b"aad", io::Cursor::new(&ct)).unwrap();
+            r.skip_to(at as u64).unwrap();
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest).unwrap();
+            assert!(rest == data[at..], "{at} of {len}");
+        }
+        let mut r = Decryptor::new(&key, b"aad", io::Cursor::new(&ct)).unwrap();
+        assert!(r.skip_to(len as u64 + 1).is_err());
+    }
+    // A segment put in another's place, and a cut end, fail as they do from the start.
+    let mut w = Encryptor::new(&key, b"aad", Vec::new()).unwrap();
+    w.write_all(&vec![1; 3 * SEGMENT]).unwrap();
+    let ct = w.finish().unwrap();
+    let mut swapped = ct.clone();
+    swapped.copy_within(HEADER_LEN..HEADER_LEN + CT_SEGMENT, HEADER_LEN + CT_SEGMENT);
+    for bad in [&swapped[..], &ct[..HEADER_LEN + 2 * CT_SEGMENT]] {
+        let mut r = Decryptor::new(&key, b"aad", io::Cursor::new(bad)).unwrap();
+        let read = r.skip_to(SEGMENT as u64 + 1);
+        assert!(read.and_then(|()| r.read_to_end(&mut Vec::new())).is_err());
+    }
+}

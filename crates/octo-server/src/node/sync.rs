@@ -141,6 +141,7 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
             &e.path,
             &progress,
             cancel.clone(),
+            Duration::ZERO,
         )
         .await;
         match res {

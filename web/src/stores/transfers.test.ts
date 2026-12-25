@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { useTransfersStore, POLL_MS } from './transfers';
+import { listenForRetry, useTransfersStore, POLL_MS } from './transfers';
 import { useFilesStore } from './files';
 import type { TransferView } from '../api/transfers';
 
@@ -36,6 +36,18 @@ afterEach(() => {
 });
 
 describe('transfers store', () => {
+  it('Retry in the Android notification starts the named failed transfers again', async () => {
+    const s = server();
+    s.list = [view({ id: 't7', path: 'a.bin', to_path: 'a.bin', state: 'failed', total: 5 }), view({ id: 't8', state: 'failed' })];
+    const stop = listenForRetry();
+    window.dispatchEvent(new CustomEvent('octo-retry', { detail: ['t7'] }));
+    await vi.advanceTimersByTimeAsync(0);
+    stop();
+    const asked = s.calls.filter(([url]) => url === '/api/files/fetch');
+    expect(asked).toHaveLength(1);
+    expect(JSON.parse(asked[0][1]?.body as string)).toMatchObject({ path: 'a.bin', size: 5 });
+  });
+
   it('start asks the server to pull the file and polls it until it lands; then the tree reloads and onDone runs', async () => {
     const s = server();
     const load = vi.fn(async () => {});
@@ -46,7 +58,7 @@ describe('transfers store', () => {
     expect(id).toBe('t1');
     const [url, init] = s.calls[0];
     expect(url).toBe('/api/files/fetch');
-    expect(JSON.parse(init?.body as string)).toEqual({ space: 'public', path: 'big.bin', from: ['lin'] });
+    expect(JSON.parse(init?.body as string)).toEqual({ space: 'public', path: 'big.bin', from: ['lin'], size: 100 });
     expect(state().list[0].bytes_done).toBe(10);
     expect(state().batch).toEqual(['t1']);
 

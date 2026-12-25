@@ -10,6 +10,8 @@ export type FetchRequest = {
   /** Where it lands here (default: the same space and path). */
   to_space?: Space;
   to_path?: string;
+  /** What the caller knows of the size, until the holder announces it. */
+  size?: number;
 };
 
 export type TransferState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';

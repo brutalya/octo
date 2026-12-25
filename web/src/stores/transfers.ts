@@ -54,6 +54,19 @@ interface TransfersState {
 
 export const active = (t: { state: string }) => t.state === 'queued' || t.state === 'running';
 
+/** Android: Retry in the notification of failed transfers (octo-desktop/src/transfers.rs) opens the app. */
+export function listenForRetry(): () => void {
+  const onRetry = (e: Event) => {
+    const { refresh, retry } = useTransfersStore.getState();
+    const ids = (e as CustomEvent<string[]>).detail;
+    void refresh().then(async () => {
+      for (const id of ids) await retry(id).catch(() => {}); // it stays listed as failed
+    });
+  };
+  window.addEventListener('octo-retry', onRetry);
+  return () => window.removeEventListener('octo-retry', onRetry);
+}
+
 /** The size of a transfer: announced by the holder, else what the tree said. */
 export const sizeOf = (t: TransferView) => t.total || sizes.get(t.id) || 0;
 
@@ -135,7 +148,7 @@ export const useTransfersStore = create<TransfersState>((set, get) => {
     batch: [],
     free: { public: null, private: null },
     start: async (req, size, onDone, onEnd) => {
-      const id = await api.fetchFile(req);
+      const id = await api.fetchFile({ ...req, size });
       // The same id again: the pull was already on its way; its first callers keep theirs.
       const known = requests.get(id);
       requests.set(id, { req, size, onDone: [...(known?.onDone ?? []), ...(onDone ? [onDone] : [])] });

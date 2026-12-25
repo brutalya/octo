@@ -78,6 +78,8 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             &format!("http://{}", server.addr),
         ))
         .build()?;
+    #[cfg(target_os = "android")]
+    crate::transfers::watch(&handle, server.node.clone());
     app.manage(Mutex::new(Some(server)));
     Ok(())
 }
@@ -102,7 +104,9 @@ fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<t
 
 #[cfg(target_os = "android")]
 fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    builder.plugin(folders::plugin())
+    builder
+        .plugin(folders::plugin())
+        .plugin(crate::transfers::plugin())
 }
 
 #[cfg(all(mobile, not(target_os = "android")))]
