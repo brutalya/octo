@@ -849,7 +849,7 @@ pub fn valid_id(s: &str) -> bool {
     s.len() == 26 && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     const ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = [0u8; 16];
     rand::fill(&mut b[..]);
