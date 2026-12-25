@@ -1,10 +1,25 @@
 # Storage: Public and Private on all own devices
 
-Status: draft, not built. Decided by the owner on 2026-12-25: storage is a function of a device, not an access level; Private is one common list, like Public; two ways to delete, with a configurable period for deleted files. Points marked **Open** are not decided.
+Status: draft, not built. Decided by the owner on 2026-12-25: storage is a function of a device, not an access level; Private is one common list, like Public; two ways to delete, with a configurable period for deleted files.
 
 ## Goal
 
 A file added to Private on the phone uploads by itself to a storage device. The laptop sees it at once and gets it at any time, with the phone off. The storage device cannot open files and sees no names.
+
+## Rules
+
+The whole file logic. Proposed to the owner on 2026-12-25; once accepted, a feature that needs another rule is a UI question or is not built.
+
+1. **One list per space.** Every device with access sees the same files, wherever the content is.
+2. **A device has the content or it does not.** It gets it on request or by auto-sync. Removing it from a device changes nothing for the others, and the last copy cannot be removed this way.
+3. **A storage device has everything.** It is not a special mode: it is a device that always holds all content of the spaces it keeps (Private sealed).
+4. **A change makes a new version, never overwrites.** The newest is shown, the replaced one is kept for the period. Two devices changed the same file apart from each other: both stay in the list, the second as `<name> (<device>).<ext>`.
+5. **Only Delete everywhere deletes.** The file is kept for the period (30 days by default), then it is gone. Settings, access changes, going offline, reinstalling or errors never delete.
+6. **Public and Private follow the same rules.** They differ only in encryption and in who may read: devices and AI models.
+
+Consequences: no separate shared folders (their files move into the common Private, after asking), no per-file sync settings, no public links, no joint editing, no merging of contents.
+
+How it is held: the rules are written as tests before the engine. A simulation runs random adds, changes, deletes, disconnects, crashes and restarts on several devices and checks after each run that all lists are equal and that no content is gone except by rule 5.
 
 ## Private and Public
 
@@ -74,13 +89,10 @@ This is the one exception to file immunity in private-folders.md: an explicit De
 - Taking access away does not erase what a device already has. Storage data readable with the master key stays readable to a device that kept the key, if it can also reach the blobs; a storage device serves only devices with full access.
 - Known limit: a storage device can withhold data or serve an old index. It cannot forge or read anything.
 
-## Open
+## Later
 
-- **Previous versions** (proposal). Keep the replaced content of a changed file for the same period as deleted files, in both spaces. Without it a file spoiled by an agent or a program is spoiled in the backup too.
-- **Two storage devices** (proposal). Allowed from the start, each complete on its own.
-- **Shared folders.** With one common list, sharing a folder with chosen full devices loses its purpose. Proposal: move them into the common Private and remove the feature. This shows their files to every device with full access, so the move asks first.
-- **First merge.** Different files at the same path on two devices: proposal, keep both, the second as `<name> (<device>).<ext>`.
-- Private chats on storage: later.
+- Private chats on storage.
+- Finer rules for which AI model may read what.
 
 ## Steps
 
