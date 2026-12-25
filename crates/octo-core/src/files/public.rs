@@ -225,13 +225,23 @@ impl PublicFiles {
 
     /// The file's size and an open handle to stream it from.
     pub fn open_read(&self, path: &str) -> Result<(u64, fs::File), FilesError> {
+        self.open_version(path).map(|(len, _, f)| (len, f))
+    }
+
+    /// [`open_read`](Self::open_read) with a tag of the file's version: it differs once the
+    /// file was written again.
+    pub(super) fn open_version(&self, path: &str) -> Result<(u64, String, fs::File), FilesError> {
         let (_, p) = self.target(path)?;
         match fs::metadata(&p) {
             Ok(md) if md.is_dir() => Err(FilesError::IsDir),
             Ok(_) => {
                 let f = fs::File::open(&p).map_err(not_found)?;
-                let len = f.metadata()?.len();
-                Ok((len, f))
+                let md = f.metadata()?;
+                let nanos = md
+                    .modified()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                Ok((md.len(), format!("{}-{nanos}", md.len()), f))
             }
             Err(e) => Err(not_found(e)),
         }

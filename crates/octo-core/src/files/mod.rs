@@ -10,6 +10,7 @@ use path::PathError;
 use private::{BlobReader, PrivateFiles};
 use public::PublicFiles;
 use serde::Serialize;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -33,6 +34,16 @@ pub struct FileEntry {
     /// Unix milliseconds.
     #[ts(type = "number")]
     pub modified: i64,
+}
+
+/// A file opened to be read (see [`Files::open_from`]).
+pub struct OpenFile {
+    pub size: u64,
+    /// Tag of this version of the file: another one once it was written again.
+    pub version: String,
+    /// The byte that `reader` begins at.
+    pub start: u64,
+    pub reader: BlobReader,
 }
 
 /// A Private entry with the BLAKE2s-256 hex of its plaintext (empty for a directory).
@@ -261,16 +272,40 @@ impl Files {
 
     /// The size and a reader of `path`; private files are decrypted as they are read.
     pub fn open_read(&self, space: Space, path: &str) -> Result<(u64, BlobReader), FilesError> {
-        match space {
+        self.open_from(space, path, |_, _| 0)
+            .map(|o| (o.size, o.reader))
+    }
+
+    /// Opens `path` to read it from the byte that `start` picks, given the size and the tag of
+    /// the version found (at most the size): a cut transfer goes on where it stopped.
+    pub fn open_from(
+        &self,
+        space: Space,
+        path: &str,
+        start: impl FnOnce(u64, &str) -> u64,
+    ) -> Result<OpenFile, FilesError> {
+        let (size, version, start, reader): (_, _, _, BlobReader) = match space {
             Space::Public => {
-                let (n, f) = self.public().open_read(path)?;
-                Ok((
-                    n,
-                    Box::new(std::io::BufReader::with_capacity(128 * 1024, f)),
-                ))
+                let (size, version, mut f) = self.public().open_version(path)?;
+                let start = start(size, &version).min(size);
+                f.seek(SeekFrom::Start(start))?;
+                let r = Box::new(std::io::BufReader::with_capacity(128 * 1024, f));
+                (size, version, start, r)
             }
-            Space::Private => self.private()?.open_read(path),
-        }
+            Space::Private => {
+                let (size, version, mut r) = self.private()?.open_version(path)?;
+                let start = start(size, &version).min(size);
+                // Every chunk is authenticated in order, so the start is read and dropped.
+                std::io::copy(&mut r.by_ref().take(start), &mut std::io::sink())?;
+                (size, version, start, r)
+            }
+        };
+        Ok(OpenFile {
+            size,
+            version,
+            start,
+            reader,
+        })
     }
 
     fn space_dir(&self, space: Space) -> Result<std::path::PathBuf, FilesError> {

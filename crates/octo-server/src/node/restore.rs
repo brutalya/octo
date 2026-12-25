@@ -318,7 +318,7 @@ fn stops_restore(e: &PullError) -> bool {
         PullError::Refused { status, .. } => *status != 404,
         PullError::Files(f) => matches!(f, FilesError::NoSpace { .. }),
         PullError::Offline { .. } | PullError::Cancelled | PullError::Internal => true,
-        PullError::Cut | PullError::Share(_) => false,
+        PullError::Cut | PullError::Changed | PullError::Share(_) => false,
     }
 }
 

@@ -423,6 +423,12 @@ impl PrivateFiles {
     /// The plaintext size and a reader that decrypts as it goes (bounded memory for chunked
     /// blobs). A read error of kind `InvalidData` means tampered or truncated data.
     pub fn open_read(&self, path: &str) -> Result<(u64, BlobReader), FilesError> {
+        self.open_version(path).map(|(size, _, r)| (size, r))
+    }
+
+    /// [`open_read`](Self::open_read) with a tag of the file's version (its blob's random id,
+    /// new with every write).
+    pub(super) fn open_version(&self, path: &str) -> Result<(u64, String, BlobReader), FilesError> {
         let path = non_root(path)?;
         let mut attempt = 0;
         loop {
@@ -442,7 +448,7 @@ impl PrivateFiles {
                 {
                     attempt += 1;
                 }
-                r => return r.map(|r| (size, r)),
+                r => return r.map(|r| (size, id, r)),
             }
         }
     }

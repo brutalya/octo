@@ -319,7 +319,8 @@ async fn run(
             let (src, dest) = ((space, path), (to_space, to_path));
             pull::copy_local(sh, src, dest, &progress, cancel.clone()).await
         } else {
-            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, cancel.clone()).await
+            let (stop, wait) = (cancel.clone(), sh.opts.resume_wait);
+            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, stop, wait).await
         };
         match res {
             Ok(_) => {

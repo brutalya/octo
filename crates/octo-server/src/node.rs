@@ -58,8 +58,11 @@ use tower::ServiceExt;
 
 /// Request headers forwarded through the tunnel (the bearer token is deliberately absent).
 const REQ_HEADERS: [&str; 3] = ["content-type", "accept", "content-length"];
+/// Request headers of a pull that goes on after a cut (sent by devices, not by browsers).
+const RESUME_HEADERS: [&str; 2] = ["range", "if-range"];
 /// Response headers the target puts on the wire (the receiving side sanitizes them again).
-const RESP_HEADERS: [&str; 6] = [
+const RESP_HEADERS: [&str; 7] = [
+    "etag",
     "content-type",
     "content-length",
     "cache-control",
@@ -114,6 +117,9 @@ pub struct NodeOpts {
     pub vault_retry: Duration,
     /// How long getting back in with the recovery phrase waits for a member to answer.
     pub recover_wait: Duration,
+    /// How long a file transfer that was cut waits for the holder to come back and goes on
+    /// where it stopped.
+    pub resume_wait: Duration,
 }
 
 impl Default for NodeOpts {
@@ -126,6 +132,7 @@ impl Default for NodeOpts {
             vault_every: VAULT_EVERY,
             vault_retry: VAULT_RETRY,
             recover_wait: Duration::from_secs(20),
+            resume_wait: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -755,6 +762,7 @@ impl Node {
                 &norm,
                 &progress,
                 cancel.clone(),
+                Duration::ZERO,
             )
             .await
             {
