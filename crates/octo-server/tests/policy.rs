@@ -236,6 +236,7 @@ fn path_allow_list_pins_percent_coupling() {
         "/api/files/%70rivate",
         "/api/files/%70rivate/content",
         "/api/settings",
+        "/api/settings/files/open-with",
         "/api/nodes/x",
         "/api/pairing/invite",
         "/api/threads/../settings",
