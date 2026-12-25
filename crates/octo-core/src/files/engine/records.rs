@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// some skew": devices with different clocks must take the same records.
 pub(super) const MAX_TS: u64 = (1 << 53) - 1;
 
+/// Latest clock reading used for a stamp: a clock that is absurdly far ahead still leaves
+/// room for everything made from its stamps.
+pub(super) const MAX_NOW: u64 = MAX_TS / 2;
+
 /// Stamp `(ts, by)`: Unix ms on the device that made it, raised above everything the change
 /// was made from, and that device. A device never uses a stamp twice.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -157,8 +161,16 @@ impl Records {
         if !valid_node(&h.node) || h.seq > MAX_TS {
             return false;
         }
-        match self.holdings.get(&h.node) {
-            Some(x) if (x.seq, x) >= (h.seq, h) => false,
+        match self.holdings.get_mut(&h.node) {
+            Some(x) if x.seq > h.seq => false,
+            // the same state of a storage device, as devices that know different content
+            // understood it: both are right
+            Some(x) if x.seq == h.seq => {
+                let before = (x.files.len(), x.leaving.len());
+                x.files.extend(h.files.iter().cloned());
+                x.leaving.extend(h.leaving.iter().cloned());
+                before != (x.files.len(), x.leaving.len())
+            }
             _ => {
                 self.holdings.insert(h.node.clone(), h.clone());
                 true

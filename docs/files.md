@@ -41,11 +41,13 @@ Private storage needs the master key, so turning it on without a recovery phrase
 
 One engine in `octo-core` (`files/engine`), without network, disk or UI, for both spaces. It takes over the model of share units:
 
-- **Entry**: a stable random `file_id` with versions `{ver, parents, path, size, modified, hash, device}`. More than one parent when the same content was at one path in several entries. A change, rename or move is a new version. `ver` is always above its parent's, whatever the clock says.
+- **Entry**: a stable random `file_id` with versions `{ver, parents, path, size, modified, hash, device}`. More than one parent when the same content was at one path in several entries. A change, rename or move is a new version. A change is made from the version the device had: with an update still on its way, both stay. `ver` is always above its parent's, whatever the clock says.
 - **Holdings**: which content each device and storage device has. Written only by its owner.
 - **Deletion record**: `{file_id, seen, ts, by}`, `seen` = the versions known when it was made. `seen` lists the current versions and covers what they replaced; deleting one of two diverged versions leaves the other. A version not in `seen` (edited offline meanwhile) brings the file back: an edit beats a delete. The record stays after the content is gone, so a device that was away for long does not bring the file back.
 - **Merge** is commutative and repeatable: the same records in any order give the same list.
 - **Same path, different entries**: same content becomes one entry; otherwise both stay: the one that began first keeps the name, also after later edits, and the other gets its device's name. A file at a path that is also a folder gets it too. A name a device cannot store (letter case, reserved characters) gets a local name there; the list keeps the real one.
+
+**What the user saw.** Names of files that share a path move on when one of them goes, so every action on a file carries the version shown; if another file or version is there now, it is refused. A restored file does not take the name of one that is there.
 
 **Time.** Each device counts the period itself, from when it learned of the change. A wrong clock on another device cannot shorten it, and a jump of its own clock counts as one day at most. No record is refused because of its time: devices with different clocks would end with different lists.
 
@@ -58,7 +60,7 @@ One engine in `octo-core` (`files/engine`), without network, disk or UI, for bot
 - Private content is sealed under a key derived from the master key, with ids that reveal nothing (as the vault today).
 - Each device with access writes only its own sealed copy of the records; a reader opens all and merges them. No concurrent writes, and a stale copy hides nothing.
 - What only another storage device has is passed on by a device with access, so each one is complete.
-- A device purges only after merging all records on the storage device; if they changed since, it reads them again. If one cannot be read, nothing is purged.
+- A device purges only after merging all records on the storage device; if they changed since, it reads them again. If one cannot be read, nothing is purged; the records of a device that left the network can be dropped.
 - **Nothing is removed because a list does not mention it.** `retain` (keep only these) is replaced by `purge` (delete these): only content of files deleted everywhere or versions replaced, after the period, used by no other entry. Each storage device is told separately, when it is online.
 - Turning storage off stops uploads and keeps the data. "Delete stored files..." is a separate, confirmed action and names what is lost if other devices do not have it.
 - With no storage device, deleted files and old versions stay on the devices that held them, for the same period.

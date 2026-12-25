@@ -13,11 +13,11 @@ mod storage;
 
 pub use names::{Item, NameRules, items, local_paths};
 pub use records::{Deletion, Entry, Holding, Records, Ref, Ver, Version};
-pub use storage::{Changed, SealedRecords, Storage};
+pub use storage::{Changed, Purge, SealedRecords, Storage};
 
 use crate::files::path::{PathError, normalize};
-use names::{parents, under};
-use records::MAX_TS;
+use names::{clean, free, parents, under};
+use records::{MAX_NOW, MAX_TS};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -57,6 +57,9 @@ pub enum EngineError {
     NotFound,
     #[error("already exists")]
     Taken,
+    /// Another file, or a newer version, is at the path than the one the user saw.
+    #[error("the file changed meanwhile")]
+    Changed,
     #[error("this device does not have the content")]
     NotHere,
     #[error("a storage device keeps everything")]
@@ -66,6 +69,9 @@ pub enum EngineError {
     Promised,
     #[error("the folder of this device is not available")]
     Stopped,
+    /// No stamp above the version it is made from is left (a broken clock made that one).
+    #[error("the version cannot be replaced")]
+    Stamp,
     #[error("invalid content or id")]
     Invalid,
     #[error(transparent)]
@@ -94,6 +100,14 @@ pub enum Removal {
     Done,
     /// Ask a holder; its answer goes to [`Engine::confirmed`] or [`Engine::refused`].
     Ask(Ask),
+}
+
+/// Content of a file as found on the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Content {
+    pub hash: String,
+    pub size: u64,
+    pub modified: i64,
 }
 
 /// Missing content this device should have.
@@ -168,6 +182,9 @@ pub struct Engine {
     /// means nothing.
     #[serde(skip)]
     pending: BTreeMap<String, Pending>,
+    /// Last content offered by [`Engine::release`]: the next call goes on after it.
+    #[serde(skip)]
+    released: String,
 }
 
 impl Engine {
@@ -194,6 +211,7 @@ impl Engine {
             promises: vec![],
             stopped: false,
             pending: BTreeMap::new(),
+            released: String::new(),
         }
     }
 
@@ -203,6 +221,14 @@ impl Engine {
 
     pub fn rev(&self) -> u64 {
         self.rev
+    }
+
+    /// A storage device has records of this device at `rev`, from before it was restored from
+    /// a copy: merge them, then go on above.
+    pub fn rev_above(&mut self, rev: u64) {
+        if self.rev <= rev {
+            self.rev = rev + 1;
+        }
     }
 
     pub fn set_autosync(&mut self, on: bool) {
@@ -240,7 +266,7 @@ impl Engine {
 
     /// After `records` changed: notes what is no longer current and which promises are met.
     fn changed(&mut self, now: u64) {
-        self.rev = now.min(MAX_TS).max(self.rev + 1);
+        self.rev = now.min(MAX_NOW).max(self.rev + 1);
         let live: HashSet<Ref> = self.records.live().into_iter().map(|(r, _)| r).collect();
         for (r, _) in self.records.versions() {
             if !live.contains(&r) && !self.retired.contains_key(&r) {
@@ -256,14 +282,17 @@ impl Engine {
     }
 
     /// A stamp above everything it is made from and every one used here.
-    fn stamp(&mut self, parents: &[Ref], now: u64) -> Ver {
+    fn stamp(&mut self, parents: &[Ref], now: u64) -> Res<Ver> {
         let above = parents.iter().map(|p| p.ver.ts).max().unwrap_or(0);
-        let ts = now.max(above + 1).max(self.last_ts + 1).min(MAX_TS);
+        let ts = now.min(MAX_NOW).max(above + 1).max(self.last_ts + 1);
+        if ts > MAX_TS {
+            return Err(EngineError::Stamp);
+        }
         self.last_ts = ts;
-        Ver {
+        Ok(Ver {
             ts,
             by: self.me.clone(),
-        }
+        })
     }
 
     // ------------------------------------------------------------ this device's content
@@ -287,7 +316,7 @@ impl Engine {
         let h = self.records.holdings.entry(self.me.clone()).or_default();
         h.node = self.me.clone();
         f(h);
-        h.seq = now.min(MAX_TS).max(h.seq + 1);
+        h.seq = now.min(MAX_NOW).max(h.seq + 1);
         let seq = h.seq;
         self.changed(now);
         seq
@@ -332,13 +361,20 @@ impl Engine {
         for h in &gone {
             self.pending.remove(*h);
         }
-        let marks: Vec<Ref> = self
-            .records
-            .live()
-            .into_iter()
-            .filter(|(_, v)| gone.contains(&v.hash))
-            .map(|(r, _)| r)
-            .collect();
+        let mut marks: Vec<Ref> = vec![];
+        for (r, v) in self.records.live() {
+            // while an update is on its way the disk has an earlier version
+            let removed = gone.contains(&v.hash)
+                || (!v.is_dir() && !found.contains(&v.hash) && {
+                    let line = self.records.ancestry(std::slice::from_ref(&r));
+                    let mut had = line.iter().filter_map(|r| self.records.version(r));
+                    had.clone().any(|v| gone.contains(&v.hash))
+                        && !had.any(|v| found.contains(&v.hash))
+                });
+            if removed {
+                marks.push(r);
+            }
+        }
         for r in marks {
             self.marks.insert(r, Mark::Skip);
         }
@@ -348,16 +384,27 @@ impl Engine {
         });
     }
 
-    /// Fetched content is on the disk.
-    pub fn stored(&mut self, hash: &str, net: &Net, now: u64) {
+    /// Fetched content is on the disk. Each call goes through all records: with many files
+    /// give what arrived together.
+    pub fn stored(&mut self, hashes: &[String], net: &Net, now: u64) {
         self.tick(now);
+        let new: HashSet<&String> = hashes.iter().collect();
         let marks = self.marks_of_all();
-        for x in items(&self.records).iter().filter(|x| x.hash == hash) {
+        for x in items(&self.records)
+            .iter()
+            .filter(|x| new.contains(&x.hash))
+        {
             if self.wants(x, &marks, net) {
                 self.marks.insert(x.heads[0].clone(), Mark::Want);
             }
         }
-        self.keep(hash, now);
+        for h in hashes {
+            self.pending.remove(h);
+        }
+        self.hold(now, |h| {
+            h.leaving.retain(|x| !new.contains(x));
+            h.files.extend(hashes.iter().cloned());
+        });
     }
 
     // ------------------------------------------------------------ what the user does
@@ -367,6 +414,25 @@ impl Engine {
             .into_iter()
             .find(|x| x.path == path)
             .ok_or(EngineError::NotFound)
+    }
+
+    /// The item at `path`, if it is the one the user saw: names of files that share a path
+    /// move on when one of them goes.
+    fn seen(&self, path: &str, shown: &Ref) -> Res<Item> {
+        let x = self.find(path)?;
+        if !x.heads.contains(shown) {
+            return Err(EngineError::Changed);
+        }
+        Ok(x)
+    }
+
+    fn check_shown(&self, path: &str, shown: Option<&Ref>) -> Res<()> {
+        match shown {
+            Some(r) => self.seen(path, r).map(|_| ()),
+            // a file must be named by its version
+            None if self.find(path).is_ok_and(|x| !x.is_dir()) => Err(EngineError::Changed),
+            None => Ok(()),
+        }
     }
 
     /// Nothing is at `path` and no file is on the way to it.
@@ -389,15 +455,16 @@ impl Engine {
         r
     }
 
-    /// The file at `path` has this content now: a new version of the item there, or a new
-    /// entry `id` (a fresh [`new_id`]). The content is on this device's disk.
-    #[allow(clippy::too_many_arguments)]
+    /// The file at `path` has this content now, and it is on the disk. `base` is the version
+    /// it was made from: the one this device had at `path` ([`Engine::present`]), which can
+    /// be older than the one in the list. It then becomes a file of its own beside the newer
+    /// one. No `base`: a new file with `id` (a fresh [`new_id`]), or, if the user chose to
+    /// replace the one in the list, a new version of that.
     pub fn write(
         &mut self,
         path: &str,
-        hash: &str,
-        size: u64,
-        modified: i64,
+        content: &Content,
+        base: Option<&Ref>,
         id: &str,
         now: u64,
     ) -> Res<Ref> {
@@ -405,38 +472,60 @@ impl Engine {
         if self.stopped {
             return Err(EngineError::Stopped);
         }
+        let hash = &content.hash;
         if !crate::shares::is_hash(hash) || !crate::shares::valid_id(id) {
             return Err(EngineError::Invalid);
         }
         let path = path_of(path)?;
         let list = items(&self.records);
-        let (id, parents) = match list.iter().find(|x| x.path == path) {
-            Some(x) if x.is_dir() => return Err(EngineError::Taken),
-            Some(x) if x.hash == hash => {
-                let r = x.heads[0].clone();
-                self.marks.insert(r.clone(), Mark::Want);
-                self.keep(hash, now);
-                return Ok(r);
+        let at = list.iter().find(|x| x.path == path);
+        let old = |r: &&Ref| !at.is_some_and(|x| x.heads.contains(r));
+        let (id, parents, same) = match (base.filter(old), at) {
+            (Some(b), _) => {
+                let v = self.records.version(b).ok_or(EngineError::NotFound)?;
+                let same = (v.hash == *hash).then(|| b.clone());
+                (b.file_id.clone(), vec![b.clone()], same)
             }
-            Some(x) => (x.heads[0].file_id.clone(), x.heads.clone()),
-            None => {
+            (None, Some(x)) if x.is_dir() => return Err(EngineError::Taken),
+            (None, Some(x)) => {
+                let same = (x.hash == *hash).then(|| x.heads[0].clone());
+                (x.heads[0].file_id.clone(), x.heads.clone(), same)
+            }
+            (None, None) => {
                 Self::check_free(&list, &path)?;
-                (id.to_string(), vec![])
+                (id.to_string(), vec![], None)
             }
         };
-        let v = Version {
-            ver: self.stamp(&parents, now),
-            parents,
-            path,
-            size,
-            modified,
-            hash: hash.into(),
-            device: self.device.clone(),
+        let r = match same {
+            Some(r) => r,
+            None => {
+                let v = Version {
+                    ver: self.stamp(&parents, now)?,
+                    parents,
+                    path,
+                    size: content.size,
+                    modified: content.modified,
+                    hash: hash.clone(),
+                    device: self.device.clone(),
+                };
+                self.add(&id, v)
+            }
         };
-        let r = self.add(&id, v);
         self.marks.insert(r.clone(), Mark::Want);
         self.keep(hash, now);
         Ok(r)
+    }
+
+    /// The version of the item at `path` whose content this device has: the current one, or
+    /// the newest earlier one while an update is on its way.
+    pub fn present(&self, path: &str) -> Option<Ref> {
+        let x = self.find(path).ok()?;
+        if x.is_dir() || self.holds(&x.hash) {
+            return x.heads.first().cloned();
+        }
+        let line = self.records.ancestry(&x.heads).into_iter();
+        line.filter(|r| self.records.version(r).is_some_and(|v| self.holds(&v.hash)))
+            .max_by(|a, b| a.ver.cmp(&b.ver))
     }
 
     /// Makes a folder as a new entry `id`.
@@ -448,7 +537,7 @@ impl Engine {
         let path = path_of(path)?;
         Self::check_free(&items(&self.records), &path)?;
         let v = Version {
-            ver: self.stamp(&[], now),
+            ver: self.stamp(&[], now)?,
             parents: vec![],
             path,
             size: 0,
@@ -461,9 +550,11 @@ impl Engine {
         Ok(r)
     }
 
-    /// Renames or moves a file, or a folder with everything in it. Returns the new versions.
-    pub fn rename(&mut self, from: &str, to: &str, now: u64) -> Res<Vec<Ref>> {
+    /// Renames or moves a file, or a folder with everything in it. `shown`: the version of
+    /// the file the user saw, none for a folder. Returns the new versions.
+    pub fn rename(&mut self, from: &str, shown: Option<&Ref>, to: &str, now: u64) -> Res<Vec<Ref>> {
         self.tick(now);
+        self.check_shown(from, shown)?;
         let to = path_of(to)?;
         let (moved, rest): (Vec<Item>, Vec<Item>) = items(&self.records)
             .into_iter()
@@ -483,10 +574,10 @@ impl Engine {
             .iter()
             .map(|x| path_of(&format!("{to}{}", &x.path[from.len()..])))
             .collect::<Res<_>>()?;
-        let mut out = vec![];
+        let mut versions = vec![];
         for (x, path) in moved.into_iter().zip(new) {
             let v = Version {
-                ver: self.stamp(&x.heads, now),
+                ver: self.stamp(&x.heads, now)?,
                 path,
                 size: x.size,
                 modified: x.modified,
@@ -494,15 +585,21 @@ impl Engine {
                 device: self.device.clone(),
                 parents: x.heads.clone(),
             };
-            out.push(self.add(&x.heads[0].file_id, v));
+            versions.push((x.heads[0].file_id.clone(), v));
         }
+        let out = versions
+            .into_iter()
+            .map(|(id, v)| self.add(&id, v))
+            .collect();
         self.changed(now);
         Ok(out)
     }
 
-    /// Delete everywhere: a file, or a folder with everything in it.
-    pub fn delete(&mut self, path: &str, now: u64) -> Res<()> {
+    /// Delete everywhere: a file, or a folder with everything in it. `shown` as in
+    /// [`Engine::rename`].
+    pub fn delete(&mut self, path: &str, shown: Option<&Ref>, now: u64) -> Res<()> {
         self.tick(now);
+        self.check_shown(path, shown)?;
         let gone: Vec<Item> = items(&self.records)
             .into_iter()
             .filter(|x| !path.is_empty() && under(&x.path, path))
@@ -514,20 +611,24 @@ impl Engine {
         for r in gone.into_iter().flat_map(|x| x.heads) {
             seen.entry(r.file_id.clone()).or_default().push(r);
         }
+        let mut deletions = vec![];
         for (id, refs) in seen {
-            let d = Deletion {
-                at: self.stamp(&refs, now),
-                seen: refs.into_iter().map(|r| r.ver).collect(),
-            };
+            let at = self.stamp(&refs, now)?;
+            let seen = refs.into_iter().map(|r| r.ver).collect();
+            deletions.push((id, Deletion { at, seen }));
+        }
+        for (id, d) in deletions {
             self.records.add_deletion(&id, &d);
         }
         self.changed(now);
         Ok(())
     }
 
-    /// Brings back a deleted file or an earlier version, as a new version. Its content must
+    /// Brings back an earlier version of the file at `onto`, or a deleted file (no `onto`),
+    /// as a new version. A deleted file never takes the name of one that is there now. The
+    /// content must
     /// be on this device (fetch it first): then no purge elsewhere can take the last copy.
-    pub fn restore(&mut self, r: &Ref, now: u64) -> Res<Ref> {
+    pub fn restore(&mut self, r: &Ref, onto: Option<(&str, &Ref)>, now: u64) -> Res<Ref> {
         self.tick(now);
         let old = self.records.version(r).ok_or(EngineError::NotFound)?;
         let mut v = old.clone();
@@ -539,22 +640,39 @@ impl Engine {
                 return Err(EngineError::NotHere);
             }
         }
-        let current = items(&self.records)
-            .into_iter()
-            .find(|x| self.records.ancestry(&x.heads).contains(r));
-        let id = match current {
-            Some(x) if x.hash == v.hash => return Ok(x.heads[0].clone()),
-            Some(x) => {
+        let id = match onto {
+            Some((path, shown)) => {
+                let x = self.seen(path, shown)?;
+                if !self.records.ancestry(&x.heads).contains(r) {
+                    return Err(EngineError::NotFound);
+                }
+                if x.hash == v.hash {
+                    return Ok(x.heads[0].clone());
+                }
                 v.path = x.path;
                 v.parents = x.heads;
                 v.parents[0].file_id.clone()
             }
             None => {
+                let list = items(&self.records);
+                // its folder is a file now: beside that one
+                let is_file = |p: &&str| list.iter().any(|x| !x.is_dir() && x.path == *p);
+                let folder = parents(&v.path).find(is_file).map(String::from);
+                if let Some(p) = folder {
+                    let dir = p.rfind('/').map_or("", |i| &p[..=i]);
+                    let name = v.path.rsplit('/').next().unwrap_or_default();
+                    v.path = format!("{dir}{name}");
+                }
+                if Self::check_free(&list, &v.path).is_err() {
+                    v.path = free(&v.path, &clean(&self.device), &|p| {
+                        Self::check_free(&list, p).is_err()
+                    });
+                }
                 v.parents = vec![r.clone()];
                 r.file_id.clone()
             }
         };
-        v.ver = self.stamp(&v.parents, now);
+        v.ver = self.stamp(&v.parents, now)?;
         v.device = self.device.clone();
         let hash = v.hash.clone();
         let r = self.add(&id, v);
@@ -568,9 +686,9 @@ impl Engine {
     }
 
     /// Get: this item, and its later versions, belong on this device.
-    pub fn get(&mut self, path: &str, now: u64) -> Res<()> {
+    pub fn get(&mut self, path: &str, shown: &Ref, now: u64) -> Res<()> {
         self.tick(now);
-        let x = self.find(path)?;
+        let x = self.seen(path, shown)?;
         self.marks.insert(x.heads[0].clone(), Mark::Want);
         if self.pending.contains_key(&x.hash) {
             self.keep(&x.hash, now);
@@ -582,9 +700,9 @@ impl Engine {
 
     /// Remove a file from this device. While this is the last copy, nobody confirms and the
     /// file stays.
-    pub fn remove(&mut self, path: &str, net: &Net, now: u64) -> Res<Removal> {
+    pub fn remove(&mut self, path: &str, shown: &Ref, net: &Net, now: u64) -> Res<Removal> {
         self.tick(now);
-        let x = self.find(path)?;
+        let x = self.seen(path, shown)?;
         if x.is_dir() {
             return Err(EngineError::NotFound);
         }
@@ -636,30 +754,40 @@ impl Engine {
             n.retain(|n| *n != self.me && net.online.contains(n));
             n
         };
-        let hashes: Vec<String> = self
+        let mut hashes: Vec<String> = self
             .held()
             .into_iter()
+            .filter(|h| !self.promised(h, net))
             .filter(|h| known.contains(h) && !needed.contains(h) && !self.pending.contains_key(h))
             .filter(|h| {
                 let old = !live.contains(h);
                 let mut others = others(h).into_iter();
                 others.any(|n| skipped.contains(h) || (old && net.storage.contains(&n)))
             })
-            .take(RELEASE_BATCH)
             .collect();
-        hashes
+        // go on where the last call ended, so that refused ones do not hold up the rest
+        let next = hashes.partition_point(|h| *h <= self.released);
+        hashes.rotate_left(next);
+        hashes.truncate(RELEASE_BATCH);
+        if let Some(h) = hashes.last() {
+            self.released = h.clone();
+        }
+        let mut asks: Vec<Ask> = hashes
             .iter()
             .filter_map(|h| self.ask(h, vec![], net, now).ok())
-            .collect()
+            .collect();
+        // each question changed the records; one upload serves them all
+        for a in &mut asks {
+            a.rev = self.rev;
+        }
+        asks
     }
 
     fn ask(&mut self, hash: &str, skip: Vec<Ref>, net: &Net, now: u64) -> Res<Ask> {
         if self.stopped {
             return Err(EngineError::Stopped);
         }
-        // a device that left the network is not waited for
-        let promised = |p: &Promise| p.hash == hash && net.members.contains(&p.node);
-        if self.promises.iter().any(promised) {
+        if self.promised(hash, net) {
             return Err(EngineError::Promised);
         }
         let refs = self.users(hash, net.period_ms);
@@ -679,6 +807,13 @@ impl Engine {
         };
         self.pending.insert(hash.into(), p);
         Ok(ask)
+    }
+
+    fn promised(&self, hash: &str, net: &Net) -> bool {
+        // a device that left the network is not waited for
+        self.promises
+            .iter()
+            .any(|p| p.hash == hash && net.members.contains(&p.node))
     }
 
     /// Versions that still need the content.
@@ -787,10 +922,21 @@ impl Engine {
         }
     }
 
-    /// Takes what a storage device says it has.
-    pub fn merge_holding(&mut self, h: &Holding, now: u64) {
+    /// Takes what a storage device says it has. `id_of` gives the id it keeps content under:
+    /// for Private a keyed one, as a plain hash would tell it which files the user has.
+    pub fn merge_storage(&mut self, s: &Storage, id_of: &dyn Fn(&str) -> String, now: u64) {
         self.tick(now);
-        if h.node != self.me && self.records.merge_holding(h) {
+        let files = self.records.by_hash().into_keys();
+        let h = Holding {
+            node: s.node().into(),
+            seq: s.seq(),
+            files: files
+                .filter(|h| s.contents().contains(&id_of(h)))
+                .map(String::from)
+                .collect(),
+            leaving: BTreeSet::new(),
+        };
+        if h.node != self.me && self.records.merge_holding(&h) {
             self.changed(now);
         }
     }
@@ -868,14 +1014,22 @@ impl Engine {
             .collect()
     }
 
-    /// Deleted files that can still be restored, as long as someone has the content.
-    pub fn recently_deleted(&self) -> Vec<Ref> {
+    /// Deleted files in their period, as long as someone has the content.
+    pub fn recently_deleted(&self, net: &Net) -> Vec<Ref> {
+        let held: HashSet<&String> = self
+            .records
+            .holdings
+            .values()
+            .filter(|h| net.members.contains(&h.node))
+            .flat_map(|h| &h.files)
+            .collect();
         self.records
             .heads()
             .into_iter()
             .filter(|(r, v)| {
-                let had = |h: &Holding| h.files.contains(&v.hash);
-                self.records.is_deleted(r) && self.records.holdings.values().any(had)
+                self.records.is_deleted(r)
+                    && !self.expired(r, net.period_ms)
+                    && (v.is_dir() || held.contains(&v.hash))
             })
             .map(|(r, _)| r)
             .collect()
@@ -962,19 +1116,24 @@ impl Engine {
     /// its own, so what only another one has is passed on by a device with access. `from`
     /// starts with this device if the content is here. An old version `s` already purged is
     /// not sent again.
-    pub fn to_store(&self, s: &Storage, net: &Net) -> Vec<Fetch> {
+    pub fn to_store(&self, s: &Storage, id_of: &dyn Fn(&str) -> String, net: &Net) -> Vec<Fetch> {
         let mut need: BTreeMap<&str, u64> = BTreeMap::new();
         for (r, v) in self.records.versions().filter(|(_, v)| !v.is_dir()) {
             let old = self.retired.contains_key(&r);
-            let keep = !old || (!self.expired(&r, net.period_ms) && !s.was_purged(&v.hash));
-            if keep && !s.contents().contains(&v.hash) {
+            let id = id_of(&v.hash);
+            let again = || s.was_purged(&id, r.ver.ts);
+            let keep = !old || (!self.expired(&r, net.period_ms) && !again());
+            if keep && !s.contents().contains(&id) {
                 need.insert(&v.hash, v.size);
             }
         }
         need.into_iter()
             .map(|(hash, size)| {
                 let mut from = self.holders(hash, net);
-                from.retain(|n| *n == self.me || net.online.contains(n));
+                from.retain(|n| match *n == self.me {
+                    true => !self.stopped,
+                    false => net.online.contains(n),
+                });
                 from.sort_by_key(|n| *n != self.me);
                 Fetch {
                     hash: hash.into(),
@@ -988,9 +1147,19 @@ impl Engine {
 
     /// Content storage device `s` can purge. Only valid after merging all records kept on
     /// it: pass the revision they were read at to [`Storage::purge`]. If one of them cannot
-    /// be read, nothing may be purged.
-    pub fn purgeable(&self, s: &Storage, net: &Net) -> Vec<String> {
-        self.over(s.contents().iter(), net.period_ms)
+    /// be read, nothing may be purged; see [`Storage::forget_records`].
+    pub fn purgeable(&self, s: &Storage, id_of: &dyn Fn(&str) -> String, net: &Net) -> Vec<Purge> {
+        self.records
+            .by_hash()
+            .into_iter()
+            .filter_map(|(hash, refs)| {
+                let id = id_of(hash);
+                let over = s.contents().contains(&id)
+                    && refs.iter().all(|r| self.expired(r, net.period_ms));
+                let up_to = refs.iter().map(|r| r.ver.ts).max()?;
+                over.then_some(Purge { id, up_to })
+            })
+            .collect()
     }
 }
 

@@ -1,6 +1,7 @@
 //! From records to the list the user sees, and to names a device can store.
 use super::records::{Records, Ref, Step, Version};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_NAME: usize = 255;
 
@@ -129,7 +130,7 @@ pub(super) fn under(path: &str, dir: &str) -> bool {
 }
 
 /// A device name usable inside a file name.
-fn clean(device: &str) -> String {
+pub(super) fn clean(device: &str) -> String {
     let s: String = device
         .chars()
         .filter(|c| !c.is_control())
@@ -144,7 +145,7 @@ fn clean(device: &str) -> String {
 
 /// `dir/a.txt` with `note` -> `dir/a (note).txt`, then `dir/a (note 2).txt` and so on; an
 /// empty note gives `dir/a (2).txt`.
-fn free(path: &str, note: &str, taken: &dyn Fn(&str) -> bool) -> String {
+pub(super) fn free(path: &str, note: &str, taken: &dyn Fn(&str) -> bool) -> String {
     let (dir, name) = match path.rfind('/') {
         Some(i) => path.split_at(i + 1),
         None => ("", path),
@@ -187,7 +188,8 @@ fn cut(s: &str, max: usize) -> &str {
 /// What the file system of a device cannot store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NameRules {
-    /// `a.txt` and `A.txt` are one file (Windows, macOS).
+    /// `a.txt` and `A.txt` are one file (Windows, macOS), and so are two encodings of an
+    /// accented letter (macOS).
     pub ignores_case: bool,
     /// No `* ? " < > |`, no dot or space at the end of a name (Windows, Android storage).
     pub reserved: bool,
@@ -203,7 +205,7 @@ pub fn local_paths(
 ) -> BTreeMap<String, String> {
     let fold = |p: &str| {
         if rules.ignores_case {
-            p.to_lowercase()
+            fold_case(p)
         } else {
             p.to_string()
         }
@@ -260,6 +262,13 @@ pub fn local_paths(
         out.insert(x.path.clone(), p);
     }
     out
+}
+
+/// Equal for names some file system takes as one. Upper case first, as Windows compares: the
+/// two lower-case sigmas have one capital.
+fn fold_case(p: &str) -> String {
+    let upper: String = p.nfc().flat_map(char::to_uppercase).collect();
+    upper.to_lowercase().nfc().collect()
 }
 
 fn parent(path: &str) -> &str {

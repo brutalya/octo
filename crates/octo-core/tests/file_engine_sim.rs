@@ -5,7 +5,7 @@
 //!
 //! Long run: `SIM_RUNS=200000 cargo test --release -p octo-core --test file_engine_sim -- --ignored`
 use octo_core::files::engine::{
-    Ask, DAY_MS, Engine, Net, Records, Ref, Removal, Scan, Storage, items,
+    Ask, Content, DAY_MS, Engine, Net, Purge, Records, Ref, Removal, Scan, Storage, items,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -63,7 +63,7 @@ struct Dev {
     unplugged: bool,
     full: bool,
     /// Purge prepared for a storage device: its records revision and the content.
-    purge: Option<(usize, u64, Vec<String>)>,
+    purge: Option<(usize, u64, Vec<Purge>)>,
 }
 
 struct Blind {
@@ -119,6 +119,11 @@ const PATHS: [&str; 10] = [
     "a.txt/x",
     "Docs/a.txt",
 ];
+
+/// The id a storage device keeps content under: not the hash.
+fn sid(h: &str) -> String {
+    format!("id-{h}")
+}
 
 fn hash(n: u64) -> String {
     format!("{n:064x}")
@@ -237,7 +242,10 @@ impl Sim {
     fn has(&self, node: usize, h: &str) -> bool {
         match self.devs.get(node) {
             Some(d) => !d.unplugged && d.disk.contains(h),
-            None => self.blinds[node - self.devs.len()].s.contents().contains(h),
+            None => self.blinds[node - self.devs.len()]
+                .s
+                .contents()
+                .contains(&sid(h)),
         }
     }
 
@@ -410,7 +418,11 @@ impl Sim {
 
     fn everywhere(&self) -> BTreeSet<String> {
         let mut all: BTreeSet<String> = self.devs.iter().flat_map(|d| d.disk.clone()).collect();
-        all.extend(self.blinds.iter().flat_map(|b| b.s.contents().clone()));
+        all.extend(
+            self.blinds
+                .iter()
+                .flat_map(|b| b.s.contents().iter().map(|h| h[3..].to_string())),
+        );
         all
     }
 
@@ -454,6 +466,15 @@ impl Sim {
         (!l.is_empty()).then(|| l[self.rng.below(l.len())].path.clone())
     }
 
+    /// The version of the file at `path`; none for a folder.
+    fn shown(&self, i: usize, path: &str) -> Option<Ref> {
+        let l = items(self.devs[i].engine.records());
+        let x = l
+            .into_iter()
+            .find(|x| x.path == path && !x.hash.is_empty())?;
+        x.heads.into_iter().next()
+    }
+
     /// Something the user does on device `i`.
     fn user(&mut self, i: usize) {
         let now = self.time(i);
@@ -469,7 +490,16 @@ impl Sim {
                 let id = self.id();
                 let there = self.devs[i].disk.contains(&h) && !self.devs[i].unplugged;
                 if there || self.put(i, &h) {
-                    let r = self.devs[i].engine.write(&path, &h, 1, 0, &id, now);
+                    // a program edits what the disk shows, which can be an older version
+                    let base = self.devs[i].engine.present(&path);
+                    let c = Content {
+                        hash: h.clone(),
+                        size: 1,
+                        modified: 0,
+                    };
+                    let r = self.devs[i]
+                        .engine
+                        .write(&path, &c, base.as_ref(), &id, now);
                     if self.save(i) {
                         self.say(format!(
                             "dev{i} writes {path} = {}: {}",
@@ -494,7 +524,8 @@ impl Sim {
                     _ => from,
                 };
                 let to = PATHS[self.rng.below(PATHS.len())];
-                let made = self.devs[i].engine.rename(&from, to, now);
+                let shown = self.shown(i, &from);
+                let made = self.devs[i].engine.rename(&from, shown.as_ref(), to, now);
                 let bare: Vec<Ref> = made
                     .into_iter()
                     .flatten()
@@ -510,14 +541,16 @@ impl Sim {
             }
             7 => {
                 let Some(p) = self.some_item(i) else { return };
-                let _ = self.devs[i].engine.delete(&p, now);
+                let shown = self.shown(i, &p);
+                let _ = self.devs[i].engine.delete(&p, shown.as_ref(), now);
                 if self.save(i) {
                     self.say(format!("dev{i} deletes {p} everywhere"));
                 }
             }
             8 => {
                 let Some(p) = self.some_item(i) else { return };
-                let _ = self.devs[i].engine.get(&p, now);
+                let Some(r) = self.shown(i, &p) else { return };
+                let _ = self.devs[i].engine.get(&p, &r, now);
                 self.save(i);
             }
             9 | 10 => {
@@ -529,7 +562,8 @@ impl Sim {
                 }
             }
             _ => {
-                let gone = self.devs[i].engine.recently_deleted();
+                let net = self.net();
+                let gone = self.devs[i].engine.recently_deleted(&net);
                 let old = self.devs[i].engine.records().all_refs();
                 let pool = if gone.is_empty() || self.rng.chance(50) {
                     old
@@ -546,7 +580,13 @@ impl Sim {
                     .version(&r)
                     .is_some_and(|v| self.devs[i].disk.contains(&v.hash));
                 if held {
-                    let ok = self.devs[i].engine.restore(&r, now).is_ok();
+                    let e = &self.devs[i].engine;
+                    let onto = items(e.records())
+                        .into_iter()
+                        .find(|x| e.history(&x.path).is_ok_and(|l| l.contains(&r)))
+                        .map(|x| (x.path, x.heads[0].clone()));
+                    let onto = onto.as_ref().map(|(p, r)| (p.as_str(), r));
+                    let ok = self.devs[i].engine.restore(&r, onto, now).is_ok();
                     if self.save(i) {
                         self.say(format!("dev{i} restores {r:?}: {ok}"));
                     }
@@ -566,7 +606,8 @@ impl Sim {
             return;
         }
         let net = self.net();
-        if let Ok(Removal::Ask(ask)) = self.devs[i].engine.remove(p, &net, now)
+        let Some(r) = self.shown(i, p) else { return };
+        if let Ok(Removal::Ask(ask)) = self.devs[i].engine.remove(p, &r, &net, now)
             && self.save(i)
         {
             self.say(format!("dev{i} wants to remove its copy of {p}"));
@@ -641,9 +682,11 @@ impl Sim {
         }
         let e = &self.devs[i].saved;
         let sealed = serde_json::to_vec(e.records()).unwrap();
-        self.blinds[b]
+        let r = self.blinds[b]
             .s
             .put_records(&self.devs[i].id, e.rev(), sealed);
+        // records of a device only grow: nothing newer is there
+        assert_eq!(r, Ok(()));
     }
 
     /// Merges the records kept on storage device `b` into device `i`.
@@ -658,8 +701,9 @@ impl Sim {
         for c in &copies {
             self.merge(i, c, now);
         }
-        let holding = self.blinds[b].s.holding();
-        self.devs[i].engine.merge_holding(&holding, now);
+        self.devs[i]
+            .engine
+            .merge_storage(&self.blinds[b].s, &sid, now);
         self.save(i)
     }
 
@@ -676,7 +720,7 @@ impl Sim {
                     Fault::PurgeOnStaleRecords => self.blinds[b].s.rev(),
                     _ => rev,
                 };
-                let r = self.blinds[b].s.purge(&hashes, rev);
+                let r = self.blinds[b].s.purge(&hashes, rev, self.now);
                 self.say(format!("dev{i} purges on box{b}: {r:?}"));
             }
             return;
@@ -688,25 +732,31 @@ impl Sim {
         if self.fault == Fault::Retain {
             let keep: BTreeSet<String> = items(self.devs[i].engine.records())
                 .into_iter()
-                .map(|x| x.hash)
+                .map(|x| sid(&x.hash))
                 .collect();
             let s = &mut self.blinds[b].s;
-            let drop: Vec<String> = s.contents().difference(&keep).cloned().collect();
-            let _ = s.purge(&drop, s.rev());
+            let drop = s.contents().difference(&keep).cloned();
+            let drop: Vec<Purge> = drop
+                .map(|id| Purge {
+                    id,
+                    up_to: u64::MAX,
+                })
+                .collect();
+            let _ = s.purge(&drop, s.rev(), self.now);
         }
         if !self.read_records(i, b) {
             return;
         }
         self.upload_records(i, b);
         let s = &self.blinds[b].s;
-        for f in self.devs[i].engine.to_store(s, &net) {
+        for f in self.devs[i].engine.to_store(s, &sid, &net) {
             let from = self.index(&f.from[0]);
             if self.has(from, &f.hash) && self.node_online(from) && self.rng.chance(90) {
-                self.blinds[b].s.stored(&f.hash);
+                self.blinds[b].s.stored(&sid(&f.hash), self.now);
             }
         }
         let s = &self.blinds[b].s;
-        let hashes = self.devs[i].engine.purgeable(s, &net);
+        let hashes = self.devs[i].engine.purgeable(s, &sid, &net);
         if !hashes.is_empty() {
             self.devs[i].purge = Some((b, s.rev(), hashes));
         }
@@ -789,7 +839,7 @@ impl Sim {
             Msg::Content(h) => {
                 if self.put(to, &h) {
                     let net = self.net();
-                    self.devs[to].engine.stored(&h, &net, now);
+                    self.devs[to].engine.stored(&[h], &net, now);
                     self.save(to);
                 }
             }
@@ -800,11 +850,16 @@ impl Sim {
         let s = &self.blinds[to - self.devs.len()].s;
         let r = match m {
             Msg::Ask(a) => Msg::Reply {
-                ok: s.confirm(&a.hash, &a.node, a.rev, s.contents().contains(&a.hash)),
+                ok: s.confirm(
+                    &sid(&a.hash),
+                    &a.node,
+                    a.rev,
+                    s.contents().contains(&sid(&a.hash)),
+                ),
                 hash: a.hash,
                 seq: a.seq,
             },
-            Msg::Get(h) if s.contents().contains(&h) => Msg::Content(h),
+            Msg::Get(h) if s.contents().contains(&sid(&h)) => Msg::Content(h),
             _ => return,
         };
         self.send(to, from, r);
@@ -907,18 +962,19 @@ impl Sim {
                     }
                 }
                 for b in 0..self.blinds.len() {
-                    let h = self.blinds[b].s.holding();
-                    self.devs[i].engine.merge_holding(&h, now);
+                    self.devs[i]
+                        .engine
+                        .merge_storage(&self.blinds[b].s, &sid, now);
                 }
                 for b in 0..self.blinds.len() {
-                    for f in self.devs[i].engine.to_store(&self.blinds[b].s, &net) {
+                    for f in self.devs[i].engine.to_store(&self.blinds[b].s, &sid, &net) {
                         let from = self.index(&f.from[0]);
                         assert!(
                             self.has(from, &f.hash),
                             "{} has not what it says",
                             f.from[0]
                         );
-                        self.blinds[b].s.stored(&f.hash);
+                        self.blinds[b].s.stored(&sid(&f.hash), self.now);
                     }
                 }
                 for f in self.devs[i].engine.fetches(&net) {
@@ -930,7 +986,7 @@ impl Sim {
                         f.from[0]
                     );
                     self.devs[i].disk.insert(f.hash.clone());
-                    self.devs[i].engine.stored(&f.hash, &net, now);
+                    self.devs[i].engine.stored(&[f.hash], &net, now);
                 }
                 self.devs[i].saved = self.devs[i].engine.clone();
                 self.learn(i);
@@ -974,9 +1030,13 @@ impl Sim {
             assert_eq!(back.records(), d.engine.records());
         }
         for b in &self.blinds {
+            for d in &self.devs {
+                let missing = d.engine.to_store(&b.s, &sid, net);
+                assert!(missing.is_empty(), "{} lacks {missing:?}", b.s.node());
+            }
             for x in first.iter().filter(|x| all.contains(&x.hash)) {
                 assert!(
-                    b.s.contents().contains(&x.hash),
+                    b.s.contents().contains(&sid(&x.hash)),
                     "storage device {} lacks {}",
                     b.s.node(),
                     x.path
