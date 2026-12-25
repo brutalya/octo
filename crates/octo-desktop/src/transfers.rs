@@ -235,7 +235,7 @@ mod android {
             return;
         };
         let (app, pressed_node) = (app.clone(), node.clone());
-        let buttons = Channel::new(move |body: InvokeResponseBody| {
+        let buttons: Channel<serde_json::Value> = Channel::new(move |body: InvokeResponseBody| {
             if let Ok(p) = body.deserialize::<Pressed>() {
                 pressed(&app, &pressed_node, p);
             }
