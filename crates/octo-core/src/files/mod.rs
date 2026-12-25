@@ -1,3 +1,4 @@
+pub mod engine;
 pub mod path;
 pub mod private;
 pub mod public;

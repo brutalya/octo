@@ -1,6 +1,6 @@
 # Files: rules, storage and plan
 
-Accepted by the owner on 2026-12-25. Step 1 is built; until a later step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
+Accepted by the owner on 2026-12-25. Steps 1 to 3 are built (the engine is not used by a space yet); until a later step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
 
 ## Rules
 
@@ -39,22 +39,28 @@ Private storage needs the master key, so turning it on without a recovery phrase
 
 ## Engine
 
-One engine in `octo-core`, without network or UI, for both spaces. It takes over the model of share units:
+One engine in `octo-core` (`files/engine`), without network, disk or UI, for both spaces. It takes over the model of share units:
 
-- **Entry**: a stable random `file_id` with versions `{ver, parent, path, size, modified, hash}`. A change, rename or move is a new version. `ver` is always above its parent's, whatever the clock says.
+- **Entry**: a stable random `file_id` with versions `{ver, parents, path, size, modified, hash, device}`. More than one parent when the same content was at one path in several entries. A change, rename or move is a new version. A change is made from the version the device had: with an update still on its way, both stay. `ver` is always above its parent's, whatever the clock says.
 - **Holdings**: which content each device and storage device has. Written only by its owner.
-- **Deletion record**: `{file_id, seen, ts, by}`, `seen` = the versions known when it was made. A version not in `seen` (edited offline meanwhile) brings the file back: an edit beats a delete. The record stays after the content is gone, so a device that was away for long does not bring the file back.
+- **Deletion record**: `{file_id, seen, ts, by}`, `seen` = the versions known when it was made. `seen` lists the current versions and covers what they replaced; deleting one of two diverged versions leaves the other. A version not in `seen` (edited offline meanwhile) brings the file back: an edit beats a delete. The record stays after the content is gone, so a device that was away for long does not bring the file back.
 - **Merge** is commutative and repeatable: the same records in any order give the same list.
-- **Same path, different entries**: same content becomes one entry; otherwise both stay and one gets the device's name, chosen the same way on every device. A name a device cannot store (letter case, reserved characters) gets a local name there; the list keeps the real one.
+- **Same path, different entries**: same content becomes one entry; otherwise both stay: the one that began first keeps the name, also after later edits, and the other gets its device's name. A file at a path that is also a folder gets it too. A name a device cannot store (letter case, reserved characters) gets a local name there; the list keeps the real one.
 
-**Last copy.** Before a device removes its copy, an online holder or storage device confirms that it has that content and keeps it until it has seen the remover's new holdings. No confirmation, no removal. So two devices cannot each drop a file counting on the other.
+**What the user saw.** Names of files that share a path move on when one of them goes, so every action on a file carries the version shown; if another file or version is there now, it is refused. A restored file does not take the name of one that is there.
 
-**Public on disk.** Agents and programs change these files directly, so the node looks for changes: a watcher, plus a scan (size and time, then hash) at start and on a timer. A new hash is a new version. Content changed through Octo is always kept. An edit by another program replaces the content before Octo sees it, so the old version comes from a storage device or another holder; keeping a second local copy of all Public would double its size. A file missing on disk counts as removed from this device, never as Delete everywhere. A missing or suddenly empty root (an unplugged drive) stops the scan and changes nothing.
+**Time.** Each device counts the period itself, from when it learned of the change. A wrong clock on another device cannot shorten it, and a jump of its own clock counts as one day at most. No record is refused because of its time: devices with different clocks would end with different lists.
+
+**Last copy.** Before a device removes its copy, an online holder or storage device confirms that it has that content and keeps it until it has seen the remover's new holdings. It confirms only when it knows every version that needs the content. No confirmation, no removal. So two devices cannot each drop a file counting on the other.
+
+**Public on disk.** Agents and programs change these files directly, so the node looks for changes: a watcher, plus a scan (size and time, then hash) at start and on a timer. A new hash is a new version. Content changed through Octo is always kept. An edit by another program replaces the content before Octo sees it, so the old version comes from a storage device or another holder; keeping a second local copy of all Public would double its size. A file missing on disk counts as removed from this device, never as Delete everywhere. A missing or suddenly empty root (an unplugged drive) stops the scan and changes nothing, until the content is back or the folder is known to be really empty.
 
 ## Storage device
 
 - Private content is sealed under a key derived from the master key, with ids that reveal nothing (as the vault today).
 - Each device with access writes only its own sealed copy of the records; a reader opens all and merges them. No concurrent writes, and a stale copy hides nothing.
+- What only another storage device has is passed on by a device with access, so each one is complete.
+- A device purges only after merging all records on the storage device; if they changed since, it reads them again. If one cannot be read, nothing is purged; the records of a device that left the network can be dropped.
 - **Nothing is removed because a list does not mention it.** `retain` (keep only these) is replaced by `purge` (delete these): only content of files deleted everywhere or versions replaced, after the period, used by no other entry. Each storage device is told separately, when it is online.
 - Turning storage off stops uploads and keeps the data. "Delete stored files..." is a separate, confirmed action and names what is lost if other devices do not have it.
 - With no storage device, deleted files and old versions stay on the devices that held them, for the same period.
@@ -78,6 +84,8 @@ One engine in `octo-core`, without network or UI, for both spaces. It takes over
 - Taking access away does not erase what a device already has.
 - A storage device can withhold data or serve an old state; it can neither read nor forge Private.
 - A file held by one device and no storage is lost with that device.
+- Records of old versions are kept after their content is gone, so a device that was away cannot bring them back. They are small, but a file saved very often adds up.
+- A file renamed on a device that does not have it, while it was deleted or replaced elsewhere longer ago than the period, comes back without content.
 - A Public file edited by another program keeps its old version only if a storage device or another device already had it.
 
 ## Plan
@@ -88,13 +96,13 @@ One PR per step, in this order. Every step: tests first, `/code-review`, QA on s
 |---|---|---|
 | 1. Storage apart from access (S), done | Changing access deletes nothing; uploads at once; progress | #223 |
 | 2. Storage card and access switch, done | The new screens for step 1; access moves to Settings | #209 |
-| 3. Engine with simulation | Nothing visible: the rules, proven | #224 |
+| 3. Engine with simulation, done | Nothing visible: the rules, proven | #224 |
 | 4. Public on the engine (S) | Changes reach all devices; versions, Recently deleted, Public storage | #225 |
 | 5. Private on the engine (S) | One Private list; shared folders move in after asking; Get with the phone off | #226 |
 | 6. Auto-sync Private, clean-up | New files arrive by themselves; the old mechanisms are removed | #227 |
 
 A release after step 2, then a pause to use it on real files. Then 4, then 5 and 6 together.
 
-**Simulation (step 3).** Several devices and storage devices in one process with a controlled clock, network and disk. Random adds, edits, renames, removes, deletes, disconnects, crashes in the middle of a write, wrong clocks, full disks, empty roots. After each run: all lists are equal, no content is gone except by rule 5, no last copy was removed. A failing run prints its seed and becomes a fixed test. A short run is part of CI, a long one is started by hand before steps 4 and 5 are merged. Steps 4 and 5 may not change the engine's rules to pass.
+**Simulation (step 3).** Several devices and storage devices in one process with a controlled clock, network and disk. Random adds, edits, renames, removes, deletes, disconnects, crashes in the middle of a write, wrong clocks, full disks, empty roots. After each run: all lists are equal, no content is gone except by rule 5, no last copy was removed. A failing run prints its seed and becomes a fixed test. A short run is part of CI, a long one (`crates/octo-core/tests/file_engine_sim.rs`) is started by hand before steps 4 and 5 are merged. Steps 4 and 5 may not change the engine's rules to pass.
 
 Mockups (approved 2026-12-25): [mockups/files/](mockups/files/). Still to draw and approve in their steps: the Public switch on the Storage card, previous versions and Recently deleted (step 4), moving shared folders (step 5).

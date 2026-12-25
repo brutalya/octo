@@ -22,3 +22,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.crypto-primes]
 opt-level = 3
+
+# The simulation of the file engine runs thousands of cases: about ten times faster with this.
+[profile.test.package.octo-core]
+opt-level = 1
