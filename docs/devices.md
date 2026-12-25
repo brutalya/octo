@@ -46,11 +46,12 @@ Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) o
 | `POST /api/ssh/check` | The body of `POST /api/ssh/hosts` and `secret?`: checks a server before it is added, nothing is kept; answers as below |
 | `POST /api/ssh/hosts/{id}/check` | `{secret?}`: password or key passphrase for this attempt. Connects once, 200 with `state` (below) |
 | `POST /api/ssh/hosts/{id}/trust-key` | `{fingerprint, replaces?}`. Replacing a trusted key needs the old fingerprint in `replaces`, else 409 |
-| `GET /api/ssh/suggestions` | Hosts of `~/.ssh/config` (`Host`, `HostName`, `User`, `Port`, `IdentityFile`; patterns, `Match` and `Include` are skipped) |
+| `GET /api/ssh/suggestions` | Hosts of `~/.ssh/config` (`Host`, `HostName`, `User`, `Port`, `IdentityFile`; patterns, `Match` and `Include` are skipped). `other_key`: an `IdentityFile` is set that Octo cannot use (a relative path, or a token such as `%h`) |
+| `GET /api/ssh/keys` | `[{path, kind}]`: private keys in `~/.ssh` that Octo can sign in with (`ed25519`, `ecdsa`, `rsa`; `kind` is `null` when only the passphrase would tell). `id_ed25519`, `id_ecdsa`, `id_rsa` first, then by name. Never contents; other files are not named |
 
 `state` of a check: `ok` (with `os`, `arch`, `octo_installed`, `octo_running`, `octo_version`), `unknown_key` (`fingerprint`), `changed_key` (`trusted`, `fingerprint`), `needs_password`, `needs_passphrase` (`wrong`), `key_unreadable`, `auth_failed`, `unreachable` (`error`). The host key is checked before anything about the user is sent. A check takes at most 20 s, at most 8 run at a time, and its connection closes with it.
 
-Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-interactive and two-step sign-in, SSH agents and jump hosts are not supported. A device with `RemoteShell` can make this one connect to any address and try any key file path (it learns only whether the key worked).
+Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-interactive and two-step sign-in, SSH agents and jump hosts are not supported. A device with `RemoteShell` can make this one connect to any address and try any key file path (it learns only whether the key worked), and sees the names of the private keys in `~/.ssh`.
 
 ### Terminals
 
@@ -101,7 +102,7 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 
 "Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.
 
-SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
+SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). When that device has keys in `~/.ssh`, the form starts on Key with the first of them; the list next to the path has the others. In the desktop app "Choose file" opens the native file dialog for a key of this device (`POST /api/settings/files/pick-key`, local only). A path can always be typed. Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
 
 A server that is no network device is listed in the sidebar as "SSH only", with a page of its own (Connection, Edit, Remove). It has no online dot: nothing is connected to it. A network device gets SSH access on its page ("Add SSH access"), which links the host to it by `device_id`; when that device leaves the network, the host shows as "SSH only". Edit tries a changed key or address before saving; a changed host key is shown next to the saved one and trusted only by choice. The list of servers is not stored in the browser.
 

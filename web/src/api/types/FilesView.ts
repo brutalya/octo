@@ -11,6 +11,10 @@ public_dir: string,
  */
 can_pick: boolean, 
 /**
+ * `POST /api/settings/files/pick-key` shows a native file picker for an SSH key.
+ */
+can_pick_key: boolean, 
+/**
  * `POST /api/settings/files/open` opens the Public folder in the file manager.
  */
 can_open: boolean, 

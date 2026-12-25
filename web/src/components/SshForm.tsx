@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api/client';
 import { Dialog } from './Dialog';
+import { KeyFile } from './KeyFile';
 import { Segmented } from './Segmented';
 import { errMsg } from '../lib/format';
 import { formatAddress, parseAddress } from '../lib/sshAddress';
@@ -9,7 +10,7 @@ import { asSaved, useSshCheck, type Draft, type Step } from '../lib/useSshCheck'
 import { useDevicesStore } from '../stores/devices';
 import { useNodesStore } from '../stores/nodes';
 import { connectors, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
-import type { NodeInfo, SshHost, SshSuggestion } from '../api/types';
+import type { NodeInfo, SshHost, SshKeyFile, SshSuggestion } from '../api/types';
 
 const input = `${smallInput} max-md:h-12 max-md:text-base`;
 const btn = `${smallBtn} max-md:h-12`;
@@ -62,12 +63,16 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
 
   const [name, setName] = useState(saved?.name ?? device?.name ?? '');
   const [address, setAddress] = useState(saved ? formatAddress(saved) : '');
-  const [kind, setKind] = useState<'key' | 'password'>(saved?.auth.kind ?? 'password');
-  const [path, setPath] = useState(saved?.auth.kind === 'key' ? saved.auth.path : '');
+  /** `null`: not chosen yet, so it follows the keys found. */
+  const [chosenKind, setKind] = useState<'key' | 'password' | null>(saved?.auth.kind ?? null);
+  const [chosenPath, setPath] = useState<string | null>(saved?.auth.kind === 'key' ? saved.auth.path : null);
   const [password, setPassword] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [remember, setRemember] = useState(saved?.auth.kind === 'password' ? saved.auth.saved : true);
   const [config, setConfig] = useState<{ of: string; list: SshSuggestion[] } | null>(null);
+  const [keyFiles, setKeyFiles] = useState<{ of: string; keys: SshKeyFile[] } | null>(null);
+  const [canPick, setCanPick] = useState(false);
+  const [listing, setListing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { step: asked, busy, hostKey, check, reset, back } = useSshCheck(via, saved);
@@ -85,7 +90,26 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
     };
   }, [via, known, editing]);
 
+  useEffect(() => {
+    if (known === undefined || via === undefined) return;
+    let live = true;
+    api.sshKeys(via).then((keys) => live && setKeyFiles({ of: known, keys })).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [via, known]);
+  useEffect(() => {
+    let live = true;
+    api.filesView().then((v) => live && setCanPick(v.can_pick_key)).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+
   // Not those of the device picked before: its keys are not here.
+  const keys = keyFiles && keyFiles.of === known ? keyFiles.keys : [];
+  const kind = chosenKind ?? (keys.length > 0 ? 'key' : 'password');
+  const path = chosenPath ?? keys[0]?.path ?? '';
   const suggested = config && config.of === known ? config.list : [];
 
   const mounted = useRef(true);
@@ -104,19 +128,40 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   const untouched = saved !== null && draft !== null && step.kind === 'form' && asSaved(draft, saved);
   const dirty = saved !== null && name.trim() !== '' && (name.trim() !== saved.name || forgets);
 
+  /** Grows with every change and check: a file picked for the form as it was before is dropped. */
+  const changes = useRef(0);
   const edited = <T,>(set: (v: T) => void, server: 'same' | 'other' = 'same') => (v: T) => {
+    changes.current += 1;
     set(v);
+    setPassphrase('');
     setError(null);
     reset(server);
   };
   const fill = (s: SshSuggestion) => {
+    changes.current += 1;
+    setPassphrase('');
     setName(s.name);
     setAddress(formatAddress({ user: s.user ?? '', host: s.host, port: s.port }));
-    setKind(s.key ? 'key' : 'password');
-    setPath(s.key ?? '');
+    // Without a key of its own, the default one, as `ssh` does.
+    // One that is set but cannot be used is not replaced: the path is left to type.
+    setKind(s.key || s.other_key ? 'key' : null);
+    setPath(s.other_key && !s.key ? '' : s.key);
+    setListing(false);
     setPassword('');
     setError(null);
     reset('other');
+  };
+
+  const pickKey = async () => {
+    const of = changes.current;
+    try {
+      const { path: file } = await api.pickKey();
+      if (file === null || !mounted.current || changes.current !== of) return;
+      setListing(false);
+      edited(setPath)(file);
+    } catch (e) {
+      if (mounted.current) setError(errMsg(e));
+    }
   };
 
   const save = async () => {
@@ -160,6 +205,11 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   const submitForm = (e: FormEvent) => {
     e.preventDefault();
     if (!draft || !complete || !node || busy || saving) return;
+    // Keys that arrive from now on change nothing.
+    changes.current += 1;
+    setKind(kind);
+    if (kind === 'key') setPath(path);
+    setListing(false);
     if (step.kind === 'ok' || (untouched && dirty)) void save();
     else void check(draft);
   };
@@ -232,7 +282,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
   const found = step.kind === 'ok' ? step.found : null;
   const problem = error ?? (step.kind === 'form' ? step.problem : undefined);
   return (
-    <Dialog title={title} onClose={onClose}>
+    <Dialog title={title} onClose={onClose} onEscape={listing && kind === 'key' && keys.length > 0 ? () => setListing(false) : onClose}>
       {top}
       <form
         onSubmit={submitForm}
@@ -283,15 +333,13 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
             onChange={edited(setKind)}
           />
           {kind === 'key' ? (
-            <input
-              aria-label="Key file"
+            <KeyFile
               value={path}
-              autoComplete="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder="~/.ssh/id_ed25519"
-              onChange={(e) => edited(setPath)(e.target.value)}
-              className={`${input} font-mono`}
+              keys={keys}
+              open={listing}
+              onOpen={setListing}
+              onChange={edited(setPath)}
+              onPick={canPick && node?.is_self ? pickKey : undefined}
             />
           ) : (
             <>
@@ -300,6 +348,7 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
                 type="password"
                 autoComplete="off"
                 value={password}
+                onFocus={() => setKind('password')}
                 placeholder={saved?.auth.kind === 'password' && saved.auth.saved ? 'Saved' : undefined}
                 onChange={(e) => edited(setPassword)(e.target.value)}
                 className={input}
@@ -310,7 +359,12 @@ export function SshForm({ title, top, device, edit, onClose, onSaved }: Props) {
         </div>
         {(from.length > 1 || !node) && (
           <Field name="Connect from">
-            <select value={node?.node_id ?? ''} onChange={(e) => edited(setPicked, 'other')(e.target.value)} className={input}>
+            <select value={node?.node_id ?? ''} onChange={(e) => {
+              edited(setPicked, 'other')(e.target.value);
+              // A key file of the other device.
+              if (!saved) setPath(null);
+              setListing(false);
+            }} className={input}>
               {!node && <option value="" />}
               {from.map((n) => (
                 <option key={n.node_id} value={n.node_id}>

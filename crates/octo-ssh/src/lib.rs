@@ -6,6 +6,7 @@
 pub mod client;
 pub mod config_file;
 mod detect;
+pub mod keys;
 mod listening;
 pub mod ports;
 pub mod store;
@@ -184,4 +185,7 @@ pub struct Suggestion {
     pub user: Option<String>,
     pub port: u16,
     pub key: Option<String>,
+    /// An `IdentityFile` is set that Octo cannot use (a relative path, or a token such as `%h`).
+    #[serde(default)]
+    pub other_key: bool,
 }

@@ -41,6 +41,8 @@ pub struct OpenWith {
 #[derive(Clone, Default)]
 pub struct NativeFolders {
     pub pick: Option<PickFolder>,
+    /// Shows the OS file picker for an SSH key file, as `pick` does for a folder.
+    pub pick_key: Option<PickFolder>,
     pub open: Option<OpenFolder>,
     pub open_with: Option<OpenWith>,
 }
@@ -52,6 +54,8 @@ pub struct FilesView {
     pub public_dir: String,
     /// `POST /api/settings/files/pick` shows a native folder picker.
     pub can_pick: bool,
+    /// `POST /api/settings/files/pick-key` shows a native file picker for an SSH key.
+    pub can_pick_key: bool,
     /// `POST /api/settings/files/open` opens the Public folder in the file manager.
     pub can_open: bool,
     /// `POST /api/settings/files/open-with` opens a file in another app.
@@ -122,6 +126,7 @@ pub(crate) fn routes(hub: Shared, node: Option<Arc<Node>>, folders: NativeFolder
     Router::new()
         .route("/settings/files", get(view))
         .route("/settings/files/pick", post(pick))
+        .route("/settings/files/pick-key", post(pick_key))
         .route("/settings/files/open", post(open))
         .route("/settings/files/open-with", post(open_with))
         .route("/settings/files/check", post(check))
@@ -143,13 +148,16 @@ pub(crate) fn status(e: &RootError) -> StatusCode {
 }
 
 async fn view(State(c): State<Ctx>) -> Json<FilesView> {
+    // Before the folder: a move that ends in between must not be "done" with the old folder.
+    let status = c.hub.files_move_status();
     Json(FilesView {
         public_dir: c.hub.files().public_dir().to_string_lossy().into_owned(),
         can_pick: c.folders.pick.is_some(),
+        can_pick_key: c.folders.pick_key.is_some(),
         can_open: c.folders.open.is_some(),
         can_open_with: c.folders.open_with.is_some(),
         open_private: c.hub.open_private(),
-        status: c.hub.files_move_status(),
+        status,
     })
 }
 
@@ -182,7 +190,15 @@ async fn native<T: Send + 'static>(
 }
 
 async fn pick(State(c): State<Ctx>) -> Response {
-    let Some(pick) = c.folders.pick else {
+    picked(c.folders.pick).await
+}
+
+async fn pick_key(State(c): State<Ctx>) -> Response {
+    picked(c.folders.pick_key).await
+}
+
+async fn picked(hook: Option<PickFolder>) -> Response {
+    let Some(pick) = hook else {
         return not_here();
     };
     match native(move || pick()).await {

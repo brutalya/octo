@@ -149,8 +149,10 @@ async fn bad_input_is_refused() {
         (st, &v["name"], &v["port"]),
         (StatusCode::OK, &json!("Build"), &json!(2200))
     );
-    let (st, _) = call(&app, "GET", "/api/ssh/suggestions", None).await;
-    assert_eq!(st, StatusCode::OK);
+    for list in ["/api/ssh/suggestions", "/api/ssh/keys"] {
+        let (st, v) = call(&app, "GET", list, None).await;
+        assert!(st == StatusCode::OK && v.is_array(), "{list}: {v}");
+    }
 }
 
 #[tokio::test]

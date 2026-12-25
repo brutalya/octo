@@ -3,4 +3,8 @@
 /**
  * A host of `~/.ssh/config`, offered when adding one.
  */
-export type SshSuggestion = { name: string, host: string, user: string | null, port: number, key: string | null, };
+export type SshSuggestion = { name: string, host: string, user: string | null, port: number, key: string | null, 
+/**
+ * An `IdentityFile` is set that Octo cannot use (a relative path, or a token such as `%h`).
+ */
+other_key: boolean, };

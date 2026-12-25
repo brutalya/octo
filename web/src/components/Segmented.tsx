@@ -6,7 +6,7 @@ export function Segmented<T extends string>({ label, value, options, onChange }:
   onChange: (v: T) => void;
 }) {
   return (
-    <div role="group" aria-label={label} className="flex w-fit overflow-hidden rounded-lg border border-slate-200">
+    <div role="group" aria-label={label} className="flex w-fit shrink-0 overflow-hidden rounded-lg border border-slate-200">
       {options.map((o) => (
         <button
           key={o.value}

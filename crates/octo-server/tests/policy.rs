@@ -474,6 +474,7 @@ fn ssh_routes_need_the_remote_shell_action() {
         ("POST", "/api/ssh/terminals/t1/size"),
         ("POST", "/api/ssh/hosts/h1/trust-key"),
         ("GET", "/api/ssh/suggestions"),
+        ("GET", "/api/ssh/keys"),
         ("POST", "/api/ssh"),
     ];
     let caller = |private, manages, agents| Caller {

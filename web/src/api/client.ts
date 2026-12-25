@@ -3,7 +3,7 @@ import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
-  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshSuggestion, TerminalInfo, TerminalOpen,
+  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
@@ -230,6 +230,11 @@ export const api = {
   sshHosts: async (via: string | null): Promise<SshHost[]> => (await requestAt(baseOf(via), '/ssh/hosts')).json(),
   sshSuggestions: async (via: string | null): Promise<SshSuggestion[]> =>
     (await requestAt(baseOf(via), '/ssh/suggestions')).json(),
+  /** Private keys in `~/.ssh` of a device, the default first. */
+  sshKeys: async (via: string | null): Promise<SshKeyFile[]> => (await requestAt(baseOf(via), '/ssh/keys')).json(),
+  /** The native file dialog of this device, for a key file. */
+  pickKey: async (): Promise<PickedFolder> =>
+    (await request('/settings/files/pick-key', { method: 'POST' }, true)).json(),
   /** Connects once with what the form has; nothing is kept. */
   sshCheck: async (via: string | null, server: SshServer & { host_key: string | null; secret?: string }): Promise<SshCheck> =>
     (await requestAt(baseOf(via), '/ssh/check', jsonInit('POST', server))).json(),
