@@ -5,15 +5,16 @@ import { api } from '../api/client';
 import type { NodeInfo, PrivateLevel } from '../api/types';
 import { useBack } from '../lib/back';
 import { Permission } from './Permission';
-import { StoreCopies } from './StoreCopies';
 
 type Ask = 'private' | 'agents' | 'remove';
+type Tone = Ask | 'plain';
 type Act = (f: () => Promise<void>) => Promise<void>;
 
 const askBtn = 'flex h-10 shrink-0 items-center rounded-lg border px-3.5 text-sm';
 const tones = {
   private: { box: 'border-violet-400 bg-violet-500/10', yes: `${askBtn} border-violet-400 text-violet-300 hover:bg-violet-500/20` },
   agents: { box: 'border-indigo-700 bg-indigo-50', yes: `${askBtn} border-indigo-700 text-indigo-500 hover:bg-indigo-100` },
+  plain: { box: 'border-slate-300 bg-slate-100/50', yes: '' },
   remove: { box: 'border-red-400 bg-red-50', yes: `${askBtn} border-red-500 bg-red-500 font-semibold text-white hover:bg-red-400` },
 };
 
@@ -21,11 +22,12 @@ const tones = {
 export function Confirm({
   tone, icon, title, yes, onYes, onNo, children,
 }: {
-  tone: Ask;
+  tone: Tone;
   icon?: React.ReactNode;
   title: string;
-  yes: string;
-  onYes: () => void;
+  /** Absent: there is nothing to say yes to, only Close. */
+  yes?: string;
+  onYes?: () => void;
   onNo: () => void;
   children: React.ReactNode;
 }) {
@@ -53,17 +55,19 @@ export function Confirm({
       {children}
       <div className="flex justify-end gap-2">
         <button autoFocus onClick={onNo} className={`${askBtn} border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200`}>
-          Cancel
+          {yes ? 'Cancel' : 'Close'}
         </button>
-        <button onClick={onYes} className={tones[tone].yes}>
-          {yes}
-        </button>
+        {yes && (
+          <button onClick={onYes} className={tones[tone].yes}>
+            {yes}
+          </button>
+        )}
       </div>
     </div>
   );
 }
 
-const list = 'm-0 list-disc pl-5 text-[13px] leading-relaxed text-slate-700';
+export const list = 'm-0 list-disc pl-5 text-[13px] leading-relaxed text-slate-700';
 
 function Flag({ on, label, children }: { on: boolean; label: string; children: React.ReactNode }) {
   return (
@@ -72,19 +76,6 @@ function Flag({ on, label, children }: { on: boolean; label: string; children: R
     </span>
   );
 }
-
-const levels: { level: PrivateLevel; label: string }[] = [
-  { level: 'none', label: 'No access' },
-  { level: 'stores', label: 'Keeps encrypted copies' },
-  { level: 'full', label: 'Full access' },
-];
-
-const levelDetail = (name: string, level: PrivateLevel) =>
-  ({
-    none: `${name} sees Public only.`,
-    stores: `${name} keeps sealed copies of the Private files of your devices, to restore them later. It cannot open them and sees no names. Applies on every device.`,
-    full: `${name} sees Private chats and files on all your devices, holds the Private key, and can add, remove and trust devices. Applies on every device.`,
-  })[level];
 
 const levelOf = (n: NodeInfo): PrivateLevel => n.private ?? (n.trust === 'full' ? 'full' : 'none');
 
@@ -111,20 +102,15 @@ export function AccessFlags({ n }: { n: NodeInfo }) {
   );
 }
 
-/** What one other device may do: Private level (network-wide), agents here (this device only),
+/** What one other device may do: Private access (network-wide), agents here (this device only),
  * and removal. A guest changes only its own choice (agents here). */
 export function DeviceControls({
-  n, selfId, selfName, guest, act, keeper, onRemove,
+  n, selfName, guest, act,
 }: {
   n: NodeInfo;
-  selfId: string;
   selfName: string;
   guest: boolean;
   act: Act;
-  /** The device is seen to hold copies, though not (yet) known here as a store. */
-  keeper?: boolean;
-  /** Called once the device is removed. */
-  onRemove?: () => void;
 }) {
   const [ask, setAsk] = useState<Ask | null>(null);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
@@ -145,20 +131,19 @@ export function DeviceControls({
     close();
     void act(f);
   };
-  const level = levelOf(n);
-  const full = level === 'full';
+  const full = levelOf(n) === 'full';
   const agents = n.agents === true;
 
   return (
     <div className="flex flex-col gap-2">
-      {ask === 'private' ? (
+      {ask === 'private' && !full ? (
         <Confirm
           tone="private"
           icon={<Lock size={16} className="text-violet-300" />}
           title={`Give ${n.name} access to Private?`}
           yes="Give access"
           onNo={close}
-          onYes={() => confirm(() => api.setNodePrivate(n.node_id, 'full'))}
+          onYes={() => confirm(() => api.setNodeAccess(n.node_id, true))}
         >
           <ul className={list}>
             <li>Sees your Private chats and files on all your devices</li>
@@ -169,41 +154,33 @@ export function DeviceControls({
             Only for a device you own. Applies on every device in the network.
           </span>
         </Confirm>
+      ) : ask === 'private' ? (
+        <Confirm
+          tone="remove"
+          title={`Take Private access from ${n.name}?`}
+          yes="Take access"
+          onNo={close}
+          onYes={() => confirm(() => api.setNodeAccess(n.node_id, false))}
+        >
+          <ul className={list}>
+            <li>No longer sees Private on your other devices</li>
+            <li>Loses the Private key</li>
+            <li>Can no longer add, remove or trust devices</li>
+            <li>Keeps its own Private files, and what it stores for others</li>
+          </ul>
+          <span className="text-xs text-slate-500">Applies on every device in the network.</span>
+        </Confirm>
       ) : guest ? null : (
-        <div role="radiogroup" aria-label={`Private for ${n.name}`} className="flex flex-col gap-2.5 rounded-lg bg-slate-100/50 p-3">
-          <span className="flex items-center gap-1.5 text-sm font-medium text-slate-800">
-            <Lock size={14} className="text-violet-300" />
-            Private
-          </span>
-          <div className="grid grid-cols-1 gap-1 rounded-lg border border-slate-200 bg-white p-1 sm:grid-cols-3">
-            {levels.map((l) => (
-              // Buttons, not native radios: arrow keys must not change a device's
-              // network-wide access on their own; a level applies on click, Enter or Space.
-              <button
-                key={l.level}
-                type="button"
-                role="radio"
-                aria-checked={level === l.level}
-                id={l.level === 'full' ? cid('private') : undefined}
-                disabled={ask !== null}
-                onClick={() => {
-                  if (level === l.level) return;
-                  if (l.level === 'full') setAsk('private');
-                  else void act(() => api.setNodePrivate(n.node_id, l.level));
-                }}
-                className={`flex h-8 items-center justify-center rounded-md px-2 text-center text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 disabled:opacity-40 max-md:h-11 ${
-                  level === l.level ? 'bg-slate-200 font-semibold text-slate-800' : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                {l.label}
-              </button>
-            ))}
-          </div>
-          <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>
-          {(level === 'stores' || n.stores || keeper) && (
-            <StoreCopies keeper={n.node_id} keeperName={n.name} selfId={selfId} selfName={selfName} />
-          )}
-        </div>
+        <Permission
+          icon={<Lock size={14} className="text-violet-300" />}
+          title="Private access"
+          detail={`${n.name} sees Private chats and files on all your devices and can add and remove devices. Applies on every device.`}
+          id={cid('private')}
+          label={`Private access for ${n.name}`}
+          checked={full}
+          disabled={ask !== null}
+          onChange={() => setAsk('private')}
+        />
       )}
       {ask === 'agents' ? (
         <Confirm
@@ -244,10 +221,7 @@ export function DeviceControls({
           onNo={close}
           onYes={() => {
             setAsk(null);
-            void act(async () => {
-              await api.removeNode(n.node_id);
-              onRemove?.();
-            });
+            void act(() => api.removeNode(n.node_id));
           }}
         >
           <span className="text-[13px] leading-relaxed text-slate-700">

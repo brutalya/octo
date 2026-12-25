@@ -37,6 +37,7 @@ beforeEach(() => {
       if (url === '/api/threads') return json([t('mine', 'Local chat')]);
       if (url === '/api/providers') return json([]);
       if (url === '/api/threads/mine/messages') return json([]);
+      if (url.endsWith('/storage')) return json({ error: 'forbidden' }, 403);
       const m = /^\/api\/nodes\/([^/]+)\//.exec(url);
       if (m && remote[m[1]]) return remote[m[1]](url, init);
       return json([]);

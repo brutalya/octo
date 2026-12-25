@@ -15,6 +15,11 @@ on: boolean,
  */
 reachable: boolean, 
 /**
+ * It answered, but runs an older Octo, which deletes what it stores when storage is turned
+ * off.
+ */
+old_version: boolean, 
+/**
  * Bytes the stored files take there, and bytes free on that disk.
  */
 used: number | null, free: number | null, owners: Array<StorageOwner>, };

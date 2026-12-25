@@ -3,14 +3,12 @@ import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { splitRelay } from '../lib/relay';
 import { useThreadsStore } from '../stores/threads';
-import { useViewStore } from '../stores/view';
 import { useDevicesStore } from '../stores/devices';
 import type { DeviceTab } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
-import { errMsg } from '../lib/format';
 import { deviceLink } from '../lib/deviceLink';
 import { Spinner } from './Spinner';
-import { DeviceControls } from './DeviceControls';
+import { StorageCard } from './StorageCard';
 import { NameForm } from './DeviceName';
 import { useChatRow } from './ThreadRow';
 import { Row } from './Card';
@@ -65,14 +63,14 @@ function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: Ssh
   const [relay, setRelay] = useState<RelayStatus | null>(null);
   const [guest, setGuest] = useState<boolean | null>(null);
   const [renaming, setRenaming] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const self = useNodesStore((s) => s.nodes.find((x) => x.is_self));
   const tried = useNodesStore((s) => s.trying.includes(n.node_id));
+  const access = useDevicesStore((s) => s.access[n.node_id]);
 
   useEffect(() => {
     let live = true;
     api.settings().then((s) => live && setSettings(s)).catch(() => {});
-    // Unknown: show the controls; the device refuses what this one may not do.
+    // Unknown: show the storage card; the device refuses what this one may not do.
     api.network().then((v) => live && setGuest(v.guest === true)).catch(() => live && setGuest(false));
     if (n.is_self) api.relayStatus().then((r) => live && setRelay(r)).catch(() => {});
     return () => {
@@ -81,16 +79,6 @@ function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: Ssh
   }, [n.is_self]);
 
   const selfName = settings?.node_name || self?.name || 'this device';
-  const act = async (f: () => Promise<void>) => {
-    try {
-      await f();
-      setError(null);
-    } catch (e) {
-      setError(errMsg(e));
-    }
-    void useNodesStore.getState().load();
-  };
-
   const relayLine = (() => {
     if (!n.is_self) return n.online ? 'connected' : tried ? 'connecting' : 'offline';
     if (!relay?.active) return 'not in a network';
@@ -122,19 +110,11 @@ function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: Ssh
             <span className="truncate">{n.name}</span>
           </Row>
         )}
-        {!n.is_self && guest !== null && (
-          <DeviceControls
-            key={n.node_id}
-            n={n}
-            selfId={self?.node_id ?? ''}
-            selfName={selfName}
-            guest={guest}
-            act={act}
-            keeper={keeper}
-            onRemove={() => useViewStore.getState().closePage()}
-          />
+        {!n.is_self && access?.agents === false && (
+          <span className="text-xs text-slate-500">
+            Its chats are hidden: {n.name} does not let {selfName} run agents. Allow it on {n.name} in Settings, Network, {selfName}.
+          </span>
         )}
-        {error && <span className="text-sm text-red-500">{error}</span>}
       </section>
       {n.is_self && settings?.relay_url && (
         <section aria-label="Octo" className={card}>
@@ -159,6 +139,9 @@ function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: Ssh
         </Row>
         {!n.is_self && <SshAccess n={n} />}
       </section>
+      {!n.is_self && guest === false && (
+        <StorageCard n={n} selfId={self?.node_id ?? ''} selfName={selfName} keeper={keeper} />
+      )}
       {way && <WebPorts key={`${way.key} ${formatAddress(way.host)}`} d={way} />}
     </>
   );

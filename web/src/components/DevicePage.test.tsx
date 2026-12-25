@@ -27,7 +27,6 @@ const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget
 
 let f: ReturnType<typeof vi.fn>;
 let network: unknown;
-let vault: Response | null;
 let relay: unknown;
 const calls = (m: string, u: string) =>
   f.mock.calls.filter((c) => c[0] === u && ((c[1] as RequestInit | undefined)?.method ?? 'GET') === m);
@@ -58,7 +57,6 @@ beforeEach(() => {
   served = [];
   localStorage.clear();
   network = { joined: true, name: 'Home net', relay_host: 'r', devices: 5, removed_by: null, guest: false };
-  vault = null;
   relay = { configured: true, active: true, online: true, error: null };
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/windows/pins') {
@@ -70,8 +68,14 @@ beforeEach(() => {
     if (url === '/api/settings') return json(settings);
     if (url === '/api/relay') return json(relay);
     if (url === '/api/nodes') return json(nodes);
-    if (url === '/api/vault/box') return vault ?? json({ owners: [] });
+    if (url === '/api/vault/box') return json({ owners: [{ owner: 'pc', name: 'Pc', ts: Date.now() - 4 * MIN, files: 5, bytes: 1024 ** 3 }] });
+    if (url === '/api/vault/box/storage')
+      return json({
+        on: true, reachable: true, old_version: false, used: 1024 ** 3, free: 1024 ** 3,
+        owners: [{ node_id: 'pc', name: 'Pc', is_self: false, state: 'up_to_date', reason: null, bytes_done: 1, bytes_total: 1, up_to_date_at: Date.now() }],
+      });
     if (url === '/api/vault/restore') return json(null);
+    if (url.startsWith('/api/vault/')) return json({ error: 'node unreachable' }, 502);
     if (url.startsWith('/api/nodes/')) return new Response(null, { status: 204 });
     return json([]);
   });
@@ -195,13 +199,35 @@ describe('Device page: Overview of this device', () => {
 });
 
 describe('Device page: Overview of another device', () => {
-  it('shows its access; another device cannot be renamed from here', async () => {
+  it('has no access controls (they are in Settings) and cannot be renamed from here', async () => {
     await open('vps');
-    expect(await screen.findByRole('radio', { name: 'No access' })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).not.toBeChecked();
-    expect(screen.getByText('Run agents on Home')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull();
     expect(within(screen.getByRole('region', { name: 'Connection' })).getByText('connected')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Remove from network...' })).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+  });
+
+  it('says why its chats are hidden, only when it does not let this device run agents', async () => {
+    const said = /^Its chats are hidden: Vps does not let Home run agents\. Allow it on Vps in Settings, Network, Home\.$/;
+    await open('vps');
+    act(() => useDevicesStore.setState({ access: { vps: { agents: true, private_files: false } } }));
+    expect(screen.queryByText(said)).toBeNull();
+    act(() => useDevicesStore.setState({ access: { vps: { agents: false, private_files: false } } }));
+    expect(screen.getByText(said)).toBeInTheDocument();
+  });
+
+  it('has the storage card, but not on a guest', async () => {
+    await open('box');
+    expect(await screen.findByRole('region', { name: 'Private storage' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
+  });
+
+  it('a guest has no storage card', async () => {
+    network = { ...(network as object), guest: true };
+    await open('box');
+    await act(async () => {});
+    expect(screen.queryByRole('region', { name: 'Private storage' })).toBeNull();
+    expect(calls('GET', '/api/vault/box/storage')).toHaveLength(0);
   });
 
   it('an offline device opens and says it is offline', async () => {
@@ -210,157 +236,6 @@ describe('Device page: Overview of another device', () => {
     expect(within(screen.getByRole('region', { name: 'Connection' })).getByText('offline')).toBeInTheDocument();
   });
 
-  it('full access asks first; Cancel has focus and changes nothing', async () => {
-    await open('vps');
-    await userEvent.click(await screen.findByRole('radio', { name: 'Full access' }));
-    expect(calls('PATCH', '/api/nodes/vps/private')).toHaveLength(0);
-    const ask = screen.getByRole('alertdialog', { name: 'Give Vps access to Private?' });
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    await userEvent.keyboard('{Enter}');
-    expect(ask).not.toBeInTheDocument();
-    expect(calls('PATCH', '/api/nodes/vps/private')).toHaveLength(0);
-    expect(screen.getByRole('radio', { name: 'Full access' })).toHaveFocus();
-    await userEvent.click(screen.getByRole('radio', { name: 'Full access' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Give access' }));
-    expect(bodyOf(calls('PATCH', '/api/nodes/vps/private')[0])).toEqual({ private: 'full' });
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-  });
-
-  it('escape cancels a confirm, also after a click on its text, and stops there', async () => {
-    const onDocKey = vi.fn();
-    document.addEventListener('keydown', onDocKey);
-    try {
-      await open('vps');
-      await userEvent.click(await screen.findByRole('button', { name: 'Remove from network...' }));
-      await userEvent.click(screen.getByText(/It disappears on every device/));
-      await userEvent.keyboard('{Escape}');
-      expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(screen.getByRole('button', { name: 'Remove from network...' })).toHaveFocus();
-      expect(onDocKey).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
-    } finally {
-      document.removeEventListener('keydown', onDocKey);
-    }
-  });
-
-  it('a lower level is one tap; arrow keys move nothing', async () => {
-    await open('pc');
-    screen.getByRole('radio', { name: 'Full access' }).focus();
-    await userEvent.keyboard('{ArrowLeft}{ArrowRight}{ArrowUp}{ArrowDown}');
-    expect(calls('PATCH', '/api/nodes/pc/private')).toHaveLength(0);
-    await userEvent.click(screen.getByRole('radio', { name: 'No access' }));
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    expect(bodyOf(calls('PATCH', '/api/nodes/pc/private')[0])).toEqual({ private: 'none' });
-  });
-
-  it('keeping encrypted copies is one tap', async () => {
-    await open('vps');
-    await userEvent.click(await screen.findByRole('radio', { name: 'Keeps encrypted copies' }));
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    expect(bodyOf(calls('PATCH', '/api/nodes/vps/private')[0])).toEqual({ private: 'stores' });
-  });
-
-  it('each device names its permissions in words', async () => {
-    await open('pc');
-    expect(screen.getByText(/^Pc sees Private chats and files on all your devices.*Applies on every device\.$/)).toBeInTheDocument();
-    expect(screen.getByText(/^Pc can start Claude and Antigravity on this device\..*Only this device\.$/)).toBeInTheDocument();
-  });
-
-  it('a store lists the copies it keeps', async () => {
-    vault = json({
-      owners: [
-        { owner: 'me', name: 'Home', ts: Date.now() - 4 * MIN, files: 10, bytes: 1024 ** 3 },
-        { owner: 'pc', name: 'Pc', ts: Date.now() - 90 * MIN, files: 5, bytes: 512 * 1024 ** 2 },
-      ],
-    });
-    await open('box');
-    expect(await screen.findByRole('radio', { name: 'Keeps encrypted copies' })).toHaveAttribute('aria-checked', 'true');
-    expect(await screen.findByText('Copies on Box')).toBeInTheDocument();
-    expect(screen.getByText('1.0 GB · 4 min ago')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
-  });
-
-  it('a store that holds nothing yet says so', async () => {
-    await open('box');
-    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
-  });
-
-  it('a device that stores next to full access lists its copies', async () => {
-    await open('lap');
-    await waitFor(() => expect(f.mock.calls.some((c) => c[0] === '/api/vault/lap')).toBe(true));
-  });
-
-  it('a device known to hold copies lists them though it is not a store', async () => {
-    await open('vps', 'overview', true);
-    await waitFor(() => expect(f.mock.calls.some((c) => c[0] === '/api/vault/vps')).toBe(true));
-  });
-
-  it('a guest sees no Private levels and cannot remove devices', async () => {
-    network = { ...(network as object), guest: true };
-    await open('vps');
-    expect(await screen.findByText('Only a device with full access to Private can change access or remove devices')).toBeInTheDocument();
-    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Remove from network...' })).not.toBeInTheDocument();
-    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).toBeInTheDocument();
-  });
-
-  it('turning agents on asks first; off is one tap', async () => {
-    await open('vps');
-    await userEvent.click(await screen.findByRole('checkbox', { name: 'Run agents for Vps' }));
-    expect(calls('PATCH', '/api/nodes/vps/agents')).toHaveLength(0);
-    screen.getByRole('alertdialog', { name: 'Let Vps run agents on Home?' });
-    expect(screen.getByText('Public chats only: Vps has no Private access')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    await userEvent.click(screen.getByRole('button', { name: 'Allow agents' }));
-    expect(bodyOf(calls('PATCH', '/api/nodes/vps/agents')[0])).toEqual({ agents: true });
-  });
-
-  it('agents off is one tap', async () => {
-    await open('pc');
-    await userEvent.click(screen.getByRole('checkbox', { name: 'Run agents for Pc' }));
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    expect(bodyOf(calls('PATCH', '/api/nodes/pc/agents')[0])).toEqual({ agents: false });
-  });
-
-  it('a removal that fails keeps the page and says why', async () => {
-    const base = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
-    f.mockImplementation(async (url: string, init?: RequestInit) =>
-      url === '/api/nodes/vps' && init?.method === 'DELETE' ? json({ error: 'only a full device can remove' }, 403) : base(url, init),
-    );
-    await open('vps');
-    await userEvent.click(await screen.findByRole('button', { name: 'Remove from network...' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Remove' }));
-    expect(await screen.findByText(/only a full device can remove/)).toBeInTheDocument();
-    expect(useViewStore.getState().page?.device).toBe('vps');
-  });
-
-  it('the controls show though the network state could not be read', async () => {
-    const base = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
-    f.mockImplementation(async (url: string, init?: RequestInit) => (url === '/api/network' ? json({ error: 'boom' }, 500) : base(url, init)));
-    await open('vps');
-    expect(await screen.findByRole('radio', { name: 'No access' })).toBeInTheDocument();
-    expect(screen.getByRole('checkbox', { name: 'Run agents for Vps' })).toBeInTheDocument();
-  });
-
-  it('opening a store again fetches its copies again', async () => {
-    await open('box');
-    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
-    vault = json({ owners: [{ owner: 'pc', name: 'Pc', ts: Date.now() - 4 * MIN, files: 5, bytes: 1024 ** 3 }] });
-    act(() => useViewStore.getState().openDevice('box'));
-    expect(await screen.findByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
-  });
-
-  it('remove asks first, then closes the page', async () => {
-    await open('vps');
-    await userEvent.click(await screen.findByRole('button', { name: 'Remove from network...' }));
-    screen.getByRole('alertdialog', { name: 'Remove Vps from the network?' });
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(0);
-    await userEvent.click(screen.getByRole('button', { name: 'Remove from network...' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Remove' }));
-    expect(calls('DELETE', '/api/nodes/vps')).toHaveLength(1);
-    expect(useViewStore.getState().page).toBeNull();
-  });
 });
 
 describe('Device page: Chats', () => {
