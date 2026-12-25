@@ -12,7 +12,7 @@
 use super::Key;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// Plaintext bytes per segment.
 pub const SEGMENT: usize = 64 * 1024;
@@ -207,6 +207,24 @@ impl<R: Read> Decryptor<R> {
         self.pos = 0;
         self.done = last;
         self.counter = self.counter.checked_add(1).ok_or_else(bad)?;
+        Ok(())
+    }
+}
+
+impl<R: Read + Seek> Decryptor<R> {
+    /// Goes on at plaintext byte `at` (at most the length) of a stream just opened. The
+    /// segments before it are skipped unread; the ones read are checked as always: each is
+    /// bound to its number, the last one to being the last.
+    pub fn skip_to(&mut self, at: u64) -> io::Result<()> {
+        let segment = at.saturating_sub(1) / SEGMENT as u64;
+        self.counter = u32::try_from(segment).map_err(|_| bad())?;
+        self.inner.seek(SeekFrom::Start(
+            HEADER_LEN as u64 + segment * CT_SEGMENT as u64,
+        ))?;
+        let rest = at - segment * SEGMENT as u64;
+        if io::copy(&mut self.by_ref().take(rest), &mut io::sink())? != rest {
+            return Err(bad());
+        }
         Ok(())
     }
 }

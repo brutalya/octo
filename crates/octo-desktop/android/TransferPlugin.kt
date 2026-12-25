@@ -81,12 +81,15 @@ class TransferPlugin(private val activity: Activity) : Plugin(activity) {
     val done = NotificationChannelCompat.Builder(RESULT, NotificationManagerCompat.IMPORTANCE_DEFAULT)
       .setName("Finished file transfers").build()
     manager.createNotificationChannelsCompat(listOf(low, done))
+    // Left by an app that has ended since: its transfers are not known any more.
+    manager.cancel(FAILED_ID)
     val filter = IntentFilter(CANCEL).apply { addAction(SWIPED) }
     ContextCompat.registerReceiver(context, pressed, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
   }
 
   override fun onResume(activity: AppCompatActivity) {
     visible = true
+    TransferService.appOpened()
   }
 
   override fun onStop(activity: AppCompatActivity) {
@@ -94,6 +97,8 @@ class TransferPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
+    // Only drawn anew (another font size): the app and this plugin go on.
+    if (activity.isChangingConfigurations) return
     try {
       context.unregisterReceiver(pressed)
     } catch (ex: IllegalArgumentException) {

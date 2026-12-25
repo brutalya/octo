@@ -10,7 +10,7 @@ use path::PathError;
 use private::{BlobReader, PrivateFiles};
 use public::PublicFiles;
 use serde::Serialize;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -282,7 +282,7 @@ impl Files {
         &self,
         space: Space,
         path: &str,
-        start: impl FnOnce(u64, &str) -> u64,
+        start: impl Fn(u64, &str) -> u64,
     ) -> Result<OpenFile, FilesError> {
         let (size, version, start, reader): (_, _, _, BlobReader) = match space {
             Space::Public => {
@@ -292,13 +292,7 @@ impl Files {
                 let r = Box::new(std::io::BufReader::with_capacity(128 * 1024, f));
                 (size, version, start, r)
             }
-            Space::Private => {
-                let (size, version, mut r) = self.private()?.open_version(path)?;
-                let start = start(size, &version).min(size);
-                // Every chunk is authenticated in order, so the start is read and dropped.
-                std::io::copy(&mut r.by_ref().take(start), &mut std::io::sink())?;
-                (size, version, start, r)
-            }
+            Space::Private => self.private()?.open_version(path, start)?,
         };
         Ok(OpenFile {
             size,

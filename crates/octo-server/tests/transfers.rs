@@ -573,6 +573,65 @@ async fn a_transfer_waiting_for_its_holder_can_be_cancelled() {
 }
 
 #[tokio::test]
+async fn a_transfer_waiting_for_its_holder_gives_way_to_a_move_of_the_public_folder() {
+    let (a, b, id_b, w) = two_wired(false, Duration::from_secs(60)).await;
+    b.upload_to("/api/files/public", "big.bin", &sample(BIG))
+        .await;
+    let id = fetch(
+        &a,
+        json!({"space": "public", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    a.moving(&id).await;
+    w.up.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let files = a.hub.files().clone();
+    let frozen = tokio::task::spawn_blocking(move || files.set_public_moving(true));
+    tokio::time::timeout(Duration::from_secs(5), frozen)
+        .await
+        .expect("the move does not wait for the holder")
+        .unwrap();
+    let last = a.settle(&id).await.pop().unwrap();
+    assert_eq!(last["state"], "failed", "{last}");
+}
+
+#[tokio::test]
+async fn a_holder_that_cannot_read_on_ends_the_transfer() {
+    let (a, b, id_b, _w) = two_wired(true, Duration::from_secs(3)).await;
+    b.upload_to("/api/files/private", "big.bin", &sample(BIG))
+        .await;
+    // One damaged byte in the middle of the encrypted file.
+    let mut dirs = vec![b.dir.path().to_path_buf()];
+    let mut blob = None;
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let e = e.unwrap();
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            } else if e.metadata().unwrap().len() > BIG as u64 {
+                blob = Some(e.path());
+            }
+        }
+    }
+    let blob = blob.expect("the encrypted file");
+    let mut raw = std::fs::read(&blob).unwrap();
+    raw[BIG / 2] ^= 1;
+    std::fs::write(&blob, raw).unwrap();
+    let id = fetch(
+        &a,
+        json!({"space": "private", "path": "big.bin", "from": [id_b]}),
+    )
+    .await;
+    let last = tokio::time::timeout(Duration::from_secs(25), a.settle(&id))
+        .await
+        .expect("it does not ask for ever")
+        .pop()
+        .unwrap();
+    assert_eq!(last["state"], "failed", "{last}");
+    assert!(leftovers(a.dir.path()).is_empty());
+}
+
+#[tokio::test]
 async fn only_a_resume_of_the_same_version_gets_the_rest() {
     let (a, _b, _) = two(false).await;
     let data = sample(300_000);

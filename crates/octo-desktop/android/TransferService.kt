@@ -30,15 +30,23 @@ class TransferService : Service() {
     starting = false
     // Asked for with startForegroundService: it has to show itself even if it is over by now.
     val n = wanted ?: last
-    if (n != null) {
-      ServiceCompat.startForeground(this, ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    try {
+      if (n != null) {
+        ServiceCompat.startForeground(this, ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+      }
+      if (wanted == null) end()
+    } catch (ex: IllegalStateException) {
+      // Android 15+: no time left in the background.
+      Log.w("octo", "transfer service: ${ex.message}")
+      spent = true
+      end()
     }
-    if (wanted == null) end()
     return START_NOT_STICKY
   }
 
   // Android 15+: the time in the background is used up. The transfer goes on once the app is open.
   override fun onTimeout(startId: Int, fgsType: Int) {
+    spent = true
     end()
   }
 
@@ -60,6 +68,8 @@ class TransferService : Service() {
     private const val LIMIT_MS = 6 * 60 * 60 * 1000L
     private var running: TransferService? = null
     private var starting = false
+    // The time in the background is used up; opening the app gives new time.
+    private var spent = false
     private var wanted: Notification? = null
     private var last: Notification? = null
 
@@ -77,7 +87,7 @@ class TransferService : Service() {
         }
         return
       }
-      if (starting) return
+      if (starting || spent) return
       try {
         ContextCompat.startForegroundService(context, Intent(context, TransferService::class.java))
         starting = true
@@ -85,6 +95,10 @@ class TransferService : Service() {
         // Not allowed from the background; tried again with the next update.
         Log.w("octo", "transfer service: ${ex.message}")
       }
+    }
+
+    fun appOpened() {
+      spent = false
     }
 
     fun stop() {

@@ -20,6 +20,9 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 /// Pause between two tries to reach a holder that went away.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 
+/// How often a transfer that waits looks whether the store is needed.
+const FROZEN_EVERY: Duration = Duration::from_millis(200);
+
 /// Bytes moved so far and the size announced by the holder (0 until known).
 #[derive(Default)]
 pub(crate) struct Progress {
@@ -98,6 +101,9 @@ pub(crate) async fn pull_file(
 ) -> Result<FileEntry, PullError> {
     let files = sh.hub.files().clone();
     let dest = path.to_string();
+    // A move of the Public folder waits for writes to end, so none may wait for a holder.
+    let store = files.clone();
+    let frozen = move || space == Space::Public && store.public_moving();
     let sink = move |total: Option<u64>, mut reader: bridge::ChannelReader| {
         if let Some(t) = total {
             files.ensure_space(space, t).map_err(PullError::Files)?;
@@ -106,7 +112,7 @@ pub(crate) async fn pull_file(
             .write_new_from(space, &dest, &mut reader)
             .map_err(PullError::Files)
     };
-    pull_resuming(sh, peer, uri, progress, cancel, wait, sink).await
+    pull_resuming(sh, peer, uri, progress, cancel, (wait, frozen), sink).await
 }
 
 /// GETs `uri` from `peer` and hands the body to `sink` on a blocking thread, with the
@@ -120,7 +126,8 @@ pub(crate) async fn pull_stream<T: Send + 'static>(
     cancel: watch::Receiver<bool>,
     sink: impl FnOnce(Option<u64>, bridge::ChannelReader) -> Result<T, PullError> + Send + 'static,
 ) -> Result<T, PullError> {
-    pull_resuming(sh, peer, uri, progress, cancel, Duration::ZERO, sink).await
+    let once = (Duration::ZERO, || false);
+    pull_resuming(sh, peer, uri, progress, cancel, once, sink).await
 }
 
 /// The answer to a GET: its stream, the session it came on, and what its head says.
@@ -191,15 +198,14 @@ async fn lost(sh: &Shared, peer: NodeId, link: &Link, moved: bool) -> PullError 
     PullError::Offline { moved }
 }
 
-/// Asks for the rest of a file from byte `got` until the holder answers or `wait` is over.
+/// Asks for the rest of a file from byte `got` until the holder answers or time is up.
 async fn ask_rest(
     sh: &Arc<Shared>,
     peer: NodeId,
     uri: &str,
     (got, total, etag): (u64, u64, &str),
-    wait: Duration,
+    give_up: Instant,
 ) -> Result<Answer, PullError> {
-    let give_up = Instant::now() + wait;
     loop {
         match ask(sh, peer, uri, Some((got, etag))).await {
             Ok(a) if a.status == 206 && a.len == Some(total - got) => return Ok(a),
@@ -217,14 +223,15 @@ async fn ask_rest(
 }
 
 /// [`pull_stream`] that goes on where it stopped when the holder is back within `wait`.
-/// `sink` keeps what it has and waits for the rest. Not after a restart of this app.
+/// `sink` keeps what it has and waits for the rest, unless
+/// `frozen` (the store is needed for something else). Not after a restart of this app.
 async fn pull_resuming<T: Send + 'static>(
     sh: &Arc<Shared>,
     peer: NodeId,
     uri: &str,
     progress: &Progress,
     mut cancel: watch::Receiver<bool>,
-    wait: Duration,
+    (wait, frozen): (Duration, impl Fn() -> bool),
     sink: impl FnOnce(Option<u64>, bridge::ChannelReader) -> Result<T, PullError> + Send + 'static,
 ) -> Result<T, PullError> {
     let mut a = ask(sh, peer, uri, None).await?;
@@ -246,10 +253,19 @@ async fn pull_resuming<T: Send + 'static>(
         }
     };
     tokio::pin!(cancelled);
+    let freeze = async {
+        while !frozen() {
+            tokio::time::sleep(FROZEN_EVERY).await;
+        }
+    };
+    tokio::pin!(freeze);
     let mut got = 0u64;
+    // Where the last cut was and until when to wait: only bytes that arrived buy more time.
+    let mut cut: Option<(u64, Instant)> = None;
     let outcome: Result<(), PullError> = loop {
         tokio::select! {
             _ = &mut cancelled => break Err(PullError::Cancelled),
+            _ = &mut freeze => break Err(PullError::Files(FilesError::Moving)),
             r = sh.next_chunk(&peer, &mut a.f) => match r {
                 Ok(Some(c)) => {
                     got += c.len() as u64;
@@ -269,12 +285,26 @@ async fn pull_resuming<T: Send + 'static>(
                 }
                 Err(_) => {
                     let gone = lost(sh, peer, &a.link, got > 0).await;
-                    let Some((t, etag)) = version.as_ref().filter(|v| got < v.0) else {
+                    let Some((t, etag)) = version.as_ref().filter(|v| got > 0 && got < v.0) else {
                         break Err(gone);
                     };
-                    let rest = ask_rest(sh, peer, uri, (got, *t, etag), wait);
+                    let (again, give_up) = match cut {
+                        Some((at, until)) if at == got => (true, until),
+                        _ => (false, Instant::now() + wait),
+                    };
+                    cut = Some((got, give_up));
+                    if again && Instant::now() >= give_up {
+                        break Err(gone);
+                    }
+                    let rest = async {
+                        if again {
+                            tokio::time::sleep(ASK_AGAIN).await;
+                        }
+                        ask_rest(sh, peer, uri, (got, *t, etag), give_up).await
+                    };
                     a = tokio::select! {
                         _ = &mut cancelled => break Err(PullError::Cancelled),
+                        _ = &mut freeze => break Err(PullError::Files(FilesError::Moving)),
                         r = rest => match r {
                             Ok(a) => a,
                             Err(e) => break Err(e),

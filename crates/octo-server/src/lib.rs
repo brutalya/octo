@@ -905,8 +905,8 @@ async fn file_content(
 ) -> ApiResult<Response> {
     let resume = resume_from(&headers);
     let file = files_blocking(&h, move |f| {
-        f.open_from(space, &q.path, |size, version| match resume {
-            Some((from, tag)) if tag == format!("\"{version}\"") && from < size => from,
+        f.open_from(space, &q.path, |size, version| match &resume {
+            Some((from, tag)) if *tag == format!("\"{version}\"") && *from < size => *from,
             _ => 0,
         })
     })
