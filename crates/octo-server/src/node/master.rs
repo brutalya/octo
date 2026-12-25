@@ -385,7 +385,7 @@ impl Node {
             .membership()
             .members()
             .iter()
-            .filter(|m| m.private != octo_net::access::PrivateAccess::None)
+            .filter(|m| m.in_private() || m.stores)
             .map(|m| m.node_id)
             .collect();
         for p in to {

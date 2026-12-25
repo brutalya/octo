@@ -62,7 +62,7 @@ impl Shared {
         let pubkey = {
             let g = self.members.read().unwrap_or_else(|e| e.into_inner());
             let m = g.get(peer)?;
-            if m.private != PrivateAccess::Stores {
+            if !m.stores || m.private == PrivateAccess::Full {
                 return None;
             }
             m.pubkey
@@ -145,9 +145,7 @@ impl Shared {
         let url = self.net().relay_url?;
         let (recovery, given) = {
             let g = self.members.read().unwrap_or_else(|e| e.into_inner());
-            let public = g
-                .own_state()
-                .is_some_and(|c| c.state == MemberState::Public);
+            let public = g.is_guest() && !g.stores_here();
             if g.members().is_empty() || public {
                 return None;
             }

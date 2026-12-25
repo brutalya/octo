@@ -200,7 +200,7 @@ export function DeviceControls({
             ))}
           </div>
           <span className="text-xs text-slate-500">{levelDetail(n.name, level)}</span>
-          {(level === 'stores' || keeper) && (
+          {(level === 'stores' || n.stores || keeper) && (
             <StoreCopies keeper={n.node_id} keeperName={n.name} selfId={selfId} selfName={selfName} />
           )}
         </div>

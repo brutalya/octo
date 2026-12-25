@@ -224,7 +224,7 @@ export function Network() {
   const self = nodes.find((n) => n.is_self);
   const selfName = settings?.node_name || self?.name || 'this device';
   const members = nodes.filter((n) => !n.is_self);
-  const stores = members.filter((n) => n.private === 'stores' || n.node_id === keeper);
+  const stores = members.filter((n) => n.private === 'stores' || n.stores || n.node_id === keeper);
   const named = settings?.node_name != null;
   const deviceCard = settings && (
     <div className={`${card} flex items-center gap-3 p-3`}>

@@ -77,6 +77,8 @@ pub struct Member {
     pub added_at: u64,
     /// Network-wide access to the Private space.
     pub private: PrivateAccess,
+    /// Network-wide, apart from access: keeps sealed copies of the Private of the others.
+    pub stores: bool,
     /// Network-wide: manages other devices (false: a managed device, it requests nothing).
     pub manages: bool,
     /// Local opinion of this node: may the member run CLI agents here. Never sent to or
@@ -89,6 +91,9 @@ pub struct Member {
 /// A member as stored and sent. Records written before device properties carry only `trust`
 /// (`full` = full Private access); records written now carry the properties and, for nodes
 /// that only know `trust`, the trust they amount to.
+///
+/// Storage was an access level once: a device that stores without access is still written as
+/// `private: "stores"`, which such nodes read; `stores` says it next to any access.
 #[derive(Serialize, Deserialize)]
 struct MemberWire {
     node_id: NodeId,
@@ -99,7 +104,9 @@ struct MemberWire {
     #[serde(default)]
     trust: Trust,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    private: Option<PrivateAccess>,
+    private: Option<WireLevel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stores: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manages: Option<bool>,
     #[serde(default)]
@@ -108,17 +115,30 @@ struct MemberWire {
     name_ts: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireLevel {
+    None,
+    Stores,
+    Full,
+}
+
 impl From<MemberWire> for Member {
     fn from(w: MemberWire) -> Self {
+        let level = w.private.unwrap_or(match w.trust {
+            Trust::Full => WireLevel::Full,
+            Trust::Public => WireLevel::None,
+        });
         Self {
             node_id: w.node_id,
             pubkey: w.pubkey,
             name: w.name,
             added_at: w.added_at,
-            private: w.private.unwrap_or(match w.trust {
-                Trust::Full => PrivateAccess::Full,
-                Trust::Public => PrivateAccess::None,
-            }),
+            private: match level {
+                WireLevel::Full => PrivateAccess::Full,
+                WireLevel::None | WireLevel::Stores => PrivateAccess::None,
+            },
+            stores: w.stores || level == WireLevel::Stores,
             manages: w.manages.unwrap_or(true),
             agents: w.agents,
             name_ts: w.name_ts,
@@ -134,7 +154,12 @@ impl From<Member> for MemberWire {
             pubkey: m.pubkey,
             name: m.name,
             added_at: m.added_at,
-            private: Some(m.private),
+            private: Some(match m.private {
+                PrivateAccess::Full => WireLevel::Full,
+                PrivateAccess::None if m.stores => WireLevel::Stores,
+                PrivateAccess::None => WireLevel::None,
+            }),
+            stores: m.stores,
             manages: Some(m.manages),
             agents: m.agents,
             name_ts: m.name_ts,
@@ -187,6 +212,7 @@ impl Member {
                 .collect(),
             added_at,
             private: PrivateAccess::None,
+            stores: false,
             manages: true,
             agents: false,
             name_ts: 0,
@@ -218,13 +244,11 @@ mod hex32 {
     }
 }
 
-/// A member's network-wide state, as last decided by a full member.
+/// A member's network-wide access, as last decided by a full member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberState {
     Full,
-    /// Holds sealed copies of Private without the keys (network v2 "stores encrypted").
-    Stores,
     Public,
     Removed,
 }
@@ -238,63 +262,58 @@ impl From<Trust> for MemberState {
     }
 }
 
-/// One decision about a member's trust or membership. The latest per member wins, ordered by
-/// `(ts, by)`: an older or replayed decision changes nothing.
+/// What was decided about a member: its access (or removal), ordered by `(ts, by)`, and whether
+/// it stores Private, ordered by its own time. The latest of each wins, so an older or replayed
+/// decision changes nothing, and turning storage on or off never brings back an access taken
+/// meanwhile.
+///
+/// A decision about access carries storage along at the same time, and so does one about the
+/// storage of a device without access: `stores_ts` is left out then. Nodes up to 0.2.26 know
+/// storage without access only (as a level) and pass on a decision without `stores` next to
+/// `full`; of two copies with one time the one with `stores` wins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "ChangeWire", from = "ChangeWire")]
 pub struct Change {
     pub node_id: NodeId,
     pub state: MemberState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stores: bool,
+    /// When storage was decided, if not with the access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stores_ts: Option<u64>,
     /// Unix milliseconds on the device that made it.
     pub ts: u64,
     /// The device that made it.
     pub by: NodeId,
 }
 
-/// `Change` on the wire and on disk: `stores` goes as `state: public` plus `stores: true`, so a
-/// node from before the stores level reads it as a guest (and keeps parsing the rest of the
-/// log) instead of dropping it and keeping the device in Private.
-#[derive(Serialize, Deserialize)]
-struct ChangeWire {
-    node_id: NodeId,
-    state: MemberState,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    stores: bool,
-    ts: u64,
-    by: NodeId,
-}
-
-impl From<Change> for ChangeWire {
-    fn from(c: Change) -> Self {
-        let stores = c.state == MemberState::Stores;
-        ChangeWire {
-            node_id: c.node_id,
-            state: if stores { MemberState::Public } else { c.state },
-            stores,
-            ts: c.ts,
-            by: c.by,
-        }
-    }
-}
-
-impl From<ChangeWire> for Change {
-    fn from(w: ChangeWire) -> Self {
-        let state = match w.state {
-            MemberState::Public if w.stores => MemberState::Stores,
-            s => s,
-        };
-        Change {
-            node_id: w.node_id,
-            state,
-            ts: w.ts,
-            by: w.by,
-        }
-    }
-}
-
 impl Change {
     fn order(&self) -> (u64, NodeId) {
         (self.ts, self.by)
+    }
+
+    fn storage_order(&self) -> (u64, bool) {
+        (self.stores_ts.unwrap_or(self.ts), self.stores)
+    }
+
+    /// The later access and the later storage of the two.
+    fn merged(&self, old: Option<&Change>) -> Change {
+        let Some(old) = old else {
+            return self.clone();
+        };
+        let access = if self.order() > old.order() {
+            self
+        } else {
+            old
+        };
+        let (at, stores) = self.storage_order().max(old.storage_order());
+        Change {
+            node_id: access.node_id,
+            state: access.state,
+            stores,
+            stores_ts: (at != access.ts).then_some(at),
+            ts: access.ts,
+            by: access.by,
+        }
     }
 }
 
@@ -395,7 +414,6 @@ fn decode_key(s: &str) -> Result<[u8; 32]> {
 fn access_for(state: MemberState) -> PrivateAccess {
     match state {
         MemberState::Full => PrivateAccess::Full,
-        MemberState::Stores => PrivateAccess::Stores,
         MemberState::Public | MemberState::Removed => PrivateAccess::None,
     }
 }
@@ -679,8 +697,8 @@ impl Membership {
             .map(|m| m.pubkey)
     }
 
-    /// A decision made on this device (`by` = this node) about member `target` at `now_ms`.
-    /// Its timestamp is later than the decision it replaces, whatever the clocks say. `None`
+    /// A decision made on this device (`by` = this node) about the access of member `target` at
+    /// `now_ms`; whether it stores Private stays (a removed device stores nothing). Its timestamp is later than the decision it replaces, whatever the clocks say. `None`
     /// when `target` is not a member.
     pub fn record_local(
         &mut self,
@@ -689,13 +707,66 @@ impl Membership {
         state: MemberState,
         now_ms: u64,
     ) -> Result<Option<Change>> {
+        let Some(m) = self.get(target) else {
+            return Ok(None);
+        };
+        let stores = m.stores && state != MemberState::Removed;
+        self.record(by, target, state, stores, now_ms)
+    }
+
+    /// As [`Self::record_local`], for whether `target` stores Private; its access stays. With
+    /// full access the decision on access stays the one on record, so that a later one this
+    /// device has not heard of still wins. Without it there is nothing to give back, and the
+    /// decision is a new one, which older nodes take too.
+    pub fn record_storage(
+        &mut self,
+        by: NodeId,
+        target: &NodeId,
+        stores: bool,
+        now_ms: u64,
+    ) -> Result<Option<Change>> {
+        let Some(m) = self.get(target) else {
+            return Ok(None);
+        };
+        if !m.in_private() {
+            return self.record(by, target, MemberState::Public, stores, now_ms);
+        }
+        let old = self.change_of(target);
+        let after = old.map_or(0, |c| c.storage_order().0.max(c.ts).saturating_add(1));
+        let change = Change {
+            node_id: *target,
+            state: MemberState::Full,
+            stores,
+            stores_ts: Some(now_ms.max(after)),
+            ts: old.map_or(0, |c| c.ts),
+            by: old.map_or(by, |c| c.by),
+        };
+        let mut next = self.clone();
+        next.apply_state(&change);
+        self.commit(next)?;
+        Ok(Some(change))
+    }
+
+    /// Both at once: one decision about member `target`.
+    pub fn record(
+        &mut self,
+        by: NodeId,
+        target: &NodeId,
+        state: MemberState,
+        stores: bool,
+        now_ms: u64,
+    ) -> Result<Option<Change>> {
         if self.get(target).is_none() {
             return Ok(None);
         }
-        let after = self.change_of(target).map_or(0, |c| c.ts.saturating_add(1));
+        let after = self
+            .change_of(target)
+            .map_or(0, |c| c.storage_order().0.max(c.ts).saturating_add(1));
         let change = Change {
             node_id: *target,
             state,
+            stores,
+            stores_ts: None,
             ts: now_ms.max(after),
             by,
         };
@@ -705,44 +776,58 @@ impl Membership {
         Ok(Some(change))
     }
 
-    /// A decision received from member `from`. Taken only when `from` is a full member, the
-    /// target is known here (member or removed), it does not raise the sender's or the maker's
-    /// own trust, and it is newer than the decision on record. Returns whether it was taken.
+    /// A decision received from member `from`. Taken only when `from` is a full member and the
+    /// target is known here (member or removed; a removal is kept even for a device never seen
+    /// here, so an older recovery admission of it heard later changes nothing). Access and
+    /// storage count each on its own: only when newer than on record, and not when it raises
+    /// the sender or its maker. Returns whether it changed a device seen here.
     pub fn apply_change(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
-        if !self.may(from, Action::Manage) || !self.accepts(c) {
+        let id = &c.node_id;
+        let seen = self.get(id).is_some() || self.is_removed(id);
+        if !self.may(from, Action::Manage) || !(seen || c.state == MemberState::Removed) {
             return Ok(false);
         }
-        // `stores` raises only a device without Private; from `full` it is a demotion, which
-        // the demoted device may pass on.
-        let raises = match c.state {
-            MemberState::Full => true,
-            MemberState::Stores => self
-                .get(&c.node_id)
-                .is_none_or(|m| m.private == PrivateAccess::None),
-            MemberState::Public | MemberState::Removed => false,
+        let old = self.change_of(id);
+        // Storage raises only a device without access; from full access to storage alone is a
+        // demotion, which the demoted device may pass on. Its maker is told only by a decision
+        // made with the access.
+        let full = self.get(id).is_some_and(Member::in_private);
+        let own = id == from || (c.stores_ts.is_none() && *id == c.by);
+        let raises_access = c.state == MemberState::Full && (id == from || *id == c.by);
+        let raises_storage = c.stores && !full && own;
+        if c.stores_ts.is_none() && (raises_access || raises_storage) {
+            return Ok(false); // one decision: refused as a whole
+        }
+        let access = !raises_access && old.is_none_or(|o| c.order() > o.order());
+        let storage = !raises_storage && old.is_none_or(|o| c.storage_order() > o.storage_order());
+        let next = match (access, storage) {
+            (false, false) => return Ok(false),
+            (true, true) => c.merged(old),
+            (true, false) => Change {
+                stores: old.is_some_and(|o| o.stores),
+                stores_ts: Some(old.map_or(0, |o| o.storage_order().0)).filter(|t| *t != c.ts),
+                ..c.clone()
+            },
+            (false, true) => {
+                // Nothing on record: the access known here stays, as decided at no time.
+                let state = match (seen, full) {
+                    (_, true) => MemberState::Full,
+                    (true, _) if self.is_removed(id) => MemberState::Removed,
+                    _ => MemberState::Public,
+                };
+                Change {
+                    state: old.map_or(state, |o| o.state),
+                    ts: old.map_or(0, |o| o.ts),
+                    by: old.map_or(*from, |o| o.by),
+                    stores_ts: Some(c.storage_order().0),
+                    ..c.clone()
+                }
+            }
         };
-        if raises && (c.node_id == *from || c.node_id == c.by) {
-            return Ok(false);
-        }
-        // A removal of a device never seen here is kept, but changes nobody here.
-        let seen = self.get(&c.node_id).is_some() || self.is_removed(&c.node_id);
-        let mut next = self.clone();
-        next.apply_state(c);
-        self.commit(next)?;
+        let mut m = self.clone();
+        m.apply_state(&next);
+        self.commit(m)?;
         Ok(seen)
-    }
-
-    /// Target known (or a removal: kept even for a device never seen here, so an older
-    /// recovery admission of it heard later changes nothing) and `c` newer than the decision on
-    /// record.
-    fn accepts(&self, c: &Change) -> bool {
-        let known = self.get(&c.node_id).is_some()
-            || self.is_removed(&c.node_id)
-            || c.state == MemberState::Removed;
-        known
-            && self
-                .change_of(&c.node_id)
-                .is_none_or(|old| c.order() > old.order())
     }
 
     /// Records `c` and applies it to the member list (in memory only).
@@ -764,6 +849,7 @@ impl Membership {
         }
         if let Some(m) = self.members.iter_mut().find(|m| m.node_id == id) {
             m.private = access_for(c.state);
+            m.stores = c.stores;
         }
     }
 
@@ -785,12 +871,13 @@ impl Membership {
         if c.is_some_and(|c| c.by == c.node_id) {
             return Ok(false);
         }
-        let recorded = self.change_of(&m.node_id).map(Change::order);
-        match (c, recorded) {
+        let old = self.change_of(&m.node_id);
+        match (c, old.map(Change::order)) {
             (None, Some(_)) => return Ok(false),
             (Some(c), Some(old)) if c.order() <= old => return Ok(false),
             _ => {}
         }
+        let c = c.map(|c| c.merged(old));
         let mut m = m;
         // Management is not the announcer's opinion: a new member manages.
         m.manages = true;
@@ -798,8 +885,9 @@ impl Membership {
         next.removed.retain(|x| x.node_id != m.node_id);
         if let Some(c) = c {
             m.private = access_for(c.state);
+            m.stores = c.stores;
             next.changes.retain(|x| x.node_id != c.node_id);
-            next.changes.push(c.clone());
+            next.changes.push(c);
         }
         next.members.push(m);
         self.commit(next)?;
@@ -821,12 +909,17 @@ impl Membership {
         self.own_state.as_ref()
     }
 
-    /// This device is a guest (`public` or `stores`: no plaintext Private) in the network as
-    /// far as it knows: it decides nothing and may not add devices.
+    /// Whether this device stores the Private of the others (sealed), as last decided.
+    pub fn stores_here(&self) -> bool {
+        self.own_state.as_ref().is_some_and(|c| c.stores)
+    }
+
+    /// This device is a guest (`public`: no plaintext Private, though it may store it sealed)
+    /// in the network as far as it knows: it decides nothing and may not add devices.
     pub fn is_guest(&self) -> bool {
         self.own_state
             .as_ref()
-            .is_some_and(|c| matches!(c.state, MemberState::Public | MemberState::Stores))
+            .is_some_and(|c| c.state == MemberState::Public)
     }
 
     /// A decision about this device received from member `from` over its session. Taken only
@@ -834,10 +927,8 @@ impl Membership {
     /// as `full` or `public` (a removal comes as the `removed` notice), and only when newer
     /// than the one on record. Returns whether it was taken.
     pub fn apply_own(&mut self, from: &NodeId, c: &Change) -> Result<bool> {
-        let newer = self
-            .own_state
-            .as_ref()
-            .is_none_or(|old| c.order() > old.order());
+        let own = c.merged(self.own_state.as_ref());
+        let newer = self.own_state.as_ref() != Some(&own);
         if !self.may(from, Action::Manage)
             || !self.is_me(&c.node_id)
             || c.state == MemberState::Removed
@@ -846,7 +937,7 @@ impl Membership {
             return Ok(false);
         }
         let mut next = self.clone();
-        next.own_state = Some(c.clone());
+        next.own_state = Some(own);
         self.commit(next)?;
         Ok(true)
     }
@@ -978,15 +1069,24 @@ impl Membership {
         let c = Change {
             node_id: id,
             state: MemberState::Full,
+            stores: false,
+            stores_ts: None,
             ts: a.ts,
             by: id,
         };
-        if self
-            .change_of(&id)
-            .is_some_and(|old| c.order() <= old.order())
-        {
+        let old = self.change_of(&id);
+        if old.is_some_and(|old| c.order() <= old.order()) {
             return Ok(false);
         }
+        // The phrase gives access; whether the device stores stays as decided.
+        let c = match old {
+            Some(o) => Change {
+                stores_ts: Some(0),
+                ..c
+            }
+            .merged(Some(o)),
+            None => c,
+        };
         let mut next = self.clone();
         if next.get(&id).is_none() && !next.is_removed(&id) {
             next.members.push(member);

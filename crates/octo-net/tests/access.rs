@@ -14,23 +14,18 @@ const ACTIONS: [Action; 7] = [
 
 #[test]
 fn v2_capability_matrix() {
-    use PrivateAccess::{Full, None, Stores};
+    use PrivateAccess::{Full, None};
     // private, manages, agents => ReadPublic, ChangePublic, RunAgent, ReadPrivate, ChangePrivate, Manage, RemoteShell
     #[rustfmt::skip]
-    let table: [(PrivateAccess, bool, bool, [bool; 7]); 12] = [
+    let table: [(PrivateAccess, bool, bool, [bool; 7]); 8] = [
         // A managed device requests nothing from the others.
         (None,   false, false, [false, false, false, false, false, false, false]),
         (None,   false, true,  [false, false, false, false, false, false, false]),
-        (Stores, false, false, [false, false, false, false, false, false, false]),
-        (Stores, false, true,  [false, false, false, false, false, false, false]),
         (Full,   false, false, [false, false, false, false, false, false, false]),
         (Full,   false, true,  [false, false, false, false, false, false, false]),
         // A managing device sees Public; Private and management need full access.
         (None,   true,  false, [true,  true,  false, false, false, false, false]),
         (None,   true,  true,  [true,  true,  true,  false, false, false, false]),
-        // Storing sealed copies grants no reading.
-        (Stores, true,  false, [true,  true,  false, false, false, false, false]),
-        (Stores, true,  true,  [true,  true,  true,  false, false, false, false]),
         (Full,   true,  false, [true,  true,  false, true,  true,  true,  true ]),
         (Full,   true,  true,  [true,  true,  true,  true,  true,  true,  true ]),
     ];

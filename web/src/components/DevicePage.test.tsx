@@ -17,7 +17,7 @@ const nodes: NodeInfo[] = [
   { node_id: 'vps', name: 'Vps', is_self: false, online: true, trust: 'public', agents: false, private: 'none' },
   { node_id: 'pc', name: 'Pc', is_self: false, online: true, trust: 'full', agents: true, private: 'full' },
   { node_id: 'box', name: 'Box', is_self: false, online: true, trust: 'public', agents: false, private: 'stores' },
-  { node_id: 'lap', name: 'Laptop', is_self: false, online: false, trust: 'full', agents: true, private: 'full' },
+  { node_id: 'lap', name: 'Laptop', is_self: false, online: false, trust: 'full', agents: true, private: 'full', stores: true },
 ];
 const now = Date.now();
 const t = (id: string, title: string, ago = 0): Thread => ({
@@ -282,6 +282,11 @@ describe('Device page: Overview of another device', () => {
   it('a store that holds nothing yet says so', async () => {
     await open('box');
     expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
+  });
+
+  it('a device that stores next to full access lists its copies', async () => {
+    await open('lap');
+    await waitFor(() => expect(f.mock.calls.some((c) => c[0] === '/api/vault/lap')).toBe(true));
   });
 
   it('a device known to hold copies lists them though it is not a store', async () => {

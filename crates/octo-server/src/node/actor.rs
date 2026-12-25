@@ -461,10 +461,7 @@ impl Actor {
                 if applied.own_changed {
                     // Taken out of Private: the master key goes now (`master` forgets it).
                     let _ = self.sh.master();
-                    // No longer a store: the vaults kept here go.
-                    let sh = self.sh.clone();
-                    self.sh
-                        .spawn(async move { sh.drop_vault_unless_kept().await });
+                    self.sh.vault_wake.notify_one();
                 }
                 self.on_changes(&applied.changed);
             }
@@ -532,13 +529,11 @@ impl Actor {
         let mut removed = false;
         for (id, state) in changed {
             match state {
-                MemberState::Public | MemberState::Stores => {
+                MemberState::Public => {
                     self.ctl.clear_shares(id);
                     let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
-                    if *state == MemberState::Stores {
-                        self.sh.vault_wake.notify_one();
-                        let _ = self.sh.cmd.try_send(Cmd::Master(*id));
-                    }
+                    // The certificate of a storage device.
+                    let _ = self.sh.cmd.try_send(Cmd::Master(*id));
                 }
                 MemberState::Removed => {
                     self.ctl.clear(id);
@@ -552,6 +547,9 @@ impl Actor {
                     let _ = self.sh.cmd.try_send(Cmd::Master(*id));
                 }
             }
+        }
+        if !changed.is_empty() {
+            self.sh.vault_wake.notify_one();
         }
         if removed {
             self.reconfigure();
@@ -658,6 +656,9 @@ impl Actor {
         }
         for c in self.ctl.take(&peer) {
             self.send_ctl(peer, &c).await;
+        }
+        if self.sh.membership().get(&peer).is_some_and(|m| m.stores) {
+            self.sh.vault_wake.notify_one();
         }
         // After the decision log, so the peer knows it is in Private when the key comes.
         // Devices let in with the phrase here, for a peer that has not heard of them.

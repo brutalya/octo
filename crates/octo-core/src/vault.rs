@@ -32,6 +32,8 @@ pub enum VaultError {
     Short,
     #[error("vault data does not open with this key")]
     Sealed,
+    #[error("not enough space for the vault")]
+    NoSpace,
     #[error("not in the vault")]
     NotFound,
     #[error("vault: {0}")]
@@ -53,12 +55,75 @@ pub struct VaultEntry {
     pub blob: String,
 }
 
+/// A file, or a version of one, that its owner no longer has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoneEntry {
+    #[serde(flatten)]
+    pub entry: VaultEntry,
+    /// When the owner noticed (Unix ms).
+    pub at: u64,
+}
+
 /// An owner's whole Private at time `ts` (Unix ms).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultIndex {
     pub owner: String,
     pub ts: u64,
     pub entries: Vec<VaultEntry>,
+    /// Files deleted or replaced on the owner, whose content the vault still has. Apart from
+    /// `entries`, so an older node never takes them for files that are there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<GoneEntry>,
+}
+
+impl VaultIndex {
+    /// Takes over from the index before this one what the owner has no more: files deleted or
+    /// replaced since (marked `now`) and those gone before. A renamed file is not gone, and
+    /// neither is one that is back.
+    pub fn carry(&mut self, prev: VaultIndex, now: u64) {
+        let is_file = |e: &&VaultEntry| e.kind == FileKind::File;
+        let before: HashSet<&str> = prev.entries.iter().map(|e| e.path.as_str()).collect();
+        let live: HashSet<(&str, &str)> = self
+            .entries
+            .iter()
+            .filter(is_file)
+            .map(|e| (e.path.as_str(), e.blob.as_str()))
+            .collect();
+        let moved: HashSet<&str> = self
+            .entries
+            .iter()
+            .filter(is_file)
+            .filter(|e| !before.contains(e.path.as_str()))
+            .map(|e| e.blob.as_str())
+            .collect();
+        let fresh = prev
+            .entries
+            .iter()
+            .filter(is_file)
+            .filter(|e| !moved.contains(e.blob.as_str()))
+            .map(|e| GoneEntry {
+                entry: e.clone(),
+                at: now,
+            });
+        let mut seen = HashSet::new();
+        let mut gone: Vec<GoneEntry> = fresh
+            .chain(prev.gone)
+            .filter(|g| !live.contains(&(g.entry.path.as_str(), g.entry.blob.as_str())))
+            .filter(|g| seen.insert((g.entry.path.clone(), g.entry.blob.clone())))
+            .collect();
+        gone.sort_by(|a, b| (&a.entry.path, a.at).cmp(&(&b.entry.path, b.at)));
+        self.gone = gone;
+    }
+}
+
+/// How far an owner's upload to a vault is, as the owner last said it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OwnerProgress {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// When this was said, and when the vault last had everything (Unix ms, keeper's clock).
+    pub at: u64,
+    pub up_to_date_at: Option<u64>,
 }
 
 /// The keys sealing a vault, derived from the master key.
@@ -239,28 +304,113 @@ impl VaultStore {
         }
     }
 
-    /// Deletes the blobs of `owner` not in `keep`; returns how many.
-    pub fn retain(&self, owner: &str, keep: &HashSet<String>) -> Result<usize, VaultError> {
-        let dir = self.owner_dir(owner)?.join("blobs");
-        let rd = match std::fs::read_dir(&dir) {
+    /// How far each owner here is, sorted by owner. One that sent no progress (an older
+    /// version) counts as up to date when its index came.
+    pub fn progress(&self) -> Result<Vec<(String, OwnerProgress)>, VaultError> {
+        let rd = match std::fs::read_dir(&self.root) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
             Err(e) => return Err(e.into()),
         };
-        let mut dropped = 0;
+        let mut out = Vec::new();
         for e in rd {
-            let e = e?;
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            // Leftover temp files go too; they are never kept.
-            if !keep.contains(name.as_ref()) {
-                std::fs::remove_file(e.path())?;
-                if valid_blob_id(&name) {
-                    dropped += 1;
+            let name = e?.file_name().to_string_lossy().into_owned();
+            if !valid_owner(&name) {
+                continue;
+            }
+            let dir = self.root.join(&name);
+            let sent = std::fs::read(dir.join("progress"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            let known = sent.or_else(|| {
+                let at = std::fs::metadata(dir.join("index")).ok()?.modified().ok()?;
+                let ms = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+                Some(OwnerProgress {
+                    at: ms,
+                    up_to_date_at: Some(ms),
+                    ..Default::default()
+                })
+            });
+            if let Some(p) = known {
+                out.push((name, p));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Records how far `owner` is.
+    pub fn put_progress(&self, owner: &str, p: &OwnerProgress) -> Result<(), VaultError> {
+        let path = self.owner_dir(owner)?.join("progress");
+        let b = serde_json::to_vec(p).map_err(io::Error::other)?;
+        put(&path, &mut &b[..], b.len() as u64)
+    }
+
+    /// Bytes the vaults take here.
+    pub fn used(&self) -> Result<u64, VaultError> {
+        fn sum(dir: &Path) -> io::Result<u64> {
+            let rd = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+                Err(e) => return Err(e),
+            };
+            let mut n = 0;
+            for e in rd {
+                let e = e?;
+                n += match e.metadata() {
+                    Ok(m) if m.is_dir() => sum(&e.path())?,
+                    Ok(m) => m.len(),
+                    // A temp file renamed meanwhile.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                    Err(e) => return Err(e),
+                };
+            }
+            Ok(n)
+        }
+        Ok(sum(&self.root)?)
+    }
+
+    /// Bytes free on the disk of the vaults (whose folder need not exist yet).
+    pub fn free(&self) -> Result<u64, VaultError> {
+        let dir = self.root.ancestors().find(|d| d.is_dir());
+        Ok(fs4::available_space(dir.unwrap_or(&self.root))?)
+    }
+
+    /// Refuses (`NoSpace`) unless `size` more bytes fit and leave `reserve` free.
+    pub fn ensure_space(&self, size: u64, reserve: u64) -> Result<(), VaultError> {
+        match size.saturating_add(reserve) > self.free()? {
+            true => Err(VaultError::NoSpace),
+            false => Ok(()),
+        }
+    }
+
+    /// Deletes what uploads cut off by a crash left (`tmp-*`). Only before any upload runs.
+    pub fn sweep(&self) -> Result<(), VaultError> {
+        let list = |dir: &Path| match std::fs::read_dir(dir) {
+            Ok(rd) => rd.collect::<io::Result<Vec<_>>>(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(vec![])
+            }
+            Err(e) => Err(e),
+        };
+        for owner in list(&self.root)? {
+            if !valid_owner(&owner.file_name().to_string_lossy()) {
+                continue;
+            }
+            let mut files = list(&owner.path())?;
+            files.extend(list(&owner.path().join("blobs"))?);
+            for f in files {
+                if f.file_name().to_string_lossy().starts_with("tmp-") {
+                    std::fs::remove_file(f.path())?;
                 }
             }
         }
-        Ok(dropped)
+        Ok(())
     }
 
     /// Deletes every vault kept here.

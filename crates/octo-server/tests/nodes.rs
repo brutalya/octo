@@ -3479,7 +3479,8 @@ async fn wait_vault(
     let keys = octo_core::vault::VaultKeys::from_master(&phrase.master_key());
     let store = octo_core::vault::VaultStore::new(&keeper.dir.path().join("vault"));
     let mut last = None;
-    for _ in 0..150 {
+    // Ends as soon as it is there; the limit leaves room for megabytes on a busy machine.
+    for _ in 0..450 {
         if let Ok(Some(sealed)) = store.index(owner) {
             let idx = keys.open_index(owner, &sealed).unwrap();
             if done(&idx) {
@@ -3541,7 +3542,7 @@ async fn a_storing_device_keeps_sealed_copies_of_private() {
     assert_eq!(master_at(&c).await, Value::Null);
     println!("[Step 3/5] b keeps its own (empty) vault on c");
     wait_vault(&c, &id_b, &words, |i| i.entries.is_empty()).await;
-    println!("[Step 4/5] a deleted file leaves the vault");
+    println!("[Step 4/5] a deleted file is marked in the index, and its content stays");
     let gone = idx
         .entries
         .iter()
@@ -3550,64 +3551,470 @@ async fn a_storing_device_keeps_sealed_copies_of_private() {
         .blob
         .clone();
     a.hub.files().delete(Space::Private, "gone.txt").unwrap();
-    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
-    let store = octo_core::vault::VaultStore::new(&c.dir.path().join("vault"));
-    for _ in 0..50 {
-        if store.missing(&id_a, std::slice::from_ref(&gone)).unwrap() == vec![gone.clone()] {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        store.missing(&id_a, std::slice::from_ref(&gone)).unwrap(),
-        vec![gone]
-    );
-    println!("[Step 5/5] c no longer a store: its vault is gone");
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
+    assert_eq!(idx.gone.len(), 1);
+    assert_eq!(idx.gone[0].entry.path, "gone.txt");
+    assert_eq!(vault_plain(&c, &id_a, &words, &gone), b"bye");
+    println!("[Step 5/5] c no longer a store: what it holds stays");
     assert_eq!(set_private(&a, &id_c, "none").await, StatusCode::NO_CONTENT);
-    for _ in 0..100 {
-        if !c.dir.path().join("vault").exists() {
+    wait_own_storage(&c, false).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(vault_plain(&c, &id_a, &words, &gone), b"bye");
+}
+
+/// Turns the storage of member `id` on or off, as `n` decides.
+async fn set_storage(n: &N, id: &str, on: bool) -> StatusCode {
+    let uri = format!("/api/nodes/{id}/storage");
+    n.json("PATCH", &uri, Some(json!({"private": on}))).await.0
+}
+
+/// Polls until `n` knows whether it stores Private itself.
+async fn wait_own_storage(n: &N, want: bool) {
+    for _ in 0..150 {
+        let (_, v) = n.json("GET", "/api/nodes", None).await;
+        let own = v
+            .as_array()
+            .and_then(|l| l.iter().find(|x| x["is_self"] == json!(true)));
+        if own.is_some_and(|x| x["stores"] == json!(want)) {
             return;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("own storage never became {want}");
+}
+
+/// The storage of `keeper` as `n` shows it; polls until `done`.
+async fn wait_storage(n: &N, keeper: &str, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let (s, v) = n
+            .json("GET", &format!("/api/vault/{keeper}/storage"), None)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if done(&v) {
+            return v;
+        }
+        last = v;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("c kept its vault after leaving `stores`");
+    panic!("storage never {what}: {last}");
+}
+
+/// The row of `owner` in a storage view.
+fn row<'a>(v: &'a Value, owner: &str) -> &'a Value {
+    v["owners"]
+        .as_array()
+        .and_then(|l| l.iter().find(|o| o["node_id"] == json!(owner)))
+        .unwrap_or(&Value::Null)
+}
+
+/// The blob files `keeper` holds for `owner`, with the time each was written.
+fn blob_times(keeper: &N, owner: &str) -> Vec<(String, std::time::SystemTime)> {
+    let dir = keeper.dir.path().join("vault").join(owner).join("blobs");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut out: Vec<_> = rd
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e))
+        .filter(|(n, _)| !n.starts_with("tmp-"))
+        .filter_map(|(n, e)| Some((n, e.metadata().ok()?.modified().ok()?)))
+        .collect();
+    out.sort();
+    out
+}
+
+/// 400 kB that differ for every `i`.
+fn chunk(i: u32) -> Vec<u8> {
+    (0..400_000u32)
+        .map(|j| ((i * 31 + j) % 251) as u8)
+        .collect()
+}
+
+/// a and b full with a phrase, c a guest; vaults go out only after a change, on connect or
+/// when woken (the timer never comes).
+async fn trio_with_phrase() -> (N, N, N, String, String, Vec<String>) {
+    let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
+    let (words, id) = new_phrase(&a).await;
+    wait_master(&b, &id).await;
+    (a, b, c, id_b, id_c, words)
 }
 
 #[tokio::test]
-async fn a_store_made_again_gets_its_vault_back_at_once() {
+async fn access_and_storage_in_any_order_keep_what_is_stored() {
     use octo_core::storage::Space;
-    // Pushes only when woken: the interval never comes in this test.
-    let (a, b, c, _id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
     let id_a = a.id().await;
     a.hub
         .files()
         .write(Space::Private, "kept.txt", b"kept")
         .unwrap();
-    let (words, id) = new_phrase(&a).await;
-    wait_master(&b, &id).await;
-    println!("[Step 1/3] c made a store gets the vault at once");
-    assert_eq!(
-        set_private(&a, &id_c, "stores").await,
-        StatusCode::NO_CONTENT
-    );
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
     wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
-    println!("[Step 2/3] c no longer a store drops it");
-    assert_eq!(set_private(&a, &id_c, "none").await, StatusCode::NO_CONTENT);
-    let mut gone = false;
+    let before = blob_times(&c, &id_a);
+    assert_eq!(before.len(), 1);
+
+    println!("[Step 1/4] full access next to storage: c is no guest and goes on storing");
+    let access = |level: &'static str| {
+        let (a, uri) = (&a, format!("/api/nodes/{id_c}/trust"));
+        async move { a.json("PATCH", &uri, Some(json!({"trust": level}))).await.0 }
+    };
+    assert_eq!(access("full").await, StatusCode::NO_CONTENT);
+    wait_private(&a, &id_c, "full").await;
+    let mut guest = Value::Null;
     for _ in 0..100 {
-        if !c.dir.path().join("vault").exists() {
-            gone = true;
+        guest = c.json("GET", "/api/network", None).await.1["guest"].clone();
+        if guest == json!(false) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(gone, "c kept its vault after leaving `stores`");
-    println!("[Step 3/3] c made a store again gets it back, though nothing changed on a");
-    assert_eq!(
-        set_private(&a, &id_c, "stores").await,
-        StatusCode::NO_CONTENT
-    );
+    assert_eq!(guest, json!(false));
+    wait_own_storage(&c, true).await;
+    a.hub
+        .files()
+        .write(Space::Private, "second.txt", b"2")
+        .unwrap();
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
+
+    println!("[Step 2/4] storage off, then access off: everything stays");
+    assert_eq!(set_storage(&a, &id_c, false).await, StatusCode::NO_CONTENT);
+    wait_own_storage(&c, false).await;
+    assert_eq!(access("public").await, StatusCode::NO_CONTENT);
+    wait_private(&a, &id_c, "none").await;
+    let held = blob_times(&c, &id_a);
+    assert_eq!(held.len(), 2);
+    assert!(held.contains(&before[0]), "written once, never again");
+
+    println!("[Step 3/4] what changes meanwhile does not go out");
+    a.hub
+        .files()
+        .write(Space::Private, "third.txt", b"3")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(blob_times(&c, &id_a), held);
+
+    println!("[Step 4/4] storage on again sends only what is missing");
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 3).await;
+    let after = blob_times(&c, &id_a);
+    assert_eq!(after.len(), 3);
+    assert!(held.iter().all(|b| after.contains(b)), "sent again");
+}
+
+#[tokio::test]
+async fn a_change_goes_out_at_once_to_every_storage_device() {
+    use octo_core::storage::Space;
+    let (a, b, c, id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    println!("[Step 1/3] the guest c and the full device b both store");
+    for id in [&id_b, &id_c] {
+        assert_eq!(set_storage(&a, id, true).await, StatusCode::NO_CONTENT);
+    }
+    wait_own_storage(&b, true).await;
+    wait_own_storage(&c, true).await;
+    let none = |i: &octo_core::vault::VaultIndex| i.entries.is_empty();
+    wait_vault(&b, &id_a, &words, none).await;
+    wait_vault(&c, &id_a, &words, none).await;
+    println!("[Step 2/3] a file of a reaches both without waiting for a round");
+    let t = tokio::time::Instant::now();
+    a.hub
+        .files()
+        .write(Space::Private, "new.txt", b"new")
+        .unwrap();
+    let ib = wait_vault(&b, &id_a, &words, |i| i.entries.len() == 1).await;
     wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert_eq!(vault_plain(&b, &id_a, &words, &ib.entries[0].blob), b"new");
+    println!("[Step 3/3] b, full itself, stores its own on c");
+    b.hub
+        .files()
+        .write(Space::Private, "of-b.txt", b"b")
+        .unwrap();
+    wait_vault(&c, &id_b, &words, |i| i.entries.len() == 1).await;
+    println!("[Extra] with one storage device away the other still gets every change");
+    let _gone = take_offline(c);
+    a.hub.files().write(Space::Private, "2.txt", b"2").unwrap();
+    wait_vault(&b, &id_a, &words, |i| i.entries.len() == 2).await;
+}
+
+#[tokio::test]
+async fn a_cut_upload_goes_on_with_what_is_missing() {
+    use octo_core::storage::Space;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    for i in 0..40 {
+        a.hub
+            .files()
+            .write(Space::Private, &format!("f{i:02}.bin"), &chunk(i))
+            .unwrap();
+    }
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    println!("[Step 1/3] c goes away in the middle");
+    let mut held = vec![];
+    for _ in 0..1000 {
+        held = blob_times(&c, &id_a);
+        if held.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(held.len() >= 3 && held.len() < 40, "{}", held.len());
+    let dir = take_offline(c);
+    println!("[Step 2/3] a tells that it waits for c, and how far it got");
+    let v = wait_storage(&a, &id_c, "waited", |v| {
+        row(v, &id_a)["state"] == json!("waiting")
+    })
+    .await;
+    let r = row(&v, &id_a);
+    assert_eq!(r["reason"], json!("offline"), "{v}");
+    assert_eq!(r["bytes_total"], json!(40 * 400_000), "{v}");
+    assert_eq!(v["reachable"], json!(false), "{v}");
+    println!("[Step 3/3] c is back: the rest comes, nothing is sent twice");
+    let c = restart(dir).await;
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 40).await;
+    let after = blob_times(&c, &id_a);
+    assert_eq!(after.len(), 40);
+    assert!(held.iter().all(|b| after.contains(b)), "a blob sent again");
+}
+
+#[tokio::test]
+async fn a_full_disk_is_told_and_the_upload_goes_on_when_there_is_room() {
+    use octo_core::storage::Space;
+    let (a, b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "big.bin", &chunk(1))
+        .unwrap();
+    println!("[Step 1/3] c must keep more free than its disk has");
+    let dir = take_offline(c);
+    let full = NodeOpts {
+        storage_reserve: u64::MAX,
+        ..Default::default()
+    };
+    let c = restart_opts(dir, full).await;
+    wait_online(&a, &id_c).await;
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    let v = wait_storage(&a, &id_c, "was full", |v| {
+        row(v, &id_a)["reason"] == json!("no_space")
+    })
+    .await;
+    assert_eq!(row(&v, &id_a)["state"], json!("waiting"), "{v}");
+    assert_eq!(row(&v, &id_a)["bytes_done"], json!(0), "{v}");
+    assert!(blob_times(&c, &id_a).is_empty());
+    println!("[Step 2/3] room again: the file arrives by itself");
+    let c = restart(take_offline(c)).await;
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    println!("[Step 3/3] both a and b see a up to date, with the space used");
+    for n in [&a, &b] {
+        let v = wait_storage(n, &id_c, "up to date", |v| {
+            row(v, &id_a)["state"] == json!("up_to_date")
+        })
+        .await;
+        let r = row(&v, &id_a);
+        assert_eq!(r["name"], json!("alpha"), "{v}");
+        assert_eq!(r["bytes_done"], json!(400_000), "{v}");
+        assert_eq!(r["bytes_total"], json!(400_000), "{v}");
+        assert!(r["up_to_date_at"].as_u64().unwrap() > 0, "{v}");
+        assert!(v["used"].as_u64().unwrap() > 400_000, "{v}");
+        assert!(v["free"].as_u64().unwrap() > 0, "{v}");
+        assert_eq!(v["on"], json!(true), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_file_comes_back_from_storage_even_when_storage_is_off() {
+    use octo_core::storage::Space;
+    let (a, b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    fa.write(Space::Private, "docs/lost.txt", b"precious")
+        .unwrap();
+    fa.write(Space::Private, "changed.txt", b"first").unwrap();
+    fa.write(Space::Private, "name.txt", b"renamed only")
+        .unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 4).await;
+    println!("[Step 1/4] one deleted, one replaced, one renamed");
+    fa.delete(Space::Private, "docs/lost.txt").unwrap();
+    fa.write(Space::Private, "changed.txt", b"second").unwrap();
+    fa.rename(Space::Private, "name.txt", "other.txt").unwrap();
+    wait_vault(&c, &id_a, &words, |i| i.gone.len() == 2).await;
+    println!("[Step 2/4] after a restart of a the marks are still there");
+    let a = restart(take_offline(a)).await;
+    a.hub.files().write(Space::Private, "x.txt", b"x").unwrap();
+    wait_vault(&c, &id_a, &words, |i| {
+        i.gone.len() == 2 && i.entries.iter().any(|e| e.path == "x.txt")
+    })
+    .await;
+    println!("[Step 3/4] storage off: the list can still be read, by b too");
+    wait_online(&a, &id_c).await;
+    assert_eq!(set_storage(&a, &id_c, false).await, StatusCode::NO_CONTENT);
+    wait_own_storage(&c, false).await;
+    let uri = format!("/api/vault/{id_c}/removed?owner={id_a}");
+    let (s, v) = b.json("GET", &uri, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let files = v["files"].as_array().unwrap();
+    let paths: Vec<_> = files.iter().map(|f| f["path"].clone()).collect();
+    assert_eq!(paths, vec![json!("changed.txt"), json!("docs/lost.txt")]);
+    let lost = &files[1];
+    assert_eq!(lost["size"], json!(8), "{v}");
+    assert!(lost["removed_at"].as_u64().unwrap() > 0, "{v}");
+    println!("[Step 4/4] a gets the deleted file back, and only it");
+    let pick = json!({"owner": id_a, "removed": [{"path": lost["path"], "blob": lost["blob"]}]});
+    let uri = format!("/api/vault/{id_c}/restore");
+    let (s, v) = a.json("POST", &uri, Some(pick)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let v = wait_restore_ends(&a).await;
+    assert_eq!(counts(&v), (1, 0, 0), "{v}");
+    let fa = a.hub.files();
+    assert_eq!(
+        fa.read(Space::Private, "docs/lost.txt").unwrap(),
+        b"precious"
+    );
+    assert_eq!(fa.read(Space::Private, "changed.txt").unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn an_older_device_that_sends_its_list_deletes_nothing() {
+    use octo_core::storage::Space;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "kept.txt", b"kept")
+        .unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    let uri = format!("/api/nodes/{id_c}/sync/vault/retain");
+    let (s, _) = a.json("POST", &uri, Some(json!({"blobs": []}))).await;
+    assert_eq!(
+        s,
+        StatusCode::NO_CONTENT,
+        "it is answered as it expects, or it would send everything again"
+    );
+    assert_eq!(
+        vault_plain(&c, &id_a, &words, &idx.entries[0].blob),
+        b"kept"
+    );
+}
+
+#[tokio::test]
+async fn stored_files_are_deleted_only_by_their_own_request() {
+    use octo_core::storage::Space;
+    let (a, b, c, id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    a.hub
+        .files()
+        .write(Space::Private, "kept.txt", b"kept")
+        .unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    let vault = c.dir.path().join("vault");
+    let uri = format!("/api/vault/{id_c}/stored");
+    println!("[Step 1/4] not while c stores");
+    let (s, v) = a.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = c.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    println!("[Step 2/4] not by a device without access");
+    assert_eq!(set_storage(&a, &id_c, false).await, StatusCode::NO_CONTENT);
+    wait_own_storage(&c, false).await;
+    assert_eq!(set_private(&a, &id_b, "none").await, StatusCode::NO_CONTENT);
+    let mut s = StatusCode::OK;
+    for _ in 0..100 {
+        s = b.json("DELETE", &uri, None).await.0;
+        if s == StatusCode::FORBIDDEN {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(set_storage(&c, &id_a, true).await, StatusCode::FORBIDDEN);
+    println!("[Step 3/4] refused, so it is all there");
+    assert!(vault.join(&id_a).join("index").is_file());
+    println!("[Step 4/4] asked by a: gone");
+    let (s, v) = a.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert!(!vault.exists());
+    println!("[Extra] on again: everything is sent anew, and stays when c leaves the network");
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    let (s, _) = c.json("POST", "/api/network/leave", None).await;
+    assert!(s.is_success());
+    assert!(vault.join(&id_a).join("index").is_file());
+    println!("[Extra] where nobody else can reach it, c sees and deletes it itself");
+    let (s, v) = c
+        .json("GET", &format!("/api/vault/{id_c}/storage"), None)
+        .await;
+    assert_eq!((s, &v["on"]), (StatusCode::OK, &json!(false)), "{v}");
+    assert!(v["used"].as_u64().unwrap() > 0, "{v}");
+    let (s, v) = c.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert!(!vault.exists());
+}
+
+#[tokio::test]
+async fn a_storage_device_that_lost_its_files_gets_them_again() {
+    use octo_core::storage::Space;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    fa.write(Space::Private, "one.txt", b"one").unwrap();
+    fa.write(Space::Private, "two.txt", b"two").unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
+    println!("[Step 1/2] a file is lost while c runs, and a changes another one");
+    let vault = c.dir.path().join("vault").join(&id_a);
+    std::fs::remove_file(vault.join("blobs").join(&idx.entries[0].blob)).unwrap();
+    fa.write(Space::Private, "three.txt", b"three").unwrap();
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 3).await;
+    for e in &idx.entries {
+        vault_plain(&c, &id_a, &words, &e.blob);
+    }
+    println!("[Step 2/2] all of it is lost while c is away, and nothing changes on a");
+    let dir = take_offline(c);
+    std::fs::remove_dir_all(&vault).unwrap();
+    let blobs = vault.join("blobs");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("tmp-cut"), b"half").unwrap();
+    let c = restart(dir).await;
+    assert!(!blobs.join("tmp-cut").exists(), "left by a crash");
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 3).await;
+    for e in &idx.entries {
+        vault_plain(&c, &id_a, &words, &e.blob);
+    }
+}
+
+#[tokio::test]
+async fn a_new_phrase_right_after_a_change_marks_nothing_as_removed() {
+    use octo_core::storage::Space;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    fa.write(Space::Private, "one.txt", b"one").unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    fa.write(Space::Private, "two.txt", b"two").unwrap();
+    let (words, _) = replace_phrase(&a).await;
+    let keys = octo_core::vault::VaultKeys::from_master(
+        &octo_core::recovery::Phrase::parse(&words.join(" "))
+            .unwrap()
+            .master_key(),
+    );
+    let store = octo_core::vault::VaultStore::new(&c.dir.path().join("vault"));
+    for _ in 0..150 {
+        if let Ok(Some(sealed)) = store.index(&id_a)
+            && let Ok(idx) = keys.open_index(&id_a, &sealed)
+            && idx.entries.len() == 2
+        {
+            assert!(idx.gone.is_empty(), "{:?}", idx.gone);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the vault never came under the new phrase");
 }
 
 #[tokio::test]
@@ -3645,8 +4052,8 @@ async fn vault_missing(n: &N, at: &str) -> StatusCode {
 async fn only_managing_full_devices_fill_a_vault() {
     let (a, b, c, id_b, id_c) = trio_with_vaults(Duration::from_secs(3600)).await;
     let id_a = a.id().await;
-    println!("[Step 1/4] a device that is not a store refuses vault requests");
-    assert_eq!(vault_missing(&a, &id_b).await, StatusCode::FORBIDDEN);
+    println!("[Step 1/4] a device that does not store takes no uploads");
+    assert_eq!(vault_missing(&a, &id_b).await, StatusCode::CONFLICT);
     println!("[Step 2/4] a store takes them from a managing full device");
     assert_eq!(
         set_private(&a, &id_c, "stores").await,
@@ -3735,8 +4142,8 @@ async fn a_full_device_restores_private_from_a_store() {
         let (s, _) = b.json("POST", &uri, Some(json!({"owner": bad}))).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "owner {bad:?}");
     }
-    let (s, _) = b.json("GET", &format!("/api/vault/{id_a}"), None).await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = b.json("GET", &format!("/api/vault/{id_a}"), None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"owners": []})));
 
     println!("[Step 5/5] the store itself, and b taken out of Private, may not restore");
     let (s, _) = c.json("GET", &format!("/api/vault/{id_c}"), None).await;

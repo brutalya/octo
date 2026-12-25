@@ -41,7 +41,9 @@ fn network() -> (Membership, NodeKey, NodeKey) {
     m.set_me(me.node_id());
     let own = Change {
         node_id: me.node_id(),
-        state: MemberState::Stores,
+        state: MemberState::Public,
+        stores: true,
+        stores_ts: None,
         ts: 5,
         by: host.node_id(),
     };
@@ -118,6 +120,8 @@ fn any_member_lets_in_a_device_that_proves_the_phrase() {
         Some(&Change {
             node_id: dev.node_id(),
             state: MemberState::Full,
+            stores: false,
+            stores_ts: None,
             ts: 20,
             by: dev.node_id(),
         })
@@ -199,6 +203,8 @@ fn a_replayed_admission_does_not_undo_a_later_removal() {
     let removal = Change {
         node_id: dev.node_id(),
         state: MemberState::Removed,
+        stores: false,
+        stores_ts: None,
         ts: 30,
         by: host.node_id(),
     };
@@ -220,6 +226,8 @@ fn an_admission_raises_a_member_that_proves_the_phrase() {
     let guest = Change {
         node_id: dev.node_id(),
         state: MemberState::Public,
+        stores: false,
+        stores_ts: None,
         ts: 15,
         by: host.node_id(),
     };
@@ -271,6 +279,8 @@ fn a_removal_heard_before_the_admission_still_wins() {
     let removal = Change {
         node_id: dev.node_id(),
         state: MemberState::Removed,
+        stores: false,
+        stores_ts: None,
         ts: 30,
         by: host.node_id(),
     };
@@ -303,6 +313,8 @@ fn a_removed_device_that_types_the_phrase_again_is_back_and_manages() {
     let removal = Change {
         node_id: dev.node_id(),
         state: MemberState::Removed,
+        stores: false,
+        stores_ts: None,
         ts: 30,
         by: host.node_id(),
     };
@@ -414,6 +426,8 @@ fn an_admission_taken_is_kept_to_pass_on_until_a_later_decision() {
     let removal = Change {
         node_id: dev.node_id(),
         state: MemberState::Removed,
+        stores: false,
+        stores_ts: None,
         ts: 30,
         by: host.node_id(),
     };
@@ -430,6 +444,8 @@ fn a_self_made_decision_is_not_taken_from_an_announcement() {
     let own = Change {
         node_id: dev.node_id(),
         state: MemberState::Full,
+        stores: false,
+        stores_ts: None,
         ts: 20,
         by: dev.node_id(),
     };

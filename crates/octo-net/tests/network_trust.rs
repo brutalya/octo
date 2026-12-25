@@ -34,6 +34,8 @@ fn change(target: &NodeId, state: MemberState, ts: u64, by: &NodeId) -> Change {
     Change {
         node_id: *target,
         state,
+        stores: false,
+        stores_ts: None,
         ts,
         by: *by,
     }

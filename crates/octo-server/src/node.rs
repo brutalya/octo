@@ -16,6 +16,7 @@ mod tunnel_client;
 mod tunnel_server;
 mod vault;
 
+pub use restore::RemovedPick;
 pub use transfers::{FetchRequest, TransferState, TransferView};
 
 use actor::run;
@@ -111,10 +112,13 @@ pub struct NodeOpts {
     /// How long a forwarded request waits for the answer's head once it is sent (a streamed
     /// upload waits [`UPLOAD_ANSWER_TIMEOUT`] instead: the target answers after storing it).
     pub answer_timeout: Duration,
-    /// How often a full device sends its changed Private to the devices that store encrypted.
+    /// How often a full device looks whether the storage devices have its Private; a change goes
+    /// out at once.
     pub vault_every: Duration,
     /// How soon a push that failed (a store offline or not yet aware it stores) is tried again.
     pub vault_retry: Duration,
+    /// Bytes an upload must leave free on the disk of a storage device.
+    pub storage_reserve: u64,
     /// How long getting back in with the recovery phrase waits for a member to answer.
     pub recover_wait: Duration,
     /// How long a file transfer that was cut waits for the holder to come back and goes on
@@ -131,6 +135,7 @@ impl Default for NodeOpts {
             answer_timeout: HEAD_TIMEOUT,
             vault_every: VAULT_EVERY,
             vault_retry: VAULT_RETRY,
+            storage_reserve: octo_core::files::SPACE_MARGIN,
             recover_wait: Duration::from_secs(20),
             resume_wait: Duration::from_secs(5 * 60),
         }
@@ -180,6 +185,8 @@ pub enum NodeError {
     NotMine,
     #[error("That device keeps no vaults for this one")]
     VaultRefused,
+    #[error("Turn storage off on that device first")]
+    StorageOn,
     #[error("No such vault on that device")]
     NoVault,
     #[error("That vault does not open with this network's recovery phrase")]
@@ -315,10 +322,13 @@ struct Shared {
     master_lock: Mutex<()>,
     /// The words shown last for a new phrase, until they are saved (memory only).
     draft: Mutex<Option<octo_core::recovery::Phrase>>,
-    /// `vault/`: the vaults this device keeps while it stores encrypted.
+    /// `vault/`: the vaults this device keeps for others. Only their own request deletes them.
     vault_root: std::path::PathBuf,
-    /// Wakes the vault pusher (a device was made a store).
+    /// Wakes the vault pusher to ask every storage device again (storage turned on or off, one
+    /// is connected, another key).
     vault_wake: tokio::sync::Notify,
+    /// How far this device's upload to each storage device is.
+    uploads: vault::Uploads,
     /// Whether this device answers for the recovery phrase on its recovery address.
     listens: std::sync::atomic::AtomicBool,
     /// A recovery with the phrase is running here.
@@ -519,10 +529,8 @@ impl Shared {
         if let Err(e) = self.master() {
             eprintln!("octo: forgetting the master key: {e}");
         }
-        // A device out of the network stores nothing for it.
-        if let Err(e) = octo_core::vault::VaultStore::new(&self.vault_root).clear() {
-            eprintln!("octo: deleting the vault: {e}");
-        }
+        // What this device stores for the others stays; its own uploads end.
+        self.vault_wake.notify_one();
         // Out of the network, out of every unit: the files held here stay as Private files.
         match self.shares() {
             Ok(s) => s.depart_all(),
@@ -601,10 +609,15 @@ impl Node {
             draft: Mutex::new(None),
             vault_root: data_dir.join("vault"),
             vault_wake: tokio::sync::Notify::new(),
+            uploads: vault::Uploads::load(&data_dir.join("vault-uploads.json")),
             listens: std::sync::atomic::AtomicBool::new(false),
             recovering: std::sync::atomic::AtomicBool::new(false),
             restore: Mutex::new(None),
         });
+        // Uploads cut off by a crash; none runs yet.
+        if let Err(e) = octo_core::vault::VaultStore::new(&sh.vault_root).sweep() {
+            eprintln!("octo: cleaning up the vault: {e}");
+        }
         // A device that held the master key before the recovery key existed learns it here.
         sh.sync_recovery();
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
@@ -656,6 +669,7 @@ impl Node {
             trust: None,
             agents: None,
             private: None,
+            stores: Some(m.stores_here()),
         }];
         // Answers from the last ping result (unknown = offline) and probes in the background:
         // the next call sees the outcome. A silent peer never delays the list.
@@ -681,9 +695,12 @@ impl Node {
                 // A guest lists every member without Private, as it lists their trust.
                 private: Some(match mem.private {
                     access::PrivateAccess::Full if !m.is_guest() => PrivateLevel::Full,
-                    access::PrivateAccess::Stores if !m.is_guest() => PrivateLevel::Stores,
+                    access::PrivateAccess::None if !m.is_guest() && mem.stores => {
+                        PrivateLevel::Stores
+                    }
                     _ => PrivateLevel::None,
                 }),
+                stores: Some(!m.is_guest() && mem.stores),
             });
         }
         // Two devices with one name stay apart: each such entry gets its short id.
@@ -804,53 +821,69 @@ impl Node {
     /// apply it too, and to the member itself (it keeps its own state: a guest cannot add
     /// devices). Taking a device out of Private also takes it out of every share unit.
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
-        let level = match trust {
-            Trust::Full => PrivateLevel::Full,
-            Trust::Public => PrivateLevel::None,
-        };
-        self.set_private(id, level).await
+        self.decide_member(id, |m| (trust, m.stores)).await
     }
 
-    /// Changes a member's network-wide Private access (none, stores, full), as `set_trust`.
+    /// Turns a member's storage of Private on or off, network-wide; its access stays, and so
+    /// does what it stored.
+    pub async fn set_storage(&self, id: &str, private: bool) -> Result<(), NodeError> {
+        self.decide_member(id, |m| (m.trust(), private)).await
+    }
+
+    /// Access and storage as one level: `none` and `stores` are without access, with storage
+    /// off or on; `full` leaves storage as it is.
     pub async fn set_private(&self, id: &str, level: PrivateLevel) -> Result<(), NodeError> {
+        self.decide_member(id, |m| match level {
+            PrivateLevel::Full => (Trust::Full, m.stores),
+            PrivateLevel::Stores => (Trust::Public, true),
+            PrivateLevel::None => (Trust::Public, false),
+        })
+        .await
+    }
+
+    /// Decides access and storage of member `id`: `to` gives both from what they are now.
+    async fn decide_member(
+        &self,
+        id: &str,
+        to: impl FnOnce(&octo_net::membership::Member) -> (Trust, bool),
+    ) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
-        let (state, access) = match level {
-            PrivateLevel::Full => (MemberState::Full, access::PrivateAccess::Full),
-            PrivateLevel::Stores => (MemberState::Stores, access::PrivateAccess::Stores),
-            PrivateLevel::None => (MemberState::Public, access::PrivateAccess::None),
-        };
-        let (change, to) = {
+        let (change, was, to) = {
             let mut g = self.sh.members.write().unwrap_or_else(|e| e.into_inner());
             if g.is_guest() {
                 return Err(NodeError::GuestDecides);
             }
-            let old = g.get(&peer).ok_or(NodeError::UnknownNode)?.private;
-            if old == access {
+            let m = g.get(&peer).ok_or(NodeError::UnknownNode)?;
+            let was = (m.trust(), m.stores);
+            let (trust, stores) = to(m);
+            if was == (trust, stores) {
                 return Ok(());
             }
-            let change = g
-                .record_local(me, &peer, state, now_ms())?
-                .ok_or(NodeError::UnknownNode)?;
+            let change = match was.0 == trust {
+                true => g.record_storage(me, &peer, stores, now_ms())?,
+                false => g.record(me, &peer, trust.into(), stores, now_ms())?,
+            };
+            let change = change.ok_or(NodeError::UnknownNode)?;
             let mut to: Vec<NodeId> = managing_members(&g)
                 .into_iter()
                 .filter(|x| *x != peer)
                 .collect();
             to.push(peer);
-            (change, to)
+            (change, was, to)
         };
         self.announce_change(&change, &to).await;
-        if level == PrivateLevel::Full {
-            self.send_master(peer).await;
-        } else {
+        let full = change.state == MemberState::Full;
+        if was.0 == Trust::Full && !full {
             let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
             let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
-            if level == PrivateLevel::Stores {
-                // A store answers for the phrase with the certificate this gives it.
-                self.send_master(peer).await;
-            }
         }
-        if level == PrivateLevel::Stores {
+        if full || change.stores {
+            // The master key; without access, the certificate a storage device answers for the
+            // phrase with.
+            self.send_master(peer).await;
+        }
+        if was.1 != change.stores {
             self.sh.vault_wake.notify_one();
         }
         Ok(())
@@ -894,6 +927,7 @@ impl Node {
                 .ok_or(NodeError::UnknownNode)?;
             (change, managing_members(&g))
         };
+        self.sh.vault_wake.notify_one();
         let _ = self.sh.cmd.send(Cmd::Removed(peer)).await;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
         self.announce_change(&change, &to).await;

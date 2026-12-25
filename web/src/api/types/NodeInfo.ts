@@ -18,4 +18,8 @@ agents: boolean | null,
 /**
  * Network-wide Private access of the member; absent for the node itself.
  */
-private?: PrivateLevel, };
+private?: PrivateLevel, 
+/**
+ * Whether the device stores sealed copies of Private, apart from its access.
+ */
+stores?: boolean, };

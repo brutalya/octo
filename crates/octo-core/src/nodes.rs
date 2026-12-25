@@ -12,8 +12,9 @@ pub enum TrustLevel {
     Public,
 }
 
-/// A member's network-wide access to Private: `stores` devices hold sealed copies without
-/// the keys to read them.
+/// A member's network-wide access to Private, with storage as a level of its own: `stores` is
+/// a device that stores sealed copies and has no access (`NodeInfo::stores` tells storage
+/// next to any access).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -60,6 +61,78 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub private: Option<PrivateLevel>,
+    /// Whether the device stores sealed copies of Private, apart from its access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stores: Option<bool>,
+}
+
+/// Where the upload of one device to a storage device stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum UploadState {
+    /// The storage device has everything.
+    UpToDate,
+    Uploading,
+    /// It stands still; `StorageOwner::reason` says why, if known.
+    Waiting,
+}
+
+/// Why an upload waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WaitReason {
+    /// The storage device cannot be reached.
+    Offline,
+    /// Its disk is full.
+    NoSpace,
+    /// It has not heard yet that it stores, or that this device has access.
+    NotReady,
+    /// Its version cannot store next to full access.
+    OldVersion,
+    /// The network has no recovery phrase yet.
+    NoPhrase,
+    /// Something else went wrong; tried again.
+    Error,
+}
+
+/// One device whose Private a storage device keeps.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StorageOwner {
+    pub node_id: String,
+    /// `null` for a device that is not in the network (any more).
+    pub name: Option<String>,
+    pub is_self: bool,
+    pub state: UploadState,
+    /// Known only for the upload of the device that is asked.
+    pub reason: Option<WaitReason>,
+    #[ts(type = "number")]
+    pub bytes_done: u64,
+    #[ts(type = "number")]
+    pub bytes_total: u64,
+    /// When the storage device last had everything (Unix ms).
+    #[ts(type = "number | null")]
+    pub up_to_date_at: Option<u64>,
+}
+
+/// The Private storage of a device.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StorageView {
+    /// Turned on, as this device last heard.
+    pub on: bool,
+    /// The device answered: without it `used` and `free` are unknown and `owners` is only
+    /// what this device knows of its own upload.
+    pub reachable: bool,
+    /// Bytes the stored files take there, and bytes free on that disk.
+    #[ts(type = "number | null")]
+    pub used: Option<u64>,
+    #[ts(type = "number | null")]
+    pub free: Option<u64>,
+    pub owners: Vec<StorageOwner>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
