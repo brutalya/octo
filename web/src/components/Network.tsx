@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Eye, EyeOff, KeyRound, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, X } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, KeyRound, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, X } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
-import { AccessFlags } from './DeviceControls';
+import { AccessFlags, DeviceControls } from './DeviceControls';
 import { useViewStore } from '../stores/view';
 import { errMsg } from '../lib/format';
 import { AddDevice, type Way } from './AddDeviceDialog';
@@ -59,6 +59,8 @@ export function Network() {
   const [way, setWay] = useState<Way>('relay');
 
   const menuRef = useRef<HTMLDivElement>(null);
+  /** The device whose row is open. */
+  const [opened, setOpened] = useState<string | null>(null);
   const closeMenu = useCallback(() => setMenu(false), []);
   useClickOutside(menuRef, menu, closeMenu);
   useBack(renaming, () => setRenaming(false));
@@ -634,7 +636,8 @@ export function Network() {
             {members.map((n) => (
               <li key={n.node_id}>
                 <button
-                  onClick={() => useViewStore.getState().openDevice(n.node_id, 'overview', n.node_id === keeper)}
+                  aria-expanded={opened === n.node_id}
+                  onClick={() => setOpened(opened === n.node_id ? null : n.node_id)}
                   className="flex h-14 w-full items-center gap-3 px-4 text-left hover:bg-slate-100/50"
                 >
                   <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-slate-300'}`} />
@@ -643,8 +646,13 @@ export function Network() {
                     {n.online ? <span className="sr-only">Online</span> : <span className="text-xs text-slate-500">Offline</span>}
                   </span>
                   <AccessFlags n={n} />
-                  <ChevronRight size={16} className="shrink-0 text-slate-500" />
+                  <ChevronDown size={16} className={`shrink-0 text-slate-500 ${opened === n.node_id ? 'rotate-180' : ''}`} />
                 </button>
+                {opened === n.node_id && (
+                  <div className="px-4 pb-4">
+                    <DeviceControls n={n} selfName={selfName} guest={net.guest === true} act={act} />
+                  </div>
+                )}
               </li>
             ))}
           </ul>

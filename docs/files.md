@@ -87,7 +87,7 @@ One PR per step, in this order. Every step: tests first, `/code-review`, QA on s
 | Step | Result for the user | Issue |
 |---|---|---|
 | 1. Storage apart from access (S), done | Changing access deletes nothing; uploads at once; progress | #223 |
-| 2. Storage card and access switch | The new screens for step 1; access moves to Settings | #209 |
+| 2. Storage card and access switch, done | The new screens for step 1; access moves to Settings | #209 |
 | 3. Engine with simulation | Nothing visible: the rules, proven | #224 |
 | 4. Public on the engine (S) | Changes reach all devices; versions, Recently deleted, Public storage | #225 |
 | 5. Private on the engine (S) | One Private list; shared folders move in after asking; Get with the phone off | #226 |
@@ -97,4 +97,4 @@ A release after step 2, then a pause to use it on real files. Then 4, then 5 and
 
 **Simulation (step 3).** Several devices and storage devices in one process with a controlled clock, network and disk. Random adds, edits, renames, removes, deletes, disconnects, crashes in the middle of a write, wrong clocks, full disks, empty roots. After each run: all lists are equal, no content is gone except by rule 5, no last copy was removed. A failing run prints its seed and becomes a fixed test. A short run is part of CI, a long one is started by hand before steps 4 and 5 are merged. Steps 4 and 5 may not change the engine's rules to pass.
 
-Mockups (approved 2026-12-25): [mockups/files/](mockups/files/). Still to draw and approve in their steps: two switches on the Storage card and storage turned off with data kept (step 2), previous versions and Recently deleted (step 4), moving shared folders (step 5).
+Mockups (approved 2026-12-25): [mockups/files/](mockups/files/). Still to draw and approve in their steps: the Public switch on the Storage card, previous versions and Recently deleted (step 4), moving shared folders (step 5).

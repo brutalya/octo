@@ -1,12 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, act, waitFor } from '@testing-library/react';
+import { render, screen, act, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { StoreCopies } from './StoreCopies';
+import type { VaultSummary } from '../api/client';
+import type { StorageOwner, StorageView } from '../api/types';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const MIN = 60_000;
 const MB = 1024 ** 2;
-let owners: Response;
+let copies: VaultSummary[] | null;
+let view: StorageView;
+const up = (node_id: string, name: string | null, o: Partial<StorageOwner> = {}): StorageOwner => ({
+  node_id, name, is_self: node_id === 'me', state: 'up_to_date', reason: null, bytes_done: 0, bytes_total: 0, up_to_date_at: null, ...o,
+});
 let restore: unknown;
 let started: Response;
 let f: ReturnType<typeof vi.fn>;
@@ -19,18 +25,16 @@ const status = (s: Partial<Record<string, unknown>>) => ({
 
 beforeEach(() => {
   const now = Date.now();
-  owners = json({
-    owners: [
-      { owner: 'me', name: null, ts: now - 4 * MIN, files: 10, bytes: 1200 * MB },
-      { owner: 'pc', name: 'Pc', ts: now - 60 * MIN, files: 214, bytes: 310 * MB },
-      { owner: 'gone', name: null, ts: now - 3 * 24 * 60 * MIN, files: 3, bytes: 2 * MB },
-    ],
-  });
+  copies = [
+    { owner: 'me', name: null, ts: now - 4 * MIN, files: 10, bytes: 1200 * MB, digest: '' },
+    { owner: 'pc', name: 'Pc', ts: now - 60 * MIN, files: 214, bytes: 310 * MB, digest: '' },
+    { owner: 'gone', name: null, ts: now - 3 * 24 * 60 * MIN, files: 3, bytes: 2 * MB, digest: '' },
+  ];
+  view = { on: false, reachable: true, old_version: false, used: 1512 * MB, free: 1, owners: [up('me', 'Home'), up('pc', 'Pc'), up('gone', null)] };
   restore = null;
   started = json(status({}), 202);
   f = vi.fn(async (url: string, init?: RequestInit) => {
     const m = init?.method ?? 'GET';
-    if (url === '/api/vault/box') return owners;
     if (url === '/api/vault/restore' && m === 'GET') return json(restore);
     if (url === '/api/vault/restore' && m === 'DELETE') {
       restore = status({ state: 'cancelled', files_done: 92, bytes_done: 128 * MB, restored: 92 });
@@ -49,33 +53,46 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const show = () => render(<StoreCopies keeper="box" keeperName="Box" selfId="me" selfName="Home" />);
+const show = () => render(<StoreCopies keeper="box" keeperName="Box" selfId="me" selfName="Home" view={view} copies={copies} />);
 
 describe('StoreCopies', () => {
-  it('lists each copy with its size and age; this device has no restore', async () => {
+  it('storage off: each device with its size and age; this device has no restore', () => {
     show();
-    expect(await screen.findByText('Copies on Box')).toBeInTheDocument();
-    expect(screen.getByText('Pc')).toBeInTheDocument();
-    expect(screen.getByText('310 MB · 1 h ago')).toBeInTheDocument();
-    expect(screen.getByText('Removed device')).toBeInTheDocument();
-    expect(screen.getByText('This device')).toBeInTheDocument();
-    expect(screen.getByText('Home')).toBeInTheDocument();
-    expect(screen.getAllByText('Removed device')).toHaveLength(1);
+    const rows = within(screen.getByRole('list', { name: 'Stored on Box' })).getAllByRole('listitem');
+    expect(rows.map((r) => r.textContent)).toEqual([
+      'Home1.2 GB, 4 min ago',
+      'Pc310 MB, 1 h agoRestore here',
+      'Removed device2.0 MB, 3 days agoRestore here',
+    ]);
     expect(screen.queryByRole('button', { name: 'Restore Home here' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Restore Removed device here' })).toBeInTheDocument();
   });
 
-  it('says when it holds nothing, and nothing when out of reach', async () => {
-    owners = json({ owners: [] });
-    const { unmount } = show();
-    expect(await screen.findByText('Holds nothing yet')).toBeInTheDocument();
-    unmount();
-    owners = json({ error: 'node unreachable' }, 502);
+  it('storage on: how far each upload is, and why one waits', () => {
+    const now = Date.now();
+    view = {
+      ...view, on: true, owners: [
+        up('me', 'Home', { state: 'uploading', bytes_done: 300 * MB, bytes_total: 1200 * MB }),
+        up('pc', 'Pc', { up_to_date_at: now - 2 * MIN }),
+        up('lap', 'Laptop', { state: 'waiting', reason: 'no_space' }),
+      ],
+    };
+    copies = [{ owner: 'pc', name: 'Pc', ts: now, files: 1, bytes: MB, digest: '' }];
     show();
-    await waitFor(() => expect(calls('GET', '/api/vault/box')).toHaveLength(2));
-    await act(async () => {});
-    expect(screen.queryByText(/Copies on|Holds nothing/)).not.toBeInTheDocument();
+    expect(screen.getAllByRole('listitem').map((r) => r.textContent)).toEqual([
+      'Homeuploading300 MB of 1.2 GB', 'Pcup to date, 2 min agoRestore here', 'Laptopwaiting, no space left',
+    ]);
+    expect(screen.getByRole('progressbar', { name: 'Uploading Home' })).toHaveAttribute('aria-valuenow', '25');
+    // Nothing whole of it there yet: nothing to restore.
+    expect(screen.queryByRole('button', { name: 'Restore Laptop here' })).not.toBeInTheDocument();
+  });
+
+  it('an older storage device tells no progress: its copies are listed', () => {
+    view = { ...view, on: true, old_version: true, reachable: false, used: null, free: null, owners: [up('me', 'Home', { up_to_date_at: Date.now() })] };
+    show();
+    expect(screen.getAllByRole('listitem').map((r) => r.textContent)).toEqual([
+      'Homeup to date, just now', 'Pc310 MB, 1 h agoRestore here', 'Removed device2.0 MB, 3 days agoRestore here',
+    ]);
   });
 
   it('a restore shows X of Y with a bar, and ends with what it restored', async () => {
@@ -143,7 +160,7 @@ describe('StoreCopies', () => {
   it('an old finished restore is not shown again', async () => {
     restore = status({ state: 'done', restored: 214 });
     show();
-    await screen.findByText('Copies on Box');
+    await screen.findByRole('list', { name: 'Stored on Box' });
     await act(async () => {});
     expect(screen.queryByText(/files restored/)).not.toBeInTheDocument();
   });

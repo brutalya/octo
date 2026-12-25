@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check } from 'lucide-react';
 import { api } from '../api/client';
 import type { RestoreStatus, VaultSummary } from '../api/client';
+import type { StorageOwner, StorageView, WaitReason } from '../api/types';
 import { errMsg } from '../lib/format';
 import { fmtBytes } from './Transfers';
 
@@ -38,17 +39,71 @@ function why(s: RestoreStatus, keeperName: string): string {
   return s.error ?? '';
 }
 
-/** The copies a store keeps, one line per device, each restorable into Private here; a
- * restore started here (or running when the row opened) shows its progress in its line. */
+const waits: Record<WaitReason, string> = {
+  offline: 'waiting, offline',
+  no_space: 'waiting, no space left',
+  not_ready: 'waiting',
+  old_version: 'waiting, older Octo there',
+  no_phrase: 'waiting, no recovery phrase',
+  error: 'waiting, trying again',
+};
+
+type Copy = { id: string; self: boolean; name: string | null; up?: StorageOwner; copy?: VaultSummary };
+
+/** Every device the storage knows: its upload, its restorable copy, or both. */
+function rowsOf(view: StorageView, copies: VaultSummary[] | null, selfId: string): Copy[] {
+  const rows: Copy[] = view.owners.map((up) => ({
+    id: up.node_id, self: up.is_self, name: up.name, up, copy: copies?.find((c) => c.owner === up.node_id),
+  }));
+  for (const copy of copies ?? []) {
+    const up = rows.find((r) => r.id === copy.owner);
+    if (!up) rows.push({ id: copy.owner, self: copy.owner === selfId, name: copy.name, copy });
+  }
+  return rows;
+}
+
+/** How a device stands: its upload while storage is on, else how much is kept and from when. */
+function standing({ up, copy }: Copy, on: boolean): string {
+  if (on && up) {
+    if (up.state === 'uploading') return 'uploading';
+    if (up.state === 'up_to_date') return up.up_to_date_at ? `up to date, ${ago(up.up_to_date_at)}` : 'up to date';
+    return up.reason ? waits[up.reason] : 'waiting';
+  }
+  const at = copy?.ts ?? up?.up_to_date_at;
+  const size = fmtBytes(copy?.bytes ?? up?.bytes_total ?? 0);
+  return at ? `${size}, ${ago(at)}` : `${size}, not complete`;
+}
+
+function Bar({ label, done, total }: { label: string; done: number; total: number }) {
+  const part = total ? Math.min(100, (done / total) * 100) : 0;
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(part)}
+      className="h-1.5 overflow-hidden rounded-full bg-slate-200"
+    >
+      <div className="h-full bg-violet-400" style={{ width: `${part}%` }} />
+    </div>
+  );
+}
+
+/** The devices a storage device keeps files of, one line each: how far its upload is, and
+ * Restore into Private here; a restore started here (or running when the page opened) shows
+ * its progress in its line. */
 export function StoreCopies({
-  keeper, keeperName, selfId, selfName,
+  keeper, keeperName, selfId, selfName, view, copies,
 }: {
   keeper: string;
   keeperName: string;
   selfId: string;
   selfName: string;
+  view: StorageView;
+  /** What can be restored from there; null while unknown. */
+  copies: VaultSummary[] | null;
 }) {
-  const [owners, setOwners] = useState<VaultSummary[] | null>(null);
   // The restore watched here: started from this list, or running when it opened.
   const [run, setRun] = useState<RestoreStatus | null>(null);
   const [refused, setRefused] = useState<{ owner: string; text: string } | null>(null);
@@ -57,10 +112,6 @@ export function StoreCopies({
 
   useEffect(() => {
     let live = true;
-    api
-      .vaultOwners(keeper)
-      .then((o) => live && setOwners(o))
-      .catch(() => live && setOwners(null));
     api
       .restoreStatus()
       .then((s) => live && s && s.keeper === keeper && s.state === 'running' && setRun(s))
@@ -106,19 +157,17 @@ export function StoreCopies({
     }
   };
 
-  if (owners === null) return null;
-  if (owners.length === 0) return <span className="text-xs text-slate-600">Holds nothing yet</span>;
+  const rows = rowsOf(view, copies, selfId);
+  if (rows.length === 0) return null;
 
   return (
-    <div className="flex flex-col gap-1.5">
-      <span className="text-xs text-slate-500">Copies on {keeperName}</span>
-      <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-        {owners.map((o) => {
-          // The store names members only; this device is not one of its own members.
-          const name = o.owner === selfId ? selfName : (o.name ?? 'Removed device');
-          const s = run?.owner === o.owner ? run : null;
-          return (
-            <li key={o.owner} className="flex flex-col gap-1.5 rounded-lg bg-slate-50 px-3 py-2">
+    <ul aria-label={`Stored on ${keeperName}`} className="m-0 flex list-none flex-col gap-2 p-0">
+      {rows.map((o) => {
+        const name = o.self ? selfName : (o.name ?? 'Removed device');
+        const s = run?.owner === o.id ? run : null;
+        const uploading = view.on && o.up?.state === 'uploading' ? o.up : null;
+        return (
+            <li key={o.id} className="flex min-h-12 flex-col justify-center gap-2 rounded-lg bg-slate-100/50 px-3 py-2">
               {s?.state === 'running' ? (
                 <>
                   <span className="flex items-baseline gap-2 text-sm">
@@ -127,19 +176,7 @@ export function StoreCopies({
                       {fmtBytes(s.bytes_done)} of {fmtBytes(s.bytes)}
                     </span>
                   </span>
-                  <div
-                    role="progressbar"
-                    aria-label={`Restoring ${name}`}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={s.bytes ? Math.round((s.bytes_done / s.bytes) * 100) : 0}
-                    className="h-1.5 overflow-hidden rounded-full bg-slate-200"
-                  >
-                    <div
-                      className="h-full bg-violet-400"
-                      style={{ width: `${s.bytes ? (s.bytes_done / s.bytes) * 100 : 0}%` }}
-                    />
-                  </div>
+                  <Bar label={`Restoring ${name}`} done={s.bytes_done} total={s.bytes} />
                   <span className="flex items-center text-xs text-slate-500">
                     Files land in Private as they arrive.
                     <button onClick={() => void cancel()} className={`ml-auto ${quiet}`}>
@@ -152,7 +189,7 @@ export function StoreCopies({
                   {s.failed === 0 && <Check size={14} className="text-emerald-500" />}
                   {name}: {done(s)}
                   {s.failed > 0 && (
-                    <button disabled={starting} onClick={() => void start(o.owner)} className={`ml-auto ${smallBtn}`}>
+                    <button disabled={starting} onClick={() => void start(o.id)} className={`ml-auto ${smallBtn}`}>
                       Try again
                     </button>
                   )}
@@ -161,37 +198,40 @@ export function StoreCopies({
                 <>
                   <span className="flex items-center gap-2 text-sm text-slate-800">
                     {s.files_done > 0 ? `${name}: ${s.restored} of ${s.files} files restored` : `${name}: not restored`}
-                    <button disabled={starting} onClick={() => void start(o.owner)} className={`ml-auto ${smallBtn}`}>
+                    <button disabled={starting} onClick={() => void start(o.id)} className={`ml-auto ${smallBtn}`}>
                       Try again
                     </button>
                   </span>
                   {s.state === 'failed' && <span className="text-xs text-red-500">{why(s, keeperName)}</span>}
                 </>
               ) : (
-                <span className="flex items-center gap-2 text-sm">
-                  <span className="min-w-0 truncate font-medium text-slate-800">{name}</span>
-                  <span className="text-xs text-slate-500">
-                    {fmtBytes(o.bytes)} · {ago(o.ts)}
+                <>
+                  <span className="flex items-center gap-2 text-sm">
+                    <span className="min-w-0 truncate font-medium text-slate-800">{name}</span>
+                    <span className="text-xs text-slate-500">{standing(o, view.on)}</span>
+                    {uploading && (
+                      <span className="ml-auto shrink-0 text-xs text-slate-500">
+                        {fmtBytes(uploading.bytes_done)} of {fmtBytes(uploading.bytes_total)}
+                      </span>
+                    )}
+                    {!o.self && o.copy && (
+                      <button
+                        aria-label={`Restore ${name} here`}
+                        disabled={running || starting}
+                        onClick={() => void start(o.id)}
+                        className={`${uploading ? '' : 'ml-auto'} ${smallBtn}`}
+                      >
+                        Restore here
+                      </button>
+                    )}
                   </span>
-                  {o.owner === selfId ? (
-                    <span className="ml-auto text-xs text-slate-500">This device</span>
-                  ) : (
-                    <button
-                      aria-label={`Restore ${name} here`}
-                      disabled={running || starting}
-                      onClick={() => void start(o.owner)}
-                      className={`ml-auto ${smallBtn}`}
-                    >
-                      Restore here
-                    </button>
-                  )}
-                </span>
+                  {uploading && <Bar label={`Uploading ${name}`} done={uploading.bytes_done} total={uploading.bytes_total} />}
+                </>
               )}
-              {refused?.owner === o.owner && <span className="text-xs text-red-500">{refused.text}</span>}
+              {refused?.owner === o.id && <span className="text-xs text-red-500">{refused.text}</span>}
             </li>
           );
-        })}
-      </ul>
-    </div>
+      })}
+    </ul>
   );
 }

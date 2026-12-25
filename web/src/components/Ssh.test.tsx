@@ -152,6 +152,7 @@ beforeEach(() => {
     if (url === '/api/pairing') return json(pairing);
     if (url === '/api/pairing/pending') return pending ? json(pending) : json({}, 404);
     if (url === '/api/pairing/invite') return json({ code: 'ws://r/relay#TOK', expires_at: Math.floor(Date.now() / 1000) + 300 });
+    if (url.endsWith('/storage')) return json({ error: 'forbidden' }, 403);
     if (/\/(threads|providers|windows\/pins|files|vault\/.*)$/.test(url)) return json([]);
     return json({}, 404);
   });

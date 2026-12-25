@@ -216,7 +216,7 @@ describe('Network: in a network', () => {
   });
 
 
-  it('members are one row each, online in words, icons show the permissions; a tap opens the device page', async () => {
+  it('members are one row each, online in words, icons show the permissions; a tap opens its access in place', async () => {
     render(<Network />);
     const vps = await screen.findByRole('button', { name: /^Vps Online/ });
     expect(screen.getAllByRole('img', { name: 'Private access' })).toHaveLength(1);
@@ -224,12 +224,17 @@ describe('Network: in a network', () => {
     expect(screen.getAllByRole('img', { name: 'No Private access' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'Can run agents here' })).toHaveLength(1);
     expect(screen.getAllByRole('img', { name: 'Cannot run agents here' })).toHaveLength(2);
-    // Access is changed on the device's own page, not here.
-    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
-    useViewStore.setState({ page: null, settings: true });
+    // Its access opens in place, one device at a time.
+    expect(vps).toHaveAttribute('aria-expanded', 'false');
     await userEvent.click(vps);
-    expect(useViewStore.getState().page).toMatchObject({ device: 'vps', tab: 'overview', keeper: false });
-    expect(useViewStore.getState().settings).toBe(false);
+    expect(vps).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('checkbox', { name: 'Private access for Vps' })).not.toBeChecked();
+    expect(useViewStore.getState().page).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: /^Pc Online/ }));
+    expect(screen.queryByRole('checkbox', { name: 'Private access for Vps' })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Private access for Pc' })).toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: /^Pc Online/ }));
+    expect(screen.queryByRole('checkbox')).toBeNull();
   });
   it('SAS dialog carries allow_agents for host and joiner', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });

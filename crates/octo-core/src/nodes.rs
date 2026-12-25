@@ -127,6 +127,9 @@ pub struct StorageView {
     /// The device answered: without it `used` and `free` are unknown and `owners` is only
     /// what this device knows of its own upload.
     pub reachable: bool,
+    /// It answered, but runs an older Octo, which deletes what it stores when storage is turned
+    /// off.
+    pub old_version: bool,
     /// Bytes the stored files take there, and bytes free on that disk.
     #[ts(type = "number | null")]
     pub used: Option<u64>,

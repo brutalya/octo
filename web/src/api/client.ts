@@ -2,7 +2,7 @@ import { readAgentEvents, readTerminalEvents, type TerminalEvent } from './sse';
 import type {
   ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
-  SessionSummary, SettingsView, SettingsPatch, Space, Thread, PrivateLevel,
+  SessionSummary, SettingsView, SettingsPatch, Space, StorageView, Thread,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
 import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
@@ -25,7 +25,7 @@ export type RestoreStatus = {
   error: string | null;
   status: number | null;
 };
-export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
+export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number; digest: string };
 
 /** Names this window among the readers of a terminal. */
 const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -339,8 +339,26 @@ export const api = {
   setNodeAgents: async (id: string, agents: boolean): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}/agents`, jsonInit('PATCH', { agents }), true);
   },
-  setNodePrivate: async (id: string, level: PrivateLevel): Promise<void> => {
-    await request(`/nodes/${encodeURIComponent(id)}/private`, jsonInit('PATCH', { private: level }), true);
+  /** Private access of a device, on every device; its storage stays as it is. */
+  setNodeAccess: async (id: string, full: boolean): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/trust`, jsonInit('PATCH', { trust: full ? 'full' : 'public' }), true);
+  },
+  /** Turns the Private storage of a device on or off; nothing stored is deleted. */
+  setNodeStorage: async (id: string, on: boolean): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/storage`, jsonInit('PATCH', { private: on }), true);
+  },
+  storage: async (keeper: string): Promise<StorageView> =>
+    (await request(`/vault/${encodeURIComponent(keeper)}/storage`, undefined, true)).json(),
+  /** Files `owner` deleted or replaced that `keeper` still has. */
+  vaultRemoved: async (keeper: string, owner: string): Promise<{ path: string; blob: string }[]> => {
+    const v = (await (
+      await request(`/vault/${encodeURIComponent(keeper)}/removed?owner=${encodeURIComponent(owner)}`, undefined, true)
+    ).json()) as { files: { path: string; blob: string }[] };
+    return v.files;
+  },
+  /** Deletes everything `keeper` stored; refused while its storage is on. */
+  deleteStored: async (keeper: string): Promise<void> => {
+    await request(`/vault/${encodeURIComponent(keeper)}/stored`, { method: 'DELETE' }, true);
   },
   /** The vaults store `keeper` holds that open with this network's key. */
   vaultOwners: async (keeper: string): Promise<VaultSummary[]> => {

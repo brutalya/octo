@@ -32,14 +32,21 @@ function pick(): number[] {
   return all.slice(0, 3).sort((a, b) => a - b);
 }
 
+/** Only makes the network's first phrase, from words already asked for: a step of something else
+ * that needs one. */
+type Create = { words: string[]; onEnd: (saved: boolean) => void };
+
 /** The network's recovery phrase: made in two steps (write the words down, type three back),
  * saved only then; replaced the same way. For a device with full access to Private. */
-export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfName: string }) {
+export function RecoveryPhrase({ nodes, selfName, create }: { nodes: NodeInfo[]; selfName: string; create?: Create }) {
   // `made`: the network's phrase (who, when); `held`: whether this device has its key.
   const [state, setState] = useState<{ made: PhraseMade | null; held: boolean } | undefined>(undefined);
-  const [step, setStep] = useState<Step>({ kind: 'idle' });
+  const [step, setStep] = useState<Step>(create ? { kind: 'words', words: create.words, replace: false } : { kind: 'idle' });
   // As the buttons: from typing back to the words, from the words out.
-  useBack(step.kind === 'words' || step.kind === 'check', () => setStep({ kind: 'idle' }));
+  useBack(step.kind === 'words' || step.kind === 'check', () => {
+    setStep({ kind: 'idle' });
+    create?.onEnd(false);
+  });
   useBack(step.kind === 'check', () => {
     if (step.kind === 'check') setStep({ kind: 'words', words: step.words, replace: step.replace });
   });
@@ -80,6 +87,7 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
       await api.savePhrase(words.join(' '), replace);
       setError(null);
       setStep({ kind: 'idle' });
+      create?.onEnd(true);
       await load();
     } catch (e) {
       setError(errMsg(e));
@@ -88,9 +96,14 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
     }
   };
 
+  const cancel = () => {
+    setStep({ kind: 'idle' });
+    create?.onEnd(false);
+  };
+
   // Unknown (not loaded or refused): nothing to show.
-  if (state === undefined) return null;
-  const { made, held } = state;
+  if (state === undefined && !create) return null;
+  const { made, held } = state ?? { made: null, held: false };
   const errorLine = error && <span className="text-sm text-red-500">{error}</span>;
 
   if (step.kind === 'words') {
@@ -114,7 +127,7 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
             Copy
           </button>
           <span className="ml-auto flex gap-2">
-            <button onClick={() => setStep({ kind: 'idle' })} className={btn}>
+            <button onClick={cancel} className={btn}>
               Cancel
             </button>
             <button
@@ -171,6 +184,8 @@ export function RecoveryPhrase({ nodes, selfName }: { nodes: NodeInfo[]; selfNam
       </div>
     );
   }
+
+  if (create) return errorLine || null;
 
   if (step.kind === 'ask') {
     return (

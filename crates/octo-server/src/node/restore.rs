@@ -22,6 +22,8 @@ pub struct VaultSummary {
     pub ts: u64,
     pub files: u64,
     pub bytes: u64,
+    /// The same on two stores that keep the same files; `ts` differs, it is when each got them.
+    pub digest: String,
 }
 
 /// A file the owner deleted or replaced, whose content the vault still has.
@@ -103,6 +105,7 @@ impl Node {
                 ts: idx.ts,
                 files: files.clone().count() as u64,
                 bytes: files.map(|e| e.size).sum(),
+                digest: super::vault::digest("", &idx.entries),
                 owner,
             });
         }
