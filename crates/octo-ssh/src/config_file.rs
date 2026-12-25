@@ -83,6 +83,7 @@ pub fn parse(text: &str) -> Vec<Suggestion> {
                             user: None,
                             port: 22,
                             key: None,
+                            other_key: false,
                         });
                     }
                 }
@@ -98,7 +99,10 @@ pub fn parse(text: &str) -> Vec<Suggestion> {
                     match key.as_str() {
                         "hostname" if s.host == s.name => s.host = value.replace("%h", &s.name),
                         "user" if s.user.is_none() => s.user = Some(value.clone()),
-                        "identityfile" if s.key.is_none() => s.key = key_path(&value),
+                        "identityfile" if s.key.is_none() => {
+                            s.key = key_path(&value);
+                            s.other_key = s.key.is_none();
+                        }
                         "port" if !port_set => s.port = port,
                         _ => {}
                     }
@@ -144,6 +148,7 @@ Match host x
             user: user.map(Into::into),
             port,
             key: key.map(Into::into),
+            other_key: false,
         };
         let key = Some("~/.ssh/work key");
         assert_eq!(
@@ -179,6 +184,7 @@ Match host x
         ] {
             let got = parse(&format!("Host a\nIdentityFile {file}"));
             assert_eq!(got[0].key.as_deref(), want, "{file}");
+            assert_eq!(got[0].other_key, want.is_none(), "{file}");
         }
     }
 

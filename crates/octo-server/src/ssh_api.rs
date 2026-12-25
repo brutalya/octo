@@ -12,6 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
 use octo_core::CoreError;
+use octo_ssh::keys::KeyFile;
 use octo_ssh::ports::{Host, ListeningPort, PortError, PortStream, Ports};
 use octo_ssh::store::{self, HostStore, StoreError};
 use octo_ssh::terminal::{Event, Info, OpenError, Size, Terminals};
@@ -176,6 +177,7 @@ pub(crate) fn routes(ports: Arc<SshPorts>) -> Router {
         .route("/ssh/terminals/{id}/keep", post(keep_terminal))
         .route("/ssh/check", post(check_draft))
         .route("/ssh/suggestions", get(suggestions))
+        .route("/ssh/keys", get(keys))
         .with_state(Ctx {
             store: ports.store.clone(),
             checks: Arc::new(Semaphore::new(MAX_CHECKS)),
@@ -508,6 +510,12 @@ async fn keep_port(
     Path((id, _)): Path<(String, u16)>,
 ) -> ApiResult<StatusCode> {
     done(c.ports.keep(&id))
+}
+
+async fn keys() -> ApiResult<Json<Vec<KeyFile>>> {
+    Ok(Json(
+        blocking(|| Ok::<_, StoreError>(octo_ssh::keys::list())).await?,
+    ))
 }
 
 async fn suggestions() -> ApiResult<Json<Vec<Suggestion>>> {

@@ -59,9 +59,11 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(desktop)]
 pub(crate) fn native(handle: &tauri::AppHandle) -> NativeFolders {
     use std::sync::Arc;
+    use tauri::Manager;
     use tauri_plugin_dialog::DialogExt;
     use tauri_plugin_opener::OpenerExt;
     let picker = handle.clone();
+    let keys = handle.clone();
     let opener = handle.clone();
     NativeFolders {
         pick: Some(Arc::new(move || {
@@ -69,6 +71,20 @@ pub(crate) fn native(handle: &tauri::AppHandle) -> NativeFolders {
                 .dialog()
                 .file()
                 .blocking_pick_folder()
+                .map(|p| p.into_path())
+                .transpose()
+                .map_err(|e| e.to_string())
+        })),
+        pick_key: Some(Arc::new(move || {
+            let mut dialog = keys.dialog().file();
+            // Often hidden, so hard to get to in the dialog.
+            if let Some(dir) = keys.path().home_dir().ok().map(|h| h.join(".ssh"))
+                && dir.is_dir()
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog
+                .blocking_pick_file()
                 .map(|p| p.into_path())
                 .transpose()
                 .map_err(|e| e.to_string())
@@ -147,6 +163,8 @@ mod android {
         let app = handle.clone();
         NativeFolders {
             pick: Some(Arc::new(move || pick(&app))),
+            // the system picker gives no path of a file
+            pick_key: None,
             // no file manager can be pointed at a folder reliably
             open: None,
             open_with: crate::open_with::native(handle),

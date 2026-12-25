@@ -113,12 +113,15 @@ async fn the_files_view_shows_the_public_folder_and_what_the_device_can_do() {
     let v = ok_json(&app, "GET", "/api/settings/files", None).await;
     assert_eq!(v["public_dir"], public.to_string_lossy().as_ref());
     assert_eq!(v["can_pick"], false);
+    assert_eq!(v["can_pick_key"], false);
     assert_eq!(v["can_open"], false);
     assert_eq!(v["status"]["state"], "idle");
     let s = ok_json(&app, "GET", "/api/settings", None).await;
     assert_eq!(s["public_dir"], public.to_string_lossy().as_ref());
     // without a native picker or file manager these are refused
     let r = call(&app, "POST", "/api/settings/files/pick", None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = call(&app, "POST", "/api/settings/files/pick-key", None).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     let r = call(&app, "POST", "/api/settings/files/open", None).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
@@ -133,6 +136,7 @@ async fn native_pick_and_open_go_through_the_hooks() {
     let pick_to = x.clone();
     let folders = NativeFolders {
         pick: Some(Arc::new(move || Ok(Some(pick_to.clone())))),
+        pick_key: Some(Arc::new(|| Ok(Some("/keys/work".into())))),
         open: Some(Arc::new(move |p: &Path| {
             seen.lock().unwrap().push(p.to_path_buf());
             Ok(())
@@ -147,6 +151,8 @@ async fn native_pick_and_open_go_through_the_hooks() {
     );
     let v = ok_json(&app, "POST", "/api/settings/files/pick", None).await;
     assert_eq!(v["path"], x.to_string_lossy().as_ref());
+    let v = ok_json(&app, "POST", "/api/settings/files/pick-key", None).await;
+    assert_eq!(v["path"], "/keys/work");
     ok_json(&app, "POST", "/api/settings/files/open", None).await;
     assert_eq!(
         *opened.lock().unwrap(),

@@ -24,6 +24,10 @@ let server: Server;
 /** The saved servers of each device, by API prefix; passwords apart, as the API never shows them. */
 let kept: Record<string, (SshHost & { secret?: string })[]>;
 let suggestions: unknown[];
+/** The key files of each device, by API prefix. */
+let keys: Record<string, unknown[]>;
+let canPick: boolean;
+let pickedKey: string | null;
 let guest: boolean;
 let pending: unknown;
 let pairing: unknown;
@@ -52,6 +56,7 @@ const view = (h: SshHost & { secret?: string }): SshHost => ({ ...h, secret: und
 function ssh(prefix: string, path: string, method: string, body: Record<string, unknown>): Response {
   const list = (kept[prefix] ??= []);
   if (path === '/suggestions') return json(prefix === '' ? suggestions : []);
+  if (path === '/keys') return json(keys[prefix] ?? []);
   if (path === '/check') return json(connect((body.host_key as string | null) ?? null, body.auth as Sent, body.secret as string | undefined));
   if (path === '/hosts' && method === 'GET') return json(list.map(view));
   if (path === '/hosts') {
@@ -118,6 +123,9 @@ beforeEach(() => {
   server = { key: KEY_A, password: 'pw' };
   kept = {};
   suggestions = [];
+  keys = {};
+  canPick = false;
+  pickedKey = null;
   guest = false;
   pending = null;
   pairing = { stage: 'idle', invite: null, error: null };
@@ -136,6 +144,11 @@ beforeEach(() => {
     if (url === '/api/nodes/vps/access') return json({ agents: false, private_files: false });
     if (url === '/api/network') return json({ joined: true, name: 'Home net', relay_host: 'r', devices: 3, removed_by: null, guest });
     if (url === '/api/settings') return json({ ollama_url: '', openrouter_api_key: null, relay_url: 'ws://r/relay', node_name: 'Home', network_name: null, suggested_name: 'devbox' });
+    if (url === '/api/settings/files') return json({ can_pick_key: canPick });
+    if (url === '/api/settings/files/pick-key') {
+      await held[`${method} ${url}`];
+      return json({ path: pickedKey });
+    }
     if (url === '/api/pairing') return json(pairing);
     if (url === '/api/pairing/pending') return pending ? json(pending) : json({}, 404);
     if (url === '/api/pairing/invite') return json({ code: 'ws://r/relay#TOK', expires_at: Math.floor(Date.now() / 1000) + 300 });
@@ -144,7 +157,10 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', f);
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('Add device by SSH', () => {
   it('first connect with a password: key, password, what is there, then a device of its own', async () => {
@@ -172,6 +188,152 @@ describe('Add device by SSH', () => {
     expect(sent('POST', '/api/ssh/hosts')).toEqual([
       { name: 'vps-2', user: 'root', host: '192.0.2.7', port: 22, auth: { kind: 'password', password: 'pw' }, host_key: KEY_A, device_id: null },
     ]);
+  });
+
+  const ED = { path: '~/.ssh/id_ed25519', kind: 'ed25519' };
+  const WORK = { path: '~/.ssh/work', kind: null };
+  const keyField = () => screen.findByLabelText('Key file');
+
+  it('a key in ~/.ssh is chosen from the start, another one from the list', async () => {
+    keys[''] = [ED, WORK];
+    await openSsh();
+    expect(await keyField()).toHaveValue('~/.ssh/id_ed25519');
+    expect(screen.queryByRole('button', { name: 'Choose file' })).toBeNull();
+    await fillIn('me@192.0.2.40');
+    await click('Keys in ~/.ssh');
+    expect(await button(/^id_ed25519/)).toHaveAttribute('aria-pressed', 'true');
+    await click('work');
+    expect(screen.queryByRole('group', { name: 'Keys in ~/.ssh' })).toBeNull();
+    expect(await keyField()).toHaveValue('~/.ssh/work');
+    await click('Check');
+    await waitFor(() => expect(sent('POST', '/api/ssh/check')[0].auth).toEqual({ kind: 'key', path: '~/.ssh/work' }));
+  });
+
+  it('Escape closes the list of keys, not the form', async () => {
+    keys[''] = [ED];
+    await openSsh();
+    await click('Keys in ~/.ssh');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('group', { name: 'Keys in ~/.ssh' })).toBeNull();
+    expect(await keyField()).toBeInTheDocument();
+  });
+
+  it('without keys the form starts on Password, and Key has an empty field', async () => {
+    await openSsh();
+    await click('Key');
+    expect(await keyField()).toHaveValue('');
+    expect(await keyField()).toHaveAttribute('placeholder', 'Path to the key');
+    expect(screen.queryByRole('button', { name: 'Keys in ~/.ssh' })).toBeNull();
+  });
+
+  it('a key file is picked in the native dialog; a cancelled one changes nothing', async () => {
+    canPick = true;
+    keys[''] = [ED];
+    await openSsh();
+    await click('Choose file');
+    await waitFor(() => expect(sent('POST', '/api/settings/files/pick-key')).toHaveLength(1));
+    expect(await keyField()).toHaveValue('~/.ssh/id_ed25519');
+    pickedKey = '/media/stick/key';
+    await click('Choose file');
+    await waitFor(() => expect(screen.getByLabelText('Key file')).toHaveValue('/media/stick/key'));
+  });
+
+  it('another device to connect from has keys of its own and no file dialog here', async () => {
+    canPick = true;
+    keys = { '': [ED], '/nodes/pc': [WORK] };
+    await openSsh();
+    await button('Choose file');
+    await userEvent.type(await keyField(), 'x');
+    await userEvent.selectOptions(await screen.findByLabelText('Connect from'), 'Pc');
+    await waitFor(() => expect(screen.getByLabelText('Key file')).toHaveValue('~/.ssh/work'));
+    expect(screen.queryByRole('button', { name: 'Choose file' })).toBeNull();
+  });
+
+  it('keys that arrive late do not replace what is being typed or checked', async () => {
+    keys[''] = [ED];
+    let release = () => {};
+    held['GET /api/ssh/keys'] = new Promise<void>((r) => (release = r));
+    await openSsh();
+    await fillIn('me@192.0.2.40');
+    await click('Check');
+    await button('Trust and connect');
+    await act(async () => release());
+    await click('Trust and connect');
+    expect(await screen.findByRole('dialog', { name: /^Password for/ })).toBeInTheDocument();
+    expect(sent('POST', '/api/ssh/check').map((c) => (c.auth as Sent).kind)).toEqual(['password', 'password']);
+  });
+
+  it('keys that arrived after a password check are offered when Key is chosen', async () => {
+    keys[''] = [ED];
+    server.down = true;
+    let release = () => {};
+    held['GET /api/ssh/keys'] = new Promise<void>((r) => (release = r));
+    await openSsh();
+    await fillIn('me@192.0.2.40');
+    await click('Check');
+    await screen.findByText('connection refused');
+    await act(async () => release());
+    await click('Key');
+    expect(await keyField()).toHaveValue('~/.ssh/id_ed25519');
+  });
+
+  it('a file picked after the check began does not drop its question', async () => {
+    canPick = true;
+    keys[''] = [ED];
+    pickedKey = '/media/stick/key';
+    let release = () => {};
+    held['POST /api/settings/files/pick-key'] = new Promise<void>((r) => (release = r));
+    await openSsh();
+    await fillIn('me@192.0.2.40');
+    await click('Choose file');
+    await click('Check');
+    await button('Trust and connect');
+    await act(async () => release());
+    await click('Trust and connect');
+    await screen.findByRole('dialog', { name: 'Passphrase for the key' });
+    expect(sent('POST', '/api/ssh/check').map((c) => (c.auth as Sent).path)).toEqual([ED.path, ED.path]);
+  });
+
+  it('another key does not get the passphrase of the one before', async () => {
+    keys[''] = [ED, WORK];
+    await openSsh();
+    await fillIn('me@192.0.2.40');
+    await click('Check');
+    await click('Trust and connect');
+    await userEvent.type(await screen.findByLabelText('Passphrase'), 'x{Enter}');
+    await screen.findByText('This passphrase does not open the key');
+    await click('Cancel');
+    await click('Keys in ~/.ssh');
+    await click('work');
+    await click('Check');
+    expect(await screen.findByLabelText('Passphrase')).toHaveValue('');
+  });
+
+  it('a suggestion with a key Octo cannot use does not get another one', async () => {
+    keys[''] = [ED];
+    suggestions = [{ name: 'odd', host: 'odd.example.com', user: 'me', port: 22, key: null, other_key: true }];
+    await openSsh();
+    await click('odd');
+    expect(await keyField()).toHaveValue('');
+  });
+
+  it('back on a phone closes the list of keys, not the form', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
+    keys[''] = [ED];
+    await openSsh();
+    await click('Keys in ~/.ssh');
+    act(() => window.history.back());
+    await waitFor(() => expect(screen.queryByRole('group', { name: 'Keys in ~/.ssh' })).toBeNull());
+    expect(await keyField()).toBeInTheDocument();
+  });
+
+  it('a suggestion without a key gets the default one, as ssh does', async () => {
+    keys[''] = [ED];
+    suggestions = [{ name: 'plain', host: 'plain.example.com', user: 'me', port: 22, key: null }];
+    await openSsh();
+    await click('Password');
+    await click('plain');
+    expect(await keyField()).toHaveValue('~/.ssh/id_ed25519');
   });
 
   it('a password not to be remembered is not sent to be saved', async () => {

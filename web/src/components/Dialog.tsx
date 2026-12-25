@@ -3,7 +3,14 @@ import { X } from 'lucide-react';
 import { useBack } from '../lib/back';
 
 /** A window over the page: a card on a desktop, the whole screen on a phone. */
-export function Dialog({ title, danger = false, onClose, children }: { title: string; danger?: boolean; onClose: () => void; children: ReactNode }) {
+export function Dialog({ title, danger = false, onClose, onEscape = onClose, children }: {
+  title: string;
+  danger?: boolean;
+  onClose: () => void;
+  /** Escape while something is open inside the dialog. */
+  onEscape?: () => void;
+  children: ReactNode;
+}) {
   useBack(true, onClose);
   const id = useId();
   const box = useRef<HTMLDivElement>(null);
@@ -27,11 +34,11 @@ export function Dialog({ title, danger = false, onClose, children }: { title: st
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
-      onClose();
+      onEscape();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, [onEscape]);
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center p-4 max-md:p-0">

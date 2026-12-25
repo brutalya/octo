@@ -4309,6 +4309,7 @@ async fn ssh_hosts_of_another_device_need_full_private_access() {
         ("DELETE", one, None),
         ("POST", check, None),
         ("GET", format!("{base}/suggestions"), None),
+        ("GET", format!("{base}/keys"), None),
     ] {
         let (s, _) = a.json(m, &uri, body).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}");

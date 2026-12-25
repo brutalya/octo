@@ -46,6 +46,7 @@ export type { SshAuth } from './SshAuth';
 export type { SshCheck } from './SshCheck';
 export type { SshDetected } from './SshDetected';
 export type { SshHost } from './SshHost';
+export type { SshKeyFile } from './SshKeyFile';
 export type { SshSuggestion } from './SshSuggestion';
 export type { TerminalEnd } from './TerminalEnd';
 export type { TerminalInfo } from './TerminalInfo';

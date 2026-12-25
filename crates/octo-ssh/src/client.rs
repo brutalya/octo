@@ -275,20 +275,63 @@ fn is_sealed(text: &str) -> bool {
         || (first.starts_with("-----BEGIN ") && has(|l| l.starts_with("Proc-Type: 4,ENCRYPTED")))
 }
 
+/// The text of a key file; `None` when it cannot be one.
+pub(crate) fn read_key_file(path: &std::path::Path) -> Option<Zeroizing<String>> {
+    // Checked before opening: opening a pipe or a device could block.
+    std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let mut text = Zeroizing::new(String::new());
+    let mut f = std::fs::File::open(path).ok()?.take(MAX_KEY_FILE);
+    f.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// The type of a private key Octo can sign in with, `Some(None)` when only its passphrase would
+/// tell; `None` for anything else (keys on security tokens and DSA too).
+pub(crate) fn key_kind(text: &str) -> Option<Option<&'static str>> {
+    use russh::keys::{Algorithm, PrivateKey, decode_secret_key};
+    // The OpenSSH format names the type also when the key is sealed.
+    let key = match PrivateKey::from_openssh(text) {
+        Ok(k) => Ok(k),
+        Err(_) => decode_secret_key(text, None),
+    };
+    match key.map(|k| k.algorithm()) {
+        Ok(Algorithm::Ed25519) => Some(Some("ed25519")),
+        Ok(Algorithm::Ecdsa { .. }) => Some(Some("ecdsa")),
+        Ok(Algorithm::Rsa { .. }) => Some(Some("rsa")),
+        Ok(_) => None,
+        Err(_) if is_sealed(text) => sealed_kind(text),
+        Err(_) => None,
+    }
+}
+
+/// [`key_kind`] of a sealed file by its header: only formats the decoder can open.
+fn sealed_kind(text: &str) -> Option<Option<&'static str>> {
+    let text = text.trim_start();
+    if let Some(rest) = text.strip_prefix("PuTTY-User-Key-File-") {
+        let name = rest.lines().next()?.split_once(": ")?.1.trim();
+        return match name {
+            "ssh-ed25519" => Some(Some("ed25519")),
+            "ssh-rsa" => Some(Some("rsa")),
+            n if n.starts_with("ecdsa-sha2-") => Some(Some("ecdsa")),
+            _ => None,
+        };
+    }
+    if text.starts_with("-----BEGIN RSA ") {
+        let opens = text
+            .lines()
+            .any(|l| l.starts_with("DEK-Info: AES-128-CBC,"));
+        return opens.then_some(Some("rsa"));
+    }
+    text.starts_with("-----BEGIN ENCRYPTED ").then_some(None)
+}
+
 /// Reads the user's key file. Why it cannot be used is not told apart: the path may come
-/// from another device, which must not learn about this one's files.
+/// from another device, which learns of this one's files only the keys in `~/.ssh` (see `keys`).
 fn load_key(path: &str, passphrase: Option<&Secret>) -> Result<PrivateKey, CheckResult> {
     use russh::keys::{Error, decode_secret_key, ssh_key};
-    let read = || -> Option<Zeroizing<String>> {
-        let path = expand(path)?;
-        // Checked before opening: opening a pipe or a device could block.
-        std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
-        let mut text = Zeroizing::new(String::new());
-        let mut f = std::fs::File::open(path).ok()?.take(MAX_KEY_FILE);
-        f.read_to_string(&mut text).ok()?;
-        Some(text)
-    };
-    let text = read().ok_or(CheckResult::KeyUnreadable)?;
+    let text = expand(path)
+        .and_then(|p| read_key_file(&p))
+        .ok_or(CheckResult::KeyUnreadable)?;
     match decode_secret_key(&text, None) {
         Ok(k) if !k.is_encrypted() => return Ok(k),
         Ok(_) | Err(Error::KeyIsEncrypted | Error::SshKey(ssh_key::Error::Encrypted)) => {}
