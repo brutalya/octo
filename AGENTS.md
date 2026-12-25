@@ -18,6 +18,9 @@ Source of truth: this file + `docs/`. The old project `tasktree` is reference on
 - `space` is `private` or `public` on every thread. Private threads may only use providers where `Provider::is_local() == true`. Enforced in core (policy function + test), not in UI.
 - Private data never leaves the device unencrypted. No cloud fallback, ever.
 
+## Files
+- `docs/files.md` holds the six file rules. Do not change or extend them without the owner's explicit decision; anything else about files is solved in the UI. Never delete user content outside rule 5.
+
 ## UI
 - Minimal. No decorative headers, no badges, no emoji, no placeholder "coming soon" features, no explanatory text that the UI already makes obvious.
 - Show only configured/installed providers.

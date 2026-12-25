@@ -1,0 +1,100 @@
+# Files: rules, storage and plan
+
+Accepted by the owner on 2026-12-25. Not built yet; until a step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
+
+## Rules
+
+This is the whole file logic. A feature that does not fit is solved in the UI or not built. Changing a rule needs the owner's explicit decision.
+
+1. **One list per space.** Every device with access sees the same files, wherever the content is.
+2. **A device has the content or it does not.** It gets it on request or by auto-sync. Removing it from a device changes nothing for the others, and the last copy cannot be removed this way.
+3. **A storage device has everything.** It always holds all content of the spaces it keeps. Any number of devices can be storage, each complete on its own.
+4. **A change makes a new version, never overwrites.** The newest is shown, the replaced one is kept for the period. Two devices changed the same file apart from each other: both stay in the list, the second as `<name> (<device>).<ext>`.
+5. **Only Delete everywhere deletes.** The file is kept for the period (30 days by default, configurable), then it is gone. Settings, access changes, going offline, reinstalling or errors never delete.
+6. **Public and Private follow the same rules.** They differ only in encryption and in who may read: devices and AI models.
+
+Not built, by these rules: separate shared folders, sync settings per file, public links, joint editing, merging of contents.
+
+## Public and Private
+
+| | Public | Private |
+|---|---|---|
+| On a device | Ordinary files, open to other programs | Encrypted at rest |
+| On a storage device | Ordinary files | Sealed; without Private access it cannot open them and sees no names |
+| Devices that read it | Every member of the network | Members with Private access |
+| AI models | Any, by the chat's rules | Local only, chats on the same device |
+
+A file moves between the spaces only by an explicit action. Every read of Private for a model goes through one policy function in core that is given the reader, so finer rules can be added later in one place.
+
+## Device properties
+
+- **Private access**: on or off. Replaces the three levels (`none`, `stores`, `full`).
+- **Storage**: Public and Private, two switches, independent of access. Changing access never touches stored data.
+- **Auto-sync**: per space, set on the device itself, off by default.
+- **Period for deleted files and replaced versions**: one value for the network: none, 7, 30 (default) or 90 days.
+
+Access, storage and the period are network-wide records: newest wins, set only by devices with Private access. On the wire Private storage stays `stores: true` next to `state`: `state: public, stores: true` is what the `stores` level writes today, so those devices become "no access, Private storage on" and nothing is uploaded again. Older nodes ignore `stores` next to `full`.
+
+Private storage needs the master key, so turning it on without a recovery phrase starts with creating one.
+
+## Engine
+
+One engine in `octo-core`, without network or UI, for both spaces. It takes over the model of share units:
+
+- **Entry**: a stable random `file_id` with versions `{ver, parent, path, size, modified, hash}`. A change, rename or move is a new version. `ver` is always above its parent's, whatever the clock says.
+- **Holdings**: which content each device and storage device has. Written only by its owner.
+- **Deletion record**: `{file_id, seen, ts, by}`, `seen` = the versions known when it was made. A version not in `seen` (edited offline meanwhile) brings the file back: an edit beats a delete. The record stays after the content is gone, so a device that was away for long does not bring the file back.
+- **Merge** is commutative and repeatable: the same records in any order give the same list.
+- **Same path, different entries**: same content becomes one entry; otherwise both stay and one gets the device's name, chosen the same way on every device. A name a device cannot store (letter case, reserved characters) gets a local name there; the list keeps the real one.
+
+**Last copy.** Before a device removes its copy, an online holder or storage device confirms that it has that content and keeps it until it has seen the remover's new holdings. No confirmation, no removal. So two devices cannot each drop a file counting on the other.
+
+**Public on disk.** Agents and programs change these files directly, so the node looks for changes: a watcher, plus a scan (size and time, then hash) at start and on a timer. A new hash is a new version. Content changed through Octo is always kept. An edit by another program replaces the content before Octo sees it, so the old version comes from a storage device or another holder; keeping a second local copy of all Public would double its size. A file missing on disk counts as removed from this device, never as Delete everywhere. A missing or suddenly empty root (an unplugged drive) stops the scan and changes nothing.
+
+## Storage device
+
+- Private content is sealed under a key derived from the master key, with ids that reveal nothing (as the vault today).
+- Each device with access writes only its own sealed copy of the records; a reader opens all and merges them. No concurrent writes, and a stale copy hides nothing.
+- **Nothing is removed because a list does not mention it.** `retain` (keep only these) is replaced by `purge` (delete these): only content of files deleted everywhere or versions replaced, after the period, used by no other entry. Each storage device is told separately, when it is online.
+- Turning storage off stops uploads and keeps the data. "Delete stored files..." is a separate, confirmed action and names what is lost if other devices do not have it.
+- With no storage device, deleted files and old versions stay on the devices that held them, for the same period.
+
+## Sync
+
+- Upload right after a change (debounced 1 s), on connect and on a timer. Only missing content is sent.
+- A cut transfer repeats only the file it stopped in. Content is checked against its hash before it lands.
+- Progress per device and storage: bytes done and total, last time up to date, the reason when it waits (offline, no space, old version).
+- Get works from any online holder or storage device.
+- Android works while the app does, with the foreground service from [stage5.md](stage5.md).
+
+## Compatibility
+
+- A node says which file engine it speaks. An older one is read as a plain holder through today's routes, and nothing is deleted or replaced on it automatically.
+- An older storage device still deletes its vault when it stops storing. The UI asks to update it before turning storage off, and new nodes never send `retain`.
+- Migrations keep the old data until the new state is written and checked, and can be run again after a crash.
+
+## Limits
+
+- Taking access away does not erase what a device already has.
+- A storage device can withhold data or serve an old state; it can neither read nor forge Private.
+- A file held by one device and no storage is lost with that device.
+- A Public file edited by another program keeps its old version only if a storage device or another device already had it.
+
+## Plan
+
+One PR per step, in this order. Every step: tests first, `/code-review`, QA on several nodes with the built app, docs in the same PR; `/security-review` where marked (S). Issues hold the details.
+
+| Step | Result for the user | Issue |
+|---|---|---|
+| 1. Storage apart from access (S) | Changing access deletes nothing; uploads at once; progress | #223 |
+| 2. Storage card and access switch | The new screens for step 1; access moves to Settings | #209 |
+| 3. Engine with simulation | Nothing visible: the rules, proven | #224 |
+| 4. Public on the engine (S) | Changes reach all devices; versions, Recently deleted, Public storage | #225 |
+| 5. Private on the engine (S) | One Private list; shared folders move in after asking; Get with the phone off | #226 |
+| 6. Auto-sync Private, clean-up | New files arrive by themselves; the old mechanisms are removed | #227 |
+
+A release after step 2, then a pause to use it on real files. Then 4, then 5 and 6 together.
+
+**Simulation (step 3).** Several devices and storage devices in one process with a controlled clock, network and disk. Random adds, edits, renames, removes, deletes, disconnects, crashes in the middle of a write, wrong clocks, full disks, empty roots. After each run: all lists are equal, no content is gone except by rule 5, no last copy was removed. A failing run prints its seed and becomes a fixed test. A short run is part of CI, a long one is started by hand before steps 4 and 5 are merged. Steps 4 and 5 may not change the engine's rules to pass.
+
+Mockups (approved 2026-12-25): [mockups/files/](mockups/files/). Still to draw and approve in their steps: two switches on the Storage card and storage turned off with data kept (step 2), previous versions and Recently deleted (step 4), moving shared folders (step 5).

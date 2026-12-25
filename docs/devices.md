@@ -13,7 +13,7 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
   | Octo node with SSH access | Overview, Chats, Terminal N, Web ports |
   | SSH only (no Octo) | Overview, Terminal N, Web ports |
 
-- Overview holds the device's properties (name, Private level, manages others), the Octo card (node version, update, install, relay), Connection (relay, SSH, host key) and Web ports. Per-device controls move here from Settings > Network; Settings keeps network-wide items.
+- Overview holds the device's name, the Octo card (node version, update, install, relay), Connection (relay, SSH, host key) and Web ports. Storage gets its own card. Access (Private access, run agents, remove) moves to Settings > Network, see [files.md](files.md) (#209).
 - Every tab is a window: a chat, a terminal or a web port. A window can be pinned to the global Pinned group or to its device. An expanded device in the sidebar shows only its pinned windows.
 - Sidebar: foldable groups, Pinned then Devices. Global chat search stays on top.
 - Phone: left (menu) and right (Files) drawers are full screen; the same header button opens and closes each.
