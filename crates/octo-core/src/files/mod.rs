@@ -92,6 +92,47 @@ pub enum FilesError {
 /// Kept free on the target disk besides what a file needs (`Files::ensure_space`).
 pub const SPACE_MARGIN: u64 = 256 * 1024 * 1024;
 
+/// Writes a plain copy of a file for another app, `<dir>/<new folder>/<name>`. Copies made
+/// before are removed: `dir` holds one at most, and none if this fails.
+pub fn plain_copy(
+    dir: &std::path::Path,
+    name: &str,
+    size: u64,
+    from: &mut dyn std::io::Read,
+) -> Result<PathBuf, FilesError> {
+    drop_plain_copies(dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let at = dir.join(stamp.to_string());
+    std::fs::create_dir_all(&at)?;
+    let mut write = || {
+        let (needed, free) = (
+            size.saturating_add(SPACE_MARGIN),
+            fs4::available_space(dir)?,
+        );
+        if needed > free {
+            return Err(FilesError::NoSpace { needed, free });
+        }
+        let path = at.join(name);
+        std::io::copy(from, &mut std::fs::File::create_new(&path)?)?;
+        Ok(path)
+    };
+    let done = write();
+    if done.is_err() {
+        let _ = drop_plain_copies(dir);
+    }
+    done
+}
+
+/// Removes what [`plain_copy`] left in `dir`.
+pub fn drop_plain_copies(dir: &std::path::Path) -> Result<(), FilesError> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Both spaces on disk: the Public folder (plain; `<data>/public` unless the files root
 /// setting moves it) and `<data>/private` (encrypted).
 pub struct Files {
@@ -268,6 +309,11 @@ impl Files {
         hash: &str,
     ) -> Result<FileEntry, FilesError> {
         self.private()?.write_new_checked(path, src, hash)
+    }
+
+    /// Where the Public file `path` is on disk.
+    pub fn public_path(&self, path: &str) -> Result<PathBuf, FilesError> {
+        self.public().file_path(path)
     }
 
     /// The size and a reader of `path`; private files are decrypted as they are read.

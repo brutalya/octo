@@ -18,6 +18,8 @@ pub struct Settings {
     pub network_name: Option<String>,
     /// Copy Public files that other devices have and this one does not (never overwrites).
     pub public_sync: bool,
+    /// Private files may be opened in other apps of this device, which get a decrypted copy.
+    pub open_private: bool,
     /// Octo's files folder (`<picked>/octo`) holding the Public folder; `None`: `<data>/public`.
     /// Changed only through [`crate::Hub::set_files_root`].
     pub files_root: Option<PathBuf>,
@@ -35,6 +37,7 @@ impl Default for Settings {
             node_name: None,
             network_name: None,
             public_sync: false,
+            open_private: false,
             files_root: None,
             pins: Vec::new(),
         }
@@ -55,6 +58,7 @@ impl std::fmt::Debug for Settings {
             .field("node_name", &self.node_name)
             .field("network_name", &self.network_name)
             .field("public_sync", &self.public_sync)
+            .field("open_private", &self.open_private)
             .field("files_root", &self.files_root)
             .field("pins", &self.pins.len())
             .finish()
@@ -109,6 +113,9 @@ pub struct SettingsPatch {
     pub network_name: Option<String>,
     #[ts(optional)]
     pub public_sync: Option<bool>,
+    /// Let other apps of this device open Private files.
+    #[ts(optional)]
+    pub open_private: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -269,6 +276,9 @@ impl Settings {
         }
         if let Some(on) = p.public_sync {
             self.public_sync = on;
+        }
+        if let Some(on) = p.open_private {
+            self.open_private = on;
         }
         if let Some(u) = url {
             self.ollama_url = u;

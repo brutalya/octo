@@ -2,6 +2,8 @@
 
 mod app;
 mod folders;
+#[cfg(target_os = "android")]
+mod open_with;
 pub mod transfers;
 pub use app::run;
 pub use folders::saf_tree_path;

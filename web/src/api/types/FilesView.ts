@@ -13,4 +13,12 @@ can_pick: boolean,
 /**
  * `POST /api/settings/files/open` opens the Public folder in the file manager.
  */
-can_open: boolean, status: MoveStatus, };
+can_open: boolean, 
+/**
+ * `POST /api/settings/files/open-with` opens a file in another app.
+ */
+can_open_with: boolean, 
+/**
+ * The user allows that for Private files too (setting `open_private`).
+ */
+open_private: boolean, status: MoveStatus, };

@@ -104,6 +104,7 @@ export function FilesPanel({
   useEffect(() => {
     if (!shown) return;
     let live = true;
+    void useFilesStore.getState().loadOtherApps();
     api.settings().then(
       (v) => live && setPublicSync(v.public_sync),
       () => live && setPublicSync(null),

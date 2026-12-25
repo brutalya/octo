@@ -555,3 +555,52 @@ describe('files store', () => {
     });
   });
 });
+
+describe('files Octo has no preview for', () => {
+  const zip = Uint8Array.of(0x50, 0x4b, 3, 4, 0, 0);
+  const setup = (body: Uint8Array | string) => {
+    const f = vi.fn(async (url: string) => (url.includes('/content') ? new Response(body as BodyInit) : json({})));
+    vi.stubGlobal('fetch', f);
+    return f;
+  };
+  const OPEN = '/api/settings/files/open-with';
+  beforeEach(() => useFilesStore.setState({ preview: null, error: null, otherApps: { public: true, private: false } }));
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useFilesStore.setState({ preview: null, otherApps: { public: false, private: false } });
+  });
+
+  it('open in another app', async () => {
+    const f = setup(zip);
+    await useFilesStore.getState().open('public', 'apk/octo.apk');
+    expect(posted(f, OPEN)).toEqual([{ space: 'public', path: 'apk/octo.apk', choose: false }]);
+    expect(useFilesStore.getState().preview).toBeNull();
+  });
+
+  it('stay here where other apps may not have them', async () => {
+    const f = setup(zip);
+    await useFilesStore.getState().open('private', 'a.zip');
+    expect(posted(f, OPEN)).toEqual([]);
+    expect(useFilesStore.getState().preview?.path).toBe('a.zip');
+  });
+
+  it('are not text and images, which keep their preview', async () => {
+    const f = setup('Привет');
+    await useFilesStore.getState().open('public', 'a.txt');
+    expect(useFilesStore.getState().preview?.text).toBe('Привет');
+    expect(posted(f, OPEN)).toEqual([]);
+  });
+
+  it('of a shared folder name the shared file', async () => {
+    useFilesStore.setState({ otherApps: { public: true, private: true } });
+    const f = setup(zip);
+    await useFilesStore.getState().openShared({ id: 'u1', fid: 'f1' }, 'Trip/a.zip');
+    expect(posted(f, OPEN)).toEqual([{ space: 'private', path: 'Trip/a.zip', share: { id: 'u1', fid: 'f1' }, choose: false }]);
+  });
+
+  it('from the menu always ask for the app, and a refusal is shown', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'No app on this phone opens this file' }), { status: 400 })));
+    await useFilesStore.getState().openInApp('public', 'a.xyz');
+    expect(useFilesStore.getState().error).toBe('No app on this phone opens this file');
+  });
+});

@@ -153,6 +153,11 @@ impl Hub {
         &self.node_id
     }
 
+    /// Private files may be opened in other apps of this device.
+    pub fn open_private(&self) -> bool {
+        self.settings_snapshot().open_private
+    }
+
     pub fn settings(&self) -> SettingsView {
         self.settings_snapshot()
             .view_with(&self.node_id, &self.files.public_dir())

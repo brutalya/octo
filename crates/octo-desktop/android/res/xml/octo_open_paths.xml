@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Files OpenProvider can hand to another app: Public files, in the app's folder or in one the
+     user chose on the device's storage, and the copy of the Private file opened last. -->
+<paths>
+    <files-path name="public" path="../public/" />
+    <root-path name="storage" path="storage/" />
+    <cache-path name="open" path="open/" />
+</paths>

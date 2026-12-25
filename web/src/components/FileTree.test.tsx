@@ -25,6 +25,7 @@ beforeEach(() => {
       ],
     },
     others: { private: [], public: [] },
+    otherApps: { private: false, public: false },
     renameEverywhere, removeEverywhere, getHere, mkdir, open,
   });
   useTransfersStore.setState({ list: [], uploads: [], batch: [], free: { public: null, private: null } });
@@ -45,6 +46,21 @@ describe('FileTree', () => {
     render(<FileTree space="public" />);
     await userEvent.click(screen.getByText('top.txt'));
     expect(open).toHaveBeenCalledWith('public', 'top.txt');
+  });
+
+  it('offers Open with for a file that is here, where other apps may open it', async () => {
+    const openInApp = vi.fn(async () => {});
+    const held = { path: 'far.txt', kind: 'file' as const, size: 1, modified: 1 };
+    useFilesStore.setState({ openInApp, others: { private: [], public: [{ id: 'n2', name: 'PC', entries: [held] }] } });
+    render(<FileTree space="public" />);
+    fireEvent.contextMenu(screen.getByText('top.txt'));
+    expect(screen.queryByRole('menuitem', { name: 'Open with' })).toBeNull();
+    act(() => useFilesStore.setState({ otherApps: { public: true, private: false } }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Open with' }));
+    expect(openInApp).toHaveBeenCalledWith('public', 'top.txt');
+    fireEvent.contextMenu(screen.getByText('far.txt'));
+    expect(screen.getByRole('menuitem', { name: /^Get on/ })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Open with' })).toBeNull();
   });
 
   it('context menu deletes', async () => {
