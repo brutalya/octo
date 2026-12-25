@@ -1,4 +1,4 @@
-# Private storage: one Private for all own devices
+# Storage: Public and Private on all own devices
 
 Status: draft, not built. Decided by the owner on 2026-12-25: storage is a function of a device, not an access level; Private is one common list, like Public; two ways to delete, with a configurable period for deleted files. Points marked **Open** are not decided.
 
@@ -13,6 +13,17 @@ The list works the same way in both. Private differs in three layers, each enfor
 1. **Encryption.** Private is encrypted at rest on every device; a storage device without access holds sealed data only.
 2. **Device access.** Only devices with full access list, read or change Private.
 3. **AI access.** Which model may read which Private file. Today: local providers only, chats on the same device. The rules will grow later, so every read of Private on behalf of a model goes through one policy function in core that is given the reader; no route or provider decides by itself. A file fetched from storage passes the same check.
+
+## Public
+
+Owner's decision of 2026-12-25: Public is backed up from the start too, not later.
+
+Auto-sync Public today only adds files whose path is missing here. A file changed on one device is never updated on another, there are no versions, and a device that was offline during a delete brings the file back. So a copy made this way is not a backup.
+
+- A storage device can keep Public, Private or both: two switches on its Storage card.
+- Public uses the same records as Private (versions, holdings, deletion records, retention, Recently deleted). The two sets never mix; a file moves between them only by an explicit action.
+- Public stays ordinary files on disk, since agents and other programs edit them there. The node has to notice such changes itself: a watcher, plus a scan (size, time, then hash) at start and on a timer. A folder that is missing or suddenly empty (an unplugged drive) is never read as a delete.
+- Public on a storage device is not sealed: every member of the network may read Public anyway.
 
 ## Device properties
 
@@ -65,6 +76,8 @@ This is the one exception to file immunity in private-folders.md: an explicit De
 
 ## Open
 
+- **Previous versions** (proposal). Keep the replaced content of a changed file for the same period as deleted files, in both spaces. Without it a file spoiled by an agent or a program is spoiled in the backup too.
+- **Two storage devices** (proposal). Allowed from the start, each complete on its own.
 - **Shared folders.** With one common list, sharing a folder with chosen full devices loses its purpose. Proposal: move them into the common Private and remove the feature. This shows their files to every device with full access, so the move asks first.
 - **First merge.** Different files at the same path on two devices: proposal, keep both, the second as `<name> (<device>).<ext>`.
 - Private chats on storage: later.
@@ -74,7 +87,7 @@ This is the one exception to file immunity in private-folders.md: an explicit De
 Each is its own PR with tests first and QA on several nodes; `/security-review` before 1 to 4.
 
 1. Storage separate from access: records, `purge` instead of `retain`, no deletion on a level change, upload on change, progress API.
-2. UI: Private storage card, Private access switch in Settings > Network (#209).
-3. Common Private: data model, migration, list and single downloads from devices and storage.
-4. Delete everywhere, Recently deleted, retention.
+2. UI: Storage card, Private access switch in Settings > Network (#209).
+3. Common engine: versions, deletion records, retention, Recently deleted. Applied to Public first, with change detection on disk: its files are already one list.
+4. Private moves to the same engine: migration, common list, single downloads from devices and storage.
 5. Auto-sync Private.
