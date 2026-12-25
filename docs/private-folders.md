@@ -1,5 +1,7 @@
 # Private shared folders
 
+To be replaced by one common Private: see [files.md](files.md). Describes the current behaviour until step 5 there.
+
 Replaces 4b's "the whole Private space syncs to every full device". A device is either in Private (`full`, "mine") or a guest (`public`, #78); guests never see Private, not even names. Private data stays on the device it was made on unless the user shares a **folder or a single file** with chosen full devices.
 
 **File immunity**: nothing a device holds is ever changed by another device. Other devices only add versions to the index; each holder decides what happens to its own copy.
