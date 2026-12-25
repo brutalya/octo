@@ -1,5 +1,4 @@
 import { api } from '../api/client';
-import type { VaultSummary } from '../api/client';
 import type { NodeInfo, StorageView } from '../api/types';
 
 const isFull = (n: NodeInfo) => n.is_self || n.private === 'full';
@@ -32,17 +31,17 @@ export type Loss = {
   unsure: boolean;
 };
 
-/** Compares `keeper` with the other storage devices; one that does not answer has nothing. */
+/** Compares `keeper`, asked afresh, with the other storage devices; one of those that does not
+ * answer has nothing. */
 export async function lossOf(
   keeper: string,
   view: StorageView,
-  copies: VaultSummary[] | null,
   nodes: NodeInfo[],
 ): Promise<Loss> {
   const others = nodes.filter((n) => !n.is_self && n.stores && n.node_id !== keeper).map((n) => n.node_id);
   const theirs = (await Promise.all(others.map((o) => api.vaultOwners(o).catch(() => [])))).flat();
   const loss: Loss = { removed: 0, gone: 0, goneBytes: 0, unsure: false };
-  const known = new Map((copies ?? []).map((c) => [c.owner, c]));
+  const known = new Map((await api.vaultOwners(keeper)).map((c) => [c.owner, c]));
   const member = new Set(nodes.map((n) => n.node_id));
   for (const id of new Set([...view.owners.map((o) => o.node_id), ...known.keys()])) {
     const mine = known.get(id);

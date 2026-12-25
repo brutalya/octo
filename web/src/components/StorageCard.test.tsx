@@ -239,6 +239,23 @@ describe('StorageCard', () => {
     ]);
   });
 
+  it('deleting asked before the list of copies is in compares the same way', async () => {
+    keeps();
+    nodes = [me, box, pc, nas];
+    copies.nas = [copy('gone')];
+    let first = true;
+    const inner = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation((u: string, i?: RequestInit) => {
+      if (u !== '/api/vault/box' || !first) return inner(u, i);
+      first = false;
+      return new Promise(() => undefined);
+    });
+    await show();
+    await userEvent.click(await button('Delete stored files...'));
+    const ask = await screen.findByRole('alertdialog');
+    expect(within(ask).queryByText(/Lost for good/)).toBeNull();
+  });
+
   it('says so when what it holds could not be read', async () => {
     keeps();
     fail['GET /api/vault/box/removed?owner=pc'] = 409;

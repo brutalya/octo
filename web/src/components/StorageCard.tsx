@@ -113,7 +113,7 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
   };
   const askDelete = () =>
     run(async () => {
-      const loss = await lossOf(id, view, copies, nodes);
+      const loss = await lossOf(id, view, nodes);
       if (live.current) setAsk({ kind: 'delete', loss });
     });
   const remove = () => {
@@ -154,7 +154,8 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
       {!empty && (
         <>
           <Row label={view.on ? 'Uses' : 'Stored'}>{space}</Row>
-          <StoreCopies keeper={id} keeperName={n.name} selfId={selfId} selfName={selfName} view={view} copies={copies} />
+          {/* Keyed: a finished restore makes way for what is kept once storage is turned off. */}
+          <StoreCopies key={String(view.on)} keeper={id} keeperName={n.name} selfId={selfId} selfName={selfName} view={view} copies={copies} />
         </>
       )}
       {ask?.kind === 'phrase' ? (
