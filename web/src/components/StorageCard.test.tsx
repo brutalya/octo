@@ -17,7 +17,7 @@ const nas = node('nas', 'Nas', { private: 'stores', stores: true });
 const owner = (node_id: string, name: string | null, o: Partial<StorageOwner> = {}): StorageOwner => ({
   node_id, name, is_self: node_id === 'me', state: 'up_to_date', reason: null, bytes_done: GB, bytes_total: GB, up_to_date_at: Date.now() - DAY, ...o,
 });
-const copy = (o: string, ts = Date.now() - DAY) => ({ owner: o, name: { me: 'Home', pc: 'Pc' }[o] ?? null, ts, files: 1, bytes: GB / 2 });
+const copy = (o: string, ts = Date.now() - DAY) => ({ owner: o, name: { me: 'Home', pc: 'Pc' }[o] ?? null, ts, files: 1, bytes: GB / 2, digest: `${o} files` });
 const words = Array.from({ length: 12 }, (_, i) => `word${i + 1}`);
 
 let nodes: NodeInfo[];
@@ -98,6 +98,60 @@ describe('StorageCard', () => {
     expect(screen.queryByText(/cannot open them/)).toBeNull();
   });
 
+  it('its own Private is not among what it would store', async () => {
+    nodes = [me, { ...pc, node_id: 'box', name: 'Box' }];
+    await show({ ...box, private: 'full' });
+    expect(await screen.findByText('2.0 GB, 91.0 GB free')).toBeInTheDocument();
+  });
+
+  it('off and out of reach: not shown as if it stored nothing', async () => {
+    view = { ...view, reachable: false, used: null, free: null };
+    await show({ ...box, online: false });
+    expect(screen.getByText('Box is offline')).toBeInTheDocument();
+    expect(screen.queryByText(/can keep your Private files/)).toBeNull();
+    expect(await button('Delete stored files...')).toBeDisabled();
+  });
+
+  it('a list of copies that failed once is asked for again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      keeps();
+      fail['GET /api/vault/box'] = 502;
+      await show();
+      expect(screen.queryByRole('button', { name: 'Restore Pc here' })).toBeNull();
+      fail = {};
+      await act(() => vi.advanceTimersByTimeAsync(3100));
+      expect(await button('Restore Pc here')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('turned off, it shows the size and age of now, not of when the page opened', async () => {
+    keeps();
+    view.on = true;
+    await show();
+    await button('Restore Pc here');
+    copies.box = [{ ...copy('pc', Date.now()), bytes: 5 * GB }];
+    await userEvent.click(await button('Turn off'));
+    expect(await screen.findByText('5.0 GB, just now')).toBeInTheDocument();
+  });
+
+  it('just back in through it: its copies, without saying that its storage is off', async () => {
+    keeps();
+    await show(box, true);
+    expect(await button('Restore Pc here')).toBeInTheDocument();
+    expect(screen.queryByText(/^Off\./)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Turn on|Delete stored/ })).toBeNull();
+  });
+
+  it('an older one with access stores nothing: it can be turned off', async () => {
+    view = { ...view, on: true, reachable: false, old_version: true, used: null, free: null };
+    await show({ ...box, private: 'full' });
+    await userEvent.click(await button('Turn off'));
+    expect(changes()).toEqual(['PATCH /api/nodes/box/storage {"private":false}']);
+  });
+
   it('without a recovery phrase it makes one first, then turns on', async () => {
     phrase = { key: null, made: null };
     await show();
@@ -174,7 +228,8 @@ describe('StorageCard', () => {
     nodes = [me, box, pc, nas];
     removed['box/me'] = [{ path: 'x', blob: '1' }, { path: 'y', blob: '2' }];
     removed['nas/me'] = [{ path: 'x', blob: '1' }];
-    copies.nas = [copy('gone', Date.now())];
+    // The same files, that got there earlier.
+    copies.nas = [copy('gone', Date.now() - 2 * DAY)];
     await show();
     await userEvent.click(await button('Delete stored files...'));
     const ask = await screen.findByRole('alertdialog');

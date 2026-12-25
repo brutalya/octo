@@ -25,7 +25,7 @@ export type RestoreStatus = {
   error: string | null;
   status: number | null;
 };
-export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number };
+export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number; digest: string };
 
 /** Names this window among the readers of a terminal. */
 const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');

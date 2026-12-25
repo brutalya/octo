@@ -38,10 +38,23 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
   // Only the newest answer counts: one asked before a change must not undo what it shows.
   const asked = useRef(0);
 
+  // What the list of copies was read for; read again when that changes, or after a failure.
+  const listed = useRef('');
+
   const load = useCallback(async () => {
     const at = ++asked.current;
+    const newest = () => live.current && at === asked.current;
     const v = await api.storage(id).catch(() => null);
-    if (live.current && at === asked.current) setView((old) => v ?? old);
+    if (!v || !newest()) return;
+    setView(v);
+    if (!v.reachable && !v.old_version) return;
+    // While storage is on only whether there is a copy matters, not its size and age.
+    const now = [v.on, ...v.owners.map((o) => `${o.node_id} ${v.on ? o.up_to_date_at !== null : o.up_to_date_at}`)].join();
+    if (now === listed.current) return;
+    const c = await api.vaultOwners(id).catch(() => null);
+    if (!c || !newest()) return;
+    listed.current = now;
+    setCopies(c);
   }, [id]);
   useEffect(() => {
     live.current = true;
@@ -57,31 +70,22 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
     };
   }, [load]);
 
-  // What can be restored changes when it answers, or has all of a device's files again.
-  const seen = view && `${view.reachable} ${view.old_version} ${view.owners.map((o) => `${o.node_id}${o.up_to_date_at === null ? '' : '+'}`).join()}`;
-  useEffect(() => {
-    if (seen === null) return;
-    let on = true;
-    api.vaultOwners(id).then((c) => on && setCopies(c)).catch(() => undefined);
-    return () => {
-      on = false;
-    };
-  }, [id, seen]);
-
-  const kept = view !== null && ((view.used ?? 0) > 0 || (copies?.length ?? 0) > 0);
-  const empty = view !== null && !view.on && !kept;
+  const answers = view !== null && (view.reachable || view.old_version);
+  const kept = (view?.used ?? 0) > 0 || (copies?.length ?? 0) > 0;
+  const empty = view !== null && !view.on && answers && !kept;
   useEffect(() => {
     if (!empty) return;
     let on = true;
-    void privateSize(useNodesStore.getState().nodes).then((s) => on && setNeeds(s));
+    void privateSize(id, useNodesStore.getState().nodes).then((s) => on && setNeeds(s));
     return () => {
       on = false;
     };
-  }, [empty]);
+  }, [id, empty]);
 
   if (!view) return null;
-  // Just back in through it: it holds copies and answers soon.
-  if (keeper && empty && !view.reachable && !view.old_version) return null;
+  // Just back in through it: it holds copies, but whether its storage is on is not known yet.
+  const back = keeper === true && !view.on;
+  if (back && !answers) return null;
 
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -103,7 +107,8 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
       else setAsk({ kind: 'phrase', words: await api.draftPhrase() });
     });
   const turnOff = () => {
-    if (view.old_version) setAsk({ kind: 'update' });
+    // With access an older one stores nothing.
+    if (view.old_version && n.private !== 'full') setAsk({ kind: 'update' });
     else void run(() => api.setNodeStorage(id, false));
   };
   const askDelete = () =>
@@ -141,7 +146,7 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
           {needs && `${needs.all ? '' : 'at least '}${fmtBytes(needs.bytes)}${free}`}
         </Row>
       )}
-      {!empty && !view.on && (
+      {!empty && !view.on && !back && (
         <span className="text-sm text-slate-500">
           Off. New changes are not uploaded. What is stored stays and can be restored.
         </span>
@@ -176,12 +181,12 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
       ) : view.on ? (
         <div>
           {/* Out of reach it could be an older one, which would delete everything. */}
-          <button disabled={busy || (!view.reachable && !view.old_version)} onClick={turnOff} className={`${btn} disabled:opacity-40`}>
+          <button disabled={busy || !answers} onClick={turnOff} className={`${btn} disabled:opacity-40`}>
             Turn off
           </button>
         </div>
       ) : (
-        !empty && (
+        !empty && !back && (
           <div className="flex flex-wrap gap-2">
             {on}
             <button

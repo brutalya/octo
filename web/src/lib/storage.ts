@@ -4,10 +4,11 @@ import type { NodeInfo, StorageView } from '../api/types';
 
 const isFull = (n: NodeInfo) => n.is_self || n.private === 'full';
 
-/** How much Private the devices with access hold; `all` is false when one did not answer. */
-export async function privateSize(nodes: NodeInfo[]): Promise<{ bytes: number; all: boolean }> {
+/** How much Private the devices with access would upload to `keeper`; `all` is false when one did
+ * not answer. */
+export async function privateSize(keeper: string, nodes: NodeInfo[]): Promise<{ bytes: number; all: boolean }> {
   const sizes = await Promise.all(
-    nodes.filter(isFull).map(async (n) => {
+    nodes.filter((n) => isFull(n) && n.node_id !== keeper).map(async (n) => {
       if (!n.is_self && !n.online) return null;
       try {
         const files = await api.filesOn(n.is_self ? null : n.node_id, 'private');
@@ -46,7 +47,7 @@ export async function lossOf(
   for (const id of new Set([...view.owners.map((o) => o.node_id), ...known.keys()])) {
     const mine = known.get(id);
     if (!member.has(id)) {
-      const kept = mine && theirs.some((t) => t.owner === id && t.ts >= mine.ts);
+      const kept = mine && theirs.some((t) => t.owner === id && (t.digest === mine.digest || t.ts >= mine.ts));
       if (!kept) {
         loss.gone += 1;
         loss.goneBytes += mine?.bytes ?? view.owners.find((o) => o.node_id === id)?.bytes_total ?? 0;

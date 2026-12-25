@@ -26,9 +26,9 @@ const status = (s: Partial<Record<string, unknown>>) => ({
 beforeEach(() => {
   const now = Date.now();
   copies = [
-    { owner: 'me', name: null, ts: now - 4 * MIN, files: 10, bytes: 1200 * MB },
-    { owner: 'pc', name: 'Pc', ts: now - 60 * MIN, files: 214, bytes: 310 * MB },
-    { owner: 'gone', name: null, ts: now - 3 * 24 * 60 * MIN, files: 3, bytes: 2 * MB },
+    { owner: 'me', name: null, ts: now - 4 * MIN, files: 10, bytes: 1200 * MB, digest: '' },
+    { owner: 'pc', name: 'Pc', ts: now - 60 * MIN, files: 214, bytes: 310 * MB, digest: '' },
+    { owner: 'gone', name: null, ts: now - 3 * 24 * 60 * MIN, files: 3, bytes: 2 * MB, digest: '' },
   ];
   view = { on: false, reachable: true, old_version: false, used: 1512 * MB, free: 1, owners: [up('me', 'Home'), up('pc', 'Pc'), up('gone', null)] };
   restore = null;
@@ -77,7 +77,7 @@ describe('StoreCopies', () => {
         up('lap', 'Laptop', { state: 'waiting', reason: 'no_space' }),
       ],
     };
-    copies = [{ owner: 'pc', name: 'Pc', ts: now, files: 1, bytes: MB }];
+    copies = [{ owner: 'pc', name: 'Pc', ts: now, files: 1, bytes: MB, digest: '' }];
     show();
     expect(screen.getAllByRole('listitem').map((r) => r.textContent)).toEqual([
       'Homeuploading300 MB of 1.2 GB', 'Pcup to date, 2 min agoRestore here', 'Laptopwaiting, no space left',

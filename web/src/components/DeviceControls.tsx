@@ -6,8 +6,8 @@ import type { NodeInfo, PrivateLevel } from '../api/types';
 import { useBack } from '../lib/back';
 import { Permission } from './Permission';
 
-type Ask = 'private' | 'agents' | 'remove';
-type Tone = Ask | 'plain';
+type Ask = 'give' | 'take' | 'agents' | 'remove';
+type Tone = 'private' | 'agents' | 'remove' | 'plain';
 type Act = (f: () => Promise<void>) => Promise<void>;
 
 const askBtn = 'flex h-10 shrink-0 items-center rounded-lg border px-3.5 text-sm';
@@ -112,10 +112,10 @@ export function DeviceControls({
   guest: boolean;
   act: Act;
 }) {
-  const [ask, setAsk] = useState<Ask | null>(null);
+  const [asking, setAsk] = useState<Ask | null>(null);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
   const base = useId();
-  const cid = (what: Ask) => `${base}-${what}`;
+  const cid = (what: Ask | 'private') => `${base}-${what === 'give' || what === 'take' ? 'private' : what}`;
   const refocus = useRef<string | null>(null);
   useEffect(() => {
     if (refocus.current) {
@@ -124,7 +124,7 @@ export function DeviceControls({
     }
   });
   const close = () => {
-    if (ask) refocus.current = cid(ask);
+    if (asking) refocus.current = cid(asking);
     setAsk(null);
   };
   const confirm = (f: () => Promise<void>) => {
@@ -133,10 +133,12 @@ export function DeviceControls({
   };
   const full = levelOf(n) === 'full';
   const agents = n.agents === true;
+  // Access changed elsewhere meanwhile: the question is answered, never turned around.
+  const ask = asking === (full ? 'give' : 'take') ? null : asking;
 
   return (
     <div className="flex flex-col gap-2">
-      {ask === 'private' && !full ? (
+      {ask === 'give' ? (
         <Confirm
           tone="private"
           icon={<Lock size={16} className="text-violet-300" />}
@@ -154,7 +156,7 @@ export function DeviceControls({
             Only for a device you own. Applies on every device in the network.
           </span>
         </Confirm>
-      ) : ask === 'private' ? (
+      ) : ask === 'take' ? (
         <Confirm
           tone="remove"
           title={`Take Private access from ${n.name}?`}
@@ -179,7 +181,7 @@ export function DeviceControls({
           label={`Private access for ${n.name}`}
           checked={full}
           disabled={ask !== null}
-          onChange={() => setAsk('private')}
+          onChange={() => setAsk(full ? 'take' : 'give')}
         />
       )}
       {ask === 'agents' ? (

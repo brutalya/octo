@@ -551,7 +551,7 @@ async fn push_loop(sh: Arc<Shared>, peer: NodeId, mut go: watch::Receiver<Go>) {
 }
 
 /// What a vault holds, as one fingerprint: pushed again only when it changes.
-fn digest(key_id: &str, entries: &[VaultEntry]) -> String {
+pub(super) fn digest(key_id: &str, entries: &[VaultEntry]) -> String {
     let mut all = key_id.as_bytes().to_vec();
     all.extend(serde_json::to_vec(entries).unwrap_or_default());
     octo_core::files::private::content_hash(&all)
@@ -611,10 +611,7 @@ async fn push_round(sh: &Arc<Shared>, peer: NodeId, held: &mut Option<Held>, che
         Err(e) => {
             eprintln!("octo: vault to {peer}: {e}");
             *held = None;
-            let full = {
-                let g = sh.members.read().unwrap_or_else(|e| e.into_inner());
-                g.get(&peer).is_some_and(|m| m.in_private())
-            };
+            let full = sh.in_private(&peer);
             sh.uploads.wait(peer, e.reason(full));
             false
         }
@@ -923,11 +920,14 @@ async fn call(
 // ---------------------------------------------------------------- what the UI asks
 
 /// What a storage device keeps, if it said so, and whether it is too old to know the question
-/// (0.2.26 and before).
-fn kept_answer(r: Result<Vec<u8>, PushError>) -> (Option<Kept>, bool) {
+/// (0.2.26 and before; one with full access refuses everything about vaults).
+fn kept_answer(r: Result<Vec<u8>, PushError>, full: bool) -> (Option<Kept>, bool) {
     match r {
         Ok(b) => (serde_json::from_slice(&b).ok(), false),
-        Err(e) => (None, matches!(e, PushError::Refused(404))),
+        Err(e) => (
+            None,
+            matches!(e, PushError::Refused(404)) || full && matches!(e, PushError::Refused(403)),
+        ),
     }
 }
 
@@ -942,7 +942,11 @@ impl Node {
             let store = self.sh.vault_store();
             (blocking_vault(move || kept(&store)).await.ok(), false)
         } else {
-            kept_answer(call(&self.sh, peer, "GET", "storage", Body::empty()).await)
+            let full = self.sh.in_private(&peer);
+            kept_answer(
+                call(&self.sh, peer, "GET", "storage", Body::empty()).await,
+                full,
+            )
         };
         let mut owners = Vec::new();
         if on && !here {
@@ -1060,11 +1064,15 @@ mod tests {
 
     #[test]
     fn a_storage_device_that_does_not_know_the_question_is_an_older_one() {
-        let old = |e| kept_answer(Err(e)).1;
-        assert!(old(PushError::Refused(404)));
-        assert!(!old(PushError::Refused(403)));
-        assert!(!old(PushError::Node(NodeError::Unreachable)));
-        let (kept, old) = kept_answer(Ok(br#"{"used":1,"free":2,"now":3,"owners":[]}"#.to_vec()));
+        let old = |e, full| kept_answer(Err(e), full).1;
+        assert!(old(PushError::Refused(404), false));
+        assert!(!old(PushError::Refused(403), false));
+        assert!(old(PushError::Refused(403), true));
+        assert!(!old(PushError::Node(NodeError::Unreachable), true));
+        let (kept, old) = kept_answer(
+            Ok(br#"{"used":1,"free":2,"now":3,"owners":[]}"#.to_vec()),
+            false,
+        );
         assert!(kept.is_some_and(|k| k.used == 1) && !old);
     }
 

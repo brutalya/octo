@@ -48,6 +48,15 @@ describe('DeviceControls', () => {
     expect(sent()).toEqual([['PATCH', '/api/nodes/pc/trust', '{"trust":"public"}']]);
   });
 
+  it('a question never turns into the opposite one when access changes elsewhere', async () => {
+    const act = (run: () => Promise<void>) => run();
+    const { rerender } = render(<DeviceControls n={pc} selfName="Home" guest={false} act={act} />);
+    await userEvent.click(access('Pc'));
+    rerender(<DeviceControls n={{ ...pc, private: 'none', trust: 'public' }} selfName="Home" guest={false} act={act} />);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(access('Pc')).not.toBeChecked();
+  });
+
   it('a storage device without access has the switch off', () => {
     show(box);
     expect(access('Box')).not.toBeChecked();

@@ -3726,6 +3726,16 @@ async fn a_change_goes_out_at_once_to_every_storage_device() {
     wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
     assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert_eq!(vault_plain(&b, &id_a, &words, &ib.entries[0].blob), b"new");
+    println!("[Extra] whoever is asked, both keep the same files of a, by content");
+    let mut digests = vec![];
+    for id in [&id_b, &id_c] {
+        let (s, v) = a.json("GET", &format!("/api/vault/{id}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let of_a = v["owners"].as_array().unwrap().iter();
+        let of_a = of_a.clone().find(|o| o["owner"] == json!(id_a)).unwrap();
+        digests.push(of_a["digest"].as_str().unwrap().to_string());
+    }
+    assert_eq!(digests[0], digests[1]);
     println!("[Step 3/3] b, full itself, stores its own on c");
     b.hub
         .files()
