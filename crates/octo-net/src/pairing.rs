@@ -1072,6 +1072,7 @@ impl JoinPending {
             } else {
                 MemberState::Public
             },
+            stores: false,
             ts: 0,
             by: host.node_id,
         };

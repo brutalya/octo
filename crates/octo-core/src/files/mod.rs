@@ -14,6 +14,7 @@ use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use tokio::sync::watch;
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, TS)]
@@ -147,6 +148,7 @@ pub struct Files {
     key_path: PathBuf,
     /// Opened (and the key created) on first use.
     private: Mutex<Option<Arc<PrivateFiles>>>,
+    private_changed: watch::Sender<()>,
     shares: Mutex<Option<Arc<Shares>>>,
     node_id: String,
 }
@@ -170,6 +172,7 @@ impl Files {
             private_root: data_dir.join("private"),
             key_path: data_dir.join("keys").join("private.key"),
             private: Mutex::new(None),
+            private_changed: watch::Sender::new(()),
             shares: Mutex::new(None),
             node_id: node_id.into(),
         }
@@ -226,9 +229,15 @@ impl Files {
             return Ok(p.clone());
         }
         let key = Key::load_or_create(&self.key_path)?;
-        let p = Arc::new(PrivateFiles::open(&self.private_root, key)?);
+        let told = self.private_changed.clone();
+        let p = Arc::new(PrivateFiles::open_telling(&self.private_root, key, told)?);
         *slot = Some(p.clone());
         Ok(p)
+    }
+
+    /// Changes after every change of Private, whoever makes it.
+    pub fn private_changes(&self) -> watch::Receiver<()> {
+        self.private_changed.subscribe()
     }
 
     /// The Private entries with their content hashes (see [`PrivateFiles::hashed`]).

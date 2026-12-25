@@ -582,6 +582,7 @@ async fn exchange(
         own: Change {
             node_id: own,
             state: MemberState::Full,
+            stores: false,
             ts: a.ts,
             by: own,
         },

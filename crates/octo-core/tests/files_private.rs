@@ -193,3 +193,29 @@ fn hashed_entries_carry_the_content_hash_of_files() {
     let dir = list.iter().find(|e| e.entry.path == "notes").unwrap();
     assert_eq!(dir.hash, "");
 }
+
+#[test]
+fn every_change_of_private_is_told() {
+    use octo_core::files::Files;
+    use octo_core::storage::Space::{Private, Public};
+    let d = tempfile::tempdir().unwrap();
+    let f = Files::open(d.path(), "node").unwrap();
+    let mut rx = f.private_changes();
+    let mut told = |what: &str, want: bool| {
+        let got = rx.has_changed().unwrap();
+        rx.mark_unchanged();
+        assert_eq!(got, want, "{what}");
+    };
+    told("nothing yet", false);
+    f.write(Private, "a", b"1").unwrap();
+    told("write", true);
+    f.rename(Private, "a", "b").unwrap();
+    told("rename", true);
+    f.mkdir(Private, "dir").unwrap();
+    told("mkdir", true);
+    f.list(Private).unwrap();
+    f.write(Public, "p", b"1").unwrap();
+    told("a list, or a change of Public", false);
+    f.delete(Private, "b").unwrap();
+    told("delete", true);
+}

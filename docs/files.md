@@ -1,6 +1,6 @@
 # Files: rules, storage and plan
 
-Accepted by the owner on 2026-12-25. Not built yet; until a step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
+Accepted by the owner on 2026-12-25. Step 1 is built; until a later step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
 
 ## Rules
 
@@ -86,7 +86,7 @@ One PR per step, in this order. Every step: tests first, `/code-review`, QA on s
 
 | Step | Result for the user | Issue |
 |---|---|---|
-| 1. Storage apart from access (S) | Changing access deletes nothing; uploads at once; progress | #223 |
+| 1. Storage apart from access (S), done | Changing access deletes nothing; uploads at once; progress | #223 |
 | 2. Storage card and access switch | The new screens for step 1; access moves to Settings | #209 |
 | 3. Engine with simulation | Nothing visible: the rules, proven | #224 |
 | 4. Public on the engine (S) | Changes reach all devices; versions, Recently deleted, Public storage | #225 |

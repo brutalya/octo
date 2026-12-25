@@ -77,6 +77,8 @@ pub struct Member {
     pub added_at: u64,
     /// Network-wide access to the Private space.
     pub private: PrivateAccess,
+    /// Network-wide, apart from access: keeps sealed copies of the Private of the others.
+    pub stores: bool,
     /// Network-wide: manages other devices (false: a managed device, it requests nothing).
     pub manages: bool,
     /// Local opinion of this node: may the member run CLI agents here. Never sent to or
@@ -89,6 +91,9 @@ pub struct Member {
 /// A member as stored and sent. Records written before device properties carry only `trust`
 /// (`full` = full Private access); records written now carry the properties and, for nodes
 /// that only know `trust`, the trust they amount to.
+///
+/// Storage was an access level once: a device that stores without access is still written as
+/// `private: "stores"`, which such nodes read; `stores` says it next to any access.
 #[derive(Serialize, Deserialize)]
 struct MemberWire {
     node_id: NodeId,
@@ -99,7 +104,9 @@ struct MemberWire {
     #[serde(default)]
     trust: Trust,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    private: Option<PrivateAccess>,
+    private: Option<WireLevel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stores: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manages: Option<bool>,
     #[serde(default)]
@@ -108,17 +115,30 @@ struct MemberWire {
     name_ts: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireLevel {
+    None,
+    Stores,
+    Full,
+}
+
 impl From<MemberWire> for Member {
     fn from(w: MemberWire) -> Self {
+        let level = w.private.unwrap_or(match w.trust {
+            Trust::Full => WireLevel::Full,
+            Trust::Public => WireLevel::None,
+        });
         Self {
             node_id: w.node_id,
             pubkey: w.pubkey,
             name: w.name,
             added_at: w.added_at,
-            private: w.private.unwrap_or(match w.trust {
-                Trust::Full => PrivateAccess::Full,
-                Trust::Public => PrivateAccess::None,
-            }),
+            private: match level {
+                WireLevel::Full => PrivateAccess::Full,
+                WireLevel::None | WireLevel::Stores => PrivateAccess::None,
+            },
+            stores: w.stores || level == WireLevel::Stores,
             manages: w.manages.unwrap_or(true),
             agents: w.agents,
             name_ts: w.name_ts,
@@ -134,7 +154,12 @@ impl From<Member> for MemberWire {
             pubkey: m.pubkey,
             name: m.name,
             added_at: m.added_at,
-            private: Some(m.private),
+            private: Some(match m.private {
+                PrivateAccess::Full => WireLevel::Full,
+                PrivateAccess::None if m.stores => WireLevel::Stores,
+                PrivateAccess::None => WireLevel::None,
+            }),
+            stores: m.stores,
             manages: Some(m.manages),
             agents: m.agents,
             name_ts: m.name_ts,
@@ -187,6 +212,7 @@ impl Member {
                 .collect(),
             added_at,
             private: PrivateAccess::None,
+            stores: false,
             manages: true,
             agents: false,
             name_ts: 0,
@@ -218,13 +244,11 @@ mod hex32 {
     }
 }
 
-/// A member's network-wide state, as last decided by a full member.
+/// A member's network-wide access, as last decided by a full member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberState {
     Full,
-    /// Holds sealed copies of Private without the keys (network v2 "stores encrypted").
-    Stores,
     Public,
     Removed,
 }
@@ -238,63 +262,28 @@ impl From<Trust> for MemberState {
     }
 }
 
-/// One decision about a member's trust or membership. The latest per member wins, ordered by
-/// `(ts, by)`: an older or replayed decision changes nothing.
+/// One decision about a member: its access (or removal) and, apart from it, whether it stores
+/// Private. The latest per member wins, ordered by `(ts, by)`: an older or replayed decision
+/// changes nothing.
+///
+/// `stores` is left out when false. A node from before the stores level reads such a device by
+/// its `state` alone; one that knew it as a level ignores `stores` next to `full`, and passes
+/// the decision on without it: of two copies the one with `stores` wins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "ChangeWire", from = "ChangeWire")]
 pub struct Change {
     pub node_id: NodeId,
     pub state: MemberState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stores: bool,
     /// Unix milliseconds on the device that made it.
     pub ts: u64,
     /// The device that made it.
     pub by: NodeId,
 }
 
-/// `Change` on the wire and on disk: `stores` goes as `state: public` plus `stores: true`, so a
-/// node from before the stores level reads it as a guest (and keeps parsing the rest of the
-/// log) instead of dropping it and keeping the device in Private.
-#[derive(Serialize, Deserialize)]
-struct ChangeWire {
-    node_id: NodeId,
-    state: MemberState,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    stores: bool,
-    ts: u64,
-    by: NodeId,
-}
-
-impl From<Change> for ChangeWire {
-    fn from(c: Change) -> Self {
-        let stores = c.state == MemberState::Stores;
-        ChangeWire {
-            node_id: c.node_id,
-            state: if stores { MemberState::Public } else { c.state },
-            stores,
-            ts: c.ts,
-            by: c.by,
-        }
-    }
-}
-
-impl From<ChangeWire> for Change {
-    fn from(w: ChangeWire) -> Self {
-        let state = match w.state {
-            MemberState::Public if w.stores => MemberState::Stores,
-            s => s,
-        };
-        Change {
-            node_id: w.node_id,
-            state,
-            ts: w.ts,
-            by: w.by,
-        }
-    }
-}
-
 impl Change {
-    fn order(&self) -> (u64, NodeId) {
-        (self.ts, self.by)
+    fn order(&self) -> (u64, NodeId, bool) {
+        (self.ts, self.by, self.stores)
     }
 }
 
@@ -395,7 +384,6 @@ fn decode_key(s: &str) -> Result<[u8; 32]> {
 fn access_for(state: MemberState) -> PrivateAccess {
     match state {
         MemberState::Full => PrivateAccess::Full,
-        MemberState::Stores => PrivateAccess::Stores,
         MemberState::Public | MemberState::Removed => PrivateAccess::None,
     }
 }
@@ -679,14 +667,45 @@ impl Membership {
             .map(|m| m.pubkey)
     }
 
-    /// A decision made on this device (`by` = this node) about member `target` at `now_ms`.
-    /// Its timestamp is later than the decision it replaces, whatever the clocks say. `None`
+    /// A decision made on this device (`by` = this node) about the access of member `target` at
+    /// `now_ms`; whether it stores Private stays (a removed device stores nothing). Its timestamp is later than the decision it replaces, whatever the clocks say. `None`
     /// when `target` is not a member.
     pub fn record_local(
         &mut self,
         by: NodeId,
         target: &NodeId,
         state: MemberState,
+        now_ms: u64,
+    ) -> Result<Option<Change>> {
+        let Some(m) = self.get(target) else {
+            return Ok(None);
+        };
+        let stores = m.stores && state != MemberState::Removed;
+        self.record(by, target, state, stores, now_ms)
+    }
+
+    /// As [`Self::record_local`], for whether `target` stores Private; its access stays.
+    pub fn record_storage(
+        &mut self,
+        by: NodeId,
+        target: &NodeId,
+        stores: bool,
+        now_ms: u64,
+    ) -> Result<Option<Change>> {
+        let Some(m) = self.get(target) else {
+            return Ok(None);
+        };
+        let state = m.trust().into();
+        self.record(by, target, state, stores, now_ms)
+    }
+
+    /// Both at once: one decision about member `target`.
+    pub fn record(
+        &mut self,
+        by: NodeId,
+        target: &NodeId,
+        state: MemberState,
+        stores: bool,
         now_ms: u64,
     ) -> Result<Option<Change>> {
         if self.get(target).is_none() {
@@ -696,6 +715,7 @@ impl Membership {
         let change = Change {
             node_id: *target,
             state,
+            stores,
             ts: now_ms.max(after),
             by,
         };
@@ -712,11 +732,11 @@ impl Membership {
         if !self.may(from, Action::Manage) || !self.accepts(c) {
             return Ok(false);
         }
-        // `stores` raises only a device without Private; from `full` it is a demotion, which
-        // the demoted device may pass on.
+        // Storage raises only a device without Private; from `full` to storage alone is a
+        // demotion, which the demoted device may pass on.
         let raises = match c.state {
             MemberState::Full => true,
-            MemberState::Stores => self
+            MemberState::Public if c.stores => self
                 .get(&c.node_id)
                 .is_none_or(|m| m.private == PrivateAccess::None),
             MemberState::Public | MemberState::Removed => false,
@@ -764,6 +784,7 @@ impl Membership {
         }
         if let Some(m) = self.members.iter_mut().find(|m| m.node_id == id) {
             m.private = access_for(c.state);
+            m.stores = c.stores;
         }
     }
 
@@ -798,6 +819,7 @@ impl Membership {
         next.removed.retain(|x| x.node_id != m.node_id);
         if let Some(c) = c {
             m.private = access_for(c.state);
+            m.stores = c.stores;
             next.changes.retain(|x| x.node_id != c.node_id);
             next.changes.push(c.clone());
         }
@@ -821,12 +843,17 @@ impl Membership {
         self.own_state.as_ref()
     }
 
-    /// This device is a guest (`public` or `stores`: no plaintext Private) in the network as
-    /// far as it knows: it decides nothing and may not add devices.
+    /// Whether this device stores the Private of the others (sealed), as last decided.
+    pub fn stores_here(&self) -> bool {
+        self.own_state.as_ref().is_some_and(|c| c.stores)
+    }
+
+    /// This device is a guest (`public`: no plaintext Private, though it may store it sealed)
+    /// in the network as far as it knows: it decides nothing and may not add devices.
     pub fn is_guest(&self) -> bool {
         self.own_state
             .as_ref()
-            .is_some_and(|c| matches!(c.state, MemberState::Public | MemberState::Stores))
+            .is_some_and(|c| c.state == MemberState::Public)
     }
 
     /// A decision about this device received from member `from` over its session. Taken only
@@ -978,6 +1005,7 @@ impl Membership {
         let c = Change {
             node_id: id,
             state: MemberState::Full,
+            stores: false,
             ts: a.ts,
             by: id,
         };

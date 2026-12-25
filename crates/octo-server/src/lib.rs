@@ -1011,6 +1011,7 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
         | NodeError::HasPhrase
         | NodeError::NoPhrase
         | NodeError::NotDrafted
+        | NodeError::StorageOn
         | NodeError::VaultSealed => StatusCode::CONFLICT,
         NodeError::NoPending
         | NodeError::UnknownNode
@@ -1058,6 +1059,10 @@ fn node_routes(node: Arc<Node>) -> Router {
             "/nodes/{id}/private",
             axum::routing::patch(set_node_private),
         )
+        .route(
+            "/nodes/{id}/storage",
+            axum::routing::patch(set_node_storage),
+        )
         .route("/nodes/{id}/agents", axum::routing::patch(set_node_agents))
         .route("/nodes/{id}/{*rest}", any(forward_to_node))
         .route("/relay", get(relay_status))
@@ -1085,6 +1090,12 @@ fn node_routes(node: Arc<Node>) -> Router {
         )
         .route("/vault/{keeper}", get(vault_owners))
         .route("/vault/{keeper}/restore", post(vault_restore))
+        .route("/vault/{keeper}/removed", get(vault_removed))
+        .route("/vault/{keeper}/storage", get(vault_storage))
+        .route(
+            "/vault/{keeper}/stored",
+            axum::routing::delete(vault_delete_stored),
+        )
         .with_state(node)
 }
 
@@ -1151,6 +1162,42 @@ async fn vault_owners(
 #[derive(Deserialize)]
 struct RestoreBody {
     owner: String,
+    /// Only these removed files, instead of all that is there.
+    #[serde(default)]
+    removed: Option<Vec<node::RemovedPick>>,
+}
+
+#[derive(Deserialize)]
+struct OwnerQuery {
+    owner: String,
+}
+
+/// The files of `owner` deleted or replaced there, whose content the vault still has.
+async fn vault_removed(
+    State(n): State<Arc<Node>>,
+    Path(keeper): Path<String>,
+    Query(q): Query<OwnerQuery>,
+) -> Result<Json<serde_json::Value>, NodeError> {
+    Ok(Json(
+        json!({ "files": n.vault_removed(&keeper, &q.owner).await? }),
+    ))
+}
+
+/// The Private storage of a device: space, and how far every owner's upload is.
+async fn vault_storage(
+    State(n): State<Arc<Node>>,
+    Path(keeper): Path<String>,
+) -> Result<Json<octo_core::nodes::StorageView>, NodeError> {
+    Ok(Json(n.vault_storage(&keeper).await?))
+}
+
+/// Deletes everything a device stored for the others; only while its storage is off.
+async fn vault_delete_stored(
+    State(n): State<Arc<Node>>,
+    Path(keeper): Path<String>,
+) -> Result<StatusCode, NodeError> {
+    n.vault_delete_stored(&keeper).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Starts copying a vault a store keeps into this device's Private; existing paths are kept.
@@ -1159,7 +1206,9 @@ async fn vault_restore(
     Path(keeper): Path<String>,
     Json(b): Json<RestoreBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), NodeError> {
-    let s = n.vault_restore(&keeper, &b.owner).await?;
+    let s = n
+        .vault_restore(&keeper, &b.owner, b.removed.as_deref())
+        .await?;
     Ok((StatusCode::ACCEPTED, Json(json!(s))))
 }
 
@@ -1332,6 +1381,21 @@ async fn set_node_private(
     Json(b): Json<PrivateBody>,
 ) -> Result<StatusCode, NodeError> {
     n.set_private(&id, b.private).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct StorageBody {
+    private: bool,
+}
+
+/// Turns the Private storage of a device on or off; nothing stored is deleted.
+async fn set_node_storage(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+    Json(b): Json<StorageBody>,
+) -> Result<StatusCode, NodeError> {
+    n.set_storage(&id, b.private).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

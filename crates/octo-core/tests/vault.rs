@@ -1,7 +1,6 @@
 use octo_core::files::FileKind;
 use octo_core::recovery::Phrase;
-use octo_core::vault::{VaultEntry, VaultError, VaultIndex, VaultKeys, VaultStore};
-use std::collections::HashSet;
+use octo_core::vault::{OwnerProgress, VaultEntry, VaultError, VaultIndex, VaultKeys, VaultStore};
 use std::io::{Read, Write};
 
 const OWNER: &str = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst";
@@ -31,6 +30,7 @@ fn index(entries: Vec<VaultEntry>) -> VaultIndex {
         owner: OWNER.into(),
         ts: 7,
         entries,
+        gone: vec![],
     }
 }
 
@@ -213,29 +213,144 @@ fn the_store_refuses_bad_names_and_oversized_or_cut_uploads() {
 }
 
 #[test]
-fn retain_drops_what_the_owner_no_longer_has_and_clear_drops_all() {
+fn clear_removes_every_owner_and_nothing_else_does() {
     let dir = tempfile::tempdir().unwrap();
     let store = VaultStore::new(&dir.path().join("vault"));
-    let k = keys();
-    let ids: Vec<String> = ["a", "b", "c"]
-        .iter()
-        .map(|s| k.blob_id(&hash_of(s.as_bytes())))
-        .collect();
-    for id in &ids {
-        store.put_blob(OWNER, id, &mut &b"sealed"[..], 6).unwrap();
-    }
-    println!("[Step 1/2] retain keeps only the listed blobs");
-    let keep: HashSet<String> = [ids[1].clone()].into();
-    assert_eq!(store.retain(OWNER, &keep).unwrap(), 2);
-    assert_eq!(
-        store.missing(OWNER, &ids).unwrap(),
-        vec![ids[0].clone(), ids[2].clone()]
-    );
-    println!("[Step 2/2] clear removes every owner's vault");
+    let id = keys().blob_id(&hash_of(b"a"));
+    store.put_blob(OWNER, &id, &mut &b"sealed"[..], 6).unwrap();
+    println!("[Step 1/3] an index that does not name the blob leaves it");
     store.put_index(OWNER, &mut &b"idx"[..], 3).unwrap();
+    assert!(
+        store
+            .missing(OWNER, std::slice::from_ref(&id))
+            .unwrap()
+            .is_empty()
+    );
+    println!("[Step 2/3] it counts as used space");
+    assert_eq!(store.used().unwrap(), 9);
+    println!("[Step 3/3] clear removes it all");
     store.clear().unwrap();
     assert_eq!(store.index(OWNER).unwrap(), None);
+    assert_eq!(store.used().unwrap(), 0);
     assert!(!dir.path().join("vault").exists());
+}
+
+#[test]
+fn room_is_checked_on_the_disk_of_the_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = VaultStore::new(&dir.path().join("vault"));
+    assert!(store.free().unwrap() > 0, "also before the first upload");
+    assert!(!dir.path().join("vault").exists(), "asking makes nothing");
+    store.ensure_space(1, 0).unwrap();
+    let r = store.ensure_space(1, u64::MAX);
+    assert!(matches!(r, Err(VaultError::NoSpace)), "{r:?}");
+}
+
+#[test]
+fn how_far_an_owner_is_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    let store = VaultStore::new(&root);
+    let p = OwnerProgress {
+        bytes_done: 3,
+        bytes_total: 9,
+        at: 5,
+        up_to_date_at: None,
+    };
+    println!("[Step 1/3] an owner that only began is listed, though it has no index yet");
+    store.put_progress(OWNER, &p).unwrap();
+    assert!(store.owners().unwrap().is_empty());
+    assert_eq!(
+        VaultStore::new(&root).progress().unwrap(),
+        vec![(OWNER.to_string(), p)]
+    );
+    println!("[Step 2/3] an owner of an older version sends none: its index says when");
+    std::fs::remove_file(root.join(OWNER).join("progress")).unwrap();
+    store.put_index(OWNER, &mut &b"idx"[..], 3).unwrap();
+    let got = store.progress().unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].1.up_to_date_at.is_some(), "{got:?}");
+    println!("[Step 3/3] a bad owner is refused");
+    assert!(matches!(
+        store.put_progress("../x", &OwnerProgress::default()),
+        Err(VaultError::BadId)
+    ));
+}
+
+/// The paths of what is gone, with when.
+fn gone(i: &VaultIndex) -> Vec<(&str, u64)> {
+    i.gone
+        .iter()
+        .map(|g| (g.entry.path.as_str(), g.at))
+        .collect()
+}
+
+#[test]
+fn what_leaves_the_index_stays_in_it_marked_with_the_time() {
+    let k = keys();
+    let first = index(vec![
+        file("kept", b"kept", &k),
+        file("deleted", b"deleted", &k),
+        file("changed", b"old", &k),
+        file("moved", b"moved", &k),
+    ]);
+    println!("[Step 1/4] deleted and replaced are kept, a moved file is not a deleted one");
+    let mut second = index(vec![
+        file("kept", b"kept", &k),
+        file("changed", b"new", &k),
+        file("dir/moved", b"moved", &k),
+    ]);
+    second.carry(first, 100);
+    assert_eq!(gone(&second), vec![("changed", 100), ("deleted", 100)]);
+    let old = &second.gone[0].entry;
+    assert_eq!(old.hash, hash_of(b"old"));
+    println!("[Step 2/4] they stay in later ones, with their own time");
+    let mut third = index(vec![file("kept", b"kept", &k)]);
+    third.carry(second, 200);
+    assert_eq!(
+        gone(&third),
+        vec![
+            ("changed", 100),
+            ("changed", 200),
+            ("deleted", 100),
+            ("dir/moved", 200)
+        ]
+    );
+    println!("[Step 3/4] a file that is back is not gone");
+    let mut fourth = index(vec![
+        file("kept", b"kept", &k),
+        file("deleted", b"deleted", &k),
+    ]);
+    fourth.carry(third, 300);
+    assert!(gone(&fourth).iter().all(|(p, _)| *p != "deleted"));
+    println!("[Step 4/4] deleted again: once, with the later time");
+    let mut fifth = index(vec![file("kept", b"kept", &k)]);
+    fifth.carry(fourth, 400);
+    let d: Vec<_> = gone(&fifth)
+        .into_iter()
+        .filter(|(p, _)| *p == "deleted")
+        .collect();
+    assert_eq!(d, vec![("deleted", 400)]);
+}
+
+/// The index as nodes before the marks read it.
+#[derive(serde::Deserialize)]
+struct OldIndex {
+    entries: Vec<VaultEntry>,
+}
+
+#[test]
+fn an_older_node_reads_only_what_is_there() {
+    let k = keys();
+    let mut i = index(vec![file("kept", b"kept", &k)]);
+    i.carry(index(vec![file("deleted", b"deleted", &k)]), 5);
+    let old: OldIndex = serde_json::from_value(serde_json::to_value(&i).unwrap()).unwrap();
+    assert_eq!(old.entries.len(), 1);
+    println!("[Step] and an index of an older node opens here");
+    let mut v = serde_json::to_value(&i).unwrap();
+    v.as_object_mut().unwrap().remove("gone");
+    let i: VaultIndex = serde_json::from_value(v).unwrap();
+    assert!(i.gone.is_empty());
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

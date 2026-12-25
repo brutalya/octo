@@ -43,7 +43,7 @@ fn network() -> (Membership, NodeKey, NodeKey, NodeKey) {
     h.manages = true;
     m.add(h).unwrap();
     let mut o = Member::new(other.public(), "other");
-    o.private = PrivateAccess::Stores;
+    o.stores = true;
     o.manages = false;
     m.add(o).unwrap();
     m.set_me(me.node_id());
@@ -81,7 +81,8 @@ fn a_storing_device_still_takes_the_recovery_key() {
     let (mut m, me, host, _) = network();
     let own = Change {
         node_id: me.node_id(),
-        state: MemberState::Stores,
+        state: MemberState::Public,
+        stores: true,
         ts: 5,
         by: host.node_id(),
     };

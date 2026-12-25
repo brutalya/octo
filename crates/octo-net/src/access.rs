@@ -11,8 +11,6 @@ pub enum PrivateAccess {
     /// No Private data at all.
     #[default]
     None,
-    /// Holds sealed copies of Private without the keys to read them.
-    Stores,
     /// Reads and changes Private.
     Full,
 }

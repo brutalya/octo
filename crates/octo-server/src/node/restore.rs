@@ -24,6 +24,24 @@ pub struct VaultSummary {
     pub bytes: u64,
 }
 
+/// A file the owner deleted or replaced, whose content the vault still has.
+#[derive(Serialize)]
+pub struct RemovedFile {
+    pub path: String,
+    pub size: u64,
+    pub modified: i64,
+    /// When the owner noticed (Unix ms).
+    pub removed_at: u64,
+    pub blob: String,
+}
+
+/// Names one removed file of a vault to restore.
+#[derive(serde::Deserialize)]
+pub struct RemovedPick {
+    pub path: String,
+    pub blob: String,
+}
+
 /// Where a restore stands.
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -91,18 +109,44 @@ impl Node {
         Ok(out)
     }
 
+    /// The files of `owner` deleted or replaced there that `keeper` still has, by path.
+    pub async fn vault_removed(
+        &self,
+        keeper: &str,
+        owner: &str,
+    ) -> Result<Vec<RemovedFile>, NodeError> {
+        let (peer, keys) = self.sh.restore_from(keeper)?;
+        let idx = fetch_index(&self.sh, peer, &keys, owner).await?;
+        let file = |g: octo_core::vault::GoneEntry| RemovedFile {
+            path: g.entry.path,
+            size: g.entry.size,
+            modified: g.entry.modified,
+            removed_at: g.at,
+            blob: g.entry.blob,
+        };
+        Ok(idx.gone.into_iter().map(file).collect())
+    }
+
     /// Starts copying the Private of `owner`, as `keeper` keeps it, into this device's
     /// Private, and returns at once; `vault_restore_status` follows it. One at a time.
+    /// With `removed`, only those of the files the owner has no more.
     pub async fn vault_restore(
         &self,
         keeper: &str,
         owner: &str,
+        removed: Option<&[RemovedPick]>,
     ) -> Result<RestoreStatus, NodeError> {
         if self.sh.restore_running() {
             return Err(NodeError::RestoreBusy);
         }
         let (peer, keys) = self.sh.restore_from(keeper)?;
-        let idx = fetch_index(&self.sh, peer, &keys, owner).await?;
+        let mut idx = fetch_index(&self.sh, peer, &keys, owner).await?;
+        if let Some(picks) = removed {
+            let gone = std::mem::take(&mut idx.gone).into_iter().map(|g| g.entry);
+            idx.entries = gone
+                .filter(|e| picks.iter().any(|p| p.path == e.path && p.blob == e.blob))
+                .collect();
+        }
         let files = idx.entries.iter().filter(|e| e.kind == FileKind::File);
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let status = RestoreStatus {
@@ -352,7 +396,7 @@ async fn fetch_all(
     got.ok_or(NodeError::TooLarge)
 }
 
-async fn fetch_index(
+pub(super) async fn fetch_index(
     sh: &Arc<Shared>,
     peer: NodeId,
     keys: &VaultKeys,

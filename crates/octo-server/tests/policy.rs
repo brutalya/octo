@@ -496,10 +496,6 @@ fn ssh_routes_need_the_remote_shell_action() {
                 &r
             ));
             assert!(!tunnel_allows_caller(
-                caller(PrivateAccess::Stores, true, agents),
-                &r
-            ));
-            assert!(!tunnel_allows_caller(
                 caller(PrivateAccess::None, true, agents),
                 &r
             ));

@@ -36,15 +36,19 @@ fn a_legacy_record_loads_as_properties() {
 
 #[test]
 fn a_written_record_carries_properties_and_the_legacy_trust() {
-    for (private, trust) in [
-        (PrivateAccess::None, "public"),
-        (PrivateAccess::Stores, "public"),
-        (PrivateAccess::Full, "full"),
+    // `level` is what nodes that know three Private levels read.
+    for (private, stores, trust, level) in [
+        (PrivateAccess::None, false, "public", "none"),
+        (PrivateAccess::None, true, "public", "stores"),
+        (PrivateAccess::Full, false, "full", "full"),
+        (PrivateAccess::Full, true, "full", "full"),
     ] {
         let mut m = Member::new(NodeKey::generate().public(), "a");
         m.private = private;
+        m.stores = stores;
         let v = serde_json::to_value(&m).unwrap();
-        println!("[Step] {private:?} -> {v}");
+        println!("[Step] {private:?} stores={stores} -> {v}");
+        assert_eq!(v["private"], json!(level));
         assert_eq!(v["trust"], json!(trust), "older nodes read this");
         assert_eq!(v["manages"], json!(true));
         let back: Member = serde_json::from_value(v).unwrap();
@@ -58,7 +62,10 @@ fn properties_win_over_the_legacy_trust() {
     v["private"] = json!("stores");
     v["manages"] = json!(false);
     let m: Member = serde_json::from_value(v).unwrap();
-    assert_eq!((m.private, m.manages), (PrivateAccess::Stores, false));
+    assert_eq!(
+        (m.private, m.stores, m.manages),
+        (PrivateAccess::None, true, false)
+    );
 }
 
 #[test]
@@ -112,6 +119,7 @@ fn old_guest_file(p: &std::path::Path, me: &NodeKey, members: &[(&NodeKey, &str)
     let joined = Change {
         node_id: me.node_id(),
         state: MemberState::Public,
+        stores: false,
         ts: 0,
         by: host.node_id(),
     };
@@ -142,6 +150,7 @@ fn a_guest_paired_before_properties_still_hears_its_host() {
     let up = Change {
         node_id: me.node_id(),
         state: MemberState::Full,
+        stores: false,
         ts: 5,
         by: host.node_id(),
     };
@@ -188,14 +197,15 @@ fn an_announcement_without_a_decision_sets_no_management() {
 fn authorization_follows_the_member_properties() {
     let mut m = Membership::ephemeral(NetworkKey::generate());
     let mut keys = Vec::new();
-    for (private, manages) in [
-        (PrivateAccess::Full, true),
-        (PrivateAccess::Stores, true),
-        (PrivateAccess::Full, false),
+    for (private, stores, manages) in [
+        (PrivateAccess::Full, false, true),
+        (PrivateAccess::None, true, true),
+        (PrivateAccess::Full, false, false),
     ] {
         let k = NodeKey::generate();
         let mut mem = Member::new(k.public(), "x");
         mem.private = private;
+        mem.stores = stores;
         mem.manages = manages;
         m.add(mem).unwrap();
         keys.push(k.node_id());
@@ -239,6 +249,7 @@ fn a_guest_serves_no_private_but_follows_who_manages() {
     let down = octo_net::membership::Change {
         node_id: me.node_id(),
         state: octo_net::membership::MemberState::Public,
+        stores: false,
         ts: 10,
         by: id,
     };
@@ -271,6 +282,7 @@ fn a_guest_still_hears_what_private_it_holds() {
     let down = octo_net::membership::Change {
         node_id: me.node_id(),
         state: octo_net::membership::MemberState::Public,
+        stores: false,
         ts: 10,
         by: host.node_id(),
     };
@@ -298,13 +310,14 @@ fn stores_is_a_network_wide_decision_that_gives_no_plaintext_private() {
     println!("[Step 1/3] the host decides the vps stores Private");
     let c = Change {
         node_id: vps.node_id(),
-        state: MemberState::Stores,
+        state: MemberState::Public,
+        stores: true,
         ts: 10,
         by: host.node_id(),
     };
     assert!(m.apply_change(&host.node_id(), &c).unwrap());
     let member = m.get(&vps.node_id()).unwrap();
-    assert_eq!(member.private, PrivateAccess::Stores);
+    assert_eq!((member.private, member.stores), (PrivateAccess::None, true));
     println!("[Step 2/3] it is not in Private and reads none, older nodes see it as public");
     assert!(!m.in_private(&vps.node_id()));
     assert!(!m.may(&vps.node_id(), Action::ReadPrivate));
@@ -334,9 +347,10 @@ enum OldState {
 #[test]
 fn an_older_node_reads_a_stores_decision_as_a_guest() {
     let (host, vps) = (NodeKey::generate(), NodeKey::generate());
-    let mk = |state| Change {
+    let mk = |state, stores| Change {
         node_id: vps.node_id(),
         state,
+        stores,
         ts: 10,
         by: host.node_id(),
     };
@@ -344,11 +358,12 @@ fn an_older_node_reads_a_stores_decision_as_a_guest() {
         let old: OldChange = serde_json::from_value(serde_json::to_value(c).unwrap()).unwrap();
         old.state
     };
-    assert_eq!(read(&mk(MemberState::Stores)), OldState::Public);
-    assert_eq!(read(&mk(MemberState::Full)), OldState::Full);
-    assert_eq!(read(&mk(MemberState::Public)), OldState::Public);
-    assert_eq!(read(&mk(MemberState::Removed)), OldState::Removed);
-    let plain = serde_json::to_value(mk(MemberState::Public)).unwrap();
+    assert_eq!(read(&mk(MemberState::Public, true)), OldState::Public);
+    assert_eq!(read(&mk(MemberState::Full, false)), OldState::Full);
+    assert_eq!(read(&mk(MemberState::Full, true)), OldState::Full);
+    assert_eq!(read(&mk(MemberState::Public, false)), OldState::Public);
+    assert_eq!(read(&mk(MemberState::Removed, false)), OldState::Removed);
+    let plain = serde_json::to_value(mk(MemberState::Public, false)).unwrap();
     assert!(plain.get("stores").is_none(), "nothing new on other states");
 }
 
@@ -361,12 +376,14 @@ fn a_demoted_device_may_pass_on_its_own_demotion() {
     m.add(mb).unwrap();
     let demoted = Change {
         node_id: b.node_id(),
-        state: MemberState::Stores,
+        state: MemberState::Public,
+        stores: true,
         ts: 10,
         by: host.node_id(),
     };
     assert!(m.apply_change(&b.node_id(), &demoted).unwrap());
-    assert_eq!(m.get(&b.node_id()).unwrap().private, PrivateAccess::Stores);
+    let b = m.get(&b.node_id()).unwrap();
+    assert_eq!((b.private, b.stores), (PrivateAccess::None, true));
 }
 
 #[test]
@@ -375,7 +392,8 @@ fn a_storing_device_decides_nothing_and_cannot_raise_itself() {
     println!("[Step 1/2] the host makes this device a store: it acts as a guest");
     let own = Change {
         node_id: me.node_id(),
-        state: MemberState::Stores,
+        state: MemberState::Public,
+        stores: true,
         ts: 10,
         by: host.node_id(),
     };
@@ -389,9 +407,132 @@ fn a_storing_device_decides_nothing_and_cannot_raise_itself() {
     m.add(Member::new(other.public(), "other")).unwrap();
     let selfish = Change {
         node_id: other.node_id(),
-        state: MemberState::Stores,
+        state: MemberState::Public,
+        stores: true,
         ts: 10,
         by: other.node_id(),
     };
     assert!(!m.apply_change(&host.node_id(), &selfish).unwrap());
+}
+
+/// a full member `b` and a guest `c` in the network of `me`.
+fn with_members() -> (Membership, NodeKey, NodeKey, NodeKey, NodeKey) {
+    let (mut m, me, host) = with_full_host();
+    let (b, c) = (NodeKey::generate(), NodeKey::generate());
+    let mut mb = Member::new(b.public(), "b");
+    mb.private = PrivateAccess::Full;
+    m.add(mb).unwrap();
+    m.add(Member::new(c.public(), "c")).unwrap();
+    (m, me, host, b, c)
+}
+
+#[test]
+fn access_and_storage_change_apart_from_each_other() {
+    let (mut m, me, _host, _b, c) = with_members();
+    let id = c.node_id();
+    let now = |m: &Membership| {
+        let x = m.get(&id).unwrap();
+        (x.in_private(), x.stores)
+    };
+    println!("[Step 1/4] storage on: access stays");
+    let ch = m.record_storage(me.node_id(), &id, true, 10).unwrap();
+    assert_eq!(ch.unwrap().state, MemberState::Public);
+    assert_eq!(now(&m), (false, true));
+    println!("[Step 2/4] access on: storage stays");
+    let ch = m
+        .record_local(me.node_id(), &id, MemberState::Full, 11)
+        .unwrap();
+    assert!(ch.unwrap().stores);
+    assert_eq!(now(&m), (true, true));
+    println!("[Step 3/4] access off: storage stays");
+    m.record_local(me.node_id(), &id, MemberState::Public, 12)
+        .unwrap();
+    assert_eq!(now(&m), (false, true));
+    println!("[Step 4/4] storage off of a full device: access stays");
+    m.record_local(me.node_id(), &id, MemberState::Full, 13)
+        .unwrap();
+    m.record_storage(me.node_id(), &id, false, 14).unwrap();
+    assert_eq!(now(&m), (true, false));
+    println!("[Extra] an unknown device has no decision, a removed one no storage");
+    let nobody = NodeKey::generate().node_id();
+    assert_eq!(
+        m.record_storage(me.node_id(), &nobody, true, 15).unwrap(),
+        None
+    );
+    m.record_storage(me.node_id(), &id, true, 16).unwrap();
+    let ch = m
+        .record_local(me.node_id(), &id, MemberState::Removed, 17)
+        .unwrap();
+    assert!(!ch.unwrap().stores);
+}
+
+#[test]
+fn a_full_storing_device_is_no_guest() {
+    let (mut m, me, host) = with_full_host();
+    let own = Change {
+        node_id: me.node_id(),
+        state: MemberState::Full,
+        stores: true,
+        ts: 10,
+        by: host.node_id(),
+    };
+    assert!(m.apply_own(&host.node_id(), &own).unwrap());
+    assert!(!m.is_guest());
+    assert!(m.stores_here());
+}
+
+#[test]
+fn a_decision_heard_through_an_older_node_first_still_gets_its_storage() {
+    // An older node drops `stores` next to `full` and passes the rest on with the same time.
+    let (mut m, _me, host, b, c) = with_members();
+    let whole = Change {
+        node_id: c.node_id(),
+        state: MemberState::Full,
+        stores: true,
+        ts: 10,
+        by: host.node_id(),
+    };
+    let cut = Change {
+        stores: false,
+        ..whole.clone()
+    };
+    println!("[Step 1/2] the cut copy first, then the whole one");
+    assert!(m.apply_change(&b.node_id(), &cut).unwrap());
+    assert!(!m.get(&c.node_id()).unwrap().stores);
+    assert!(m.apply_change(&host.node_id(), &whole).unwrap());
+    assert!(m.get(&c.node_id()).unwrap().stores);
+    println!("[Step 2/2] the cut copy again changes nothing");
+    assert!(!m.apply_change(&b.node_id(), &cut).unwrap());
+    assert!(m.get(&c.node_id()).unwrap().stores);
+}
+
+#[test]
+fn storage_survives_a_reload_and_old_files_keep_their_meaning() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("m.json");
+    let (me, a, b) = (
+        NodeKey::generate(),
+        NodeKey::generate(),
+        NodeKey::generate(),
+    );
+    {
+        let mut m = Membership::load_or_create(&p).unwrap();
+        m.add(Member::new(a.public(), "a")).unwrap();
+        m.add(Member::new(b.public(), "b")).unwrap();
+        m.record_local(me.node_id(), &a.node_id(), MemberState::Full, 1)
+            .unwrap();
+        m.record_storage(me.node_id(), &a.node_id(), true, 2)
+            .unwrap();
+    }
+    println!("[Step 1/2] a file written before storage was apart names the level only");
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    file["members"][1]["private"] = json!("stores");
+    file["members"][1].as_object_mut().unwrap().remove("stores");
+    std::fs::write(&p, serde_json::to_string(&file).unwrap()).unwrap();
+    println!("[Step 2/2] both load");
+    let m = Membership::load_or_create(&p).unwrap();
+    let a = m.get(&a.node_id()).unwrap();
+    assert_eq!((a.in_private(), a.stores), (true, true));
+    let b = m.get(&b.node_id()).unwrap();
+    assert_eq!((b.in_private(), b.stores), (false, true));
 }

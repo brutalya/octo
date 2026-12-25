@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tokio::sync::watch;
 
 const INDEX_AAD: &[u8] = b"octo-private-index-v1";
 
@@ -164,12 +165,23 @@ pub struct PrivateFiles {
     root: PathBuf,
     key: Key,
     index: Mutex<Index>,
+    /// Told after every change of the index.
+    changed: watch::Sender<()>,
 }
 
 impl PrivateFiles {
     /// Opening also removes leftovers of interrupted writes (a stale `index.bin.tmp`, blobs no
     /// index entry refers to) and the tombstones of the removed whole-space sync.
     pub fn open(root: &Path, key: Key) -> Result<Self, FilesError> {
+        Self::open_telling(root, key, watch::Sender::new(()))
+    }
+
+    /// As [`Self::open`]; every change is told to `changed`.
+    pub fn open_telling(
+        root: &Path,
+        key: Key,
+        changed: watch::Sender<()>,
+    ) -> Result<Self, FilesError> {
         std::fs::create_dir_all(root)?;
         let mut index: Index = match std::fs::read(root.join("index.bin")) {
             Ok(bytes) => {
@@ -181,7 +193,7 @@ impl PrivateFiles {
         };
         let before = index.entries.len();
         index.entries.retain(|e| !e.deleted);
-        let mut changed = index.entries.len() != before;
+        let mut stale = index.entries.len() != before;
         // v1 indexes have no hashes: compute them from the blobs (sharing needs them).
         for e in &mut index.entries {
             if e.kind == FileKind::File && e.hash.is_empty() {
@@ -191,7 +203,7 @@ impl PrivateFiles {
                     .and_then(|ct| Ok(decrypt(&key, &ct, e.id.as_bytes())?));
                 if let Ok(plain) = plain {
                     e.hash = content_hash(&plain);
-                    changed = true;
+                    stale = true;
                 }
             }
         }
@@ -200,8 +212,9 @@ impl PrivateFiles {
             root: root.into(),
             key,
             index: Mutex::new(index),
+            changed,
         };
-        if changed {
+        if stale {
             s.save_index(&s.lock())?;
         }
         Ok(s)
@@ -225,6 +238,7 @@ impl PrivateFiles {
         let _ = std::fs::remove_file(&tmp);
         self.write_private(&tmp, &ct)?;
         std::fs::rename(&tmp, self.root.join("index.bin"))?;
+        self.changed.send_replace(());
         Ok(())
     }
 
