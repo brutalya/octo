@@ -82,6 +82,18 @@ jobs:
           test "$(grep -cE 'FOREGROUND_SERVICE"|FOREGROUND_SERVICE_DATA_SYNC"|POST_NOTIFICATIONS"|WAKE_LOCK"|TransferService' "$manifest")" = 5 ||
             { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
           echo "--- manifest:"; cat "$manifest"
+      # "Open with" (src/open_with.rs): the provider that hands one file to another app (its paths
+      # come with android/res below), and the permission to start the installer for an APK.
+      - name: Use our open plugin
+        working-directory: crates/octo-desktop
+        run: |
+          cp android/OpenPlugin.kt gen/android/app/src/main/java/com/octo/app/
+          manifest=gen/android/app/src/main/AndroidManifest.xml
+          sed -i '0,/<uses-permission/s##<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission#' "$manifest"
+          sed -i 's#</application>#    <provider android:name=".OpenProvider" android:authorities="${applicationId}.open" android:exported="false" android:grantUriPermissions="true">\n            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/octo_open_paths" />\n        </provider>\n    </application>#' "$manifest"
+          test "$(grep -cE 'REQUEST_INSTALL_PACKAGES|OpenProvider|octo_open_paths' "$manifest")" = 3 ||
+            { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
+          echo "--- manifest:"; cat "$manifest"
       # Our launcher icon (adaptive, with a themed monochrome layer). The generated launcher icons
       # are removed first so no ic_launcher resource is defined twice (.png next to .webp).
       - name: Use our launcher icon

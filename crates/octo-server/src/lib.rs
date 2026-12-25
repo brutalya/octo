@@ -35,7 +35,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
-pub use files_root_api::{NativeFolders, OpenFolder, PickFolder};
+pub use files_root_api::{NativeFolders, OpenFolder, OpenWith, PickFolder, ShowFile};
 pub use local_ports::LocalPorts;
 
 type Shared = Arc<Hub>;
@@ -349,7 +349,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     let mcp = Router::new()
         .route("/mcp/{token}", post(mcp::handle))
         .with_state(hub.clone());
-    let files_root = files_root_api::routes(hub.clone(), folders);
+    let files_root = files_root_api::routes(hub.clone(), node.clone(), folders);
     let windows = windows_api::routes(hub.clone(), node.clone());
     // SSH hosts are used by this device and, through the tunnel, by callers allowed `RemoteShell`
     let ssh_ports = Arc::new(ssh_api::SshPorts::new(hub.data_dir()));

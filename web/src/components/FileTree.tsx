@@ -142,6 +142,7 @@ export function FileTree({
 }) {
   const entries = useFilesStore((s) => s.entries[space]);
   const others = useFilesStore((s) => s.others?.[space] ?? EMPTY);
+  const otherApps = useFilesStore((s) => s.otherApps[space]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set(['']));
   const [menu, setMenuRaw] = useState<Menu | null>(null);
   /** The entry whose new folder the open menu asks for. */
@@ -576,6 +577,11 @@ export function FileTree({
             Get on {device}
           </button>
         )}
+        {!isDir && e.here && file && otherApps && (
+          <button role="menuitem" className={item} onClick={act(() => void useFilesStore.getState().openInApp(space, e.path, { id: unit.id, fid: file.file_id }))}>
+            Open with
+          </button>
+        )}
         {!isDir && onAttach && attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null && (
           <button role="menuitem" className={item} onClick={act(() => onAttach(e))}>
             Attach to chat
@@ -787,6 +793,11 @@ export function FileTree({
         {!e.here && (
           <button role="menuitem" className={item} onClick={unless(fetchable(e) ? [] : e.on, askGet([e]))}>
             Get on {device}
+          </button>
+        )}
+        {e.here && otherApps && (
+          <button role="menuitem" className={item} onClick={act(() => void useFilesStore.getState().openInApp(space, e.path))}>
+            Open with
           </button>
         )}
         {onAttach && attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null && (

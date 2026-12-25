@@ -106,6 +106,7 @@ fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<t
 fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder
         .plugin(folders::plugin())
+        .plugin(crate::open_with::plugin())
         .plugin(crate::transfers::plugin())
 }
 

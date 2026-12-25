@@ -135,6 +135,6 @@ export const useSharesStore = create<SharesState>((set, get) => {
         for (const f of files) await api.shareUpload(id, dir, f);
       });
     },
-    open: (id, f, shownAt) => useFilesStore.getState().openWith('private', shownAt, () => api.shareContent(id, f.file_id)),
+    open: (id, f, shownAt) => useFilesStore.getState().openShared({ id, fid: f.file_id }, shownAt),
   };
 });

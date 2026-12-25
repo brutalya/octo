@@ -3,7 +3,7 @@ use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use octo_core::{Config, Hub};
-use octo_server::{AppConfig, NativeFolders};
+use octo_server::{AppConfig, NativeFolders, OpenWith};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -137,6 +137,7 @@ async fn native_pick_and_open_go_through_the_hooks() {
             seen.lock().unwrap().push(p.to_path_buf());
             Ok(())
         })),
+        ..Default::default()
     };
     let app = app_with(tmp.path(), folders);
     let v = ok_json(&app, "GET", "/api/settings/files", None).await;
@@ -160,7 +161,7 @@ async fn a_cancelled_or_failed_pick_is_reported() {
         tmp.path(),
         NativeFolders {
             pick: Some(Arc::new(|| Ok(None))),
-            open: None,
+            ..Default::default()
         },
     );
     let v = ok_json(&app, "POST", "/api/settings/files/pick", None).await;
@@ -169,7 +170,7 @@ async fn a_cancelled_or_failed_pick_is_reported() {
         tmp.path(),
         NativeFolders {
             pick: Some(Arc::new(|| Err("allow access to all files".into()))),
-            open: None,
+            ..Default::default()
         },
     );
     let r = call(&app, "POST", "/api/settings/files/pick", None).await;
@@ -387,4 +388,205 @@ async fn public_changes_during_a_move_are_refused_and_nothing_is_lost() {
     // writable again
     write_public(&app, "late.txt", "late").await;
     assert_eq!(public_names(&app).await.len(), N + 1);
+}
+
+/// What the other app was given: the file's path, its content and whether to ask which app.
+type Shown = Arc<Mutex<Vec<(PathBuf, String, bool)>>>;
+
+fn opener(root: &Path) -> (NativeFolders, Shown) {
+    let shown = Shown::default();
+    let seen = shown.clone();
+    let folders = NativeFolders {
+        open_with: Some(OpenWith {
+            dir: root.join("cache").join("open"),
+            show: Arc::new(move |p: &Path, choose: bool| {
+                let text = fs::read_to_string(p).map_err(|e| e.to_string())?;
+                seen.lock().unwrap().push((p.to_path_buf(), text, choose));
+                Ok(())
+            }),
+        }),
+        ..Default::default()
+    };
+    (folders, shown)
+}
+
+const OPEN_WITH: &str = "/api/settings/files/open-with";
+
+fn put(hub: &Hub, space: octo_core::storage::Space, path: &str, text: &str) {
+    hub.files().write(space, path, text.as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn a_public_file_opens_in_another_app_from_where_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (folders, shown) = opener(tmp.path());
+    let hub = hub_at(tmp.path());
+    put(
+        &hub,
+        octo_core::storage::Space::Public,
+        "a/app.apk",
+        "bytes",
+    );
+    let app = octo_server::app(
+        hub,
+        AppConfig {
+            folders,
+            ..Default::default()
+        },
+    );
+    let v = ok_json(&app, "GET", "/api/settings/files", None).await;
+    assert_eq!(v["can_open_with"], true);
+    assert_eq!(v["open_private"], false);
+    let body = json!({"space": "public", "path": "a/app.apk", "choose": true});
+    ok_json(&app, "POST", OPEN_WITH, Some(body)).await;
+    let at = tmp.path().join("data/public/a/app.apk");
+    assert_eq!(*shown.lock().unwrap(), vec![(at, "bytes".into(), true)]);
+    for (path, status) in [
+        ("missing", StatusCode::NOT_FOUND),
+        ("a", StatusCode::BAD_REQUEST),
+        ("../private/index", StatusCode::BAD_REQUEST),
+    ] {
+        let body = json!({"space": "public", "path": path});
+        let r = call(&app, "POST", OPEN_WITH, Some(body)).await;
+        assert_eq!(r.status(), status, "{path}");
+    }
+    assert_eq!(shown.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_private_file_opens_in_another_app_only_when_allowed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (folders, shown) = opener(tmp.path());
+    let hub = hub_at(tmp.path());
+    put(
+        &hub,
+        octo_core::storage::Space::Private,
+        "p/one.pdf",
+        "first",
+    );
+    put(
+        &hub,
+        octo_core::storage::Space::Private,
+        "two.pdf",
+        "second",
+    );
+    let app = octo_server::app(
+        hub,
+        AppConfig {
+            folders,
+            ..Default::default()
+        },
+    );
+    let one = json!({"space": "private", "path": "p/one.pdf"});
+    let r = call(&app, "POST", OPEN_WITH, Some(one.clone())).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(shown.lock().unwrap().is_empty());
+    assert!(!tmp.path().join("cache").exists(), "nothing was decrypted");
+
+    ok_json(
+        &app,
+        "PATCH",
+        "/api/settings",
+        Some(json!({"open_private": true})),
+    )
+    .await;
+    let v = ok_json(&app, "GET", "/api/settings/files", None).await;
+    assert_eq!(v["open_private"], true);
+    ok_json(&app, "POST", OPEN_WITH, Some(one)).await;
+    let first = shown.lock().unwrap()[0].clone();
+    assert_eq!((first.1.as_str(), first.2), ("first", false));
+    assert_eq!(first.0.file_name().unwrap(), "one.pdf");
+    assert!(first.0.starts_with(tmp.path().join("cache/open")));
+
+    // only the copy opened last is kept
+    let two = json!({"space": "private", "path": "two.pdf"});
+    ok_json(&app, "POST", OPEN_WITH, Some(two)).await;
+    assert_eq!(shown.lock().unwrap()[1].1, "second");
+    assert!(!first.0.exists());
+}
+
+#[tokio::test]
+async fn open_with_says_why_it_failed_or_is_not_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    put(&hub, octo_core::storage::Space::Private, "x.bin", "x");
+    ok_json(
+        &octo_server::app(hub.clone(), AppConfig::default()),
+        "PATCH",
+        "/api/settings",
+        Some(json!({"open_private": true})),
+    )
+    .await;
+    let folders = NativeFolders {
+        open_with: Some(OpenWith {
+            dir: tmp.path().join("open"),
+            show: Arc::new(|_: &Path, _| Err("No app on this phone opens this file".into())),
+        }),
+        ..Default::default()
+    };
+    let app = octo_server::app(
+        hub.clone(),
+        AppConfig {
+            folders,
+            ..Default::default()
+        },
+    );
+    let body = json!({"space": "private", "path": "x.bin"});
+    let r = call(&app, "POST", OPEN_WITH, Some(body.clone())).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_of(r).await["error"],
+        "No app on this phone opens this file"
+    );
+    assert!(!tmp.path().join("open").exists(), "no copy is left behind");
+
+    let app = octo_server::app(hub, AppConfig::default());
+    let v = ok_json(&app, "GET", "/api/settings/files", None).await;
+    assert_eq!(v["can_open_with"], false);
+    let r = call(&app, "POST", OPEN_WITH, Some(body)).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_files_opened_at_once_do_not_take_each_others_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    let private = octo_core::storage::Space::Private;
+    put(&hub, private, "one.pdf", "one");
+    put(&hub, private, "two.pdf", "two");
+    let folders = NativeFolders {
+        open_with: Some(OpenWith {
+            dir: tmp.path().join("open"),
+            show: Arc::new(|p: &Path, fail| {
+                // the other request gets its chance to remove this copy
+                std::thread::sleep(Duration::from_millis(150));
+                let there = fs::read_to_string(p).map_err(|e| e.to_string())?;
+                if fail { Err(there) } else { Ok(()) }
+            }),
+        }),
+        ..Default::default()
+    };
+    let app = octo_server::app(
+        hub,
+        AppConfig {
+            folders,
+            ..Default::default()
+        },
+    );
+    ok_json(
+        &app,
+        "PATCH",
+        "/api/settings",
+        Some(json!({"open_private": true})),
+    )
+    .await;
+    let one = json!({"space": "private", "path": "one.pdf", "choose": true});
+    let two = json!({"space": "private", "path": "two.pdf"});
+    let (a, b) = tokio::join!(
+        call(&app, "POST", OPEN_WITH, Some(one)),
+        call(&app, "POST", OPEN_WITH, Some(two)),
+    );
+    // this one is refused by the app, but its copy was there
+    assert_eq!(json_of(a).await["error"], "one");
+    assert_eq!(b.status(), StatusCode::OK);
 }

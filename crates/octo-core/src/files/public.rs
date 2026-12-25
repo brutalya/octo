@@ -223,6 +223,15 @@ impl PublicFiles {
         })
     }
 
+    /// Where the file `path` is on disk.
+    pub(super) fn file_path(&self, path: &str) -> Result<PathBuf, FilesError> {
+        let (_, p) = self.target(path)?;
+        if fs::metadata(&p).map_err(not_found)?.is_dir() {
+            return Err(FilesError::IsDir);
+        }
+        Ok(p)
+    }
+
     /// The file's size and an open handle to stream it from.
     pub fn open_read(&self, path: &str) -> Result<(u64, fs::File), FilesError> {
         self.open_version(path).map(|(len, _, f)| (len, f))

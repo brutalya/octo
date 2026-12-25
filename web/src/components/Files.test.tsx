@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Files, formatSize } from './Files';
+import { useFilesStore } from '../stores/files';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const idle = { state: 'idle', done: 0, total: 0, error: null };
@@ -24,6 +25,10 @@ beforeEach(() => {
     if (url === '/api/settings/files') return json(view);
     if (url === '/api/settings/files/pick') return json({ path: '/home/u/Sync' });
     if (url === '/api/settings/files/check') return json(check);
+    if (url === '/api/settings') {
+      view = { ...view, ...(JSON.parse(init?.body as string) as object) };
+      return json({});
+    }
     if (url === '/api/settings/files/open') return json({});
     if (url === '/api/settings/files/root') {
       const b = JSON.parse(init?.body as string) as { move: boolean };
@@ -45,10 +50,25 @@ describe('Files settings', () => {
     expect(screen.getByText('Seen by every device in the network and by agents in Public chats.')).toBeInTheDocument();
     expect(screen.getByText('Private files')).toBeInTheDocument();
     expect(
-      screen.getByText('Encrypted inside Octo. Use Save a copy in a file\'s menu to get a plain copy.'),
+      screen.getByText('Encrypted inside Octo.'),
     ).toBeInTheDocument();
+    // only a phone opens files in other apps
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
     // Open only where the device has a file manager
     expect(screen.queryByRole('button', { name: 'Open' })).not.toBeInTheDocument();
+  });
+
+  it('lets other apps open Private files only once it is switched on', async () => {
+    view = { ...view, can_open_with: true, open_private: false };
+    render(<Files />);
+    const s = await screen.findByRole('switch', { name: 'Open in other apps' });
+    expect(s).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByText('The app you choose gets a decrypted copy.')).toBeInTheDocument();
+    await userEvent.click(s);
+    await waitFor(() => expect(s).toHaveAttribute('aria-checked', 'true'));
+    await waitFor(() => expect(useFilesStore.getState().otherApps).toEqual({ public: true, private: true }));
+    await userEvent.click(s);
+    await waitFor(() => expect(useFilesStore.getState().otherApps).toEqual({ public: true, private: false }));
   });
 
   it('opens the folder when the device can', async () => {

@@ -36,3 +36,9 @@ Goal: the phone is a full Octo node (own identity, pairing, relay link, private 
 - Names of Private files are left out while the phone is locked, and always in the notification of the result.
 - The notification permission is asked for once, with the first transfer. Refused, files still arrive.
 - Limits: Android 15+ allows 6 h a day in the background (counted anew once the app is opened); swiping the app away from the recent apps ends it with its transfers; the list is in memory, so nothing goes on after a restart.
+
+## Open with
+- A file on the phone opens in another app: from its menu (Android asks which app every time), or by a tap when Octo has no preview for it (not an image, not UTF-8 text; the first 8 KB tell). An APK opens the installer; Android asks once to let Octo install apps.
+- `POST /api/settings/files/open-with` `{space, path, share?: {id, fid}, choose}`; like every settings route it is never tunneled. `src/open_with.rs` calls `OpenPlugin.kt`, which grants the app read access to that one file through a `FileProvider` that is not exported.
+- Public: the file itself, in the app's folder or in one chosen in Settings > Files.
+- Private (and shared) files: only with "Open in other apps" on (Settings > Files, setting `open_private`, off by default, this device only); the server refuses it otherwise. The app gets a decrypted copy in Octo's own cache folder, which other apps cannot list. It is removed when the user is back in Octo, before the next one is made, and when Octo starts. What the other app keeps is out of Octo's hands.

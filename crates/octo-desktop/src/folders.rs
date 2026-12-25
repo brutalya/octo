@@ -79,6 +79,7 @@ pub(crate) fn native(handle: &tauri::AppHandle) -> NativeFolders {
                 .open_path(dir.to_string_lossy(), None::<&str>)
                 .map_err(|e| e.to_string())
         })),
+        open_with: None,
     }
 }
 
@@ -148,6 +149,7 @@ mod android {
             pick: Some(Arc::new(move || pick(&app))),
             // no file manager can be pointed at a folder reliably
             open: None,
+            open_with: crate::open_with::native(handle),
         }
     }
 }

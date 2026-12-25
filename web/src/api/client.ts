@@ -79,6 +79,19 @@ function errorMessage(text: string, status: number): string {
 const baseOf = (nodeId: string | null): string =>
   nodeId ? `${LOCAL}/nodes/${encodeURIComponent(nodeId)}` : LOCAL;
 
+/** Reads the beginning of an answer and drops the rest. */
+async function head(res: Response, n: number): Promise<Uint8Array> {
+  const reader = res.body?.getReader();
+  const parts: number[] = [];
+  while (reader && parts.length < n) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(...value.subarray(0, n - parts.length));
+  }
+  await reader?.cancel();
+  return Uint8Array.from(parts);
+}
+
 async function request(path: string, init?: RequestInit, local = false): Promise<Response> {
   return requestAt(local ? LOCAL : base, path, init);
 }
@@ -198,6 +211,10 @@ export const api = {
   filesView: async (): Promise<FilesView> => (await request('/settings/files', undefined, true)).json(),
   pickFolder: async (): Promise<PickedFolder> =>
     (await request('/settings/files/pick', { method: 'POST' }, true)).json(),
+  /** Opens a file of this device in another app; `choose` asks which one every time. */
+  openWith: async (file: { space: Space; path: string; share?: { id: string; fid: string } }, choose: boolean): Promise<void> => {
+    await request('/settings/files/open-with', jsonInit('POST', { ...file, choose }), true);
+  },
   openPublicFolder: async (): Promise<void> => {
     await request('/settings/files/open', { method: 'POST' }, true);
   },
@@ -365,6 +382,9 @@ export const api = {
     (await requestAt(baseOf(nodeId), `/files/${space}/content?path=${encodeURIComponent(path)}`)).text(),
   fileBlobOn: async (nodeId: string | null, space: Space, path: string): Promise<Blob> =>
     (await requestAt(baseOf(nodeId), `/files/${space}/content?path=${encodeURIComponent(path)}`)).blob(),
+  /** The first `n` bytes (all of a shorter file) of a file on this device. */
+  fileHead: async (space: Space, path: string, n: number): Promise<Uint8Array> =>
+    head(await requestAt(LOCAL, `/files/${space}/content?path=${encodeURIComponent(path)}`), n),
   /** Returns the stored entries (their paths are what attachments refer to). */
   uploadOn: async (
     nodeId: string | null,
@@ -464,6 +484,8 @@ export const api = {
     const r = await request(`/shares/${id}/files/${fid}/copy`, jsonInit('POST', { ver }), true);
     return ((await r.json()) as { path: string }).path;
   },
+  shareHead: async (id: string, fid: string, n: number): Promise<Uint8Array> =>
+    head(await request(`/shares/${id}/files/${fid}/content`, undefined, true), n),
   shareContent: async (id: string, fid: string): Promise<Blob> =>
     (await request(`/shares/${id}/files/${fid}/content`, undefined, true)).blob(),
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
+import { HEAD_BYTES, isBinary } from '../lib/binary';
 import { uniqueName } from '../lib/files';
 import { putCache, pruneCache, readCache } from '../lib/filesCache';
 import { TRY_MS } from '../lib/deviceLink';
@@ -35,6 +36,11 @@ export interface DeviceLink {
   retried?: boolean;
 }
 
+interface ShareFileRef {
+  id: string;
+  fid: string;
+}
+
 interface FilesState {
   /** This device's own files (always asked here, whichever device is open for chats). */
   entries: Record<Space, FileEntry[]>;
@@ -51,8 +57,13 @@ interface FilesState {
   rename: (space: Space, path: string, newPath: string) => Promise<void>;
   remove: (space: Space, path: string) => Promise<void>;
   open: (space: Space, path: string) => Promise<void>;
-  /** Previews content that comes from elsewhere (a shared file) under the path it is shown at. */
-  openWith: (space: Space, path: string, blob: () => Promise<Blob>) => Promise<void>;
+  /** Opens a file of a shared folder, or a shared file, under the path it is shown at. */
+  openShared: (share: ShareFileRef, path: string) => Promise<void>;
+  /** Files of these spaces can be opened in other apps of this device. */
+  otherApps: Record<Space, boolean>;
+  loadOtherApps: () => Promise<void>;
+  /** Asks for an app and opens the file in it. */
+  openInApp: (space: Space, path: string, share?: ShareFileRef) => Promise<void>;
   closePreview: () => void;
   /** The same space on the other devices (this device is `entries`). */
   others: Record<Space, Holder[]>;
@@ -178,6 +189,28 @@ export const useFilesStore = create<FilesState>((set, get) => {
     setPreview({ space, path, text });
   };
 
+  /** Paths on their way to another app (a large Private file takes a while): a second tap waits. */
+  const opening = new Set<string>();
+  const inApp = async (space: Space, path: string, share: ShareFileRef | undefined, choose: boolean) => {
+    const key = `${space}/${path}`;
+    if (opening.has(key)) return;
+    opening.add(key);
+    try {
+      await api.openWith({ space, path, share }, choose);
+    } finally {
+      opening.delete(key);
+    }
+  };
+
+  /** Shows a file of this device here, or in another app if Octo has no preview for it. */
+  const show = async (space: Space, path: string, share?: ShareFileRef) => {
+    if (get().otherApps[space] && !IMAGE_RE.test(path)) {
+      const start = share ? api.shareHead(share.id, share.fid, HEAD_BYTES) : api.fileHead(space, path, HEAD_BYTES);
+      if (isBinary(path, await start)) return inApp(space, path, share, false);
+    }
+    await showBlob(space, path, () => (share ? api.shareContent(share.id, share.fid) : api.fileBlobOn(null, space, path)));
+  };
+
   const under = (p: string, path: string) => p === path || p.startsWith(path + '/');
   /** Applies a change made on the other devices to their last fetched lists. */
   const editOthers = (space: Space, f: (e: FileEntry) => FileEntry | null) =>
@@ -266,8 +299,19 @@ export const useFilesStore = create<FilesState>((set, get) => {
       });
       await load(space);
     },
-    open: (space, path) => run(() => showBlob(space, path, () => api.fileBlobOn(null, space, path))),
-    openWith: (space, path, blob) => run(() => showBlob(space, path, blob)),
+    open: (space, path) => run(() => show(space, path)),
+    openShared: (share, path) => run(() => show('private', path, share)),
+    otherApps: { private: false, public: false },
+    loadOtherApps: async () => {
+      try {
+        const v = await api.filesView();
+        const can = v.can_open_with === true;
+        set({ otherApps: { public: can, private: can && v.open_private } });
+      } catch {
+        // not answered: keep what is known
+      }
+    },
+    openInApp: (space, path, share) => run(() => inApp(space, path, share, true)),
     closePreview: () => setPreview(null),
     others: { private: [], public: [] },
     retry: (ids) => {

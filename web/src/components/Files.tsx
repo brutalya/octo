@@ -86,6 +86,7 @@ export function Files() {
   const [pending, setPending] = useState<{ path: string; check: FilesRootCheck } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [appsError, setAppsError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
   const load = useCallback(
@@ -167,6 +168,17 @@ export function Files() {
     }
   };
 
+  const toggleOpenPrivate = async () => {
+    setAppsError(null);
+    try {
+      await api.patchSettings({ open_private: !view?.open_private });
+      await load();
+      await useFilesStore.getState().loadOtherApps();
+    } catch (e) {
+      setAppsError(errMsg(e));
+    }
+  };
+
   const status = view?.status;
   const failed = status?.state === 'failed' ? status.error : null;
 
@@ -224,8 +236,25 @@ export function Files() {
           <section className={card}>
             <h3 className="text-sm font-semibold text-slate-800">Private files</h3>
             <span className="text-xs text-slate-500">
-              Encrypted inside Octo. Use Save a copy in a file's menu to get a plain copy.
+              Encrypted inside Octo.
             </span>
+            {view.can_open_with && (
+              <>
+                <button
+                  role="switch"
+                  aria-checked={view.open_private}
+                  onClick={() => void toggleOpenPrivate()}
+                  className="flex min-h-11 items-center gap-3 text-left text-sm text-slate-700"
+                >
+                  <span className="flex-1">Open in other apps</span>
+                  <span className={`relative h-5 w-9 shrink-0 rounded-full ${view.open_private ? 'bg-indigo-500' : 'bg-slate-200'}`}>
+                    <span className={`absolute top-0.5 h-4 w-4 rounded-full transition-[left] ${view.open_private ? 'left-[18px] bg-slate-50' : 'left-0.5 bg-slate-400'}`} />
+                  </span>
+                </button>
+                <span className="text-xs text-slate-500">The app you choose gets a decrypted copy.</span>
+                {appsError && <span className="text-xs text-red-500">{appsError}</span>}
+              </>
+            )}
           </section>
         </>
       )}
