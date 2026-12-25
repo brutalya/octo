@@ -2,6 +2,7 @@
 
 mod app;
 mod folders;
+pub mod transfers;
 pub use app::run;
 pub use folders::saf_tree_path;
 
@@ -25,7 +26,7 @@ pub struct Server {
     pub token: String,
     hub: Arc<Hub>,
     /// Keeps the node service (relay link, pairing, sync, tunnel) alive.
-    _node: Arc<octo_server::node::Node>,
+    pub node: Arc<octo_server::node::Node>,
     /// Web ports open in tabs: their pages may load inside the app's page.
     pub ports: Arc<octo_server::LocalPorts>,
     stop: Option<oneshot::Sender<()>>,
@@ -158,7 +159,7 @@ pub async fn start_server_with(
         addr,
         token,
         hub,
-        _node: node,
+        node,
         ports,
         stop: Some(stop),
         task,

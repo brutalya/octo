@@ -29,3 +29,10 @@ Goal: the phone is a full Octo node (own identity, pairing, relay link, private 
 - Cleartext: the webview loads `http://127.0.0.1:<port>`; Android release builds block cleartext by default, so the APK stays a `--debug` build until a network-security config allowing loopback is added.
 - The desktop/phone app starts the node service (`Node::start`) and builds its router with the node attached, exactly like the server binary, so pairing, sync and the tunnel work there. The webview navigates only to `http://127.0.0.1:<port>` of the embedded server (`on_navigation`); other web links (including `target=_blank`, `on_new_window`) open in the system browser via `tauri-plugin-opener`. The injected token script sets `window.__OCTO_TOKEN__` only when `location.origin` equals the server origin.
 - `android.yml` runs on manual dispatch and as part of every release (version bump on `main`); not on every push or PR, to save CI minutes.
+
+## Transfers in the background
+- While files are on their way to the phone, `TransferService` (a `dataSync` foreground service with a wake lock) keeps the app at work with the screen off. Rust (`src/transfers.rs`) watches the node's transfers and decides what the notification says; `TransferPlugin.kt` shows it. No transfer, no service.
+- The notification has the file, the progress and Cancel. A run that ends while the app is not on the screen leaves one that says so; Retry on a failed one opens the app and starts it again.
+- Names of Private files are left out while the phone is locked, and always in the notification of the result.
+- The notification permission is asked for once, with the first transfer. Refused, files still arrive.
+- Limits: Android 15+ allows 6 h a day in the background (counted anew once the app is opened); swiping the app away from the recent apps ends it with its transfers; the list is in memory, so nothing goes on after a restart.

@@ -3679,6 +3679,7 @@ dependencies = [
  "octo-server",
  "rand 0.10.3",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -1,6 +1,7 @@
 //! Node-side file transfers ("Get here", "Move to Private"): this device pulls a file straight
 //! from the holder, one transfer at a time, with progress the UI polls and a cancel. Done and
-//! cancelled transfers are dropped from the list a little after they end; a failed one stays
+//! cancelled transfers are dropped from the list a little after a client saw how they ended
+//! (an app in the background asks for the list only once it is back); a failed one stays
 //! (with its reason) until it is dismissed or tried again, for at most a day or until restart.
 use super::pull::{self, Progress, PullError};
 use super::{NodeError, Shared};
@@ -13,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 
-/// How long a done or cancelled transfer stays in the list (so the UI sees how it ended).
+/// How long a done or cancelled transfer stays in the list once it was listed as ended.
 const KEEP_ENDED: Duration = Duration::from_secs(10);
-/// How long a failed transfer stays (with its reason) unless retried or dismissed first.
+/// How long a failed transfer, or one whose end nobody saw, stays unless dismissed first.
 /// The list lives in memory only, so a restart clears it too.
 const KEEP_FAILED: Duration = Duration::from_secs(24 * 3600);
 
@@ -31,6 +32,9 @@ pub struct FetchRequest {
     pub to_space: Option<Space>,
     #[serde(default)]
     pub to_path: Option<String>,
+    /// What the caller knows of the size, shown until the holder announces it.
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -54,7 +58,7 @@ pub struct TransferView {
     pub from: String,
     pub from_name: String,
     pub bytes_done: u64,
-    /// Size announced by the holder; 0 until known.
+    /// Size announced by the holder, before that the one the request named; 0 = not known.
     pub total: u64,
     pub state: TransferState,
     /// Why it failed, for the UI (e.g. "beta went offline").
@@ -67,11 +71,20 @@ struct Entry {
     progress: Arc<Progress>,
     cancel: watch::Sender<bool>,
     ended: Option<Instant>,
+    /// When a client first got to see that it ended.
+    seen: Option<Instant>,
 }
 
 impl Entry {
     fn active(&self) -> bool {
         self.ended.is_none()
+    }
+
+    fn now(&self) -> TransferView {
+        let mut v = self.view.clone();
+        v.bytes_done = self.progress.done.load(Ordering::Relaxed);
+        v.total = self.progress.total.load(Ordering::Relaxed);
+        v
     }
 }
 
@@ -80,6 +93,8 @@ pub(super) struct Registry {
     /// One transfer runs at a time; the rest wait their turn.
     gate: Arc<Semaphore>,
     next: AtomicU64,
+    /// Changes whenever a transfer is added or ends.
+    changed: watch::Sender<()>,
 }
 
 impl Default for Registry {
@@ -88,6 +103,7 @@ impl Default for Registry {
             list: Mutex::new(Vec::new()),
             gate: Arc::new(Semaphore::new(1)),
             next: AtomicU64::new(1),
+            changed: watch::channel(()).0,
         }
     }
 }
@@ -109,6 +125,16 @@ impl Registry {
             e.view.reason = reason;
             e.ended = Some(Instant::now());
         });
+        self.changed.send_replace(());
+    }
+
+    pub(super) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// The list as it is, for this device itself: nothing counts as seen by a client.
+    pub(super) fn peek(&self) -> Vec<TransferView> {
+        self.lock().iter().map(Entry::now).collect()
     }
 
     pub(super) fn views(&self) -> Vec<TransferView> {
@@ -118,22 +144,16 @@ impl Registry {
     fn views_at(&self, now: Instant) -> Vec<TransferView> {
         let mut g = self.lock();
         g.retain(|e| {
-            let keep = if e.view.state == TransferState::Failed {
-                KEEP_FAILED
-            } else {
-                KEEP_ENDED
+            let within = |t: Option<Instant>, keep| {
+                t.is_none_or(|t| now.saturating_duration_since(t) < keep)
             };
-            e.ended
-                .is_none_or(|t| now.saturating_duration_since(t) < keep)
+            within(e.ended, KEEP_FAILED)
+                && (e.view.state == TransferState::Failed || within(e.seen, KEEP_ENDED))
         });
-        g.iter()
-            .map(|e| {
-                let mut v = e.view.clone();
-                v.bytes_done = e.progress.done.load(Ordering::Relaxed);
-                v.total = e.progress.total.load(Ordering::Relaxed);
-                v
-            })
-            .collect()
+        for e in g.iter_mut().filter(|e| !e.active()) {
+            e.seen.get_or_insert(now);
+        }
+        g.iter().map(Entry::now).collect()
     }
 
     /// Cancels a waiting or running transfer, or dismisses one that ended.
@@ -264,12 +284,17 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
                 state: TransferState::Queued,
                 reason: None,
             },
-            progress: Arc::new(Progress::default()),
+            progress: Arc::new(Progress {
+                total: AtomicU64::new(req.size.unwrap_or(0)),
+                ..Default::default()
+            }),
             cancel,
             ended: None,
+            seen: None,
         });
         id
     };
+    reg.changed.send_replace(());
     let sh2 = sh.clone();
     let id2 = id.clone();
     sh.spawn(async move {
@@ -367,6 +392,7 @@ mod tests {
             progress: Arc::new(Progress::default()),
             cancel: watch::channel(false).0,
             ended,
+            seen: None,
         }
     }
 
@@ -400,5 +426,18 @@ mod tests {
             ids(reg.views_at(t0 + Duration::from_secs(24 * 3600 + 1))),
             ["running"]
         );
+    }
+
+    #[test]
+    fn a_transfer_that_ended_in_the_background_waits_to_be_seen() {
+        let reg = Registry::default();
+        let t0 = Instant::now();
+        reg.lock()
+            .push(entry("done", TransferState::Done, Some(t0)));
+        assert_eq!(ids(reg.peek()), ["done"], "a look by the device itself");
+        let back = t0 + Duration::from_secs(3600);
+        assert_eq!(ids(reg.views_at(back)), ["done"]);
+        assert_eq!(ids(reg.views_at(back + Duration::from_secs(9))), ["done"]);
+        assert!(reg.views_at(back + Duration::from_secs(10)).is_empty());
     }
 }

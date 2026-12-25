@@ -253,7 +253,7 @@ describe('files store', () => {
         { path: 'docs/a.md', kind: 'file', size: 3, modified: 1, here: true, on: [lin] },
       ]);
       expect(got).toBe(1);
-      expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'docs/b.md', from: ['lin', 'pc'] }]);
+      expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'docs/b.md', from: ['lin', 'pc'], size: 3 }]);
       // nothing passes through the browser
       expect(f.mock.calls.some((c) => String(c[0]).includes('/content'))).toBe(false);
     });
@@ -322,7 +322,7 @@ describe('files store', () => {
       });
       console.log('[Step 2/2] stored as docs/a (1).md in Private; Public copies gone');
       expect(posted(f, '/api/files/fetch')).toEqual([
-        { space: 'public', path: 'docs/a.md', from: ['me'], to_space: 'private', to_path: 'docs/a (1).md' },
+        { space: 'public', path: 'docs/a.md', from: ['me'], to_space: 'private', to_path: 'docs/a (1).md', size: 3 },
       ]);
       const deletes = f.mock.calls.filter((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE').map((c) => c[0]);
       expect(deletes).toEqual(['/api/files/public?path=docs%2Fa.md', '/api/nodes/lin/files/public?path=docs%2Fa.md']);
@@ -498,7 +498,7 @@ describe('files store', () => {
         { path: 'old.txt', kind: 'file', size: 1, modified: 1, here: false, on: [{ ...lin, stale: 'offline' }, pc] },
       ]);
       expect(got).toBe(1);
-      expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'old.txt', from: ['pc'] }]);
+      expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'old.txt', from: ['pc'], size: 1 }]);
     });
 
     it('one device that times out holds up no other; its cached files stay (#95)', async () => {

@@ -173,7 +173,7 @@ describe('FilesPanel', () => {
         '/api/files/fetch',
         expect.objectContaining({
           method: 'POST',
-          body: JSON.stringify({ space: 'public', path: 'b.md', from: ['pc'] }),
+          body: JSON.stringify({ space: 'public', path: 'b.md', from: ['pc'], size: 1 }),
         }),
       );
       expect(fetchMock).not.toHaveBeenCalledWith('/api/files/public/fetch', expect.anything());

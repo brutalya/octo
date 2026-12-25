@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
@@ -783,6 +783,16 @@ impl Node {
     /// Transfers to this device: waiting, running, and recently ended.
     pub fn transfers(&self) -> Vec<TransferView> {
         self.sh.transfers.views()
+    }
+
+    /// The same list for the app around this node; it does not count as seen by the UI.
+    pub fn peek_transfers(&self) -> Vec<TransferView> {
+        self.sh.transfers.peek()
+    }
+
+    /// Changes whenever a transfer is added or ends.
+    pub fn transfer_changes(&self) -> watch::Receiver<()> {
+        self.sh.transfers.changes()
     }
 
     /// Cancels a waiting or running transfer, or dismisses one that ended.
