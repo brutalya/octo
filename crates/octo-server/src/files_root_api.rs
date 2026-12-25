@@ -143,13 +143,15 @@ pub(crate) fn status(e: &RootError) -> StatusCode {
 }
 
 async fn view(State(c): State<Ctx>) -> Json<FilesView> {
+    // Before the folder: a move that ends in between must not be "done" with the old folder.
+    let status = c.hub.files_move_status();
     Json(FilesView {
         public_dir: c.hub.files().public_dir().to_string_lossy().into_owned(),
         can_pick: c.folders.pick.is_some(),
         can_open: c.folders.open.is_some(),
         can_open_with: c.folders.open_with.is_some(),
         open_private: c.hub.open_private(),
-        status: c.hub.files_move_status(),
+        status,
     })
 }
 
