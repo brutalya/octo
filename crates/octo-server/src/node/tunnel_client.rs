@@ -184,7 +184,10 @@ impl Shared {
             while let Some(piece) = data.next().await {
                 // The browser stopped sending: the target must not keep a partial file.
                 let piece = piece.map_err(|_| NetError::Closed)?;
-                within(tokio::time::timeout(stall, w.write(&piece)).await)?;
+                // In pieces, so a large one on a slow link does not count as a stall.
+                for p in piece.chunks(SEND_PIECE) {
+                    within(tokio::time::timeout(stall, w.write(p)).await)?;
+                }
             }
             within(tokio::time::timeout(stall, w.finish()).await)
         };

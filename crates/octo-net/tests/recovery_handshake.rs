@@ -314,6 +314,7 @@ async fn a_removed_device_is_not_let_back_in_by_an_old_admission() {
         node_id: dev.node_id(),
         state: MemberState::Removed,
         stores: false,
+        stores_ts: None,
         ts: 900,
         by: owner.node_id(),
     };
@@ -431,6 +432,7 @@ async fn a_listener_that_refuses_does_not_end_the_search() {
         node_id: dev.node_id(),
         state: MemberState::Removed,
         stores: false,
+        stores_ts: None,
         ts: 900,
         by: owner.node_id(),
     };

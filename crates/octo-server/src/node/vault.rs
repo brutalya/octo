@@ -4,7 +4,7 @@
 //! The pusher runs one task per storage device: after a change of Private, when the device
 //! connects, every `vault_every`, and at once when storage is turned on. It asks which blobs
 //! are missing (`POST missing`), sends each sealed as it streams (`PUT blob/<id>`), then the
-//! sealed index (`PUT index`), and says how far it is (`POST progress`). Files deleted or
+//! sealed index (`PUT index`); meanwhile it says how far it is (`POST progress`). Files deleted or
 //! replaced here stay in the index, marked (`VaultIndex::carry`).
 //!
 //! The keeper takes uploads only while its storage is on, only from a member with full access
@@ -71,8 +71,6 @@ struct Missing {
 struct Progress {
     bytes_done: u64,
     bytes_total: u64,
-    /// The index is in place too.
-    complete: bool,
 }
 
 /// What a keeper answers about its storage (`GET storage`).
@@ -198,10 +196,7 @@ pub(super) async fn serve_vault(
                     bytes_done: p.bytes_done.min(p.bytes_total),
                     bytes_total: p.bytes_total,
                     at: now,
-                    up_to_date_at: match p.complete {
-                        true => Some(now),
-                        false => last.and_then(|(_, l)| l.up_to_date_at),
-                    },
+                    up_to_date_at: last.and_then(|(_, l)| l.up_to_date_at),
                 };
                 store.put_progress(&owner, &p)
             });
@@ -222,23 +217,10 @@ pub(super) async fn serve_vault(
                 Err(e) => vault_reply(e),
             }
         }
-        ("GET", ["storage"]) => {
-            let kept = blocking_vault(move || {
-                let owners = store.progress()?.into_iter();
-                Ok(Kept {
-                    used: store.used()?,
-                    free: store.free()?,
-                    now: now_ms(),
-                    owners: owners
-                        .map(|(owner, progress)| KeptOwner { owner, progress })
-                        .collect(),
-                })
-            });
-            match kept.await {
-                Ok(k) => json_reply(&k),
-                Err(e) => vault_reply(e),
-            }
-        }
+        ("GET", ["storage"]) => match blocking_vault(move || kept(&store)).await {
+            Ok(k) => json_reply(&k),
+            Err(e) => vault_reply(e),
+        },
         ("GET", ["owners"]) => match blocking_vault(move || store.owners()).await {
             Ok(owners) => json_reply(&Owners { owners }),
             Err(e) => vault_reply(e),
@@ -267,7 +249,21 @@ pub(super) async fn serve_vault(
             let Some(size) = size_of(&head.uri).filter(|s| *s <= MAX_INDEX) else {
                 return reply(StatusCode::PAYLOAD_TOO_LARGE, "index too large");
             };
-            take(sh, body, size, move |r| store.put_index(&owner, r, size)).await
+            take(sh, body, size, move |r| {
+                store.put_index(&owner, r, size)?;
+                // The index comes last: with it everything is here.
+                let last = store.progress()?.into_iter().find(|(o, _)| *o == owner);
+                let total = last.map_or(0, |(_, l)| l.bytes_total);
+                let now = now_ms();
+                let p = OwnerProgress {
+                    bytes_done: total,
+                    bytes_total: total,
+                    at: now,
+                    up_to_date_at: Some(now),
+                };
+                store.put_progress(&owner, &p)
+            })
+            .await
         }
         ("PUT", ["blob", id]) => {
             let Some(size) = size_of(&head.uri) else {
@@ -284,6 +280,18 @@ pub(super) async fn serve_vault(
         }
         _ => reply(StatusCode::NOT_FOUND, "not found"),
     }
+}
+
+fn kept(store: &VaultStore) -> Result<Kept, VaultError> {
+    let owners = store.progress()?.into_iter();
+    Ok(Kept {
+        used: store.used()?,
+        free: store.free()?,
+        now: now_ms(),
+        owners: owners
+            .map(|(owner, progress)| KeptOwner { owner, progress })
+            .collect(),
+    })
 }
 
 async fn blocking_vault<T: Send + 'static>(
@@ -460,8 +468,9 @@ impl<R> Drop for Counted<R> {
 #[derive(Clone, Copy, Default)]
 struct Go {
     round: u64,
-    /// Changes when what the storage devices hold is no longer known.
-    epoch: u64,
+    /// Changes when the storage devices are asked again whether they have everything, also when
+    /// nothing changed here: one may have lost files, or been emptied and turned on again.
+    check: u64,
 }
 
 /// Keeps one push task per storage device and tells them when to look again.
@@ -484,19 +493,19 @@ pub(super) async fn vault_loop(sh: Arc<Shared>) {
                 .entry(p)
                 .or_insert_with(|| sh.spawn(push_loop(sh.clone(), p, go.subscribe())));
         }
-        let mut forget = false;
+        let mut check = true;
         tokio::select! {
             _ = tokio::time::sleep(sh.opts.vault_every) => {}
-            _ = sh.vault_go.notified() => {}
-            _ = sh.vault_wake.notified() => forget = true,
+            _ = sh.vault_wake.notified() => {}
             _ = changes.changed() => {
+                check = false;
                 tokio::time::sleep(CHANGE_DEBOUNCE).await;
                 changes.mark_unchanged();
             }
         }
         go.send_modify(|g| {
             g.round += 1;
-            g.epoch += u64::from(forget);
+            g.check += u64::from(check);
         });
     }
 }
@@ -516,6 +525,8 @@ fn stores(sh: &Shared) -> Vec<NodeId> {
 
 /// What a storage device has of this one, as last confirmed.
 struct Held {
+    /// The key it is sealed under.
+    key_id: String,
     digest: String,
     idx: VaultIndex,
 }
@@ -523,13 +534,14 @@ struct Held {
 /// Pushes to `peer` in every round, and again soon when that failed.
 async fn push_loop(sh: Arc<Shared>, peer: NodeId, mut go: watch::Receiver<Go>) {
     let mut held: Option<Held> = None;
-    let mut epoch = go.borrow().epoch;
+    let mut checked = None;
     loop {
         let g = *go.borrow_and_update();
-        if g.epoch != epoch {
-            (epoch, held) = (g.epoch, None);
+        let check = checked != Some(g.check);
+        let ok = push_round(&sh, peer, &mut held, check).await;
+        if ok {
+            checked = Some(g.check);
         }
-        let ok = push_round(&sh, peer, &mut held).await;
         let retry = sh.opts.vault_retry.min(sh.opts.vault_every);
         tokio::select! {
             r = go.changed() => if r.is_err() { return },
@@ -545,8 +557,9 @@ fn digest(key_id: &str, entries: &[VaultEntry]) -> String {
     octo_core::files::private::content_hash(&all)
 }
 
-/// Brings `peer` up to date if it is behind; false when that failed (tried again soon).
-async fn push_round(sh: &Arc<Shared>, peer: NodeId, held: &mut Option<Held>) -> bool {
+/// Brings `peer` up to date if it is behind, or may be (`check`); false when that failed (tried
+/// again soon).
+async fn push_round(sh: &Arc<Shared>, peer: NodeId, held: &mut Option<Held>, check: bool) -> bool {
     let master = match sh.master() {
         Ok(Some(s)) => s,
         // Making or getting the key wakes the loop.
@@ -573,20 +586,31 @@ async fn push_round(sh: &Arc<Shared>, peer: NodeId, held: &mut Option<Held>) -> 
     };
     let now = digest(&key_id, &entries);
     let total = blobs(&entries).values().map(|e| e.size).sum();
-    if held.as_ref().is_some_and(|h| h.digest == now) {
+    // Another key names every blob anew: nothing held under the old one counts.
+    held.take_if(|h| h.key_id != key_id);
+    if !check && held.as_ref().is_some_and(|h| h.digest == now) {
         sh.uploads.update(peer, |u| {
             (u.state, u.reason, u.total) = (UploadState::UpToDate, None, total);
             u.done.store(total, Ordering::Relaxed);
         });
         return true;
     }
-    match push_to(sh, &keys, peer, entries, total, held.as_ref()).await {
+    let same = held.as_ref().is_some_and(|h| h.digest == now);
+    let idx = held.as_ref().map(|h| h.idx.clone());
+    match push_to(sh, &keys, peer, entries, total, idx, same).await {
         Ok(idx) => {
-            *held = Some(Held { digest: now, idx });
+            *held = Some(Held {
+                key_id,
+                digest: now,
+                idx,
+            });
             true
         }
+        // Away, but nothing changed since it had everything.
+        Err(PushError::Node(NodeError::Unreachable)) if same => false,
         Err(e) => {
             eprintln!("octo: vault to {peer}: {e}");
+            *held = None;
             let full = {
                 let g = sh.members.read().unwrap_or_else(|e| e.into_inner());
                 g.get(&peer).is_some_and(|m| m.in_private())
@@ -661,38 +685,21 @@ impl PushError {
     }
 }
 
-/// Sends what `peer` lacks of `entries`, then the index; the index it has now. `held`: what it
-/// has for sure, not asked about again.
+/// Sends what `peer` lacks of `entries`, then the index; the index it has now. `held`: the index
+/// it had last, which lists the `same` entries or others.
 async fn push_to(
     sh: &Arc<Shared>,
     keys: &Arc<VaultKeys>,
     peer: NodeId,
     entries: Vec<VaultEntry>,
     total: u64,
-    held: Option<&Held>,
+    held: Option<VaultIndex>,
+    same: bool,
 ) -> Result<VaultIndex, PushError> {
     let owner = sh.key.node_id().to_string();
-    let prev = match held {
-        Some(h) => Some(h.idx.clone()),
-        None => match super::restore::fetch_index(sh, peer, keys, &owner).await {
-            Ok(i) => Some(i),
-            // Nothing there yet, or sealed under a phrase replaced since.
-            Err(NodeError::NoVault | NodeError::VaultSealed) => None,
-            Err(NodeError::VaultRefused) => return Err(PushError::Refused(403)),
-            Err(e) => return Err(e.into()),
-        },
-    };
     let by_blob = blobs(&entries);
-    let known: HashSet<&str> = held
-        .iter()
-        .flat_map(|h| h.idx.entries.iter())
-        .map(|e| e.blob.as_str())
-        .collect();
-    let ask: Vec<String> = by_blob
-        .keys()
-        .filter(|id| !known.contains(**id))
-        .map(|id| id.to_string())
-        .collect();
+    // Everything is asked about every time: the index must not name what is not there.
+    let ask: Vec<String> = by_blob.keys().map(|id| id.to_string()).collect();
     // An empty list is asked too: it tells whether the device takes uploads.
     let mut missing = Vec::new();
     for batch in ask.chunks(BATCH).chain(ask.is_empty().then_some(&[][..])) {
@@ -708,6 +715,27 @@ async fn push_to(
                 .filter_map(|id| by_blob.get(id.as_str()).copied()),
         );
     }
+    // One that lost a file it had is not what it was: its own index says what it has.
+    let held = held.filter(|h| {
+        let had: HashSet<&str> = h.entries.iter().map(|e| e.blob.as_str()).collect();
+        !missing.iter().any(|e| had.contains(e.blob.as_str()))
+    });
+    let prev = match held {
+        // Without files there is nothing it could lack: only its index tells.
+        Some(i) if same && !ask.is_empty() => {
+            sh.uploads.update(peer, |u| u.total = total);
+            sh.uploads.complete(peer);
+            return Ok(i);
+        }
+        Some(i) if !same => Some(i),
+        _ => match super::restore::fetch_index(sh, peer, keys, &owner).await {
+            Ok(i) => Some(i),
+            // Nothing there yet, or sealed under a phrase replaced since.
+            Err(NodeError::NoVault | NodeError::VaultSealed) => None,
+            Err(NodeError::VaultRefused) => return Err(PushError::Refused(403)),
+            Err(e) => return Err(e.into()),
+        },
+    };
     let lacks: u64 = missing.iter().map(|e| e.size).sum();
     let done = Arc::new(AtomicU64::new(total.saturating_sub(lacks)));
     sh.uploads.update(peer, |u| {
@@ -718,6 +746,7 @@ async fn push_to(
             done: done.clone(),
         }
     });
+    let stop = tokio::sync::Notify::new();
     let send = async {
         let mut changed = false;
         for e in missing {
@@ -737,13 +766,22 @@ async fn push_to(
     };
     let tell = async {
         loop {
-            tell_progress(sh, peer, &done, total, false).await;
-            tokio::time::sleep(TELL_EVERY).await;
+            tell_progress(sh, peer, &done, total).await;
+            tokio::select! {
+                _ = tokio::time::sleep(TELL_EVERY) => {}
+                _ = stop.notified() => return,
+            }
         }
     };
+    tokio::pin!(tell);
     tokio::select! {
-        r = send => r?,
-        () = tell => {}
+        r = send => {
+            r?;
+            // The last word goes out before the index, which says that all is there.
+            stop.notify_one();
+            tell.await;
+        }
+        () = &mut tell => {}
     }
     let mut idx = VaultIndex {
         owner,
@@ -758,22 +796,14 @@ async fn push_to(
     let uri = format!("index?size={}", sealed.len());
     call(sh, peer, "PUT", &uri, Body::from(sealed)).await?;
     sh.uploads.complete(peer);
-    tell_progress(sh, peer, &done, total, true).await;
     Ok(idx)
 }
 
 /// Tells `peer` how far this device's upload is. Only for show: an older one refuses it.
-async fn tell_progress(
-    sh: &Arc<Shared>,
-    peer: NodeId,
-    done: &AtomicU64,
-    total: u64,
-    complete: bool,
-) {
+async fn tell_progress(sh: &Arc<Shared>, peer: NodeId, done: &AtomicU64, total: u64) {
     let p = Progress {
         bytes_done: done.load(Ordering::Relaxed).min(total),
         bytes_total: total,
-        complete,
     };
     if let Ok(b) = json(&p) {
         let _ = call(sh, peer, "POST", "progress", b).await;
@@ -893,17 +923,23 @@ async fn call(
 // ---------------------------------------------------------------- what the UI asks
 
 impl Node {
-    /// The Private storage of member `keeper`: its space, and how far every owner is. Answers
-    /// with this device's own upload when the keeper cannot be reached.
+    /// The Private storage of `keeper` (a member, or this device): its space, and how far every
+    /// owner is. Answers with this device's own upload when the keeper cannot be reached.
     pub async fn vault_storage(&self, keeper: &str) -> Result<StorageView, NodeError> {
-        let (peer, on) = self.sh.storage_member(keeper)?;
-        let kept = match call(&self.sh, peer, "GET", "storage", Body::empty()).await {
-            Ok(b) => serde_json::from_slice::<Kept>(&b).ok(),
-            Err(_) => None,
-        };
         let me = self.node_id();
+        let here = keeper == me.to_string();
+        let (peer, on) = self.sh.storage_member(keeper)?;
+        let kept = if here {
+            let store = self.sh.vault_store();
+            blocking_vault(move || kept(&store)).await.ok()
+        } else {
+            match call(&self.sh, peer, "GET", "storage", Body::empty()).await {
+                Ok(b) => serde_json::from_slice::<Kept>(&b).ok(),
+                Err(_) => None,
+            }
+        };
         let mut owners = Vec::new();
-        if on {
+        if on && !here {
             let (up, at) = self.sh.uploads.of(&peer);
             let (state, reason, total, done) = match &up {
                 Some(u) => (
@@ -945,11 +981,19 @@ impl Node {
         })
     }
 
-    /// Deletes everything `keeper` stored for the others; only while its storage is off.
+    /// Deletes everything `keeper` (a member, or this device) stored for the others; only while
+    /// its storage is off. Out of the network a device can still do so for itself.
     pub async fn vault_delete_stored(&self, keeper: &str) -> Result<(), NodeError> {
         let (peer, on) = self.sh.storage_member(keeper)?;
         if on {
             return Err(NodeError::StorageOn);
+        }
+        if peer == self.node_id() {
+            let store = self.sh.vault_store();
+            return blocking_vault(move || store.clear()).await.map_err(|e| {
+                eprintln!("octo: deleting the vault: {e}");
+                NodeError::Internal
+            });
         }
         match call(&self.sh, peer, "DELETE", "stored", Body::empty()).await {
             Ok(_) => Ok(()),
@@ -962,10 +1006,14 @@ impl Node {
 }
 
 impl Shared {
-    /// Member `keeper` and whether its storage is on; only for a device with full access.
+    /// Member `keeper` and whether its storage is on; only for a device with full access. Any
+    /// device may ask about itself.
     fn storage_member(&self, keeper: &str) -> Result<(NodeId, bool), NodeError> {
         let peer = NodeId::parse(keeper).map_err(|_| NodeError::UnknownNode)?;
         let g = self.members.read().unwrap_or_else(|e| e.into_inner());
+        if peer == self.key.node_id() {
+            return Ok((peer, g.stores_here()));
+        }
         if g.is_guest() {
             return Err(NodeError::NotMine);
         }

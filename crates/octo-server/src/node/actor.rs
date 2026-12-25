@@ -658,7 +658,7 @@ impl Actor {
             self.send_ctl(peer, &c).await;
         }
         if self.sh.membership().get(&peer).is_some_and(|m| m.stores) {
-            self.sh.vault_go.notify_one();
+            self.sh.vault_wake.notify_one();
         }
         // After the decision log, so the peer knows it is in Private when the key comes.
         // Devices let in with the phrase here, for a peer that has not heard of them.

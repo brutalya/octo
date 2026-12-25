@@ -3479,7 +3479,8 @@ async fn wait_vault(
     let keys = octo_core::vault::VaultKeys::from_master(&phrase.master_key());
     let store = octo_core::vault::VaultStore::new(&keeper.dir.path().join("vault"));
     let mut last = None;
-    for _ in 0..150 {
+    // Ends as soon as it is there; the limit leaves room for megabytes on a busy machine.
+    for _ in 0..450 {
         if let Ok(Some(sealed)) = store.index(owner) {
             let idx = keys.open_index(owner, &sealed).unwrap();
             if done(&idx) {
@@ -3915,7 +3916,9 @@ async fn stored_files_are_deleted_only_by_their_own_request() {
     println!("[Step 1/4] not while c stores");
     let (s, v) = a.json("DELETE", &uri, None).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    println!("[Step 2/4] not by a device without access, nor by c for itself through a");
+    let (s, v) = c.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    println!("[Step 2/4] not by a device without access");
     assert_eq!(set_storage(&a, &id_c, false).await, StatusCode::NO_CONTENT);
     wait_own_storage(&c, false).await;
     assert_eq!(set_private(&a, &id_b, "none").await, StatusCode::NO_CONTENT);
@@ -3927,8 +3930,6 @@ async fn stored_files_are_deleted_only_by_their_own_request() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = c.json("DELETE", &uri, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(set_storage(&c, &id_a, true).await, StatusCode::FORBIDDEN);
     println!("[Step 3/4] refused, so it is all there");
@@ -3943,6 +3944,77 @@ async fn stored_files_are_deleted_only_by_their_own_request() {
     let (s, _) = c.json("POST", "/api/network/leave", None).await;
     assert!(s.is_success());
     assert!(vault.join(&id_a).join("index").is_file());
+    println!("[Extra] where nobody else can reach it, c sees and deletes it itself");
+    let (s, v) = c
+        .json("GET", &format!("/api/vault/{id_c}/storage"), None)
+        .await;
+    assert_eq!((s, &v["on"]), (StatusCode::OK, &json!(false)), "{v}");
+    assert!(v["used"].as_u64().unwrap() > 0, "{v}");
+    let (s, v) = c.json("DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert!(!vault.exists());
+}
+
+#[tokio::test]
+async fn a_storage_device_that_lost_its_files_gets_them_again() {
+    use octo_core::storage::Space;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    fa.write(Space::Private, "one.txt", b"one").unwrap();
+    fa.write(Space::Private, "two.txt", b"two").unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 2).await;
+    println!("[Step 1/2] a file is lost while c runs, and a changes another one");
+    let vault = c.dir.path().join("vault").join(&id_a);
+    std::fs::remove_file(vault.join("blobs").join(&idx.entries[0].blob)).unwrap();
+    fa.write(Space::Private, "three.txt", b"three").unwrap();
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 3).await;
+    for e in &idx.entries {
+        vault_plain(&c, &id_a, &words, &e.blob);
+    }
+    println!("[Step 2/2] all of it is lost while c is away, and nothing changes on a");
+    let dir = take_offline(c);
+    std::fs::remove_dir_all(&vault).unwrap();
+    let blobs = vault.join("blobs");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join("tmp-cut"), b"half").unwrap();
+    let c = restart(dir).await;
+    assert!(!blobs.join("tmp-cut").exists(), "left by a crash");
+    let idx = wait_vault(&c, &id_a, &words, |i| i.entries.len() == 3).await;
+    for e in &idx.entries {
+        vault_plain(&c, &id_a, &words, &e.blob);
+    }
+}
+
+#[tokio::test]
+async fn a_new_phrase_right_after_a_change_marks_nothing_as_removed() {
+    use octo_core::storage::Space;
+    let (a, _b, c, _id_b, id_c, words) = trio_with_phrase().await;
+    let id_a = a.id().await;
+    let fa = a.hub.files();
+    fa.write(Space::Private, "one.txt", b"one").unwrap();
+    assert_eq!(set_storage(&a, &id_c, true).await, StatusCode::NO_CONTENT);
+    wait_vault(&c, &id_a, &words, |i| i.entries.len() == 1).await;
+    fa.write(Space::Private, "two.txt", b"two").unwrap();
+    let (words, _) = replace_phrase(&a).await;
+    let keys = octo_core::vault::VaultKeys::from_master(
+        &octo_core::recovery::Phrase::parse(&words.join(" "))
+            .unwrap()
+            .master_key(),
+    );
+    let store = octo_core::vault::VaultStore::new(&c.dir.path().join("vault"));
+    for _ in 0..150 {
+        if let Ok(Some(sealed)) = store.index(&id_a)
+            && let Ok(idx) = keys.open_index(&id_a, &sealed)
+            && idx.entries.len() == 2
+        {
+            assert!(idx.gone.is_empty(), "{:?}", idx.gone);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the vault never came under the new phrase");
 }
 
 #[tokio::test]

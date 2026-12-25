@@ -384,6 +384,35 @@ impl VaultStore {
         }
     }
 
+    /// Deletes what uploads cut off by a crash left (`tmp-*`). Only before any upload runs.
+    pub fn sweep(&self) -> Result<(), VaultError> {
+        let list = |dir: &Path| match std::fs::read_dir(dir) {
+            Ok(rd) => rd.collect::<io::Result<Vec<_>>>(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(vec![])
+            }
+            Err(e) => Err(e),
+        };
+        for owner in list(&self.root)? {
+            if !valid_owner(&owner.file_name().to_string_lossy()) {
+                continue;
+            }
+            let mut files = list(&owner.path())?;
+            files.extend(list(&owner.path().join("blobs"))?);
+            for f in files {
+                if f.file_name().to_string_lossy().starts_with("tmp-") {
+                    std::fs::remove_file(f.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes every vault kept here.
     pub fn clear(&self) -> Result<(), VaultError> {
         match std::fs::remove_dir_all(&self.root) {

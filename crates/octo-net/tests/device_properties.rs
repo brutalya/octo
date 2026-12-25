@@ -120,6 +120,7 @@ fn old_guest_file(p: &std::path::Path, me: &NodeKey, members: &[(&NodeKey, &str)
         node_id: me.node_id(),
         state: MemberState::Public,
         stores: false,
+        stores_ts: None,
         ts: 0,
         by: host.node_id(),
     };
@@ -151,6 +152,7 @@ fn a_guest_paired_before_properties_still_hears_its_host() {
         node_id: me.node_id(),
         state: MemberState::Full,
         stores: false,
+        stores_ts: None,
         ts: 5,
         by: host.node_id(),
     };
@@ -250,6 +252,7 @@ fn a_guest_serves_no_private_but_follows_who_manages() {
         node_id: me.node_id(),
         state: octo_net::membership::MemberState::Public,
         stores: false,
+        stores_ts: None,
         ts: 10,
         by: id,
     };
@@ -283,6 +286,7 @@ fn a_guest_still_hears_what_private_it_holds() {
         node_id: me.node_id(),
         state: octo_net::membership::MemberState::Public,
         stores: false,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -312,6 +316,7 @@ fn stores_is_a_network_wide_decision_that_gives_no_plaintext_private() {
         node_id: vps.node_id(),
         state: MemberState::Public,
         stores: true,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -351,6 +356,7 @@ fn an_older_node_reads_a_stores_decision_as_a_guest() {
         node_id: vps.node_id(),
         state,
         stores,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -378,6 +384,7 @@ fn a_demoted_device_may_pass_on_its_own_demotion() {
         node_id: b.node_id(),
         state: MemberState::Public,
         stores: true,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -394,6 +401,7 @@ fn a_storing_device_decides_nothing_and_cannot_raise_itself() {
         node_id: me.node_id(),
         state: MemberState::Public,
         stores: true,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -409,6 +417,7 @@ fn a_storing_device_decides_nothing_and_cannot_raise_itself() {
         node_id: other.node_id(),
         state: MemberState::Public,
         stores: true,
+        stores_ts: None,
         ts: 10,
         by: other.node_id(),
     };
@@ -473,6 +482,7 @@ fn a_full_storing_device_is_no_guest() {
         node_id: me.node_id(),
         state: MemberState::Full,
         stores: true,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -489,6 +499,7 @@ fn a_decision_heard_through_an_older_node_first_still_gets_its_storage() {
         node_id: c.node_id(),
         state: MemberState::Full,
         stores: true,
+        stores_ts: None,
         ts: 10,
         by: host.node_id(),
     };
@@ -535,4 +546,109 @@ fn storage_survives_a_reload_and_old_files_keep_their_meaning() {
     assert_eq!((a.in_private(), a.stores), (true, true));
     let b = m.get(&b.node_id()).unwrap();
     assert_eq!((b.in_private(), b.stores), (false, true));
+}
+
+/// Applies `log` in the given order at a device that knows `b` and `c`.
+fn after(log: &[&Change], from: &NodeKey, m: &Membership, c: &NodeKey) -> (bool, bool, bool) {
+    let mut m = m.detached();
+    for x in log {
+        m.apply_change(&from.node_id(), x).unwrap();
+    }
+    let id = c.node_id();
+    let now = m.get(&id);
+    (
+        m.is_removed(&id),
+        now.is_some_and(|x| x.in_private()),
+        now.is_some_and(|x| x.stores),
+    )
+}
+
+#[test]
+fn turning_storage_on_never_gives_back_an_access_taken_meanwhile() {
+    // b has not heard that the host took c out, and turns c's storage on later.
+    for (taken, state) in [(false, MemberState::Public), (true, MemberState::Removed)] {
+        let (m, _me, host, b, c) = with_members();
+        let mut at_b = m.detached();
+        let full = at_b
+            .record_local(host.node_id(), &c.node_id(), MemberState::Full, 10)
+            .unwrap()
+            .unwrap();
+        let mut at_host = at_b.detached();
+        let down = at_host
+            .record_local(host.node_id(), &c.node_id(), state, 100)
+            .unwrap()
+            .unwrap();
+        let on = at_b
+            .record_storage(b.node_id(), &c.node_id(), true, 200)
+            .unwrap()
+            .unwrap();
+        println!("[Step] {state:?}: in either order c stays without access");
+        for log in [[&full, &down, &on], [&full, &on, &down]] {
+            let (removed, access, _) = after(&log, &host, &m, &c);
+            assert_eq!((removed, access), (taken, false), "{log:?}");
+        }
+    }
+}
+
+#[test]
+fn storage_of_a_full_device_goes_on_and_off_everywhere() {
+    let (m, me, host, b, c) = with_members();
+    let id = c.node_id();
+    let mut at = m.detached();
+    let mut log = vec![
+        at.record_local(b.node_id(), &id, MemberState::Full, 10)
+            .unwrap()
+            .unwrap(),
+    ];
+    for (on, ts) in [(true, 20), (false, 15), (true, 30)] {
+        // 15: a clock behind the last decision.
+        log.push(
+            at.record_storage(b.node_id(), &id, on, ts)
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let all: Vec<&Change> = log.iter().collect();
+    println!("[Step 1/3] each step is taken, and any order ends the same");
+    assert_eq!(after(&all[..2], &host, &m, &c), (false, true, true));
+    assert_eq!(after(&all[..3], &host, &m, &c), (false, true, false));
+    assert_eq!(after(&all, &host, &m, &c), (false, true, true));
+    let back: Vec<&Change> = log.iter().rev().collect();
+    assert_eq!(after(&back, &host, &m, &c), (false, true, true));
+    println!("[Step 2/3] an older node passes the last one on without storage: nothing changes");
+    let mut old = serde_json::to_value(&log[3]).unwrap();
+    old.as_object_mut().unwrap().remove("stores");
+    old.as_object_mut().unwrap().remove("stores_ts");
+    let old: Change = serde_json::from_value(old).unwrap();
+    assert_eq!(after(&[&log[3], &old], &host, &m, &c), (false, true, true));
+    println!("[Step 3/3] the device itself hears it as its own state");
+    let mut own = Membership::ephemeral(NetworkKey::generate());
+    let mut h = Member::new(host.public(), "host");
+    h.private = PrivateAccess::Full;
+    own.add(h).unwrap();
+    own.set_me(id);
+    let _ = me;
+    for (x, want) in log.iter().zip([false, true, false, true]) {
+        assert!(own.apply_own(&host.node_id(), x).unwrap());
+        assert!(!own.is_guest());
+        assert_eq!(own.stores_here(), want);
+    }
+}
+
+#[test]
+fn storage_of_a_device_that_let_itself_in_is_taken_but_not_its_access() {
+    // The access of a recovered device is its own decision, believed only from its admission;
+    // whether it stores is decided by another device and travels in the log.
+    let (m, _me, host, _b, c) = with_members();
+    let on = Change {
+        node_id: c.node_id(),
+        state: MemberState::Full,
+        stores: true,
+        stores_ts: Some(20),
+        ts: 10,
+        by: c.node_id(),
+    };
+    assert_eq!(after(&[&on], &host, &m, &c), (false, false, true));
+    println!("[Step] c cannot say so itself");
+    assert_eq!(after(&[&on], &c, &m, &c), (false, false, false));
 }

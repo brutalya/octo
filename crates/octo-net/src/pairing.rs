@@ -1073,6 +1073,7 @@ impl JoinPending {
                 MemberState::Public
             },
             stores: false,
+            stores_ts: None,
             ts: 0,
             by: host.node_id,
         };
@@ -1223,7 +1224,7 @@ pub fn handle_control(
             {
                 Some(c) => {
                     if membership.apply_change(from, c)? {
-                        out.changed.push((c.node_id, c.state));
+                        out.changed.push((c.node_id, state_of(membership, c)));
                     }
                 }
                 None => apply_announcement_with(membership, from, member, change.as_ref())?,
@@ -1247,6 +1248,11 @@ pub fn handle_control(
     Ok(out)
 }
 
+/// The access on record after `c` was taken (of `c` only its storage may have been newer).
+fn state_of(m: &Membership, c: &Change) -> MemberState {
+    m.change_of(&c.node_id).map_or(c.state, |x| x.state)
+}
+
 /// One decision from `from`: about this device it is its own state, else about a member.
 fn apply_record(
     membership: &mut Membership,
@@ -1257,7 +1263,7 @@ fn apply_record(
     if membership.is_me(&c.node_id) {
         out.own_changed |= membership.apply_own(from, c)?;
     } else if membership.apply_change(from, c)? {
-        out.changed.push((c.node_id, c.state));
+        out.changed.push((c.node_id, state_of(membership, c)));
     }
     Ok(())
 }

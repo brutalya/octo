@@ -583,6 +583,7 @@ async fn exchange(
             node_id: own,
             state: MemberState::Full,
             stores: false,
+            stores_ts: None,
             ts: a.ts,
             by: own,
         },

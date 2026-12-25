@@ -324,11 +324,9 @@ struct Shared {
     draft: Mutex<Option<octo_core::recovery::Phrase>>,
     /// `vault/`: the vaults this device keeps for others. Only their own request deletes them.
     vault_root: std::path::PathBuf,
-    /// Wakes the vault pusher when what a storage device holds is no longer known (storage was
-    /// turned on or off, another key): each is asked again.
+    /// Wakes the vault pusher to ask every storage device again (storage turned on or off, one
+    /// is connected, another key).
     vault_wake: tokio::sync::Notify,
-    /// Wakes it to try again (a storage device is connected).
-    vault_go: tokio::sync::Notify,
     /// How far this device's upload to each storage device is.
     uploads: vault::Uploads,
     /// Whether this device answers for the recovery phrase on its recovery address.
@@ -611,12 +609,15 @@ impl Node {
             draft: Mutex::new(None),
             vault_root: data_dir.join("vault"),
             vault_wake: tokio::sync::Notify::new(),
-            vault_go: tokio::sync::Notify::new(),
             uploads: vault::Uploads::load(&data_dir.join("vault-uploads.json")),
             listens: std::sync::atomic::AtomicBool::new(false),
             recovering: std::sync::atomic::AtomicBool::new(false),
             restore: Mutex::new(None),
         });
+        // Uploads cut off by a crash; none runs yet.
+        if let Err(e) = octo_core::vault::VaultStore::new(&sh.vault_root).sweep() {
+            eprintln!("octo: cleaning up the vault: {e}");
+        }
         // A device that held the master key before the recovery key existed learns it here.
         sh.sync_recovery();
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
@@ -859,9 +860,11 @@ impl Node {
             if was == (trust, stores) {
                 return Ok(());
             }
-            let change = g
-                .record(me, &peer, trust.into(), stores, now_ms())?
-                .ok_or(NodeError::UnknownNode)?;
+            let change = match was.0 == trust {
+                true => g.record_storage(me, &peer, stores, now_ms())?,
+                false => g.record(me, &peer, trust.into(), stores, now_ms())?,
+            };
+            let change = change.ok_or(NodeError::UnknownNode)?;
             let mut to: Vec<NodeId> = managing_members(&g)
                 .into_iter()
                 .filter(|x| *x != peer)

@@ -83,6 +83,7 @@ fn a_storing_device_still_takes_the_recovery_key() {
         node_id: me.node_id(),
         state: MemberState::Public,
         stores: true,
+        stores_ts: None,
         ts: 5,
         by: host.node_id(),
     };
