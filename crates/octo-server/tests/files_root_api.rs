@@ -546,3 +546,47 @@ async fn open_with_says_why_it_failed_or_is_not_there() {
     let r = call(&app, "POST", OPEN_WITH, Some(body)).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_files_opened_at_once_do_not_take_each_others_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = hub_at(tmp.path());
+    let private = octo_core::storage::Space::Private;
+    put(&hub, private, "one.pdf", "one");
+    put(&hub, private, "two.pdf", "two");
+    let folders = NativeFolders {
+        open_with: Some(OpenWith {
+            dir: tmp.path().join("open"),
+            show: Arc::new(|p: &Path, fail| {
+                // the other request gets its chance to remove this copy
+                std::thread::sleep(Duration::from_millis(150));
+                let there = fs::read_to_string(p).map_err(|e| e.to_string())?;
+                if fail { Err(there) } else { Ok(()) }
+            }),
+        }),
+        ..Default::default()
+    };
+    let app = octo_server::app(
+        hub,
+        AppConfig {
+            folders,
+            ..Default::default()
+        },
+    );
+    ok_json(
+        &app,
+        "PATCH",
+        "/api/settings",
+        Some(json!({"open_private": true})),
+    )
+    .await;
+    let one = json!({"space": "private", "path": "one.pdf", "choose": true});
+    let two = json!({"space": "private", "path": "two.pdf"});
+    let (a, b) = tokio::join!(
+        call(&app, "POST", OPEN_WITH, Some(one)),
+        call(&app, "POST", OPEN_WITH, Some(two)),
+    );
+    // this one is refused by the app, but its copy was there
+    assert_eq!(json_of(a).await["error"], "one");
+    assert_eq!(b.status(), StatusCode::OK);
+}

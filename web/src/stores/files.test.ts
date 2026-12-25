@@ -577,6 +577,15 @@ describe('files Octo has no preview for', () => {
     expect(useFilesStore.getState().preview).toBeNull();
   });
 
+  it('are opened once by a double tap', async () => {
+    const f = setup(zip);
+    const { open } = useFilesStore.getState();
+    await Promise.all([open('public', 'b.zip'), open('public', 'b.zip')]);
+    expect(posted(f, OPEN)).toHaveLength(1);
+    await open('public', 'b.zip');
+    expect(posted(f, OPEN)).toHaveLength(2);
+  });
+
   it('stay here where other apps may not have them', async () => {
     const f = setup(zip);
     await useFilesStore.getState().open('private', 'a.zip');

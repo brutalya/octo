@@ -189,11 +189,24 @@ export const useFilesStore = create<FilesState>((set, get) => {
     setPreview({ space, path, text });
   };
 
+  /** Paths on their way to another app (a large Private file takes a while): a second tap waits. */
+  const opening = new Set<string>();
+  const inApp = async (space: Space, path: string, share: ShareFileRef | undefined, choose: boolean) => {
+    const key = `${space}/${path}`;
+    if (opening.has(key)) return;
+    opening.add(key);
+    try {
+      await api.openWith({ space, path, share }, choose);
+    } finally {
+      opening.delete(key);
+    }
+  };
+
   /** Shows a file of this device here, or in another app if Octo has no preview for it. */
   const show = async (space: Space, path: string, share?: ShareFileRef) => {
     if (get().otherApps[space] && !IMAGE_RE.test(path)) {
       const start = share ? api.shareHead(share.id, share.fid, HEAD_BYTES) : api.fileHead(space, path, HEAD_BYTES);
-      if (isBinary(path, await start)) return api.openWith({ space, path, share }, false);
+      if (isBinary(path, await start)) return inApp(space, path, share, false);
     }
     await showBlob(space, path, () => (share ? api.shareContent(share.id, share.fid) : api.fileBlobOn(null, space, path)));
   };
@@ -298,7 +311,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
         // not answered: keep what is known
       }
     },
-    openInApp: (space, path, share) => run(() => api.openWith({ space, path, share }, true)),
+    openInApp: (space, path, share) => run(() => inApp(space, path, share, true)),
     closePreview: () => setPreview(null),
     others: { private: [], public: [] },
     retry: (ids) => {

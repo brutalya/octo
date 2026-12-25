@@ -114,7 +114,7 @@ struct Ctx {
     hub: Shared,
     node: Option<Arc<Node>>,
     folders: NativeFolders,
-    /// One file is opened at a time: the copy made for it replaces the last one.
+    /// Held while a Private file is copied and handed over.
     opening: Arc<Mutex<()>>,
 }
 
@@ -214,32 +214,29 @@ async fn open_with(State(c): State<Ctx>, Json(b): Json<OpenWithBody>) -> Respons
         let msg = "Private files are not opened in other apps; allow it in Settings, Files";
         return (StatusCode::FORBIDDEN, Json(json!({"error": msg}))).into_response();
     }
-    let opened = if private {
-        private_copy(&c, &b, app.dir.clone()).await
-    } else {
-        let (files, path) = (c.hub.files().clone(), b.path.clone());
-        blocking(move || files.public_path(&path)).await
-    };
-    let path = match opened {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
-    };
-    let choose = b.choose;
-    let shown = native(move || {
-        (app.show)(&path, choose).inspect_err(|_| {
-            if private && let Err(e) = drop_plain_copies(&app.dir) {
-                eprintln!("octo: cannot remove the copy of a file: {e}");
-            }
-        })
-    });
-    match shown.await {
+    if private {
+        return match open_private(&c, b, app).await {
+            Ok(r) => r,
+            Err(e) => e.into_response(),
+        };
+    }
+    let files = c.hub.files().clone();
+    match blocking(move || files.public_path(&b.path)).await {
+        Ok(path) => shown(native(move || (app.show)(&path, b.choose)).await),
+        Err(e) => e.into_response(),
+    }
+}
+
+fn shown(r: Result<(), Box<Response>>) -> Response {
+    match r {
         Ok(()) => Json(json!({})).into_response(),
         Err(r) => *r,
     }
 }
 
-/// Decrypts a Private file for the other app.
-async fn private_copy(c: &Ctx, b: &OpenWithBody, dir: PathBuf) -> Result<PathBuf, ApiError> {
+/// Decrypts a Private file and opens the copy. One at a time, until the other app has it: the
+/// next copy replaces this one.
+async fn open_private(c: &Ctx, b: OpenWithBody, app: OpenWith) -> Result<Response, ApiError> {
     let name = b.path.rsplit('/').next().unwrap_or_default().to_string();
     if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '\0']) {
         return Err(CoreError::Invalid("bad file name").into());
@@ -250,16 +247,29 @@ async fn private_copy(c: &Ctx, b: &OpenWithBody, dir: PathBuf) -> Result<PathBuf
             node.share_content(&s.id, &s.fid).await?
         }
         None => {
-            let (files, path) = (c.hub.files().clone(), b.path.clone());
-            blocking(move || files.open_read(Space::Private, &path)).await?
+            let files = c.hub.files().clone();
+            blocking(move || files.open_read(Space::Private, &b.path)).await?
         }
     };
     let opening = c.opening.clone();
-    blocking(move || {
+    let r = native(move || {
         let _one = opening.lock().unwrap_or_else(|e| e.into_inner());
-        plain_copy(&dir, &name, size, &mut reader)
+        let path = match plain_copy(&app.dir, &name, size, &mut reader) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        (app.show)(&path, b.choose).inspect_err(|_| {
+            if let Err(e) = drop_plain_copies(&app.dir) {
+                eprintln!("octo: cannot remove the copy of a file: {e}");
+            }
+        })?;
+        Ok(Ok(()))
+    });
+    Ok(match r.await {
+        Ok(Ok(())) => shown(Ok(())),
+        Ok(Err(e)) => return Err(e.into()),
+        Err(r) => shown(Err(r)),
     })
-    .await
 }
 
 async fn check(State(c): State<Ctx>, Json(b): Json<PathBody>) -> ApiResult<Json<FilesRootCheck>> {
