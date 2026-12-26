@@ -257,6 +257,14 @@ impl AnySpace<'_> {
         }
     }
 
+    /// Content that is here belongs here, unless the user removed it.
+    pub fn keep_here(&self, hashes: &[String]) -> Result<(), FilesError> {
+        match self {
+            Self::Public(s, d) => s.keep_here(d, hashes),
+            Self::Private(p) => p.keep_here(hashes),
+        }
+    }
+
     pub fn stored(&self, hashes: &[String]) -> Result<(), FilesError> {
         match self {
             Self::Public(s, d) => s.stored(d, hashes),

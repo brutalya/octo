@@ -267,7 +267,7 @@ impl PrivateSpace {
         Ok(true)
     }
 
-    /// Auto-sync of Private comes with step 6 of `docs/files.md`; the engine has it already.
+    /// Whether every file belongs on this device, but those the user removed from it.
     pub fn set_autosync(&self, on: bool) -> Result<(), FilesError> {
         self.with(|st, _| {
             st.engine.set_autosync(on);
@@ -766,7 +766,7 @@ impl PrivateSpace {
     }
 
     /// See [`Engine::keep_here`].
-    pub(super) fn keep_here(&self, hashes: &[String]) -> Result<(), FilesError> {
+    pub fn keep_here(&self, hashes: &[String]) -> Result<(), FilesError> {
         self.with(|st, _| {
             st.engine.keep_here(hashes, now_ms());
             Ok(())

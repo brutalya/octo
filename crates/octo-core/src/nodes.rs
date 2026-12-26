@@ -134,6 +134,8 @@ pub struct SpaceEntry {
 pub struct SpaceList {
     /// False while the folder of this device is away (an unplugged drive).
     pub available: bool,
+    /// Files that belong on this device wait: there is no space for them.
+    pub no_space: bool,
     pub entries: Vec<SpaceEntry>,
     /// Ids of the members with an older Octo, whose files come from their own list.
     pub older: Vec<String>,

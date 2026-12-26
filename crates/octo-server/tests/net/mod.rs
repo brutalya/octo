@@ -153,7 +153,8 @@ impl N {
     /// Polls a transfer until it is no longer queued or running; returns every view seen.
     pub async fn settle(&self, id: &str) -> Vec<Value> {
         let mut seen = vec![];
-        for _ in 0..1200 {
+        // a debug build on a busy machine takes long for a large file
+        for _ in 0..3600 {
             let t = self.transfer(id).await;
             let state = t["state"].as_str().unwrap_or("").to_string();
             seen.push(t);

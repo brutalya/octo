@@ -1,6 +1,6 @@
 # Files: rules, storage and plan
 
-Accepted by the owner on 2026-12-25. Steps 1 to 5 are built: both spaces work by these rules, see [Public as built](#public-as-built) and [Private as built](#private-as-built). Auto-sync for Private follows in step 6.
+Accepted by the owner on 2026-12-25. All steps are built: both spaces work by these rules, see [Public as built](#public-as-built) and [Private as built](#private-as-built).
 
 ## Rules
 
@@ -30,7 +30,7 @@ A file moves between the spaces only by an explicit action. Every read of Privat
 
 - **Private access**: on or off. Replaces the three levels (`none`, `stores`, `full`).
 - **Storage**: Public and Private, two switches, independent of access. Changing access never touches stored data.
-- **Auto-sync**: per space, set on the device itself, off by default.
+- **Auto-sync**: per space, set on the device itself, off by default (`public_sync`, `private_sync`). Every file comes by itself, but those the user removed from this device. Free space is checked before each file; while files do not fit, the list says so (`no_space`) and they are tried again. Turned off, what is here stays, and a device that holds a file still gets its next versions.
 - **Period for deleted files and replaced versions**: one value for the network: none, 7, 30 (default) or 90 days.
 
 Access, storage and the period are network-wide records: newest wins, set only by devices with Private access. On the wire Private storage stays `stores: true` next to `state`: `state: public, stores: true` is what the `stores` level writes today, so those devices become "no access, Private storage on" and nothing is uploaded again. Older nodes ignore `stores` next to `full`.
@@ -104,6 +104,7 @@ One engine in `octo-core` (`files/engine`), without network, disk or UI, for bot
 ## Compatibility
 
 - A node says which file engine it speaks. An older one is read as a plain holder through today's routes, and nothing is deleted or replaced on it automatically.
+- The routes for an older one (`node/sync.rs`, Public only) stay as long as 0.2.27 is supported.
 - Private is exchanged only between devices with this version or a newer one: an older one neither gets nor sends Private, and does not store it.
 - An older storage device still deletes its vault when it stops storing. The UI asks to update it before turning storage off.
 - Migrations keep the old data until the new state is written and checked, and can be run again after a crash.
@@ -141,7 +142,7 @@ One PR per step, in this order. Every step: tests first, `/code-review`, QA on s
 | 3. Engine with simulation, done | Nothing visible: the rules, proven | #224 |
 | 4. Public on the engine (S), done | Changes reach all devices; versions, Recently deleted, Public storage | #225 |
 | 5. Private on the engine (S), done | One Private list; shared folders are part of it; Get with the phone off | #226 |
-| 6. Auto-sync Private, clean-up | New files arrive by themselves; the old mechanisms are removed | #227 |
+| 6. Auto-sync Private, clean-up, done | New files arrive by themselves; the old mechanisms are removed | #227 |
 
 A release after step 2; the next one after step 6.
 

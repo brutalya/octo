@@ -152,6 +152,10 @@ Spec: [files.md](files.md) "Private as built". A, B `full`; C and D without acce
 | H13 | Fill C's disk to the reserve (or `OCTO` data dir on a small loop device) | The card says no space left; it goes on once there is room |
 | H14 | A new device joins with the recovery phrase through C, A and B off | Lists everything and Gets it from C |
 | H15 | Restart all nodes and the relay after H5 to H10 | Same lists, versions and storage state |
+| H16 | Turn on Auto-sync Private on B; add, edit and delete files on A; the same with A off and only C on | Everything comes to B by itself < 30 s, also from C; Public auto-sync of B is unchanged; C and D (switch on or off) get no names |
+| H17 | Remove a file from B while auto-sync is on; edit it on A; restart B | It does not come back to B, also not its new version; a Get brings it |
+| H18 | Turn it off on B; add a file on A | What was there stays, the new file is only listed |
+| H19 | B's data dir on a small tmpfs, auto-sync on, a file on A that does not fit and one that does | The small one comes; the header says "No space left"; with room again the other comes and the text goes back |
 
 ## 8. Web UI (Playwright, desktop and mobile viewports)
 

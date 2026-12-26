@@ -18,6 +18,8 @@ pub struct Settings {
     pub network_name: Option<String>,
     /// Copy Public files that other devices have and this one does not (never overwrites).
     pub public_sync: bool,
+    /// The same for Private, on a device with access.
+    pub private_sync: bool,
     /// Private files may be opened in other apps of this device, which get a decrypted copy.
     pub open_private: bool,
     /// Octo's files folder (`<picked>/octo`) holding the Public folder; `None`: `<data>/public`.
@@ -37,6 +39,7 @@ impl Default for Settings {
             node_name: None,
             network_name: None,
             public_sync: false,
+            private_sync: false,
             open_private: false,
             files_root: None,
             pins: Vec::new(),
@@ -58,6 +61,7 @@ impl std::fmt::Debug for Settings {
             .field("node_name", &self.node_name)
             .field("network_name", &self.network_name)
             .field("public_sync", &self.public_sync)
+            .field("private_sync", &self.private_sync)
             .field("open_private", &self.open_private)
             .field("files_root", &self.files_root)
             .field("pins", &self.pins.len())
@@ -77,6 +81,7 @@ pub struct SettingsView {
     pub node_name: Option<String>,
     pub network_name: Option<String>,
     pub public_sync: bool,
+    pub private_sync: bool,
     /// The Public folder in use (absolute).
     pub public_dir: String,
     /// What the UI prefills when `node_name` is not chosen yet: host name, or platform and
@@ -90,6 +95,7 @@ pub struct NetSettings {
     pub relay_url: Option<String>,
     pub node_name: Option<String>,
     pub public_sync: bool,
+    pub private_sync: bool,
 }
 
 /// Absent field = unchanged. `openrouter_api_key: ""` clears the key.
@@ -113,6 +119,8 @@ pub struct SettingsPatch {
     pub network_name: Option<String>,
     #[ts(optional)]
     pub public_sync: Option<bool>,
+    #[ts(optional)]
+    pub private_sync: Option<bool>,
     /// Let other apps of this device open Private files.
     #[ts(optional)]
     pub open_private: Option<bool>,
@@ -216,6 +224,7 @@ impl Settings {
             node_name: self.node_name.clone(),
             network_name: self.network_name.clone(),
             public_sync: self.public_sync,
+            private_sync: self.private_sync,
             public_dir: public_dir.to_string_lossy().into_owned(),
             suggested_name: suggested_name_for(host_name(), node_id),
         }
@@ -226,6 +235,7 @@ impl Settings {
             relay_url: self.relay_url.clone(),
             node_name: self.node_name.clone(),
             public_sync: self.public_sync,
+            private_sync: self.private_sync,
         }
     }
 
@@ -276,6 +286,9 @@ impl Settings {
         }
         if let Some(on) = p.public_sync {
             self.public_sync = on;
+        }
+        if let Some(on) = p.private_sync {
+            self.private_sync = on;
         }
         if let Some(on) = p.open_private {
             self.open_private = on;

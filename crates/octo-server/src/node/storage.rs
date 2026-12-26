@@ -731,29 +731,39 @@ struct Seen {
     revs: HashMap<String, (u64, bool)>,
     /// Records that do not open, by device.
     blind: HashMap<String, u64>,
-    /// Content that could not be read from this device or that storage device: when to try
-    /// again, and how often it failed.
-    bad: HashMap<(NodeId, String), (Instant, u32)>,
+    /// Content that could not be read from this device or that storage device.
+    bad: Bad,
 }
 
-impl Seen {
+/// Content that is damaged on a device: when to try again, and how often it failed.
+#[derive(Default)]
+pub(super) struct Bad(HashMap<(NodeId, String), (Instant, u32)>);
+
+impl Bad {
     /// Whether it is not yet time to try this again.
-    fn rests(&self, from: NodeId, hash: &str) -> bool {
-        let b = self.bad.get(&(from, hash.to_string()));
+    pub(super) fn rests(&self, from: NodeId, hash: &str) -> bool {
+        let b = self.0.get(&(from, hash.to_string()));
         b.is_some_and(|b| b.0 > Instant::now())
     }
 
     /// Later each time: a damaged large file would be read and sent without end.
-    fn failed(&mut self, from: NodeId, hash: String, retry: Duration) {
-        let b = self.bad.entry((from, hash));
+    pub(super) fn failed(&mut self, from: NodeId, hash: String, retry: Duration) {
+        let b = self.0.entry((from, hash));
         let b = b.or_insert_with(|| (Instant::now(), 0));
         b.0 = Instant::now() + retry.saturating_mul(1 << b.1.min(8));
         b.1 += 1;
     }
 
+    /// Forgets what is not needed any more, or came from elsewhere.
+    pub(super) fn retain(&mut self, needed: &std::collections::HashSet<&str>) {
+        self.0.retain(|b, _| needed.contains(b.1.as_str()));
+    }
+}
+
+impl Seen {
     /// When a round is due again: soon, or when something that failed is.
     fn next(&self, soon: bool) -> Option<Duration> {
-        let first = self.bad.values().map(|b| b.0).min();
+        let first = self.bad.0.values().map(|b| b.0).min();
         let first = first.map(|t| t.saturating_duration_since(Instant::now()).max(DEBOUNCE));
         soon.then_some(DEBOUNCE).or(first)
     }
@@ -856,9 +866,7 @@ async fn out_of_private(sh: &Arc<Shared>, keys: Option<Arc<SealKeys>>) {
             // the files stay on this device in any case
             eprintln!("octo: sealing Private for the other devices: {e}");
         }
-        // the others believed what this device said itself until now
-        store.take_turn(sp.seq())?;
-        sp.leave_network()?;
+        store.leave(&sp)?;
         Ok(true)
     });
     match left.await {
@@ -1102,16 +1110,17 @@ async fn fill(
     seen: &mut Seen,
 ) -> Result<bool, StoreError> {
     let me = sh.key.node_id();
-    seen.bad.retain(|b, _| todo.iter().any(|f| f.hash == b.1));
+    seen.bad
+        .retain(&todo.iter().map(|f| f.hash.as_str()).collect());
     let jobs = todo.into_iter().filter_map(|f| {
-        let own = f.from.contains(&me.to_string()) && !seen.rests(me, &f.hash);
+        let own = f.from.contains(&me.to_string()) && !seen.bad.rests(me, &f.hash);
         let ids = f.from.iter().filter_map(|n| NodeId::parse(n).ok());
         let ids: Vec<NodeId> = ids.filter(|n| *n != me).collect();
         // a device with access that has it sends it itself
         let others = ids.iter().any(|p| sh.in_private(p));
         // what is over by records that do not open here would only be sent in vain
         let mut from = ids.into_iter();
-        let from = from.find(|p| *p != peer && sh.sealed_at(p) && !seen.rests(*p, &f.hash));
+        let from = from.find(|p| *p != peer && sh.sealed_at(p) && !seen.bad.rests(*p, &f.hash));
         match own {
             true => Some((f.hash, None)),
             false if !others && all_read => from.map(|p| (f.hash, Some(p))),
@@ -1139,7 +1148,7 @@ async fn fill(
                 Ok(()) => any = true,
                 // removed or purged since it was listed, or its holder went away
                 Err(StoreError::Content | StoreError::Node(NodeError::Files(_))) => {
-                    seen.failed(from, hash, retry)
+                    seen.bad.failed(from, hash, retry)
                 }
                 Err(e) => failed = Some(e),
             }

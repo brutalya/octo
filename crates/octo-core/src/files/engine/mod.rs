@@ -266,7 +266,17 @@ impl Engine {
         }
     }
 
+    /// Turned off, what is here stays wanted: also what only the setting made so.
     pub fn set_autosync(&mut self, on: bool) {
+        if self.autosync && !on {
+            let marks = self.marks_of_all();
+            for x in items(&self.records) {
+                let here = self.holds(&x.hash) || self.earlier(&x).is_some();
+                if !x.is_dir() && here && self.mark(&x, &marks).is_none() {
+                    self.marks.insert(x.heads[0].clone(), Mark::Want);
+                }
+            }
+        }
         self.autosync = on;
     }
 
@@ -607,7 +617,9 @@ impl Engine {
         let me = self.me.clone();
         self.records.holdings.retain(|n, _| *n == me);
         let known: HashSet<Ref> = self.records.all_refs().into_iter().collect();
-        self.marks.retain(|r, _| known.contains(r));
+        // what the user removed from this device stays so when it is let in again
+        self.marks
+            .retain(|r, m| *m == Mark::Skip || known.contains(r));
         self.retired.retain(|r, _| known.contains(r));
         self.promises.clear();
         self.pending.clear();

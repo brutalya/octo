@@ -5,7 +5,7 @@ import { NamePrompt } from './DeviceName';
 import { nameError } from '../lib/deviceName';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
-const base = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: null, network_name: null, public_sync: false, suggested_name: 'devbox' };
+const base = { ollama_url: '', openrouter_api_key: null, history_char_budget: 1, relay_url: null, network_name: null, public_sync: false, private_sync: false, suggested_name: 'devbox' };
 let node_name: string | null;
 let f: ReturnType<typeof vi.fn>;
 const patches = () =>

@@ -5,7 +5,11 @@ export type SpaceList = {
 /**
  * False while the folder of this device is away (an unplugged drive).
  */
-available: boolean, entries: Array<SpaceEntry>, 
+available: boolean, 
+/**
+ * Files that belong on this device wait: there is no space for them.
+ */
+no_space: boolean, entries: Array<SpaceEntry>, 
 /**
  * Ids of the members with an older Octo, whose files come from their own list.
  */

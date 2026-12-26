@@ -23,7 +23,7 @@ beforeEach(() => {
   view = { public_dir: '/data/public', can_pick: false, can_open: false, status: idle };
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/settings/files') return json(view);
-    if (url === '/api/spaces/public') return json({ available: true, older: [], entries: [] });
+    if (url === '/api/spaces/public') return json({ available: true, no_space: false, older: [], entries: [] });
     if (url === '/api/settings/files/pick') return json({ path: '/home/u/Sync' });
     if (url === '/api/settings/files/check') return json(check);
     if (url === '/api/settings') {

@@ -24,7 +24,7 @@ beforeEach(() => {
         rows = rows.slice(1);
         return new Response(null, { status: 204 });
       }
-      if (url === '/api/spaces/public' || url === '/api/spaces/private') return json({ available: true, older: [], entries: [] });
+      if (url === '/api/spaces/public' || url === '/api/spaces/private') return json({ available: true, no_space: false, older: [], entries: [] });
       return json(rows);
     }),
   );

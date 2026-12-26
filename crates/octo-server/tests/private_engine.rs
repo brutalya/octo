@@ -127,8 +127,22 @@ impl N {
         self.dir.path().join("private-store")
     }
 
+    /// Only read: a second store on the files of a running one takes what is just being
+    /// written for left over, and removes it.
     fn kept(&self) -> Kept {
-        SealedStore::new(&self.sealed(), "x").kept().unwrap()
+        match std::fs::read(self.sealed().join("state.json")) {
+            Ok(b) => serde_json::from_slice(&b).unwrap(),
+            Err(_) => SealedStore::new(&self.dir.path().join("none"), "x")
+                .kept()
+                .unwrap(),
+        }
+    }
+
+    /// The sealed records of `node` as they are on the disk now.
+    fn records_of(&self, node: &str) -> Option<(u64, Vec<u8>)> {
+        let rev = self.kept().state.records().get(node)?.rev;
+        let f = self.sealed().join("records").join(format!("{node}.{rev}"));
+        Some((rev, std::fs::read(f).ok()?))
     }
 
     async fn is_guest(&self, want: bool) {
@@ -944,16 +958,23 @@ async fn under_a_new_phrase_everything_is_sealed_again() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let s = SealedStore::new(&c.sealed(), "x");
+    let blob = std::fs::File::open(c.sealed().join("blobs").join(&id)).unwrap();
     let mut plain = String::new();
-    let mut r = new.open(&id, s.open_blob(&id).unwrap().1).unwrap();
+    let mut r = new.open(&id, blob).unwrap();
     std::io::Read::read_to_string(&mut r, &mut plain).unwrap();
     assert_eq!(plain, "note");
-    let (rev, sealed) = s.records(&a.id().await).unwrap();
-    assert!(
-        old.open_records(&a.id().await, rev, &sealed, &|_, _, _| true)
-            .is_err()
-    );
+    let id_a = a.id().await;
+    let opens = |k: &SealKeys| {
+        let r = c.records_of(&id_a);
+        r.is_some_and(|(rev, r)| k.open_records(&id_a, rev, &r, &|_, _, _| true).is_ok())
+    };
+    for _ in 0..400 {
+        if opens(&new) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(opens(&new) && !opens(&old));
     println!("[Extra] and the other device reads what comes after");
     b.write("b.txt", "b");
     a.full(&id_c, 5).await;
@@ -1108,4 +1129,84 @@ async fn a_large_file_goes_through_storage() {
     drop(stop(a));
     assert_eq!(b.get("big.bin").await["state"], "done");
     assert!(b.text("big.bin").as_deref() == Some(&big));
+}
+
+#[tokio::test]
+async fn with_auto_sync_everything_comes_but_what_was_removed() {
+    let (_, a, b, c) = three().await;
+    let sync = |on: bool| Some(json!({"private_sync": on}));
+    a.write("before.txt", "before");
+    let v = b.ok("GET", "/api/settings", None).await;
+    assert_eq!(v["private_sync"], false, "off by default");
+    b.until("before.txt", "listed", |e| !e.is_null()).await;
+    println!("[Step 1/4] on: what is there and what is new comes by itself");
+    let v = b.ok("PATCH", "/api/settings", sync(true)).await;
+    assert_eq!(
+        (&v["private_sync"], &v["public_sync"]),
+        (&json!(true), &json!(false))
+    );
+    // a guest gets nothing from the same setting
+    c.ok("PATCH", "/api/settings", sync(true)).await;
+    b.until("before.txt", "here", |e| e["here"] == true).await;
+    a.write("after.txt", "after");
+    b.until("after.txt", "here", |e| e["here"] == true).await;
+    println!("[Step 2/4] what the user removes here does not come back");
+    let r = json!({"path": "after.txt"});
+    let r = b.ok("POST", &format!("{LIST}/remove"), Some(r)).await;
+    assert_eq!(r["kept"], 0);
+    a.write("third.txt", "third");
+    b.until("third.txt", "here", |e| e["here"] == true).await;
+    assert_eq!(b.entry("after.txt").await["here"], false);
+    // nor its next version
+    a.write("after.txt", "after, edited");
+    a.write("fourth.txt", "fourth");
+    b.until("fourth.txt", "here", |e| e["here"] == true).await;
+    assert_eq!(b.entry("after.txt").await["here"], false);
+    println!("[Step 3/4] off: new files stay where they are, the others stay here");
+    b.ok("PATCH", "/api/settings", sync(false)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.write("fifth.txt", "fifth");
+    b.until("fifth.txt", "listed", |e| !e.is_null()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.entry("fifth.txt").await["here"], false);
+    println!("[Step 4/4] c, without access, has nothing");
+    let l = c.ok("GET", LIST, None).await;
+    assert_eq!(l["entries"], json!([]));
+    assert_eq!(l["no_space"], false);
+}
+
+/// The files on their way stop, and nothing that came is hidden.
+#[tokio::test]
+async fn auto_sync_turned_off_in_the_middle_stops() {
+    let (_, a, b, _c) = three().await;
+    let text = "x".repeat(400_000);
+    for i in 0..60 {
+        a.write(&format!("f{i:02}.txt"), &format!("{i:02}{text}"));
+    }
+    b.until("f59.txt", "listed", |e| !e.is_null()).await;
+    let sync = |on: bool| Some(json!({"private_sync": on}));
+    b.ok("PATCH", "/api/settings", sync(true)).await;
+    let blobs = b.dir.path().join("private/space/blobs");
+    let count = || {
+        let l = std::fs::read_dir(&blobs).into_iter().flatten().flatten();
+        l.filter(|e| e.path().extension().is_none()).count()
+    };
+    for _ in 0..600 {
+        if count() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    b.ok("PATCH", "/api/settings", sync(false)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let here = async || {
+        let v = b.ok("GET", LIST, None).await;
+        let l = v["entries"].as_array().unwrap().clone();
+        l.iter().filter(|e| e["here"] == true).count()
+    };
+    let n = here().await;
+    assert!((1..60).contains(&n), "{n}");
+    assert_eq!(count(), n, "everything on the disk is in the list");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(here().await, n);
 }

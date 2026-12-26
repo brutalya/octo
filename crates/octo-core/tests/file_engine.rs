@@ -294,6 +294,44 @@ fn updates_follow_the_users_last_word() {
 }
 
 #[test]
+fn auto_sync_turned_off_leaves_here_what_is_here() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    let n = net(&["a", "b"], &[]);
+    b.set_autosync(true);
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1)], &n, T);
+    // the same content under another name is never fetched
+    write(&mut a, "copy.txt", 1, T + 1);
+    write(&mut a, "later.txt", 2, T + 1);
+    sync(&mut a, &mut b, T + 1);
+    b.set_autosync(false);
+    let l = b.list(&n);
+    let here: Vec<bool> = l.iter().map(|x| x.here && x.wanted).collect();
+    assert_eq!(here, [true, false, true]); // copy, later, n
+    assert!(b.fetches(&n).is_empty());
+}
+
+#[test]
+fn a_removed_file_stays_removed_when_the_device_is_let_in_again() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    let n = net(&["a", "b"], &[]);
+    b.set_autosync(true);
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1)], &n, T);
+    let ask = remove(&mut b, "n.txt", &n);
+    assert!(a.confirm(&ask, true, T + 1));
+    assert!(b.confirmed(&ask.hash, ask.seq, &n, T + 1));
+    b.leave_network(T + 2);
+    assert!(b.list(&n).is_empty());
+    write(&mut a, "n.txt", 2, T + 3);
+    sync(&mut a, &mut b, T + 4);
+    assert_eq!(b.list(&n).len(), 1);
+    assert!(b.fetches(&n).is_empty());
+}
+
+#[test]
 fn restore_brings_back_deleted_files_and_old_versions() {
     let mut a = dev("a");
     let n = net(&["a", "b"], &[]);

@@ -11,7 +11,7 @@ import type { Reach, SharedEntry } from '../lib/shared';
 import { attachDisableReason, baseName, chatDevice, mergedSpaceEntries } from '../lib/spaceTree';
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
-import type { AttachmentRef, Space } from '../api/types';
+import type { AttachmentRef, SettingsView, Space } from '../api/types';
 import { useBack } from '../lib/back';
 
 /** Most files, bytes per file and total bytes one message can carry (the server's limits). */
@@ -48,6 +48,8 @@ const TABS: { space: Space; label: string }[] = [
   { space: 'private', label: 'Private' },
   { space: 'public', label: 'Public' },
 ];
+
+const syncsOf = (v: SettingsView): Record<Space, boolean> => ({ public: v.public_sync, private: v.private_sync });
 
 export function FilesPanel({
   sheet = false,
@@ -95,14 +97,15 @@ export function FilesPanel({
     .join(',');
   const shown = sheet || !collapsed;
   // Auto-sync is this device's own setting.
-  const [publicSync, setPublicSync] = useState<boolean | null>(null);
+  const [syncs, setSyncs] = useState<Record<Space, boolean> | null>(null);
+  const noSpace = useFilesStore((s) => s.noSpace[space]);
   useEffect(() => {
     if (!shown) return;
     let live = true;
     void useFilesStore.getState().loadOtherApps();
     api.settings().then(
-      (v) => live && setPublicSync(v.public_sync),
-      () => live && setPublicSync(null),
+      (v) => live && setSyncs(syncsOf(v)),
+      () => live && setSyncs(null),
     );
     return () => {
       live = false;
@@ -116,15 +119,18 @@ export function FilesPanel({
     void t.loadFree(space);
   }, [shown, space]);
   const toggleSync = () => {
-    const next = !publicSync;
-    setPublicSync(next);
-    api.patchSettings({ public_sync: next }).then(
+    if (!syncs) return;
+    const next = !syncs[space];
+    // only this one: the other may be on its way, too
+    const show = (on: boolean) => setSyncs((s) => s && { ...s, [space]: on });
+    show(next);
+    api.patchSettings(space === 'public' ? { public_sync: next } : { private_sync: next }).then(
       (v) => {
-        setPublicSync(v.public_sync);
-        // The first pull starts right away: show what it brought soon.
-        if (v.public_sync) setTimeout(() => void useFilesStore.getState().load('public'), 3000);
+        show(syncsOf(v)[space]);
+        // The first files come right away: show them soon.
+        if (syncsOf(v)[space]) setTimeout(() => void useFilesStore.getState().load(space), 3000);
       },
-      () => setPublicSync(!next),
+      () => show(!next),
     );
   };
 
@@ -416,7 +422,7 @@ export function FilesPanel({
           onDisabledPick={(why) => setReason(why)}
           onAttach={(e) => void attach([e])}
           chatNode={selectedId}
-          autoSync={space === 'public' && publicSync !== null ? { on: publicSync, toggle: toggleSync } : undefined}
+          autoSync={syncs ? { on: syncs[space], noSpace, toggle: toggleSync } : undefined}
           newRoot={newRoot}
           onNewRootDone={() => setNewRoot(false)}
         />
