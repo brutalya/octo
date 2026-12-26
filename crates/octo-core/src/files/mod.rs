@@ -228,14 +228,20 @@ impl Files {
     }
 
     /// Points the Public space at `next`, chosen by the user, from the next operation on.
-    /// `moved`: the files went along; else the old folder keeps them and `next` starts with
-    /// what is in it.
-    pub fn set_public(&self, next: PublicFiles, moved: bool) -> Result<(), FilesError> {
+    /// `moved`: the files went along, some under other names; else the old folder keeps them
+    /// and `next` starts with what is in it.
+    pub fn set_public(
+        &self,
+        next: PublicFiles,
+        moved: Option<&root::Renamed>,
+    ) -> Result<(), FilesError> {
         let was = self.public_moving.swap(true, Ordering::SeqCst); // stops a scan
         let gate = self.public_gate.write().unwrap_or_else(|e| e.into_inner());
+        let stood_in = self.public().is_stand_in();
         let next = Arc::new(next);
         *self.public.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
-        let r = self.space.adopt(&next, moved);
+        // what is known is about the chosen folder, not about the one that stood in for it
+        let r = self.space.adopt(&next, moved.filter(|_| !stood_in));
         self.public_moving.store(was, Ordering::SeqCst);
         drop(gate);
         r

@@ -198,6 +198,21 @@ describe('ChatInput restore', () => {
     vi.unstubAllGlobals();
   });
 
+  it('a name in Public is taken also when that file is not on the device of the chat', async () => {
+    setNodeBase('lin');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('[]')));
+    const upload = vi.fn(async (..._args: [string, string, File[], string | null]) => []);
+    const taken = { path: `${attachDir(undefined)}/a.txt`, kind: 'file' as const, size: 1, modified: 1 };
+    useFilesStore.setState({ entries: { private: [], public: [taken] }, upload });
+    render(<ChatInput space="public" streaming={false} onSend={vi.fn()} onStop={() => {}} />);
+    const file = new File(['x'], 'a.txt');
+    fireEvent.drop(screen.getByTestId('chat-input'), { dataTransfer: { files: [file], types: ['Files'], getData: () => '' } });
+    await vi.waitFor(() => expect(upload).toHaveBeenCalled());
+    expect(upload.mock.calls[0][2][0].name).toBe('a (1).txt');
+    setNodeBase(null);
+    vi.unstubAllGlobals();
+  });
+
   it('files dropped from the computer are uploaded and attached', async () => {
     const upload = vi.fn(async (_s: string, _d: string, fs: File[]) =>
       fs.map((f) => ({ path: f.name, kind: 'file' as const, size: f.size, modified: 1 })),

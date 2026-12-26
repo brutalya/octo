@@ -58,6 +58,8 @@ pub(super) struct State {
     /// Look at the folder and the network again.
     pub(super) wake: tokio::sync::Notify,
     fetch: tokio::sync::Notify,
+    /// The devices with an older Octo, also known while they are away after a restart.
+    older: std::path::PathBuf,
 }
 
 #[derive(Default, Clone)]
@@ -71,10 +73,22 @@ impl State {
     pub(super) fn load(data: &Path) -> Result<Self, FilesError> {
         let file = octo_core::files::net_settings::NetSettingsFile::new(data);
         let settings = file.load()?;
+        let older = data.join("files").join("older.json");
+        let known = std::fs::read(&older).ok();
+        let known: Vec<String> = known
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let old = || Peer {
+            old: Some(true),
+            ..Default::default()
+        };
+        let peers = known.iter().filter_map(|id| NodeId::parse(id).ok());
+        let peers = peers.map(|id| (id, old())).collect();
         Ok(Self {
+            older,
             file,
             settings: Mutex::new(settings),
-            peers: Mutex::new(HashMap::new()),
+            peers: Mutex::new(peers),
             fetching: Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             fetch: tokio::sync::Notify::new(),
@@ -109,8 +123,39 @@ impl State {
         self.fetching.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn save_older(&self, peers: &HashMap<NodeId, Peer>) {
+        let old = peers.iter().filter(|(_, p)| p.old == Some(true));
+        let mut old: Vec<String> = old.map(|(id, _)| id.to_string()).collect();
+        old.sort();
+        let save = || -> std::io::Result<()> {
+            if let Some(d) = self.older.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::write(&self.older, serde_json::to_vec(&old)?)
+        };
+        if let Err(e) = save() {
+            eprintln!("octo: devices with an older Octo: {e}");
+        }
+    }
+
+    fn set_old(&self, peer: NodeId, old: bool, since: Option<Since>) {
+        let mut g = self.peers();
+        let p = g.entry(peer).or_default();
+        let was = p.old.replace(old) == Some(true);
+        if let Some(s) = since {
+            p.since = s;
+        }
+        if was != old {
+            self.save_older(&g);
+        }
+    }
+
     pub(super) fn leave(&self) {
-        self.peers().clear();
+        {
+            let mut g = self.peers();
+            g.clear();
+            self.save_older(&g);
+        }
         if let Err(e) = self.change(|s| {
             s.leave();
             Ok(())
@@ -330,15 +375,12 @@ async fn serve_blob(sh: &Arc<Shared>, hash: &str, head: &ReqHead) -> Response<Bo
 
 /// Takes what a peer that may decide says about storage and the period.
 fn take_settings(sh: &Shared, peer: &NodeId, theirs: &FileSettings) {
-    if !sh
-        .members
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .may(peer, Action::Manage)
-    {
-        return;
-    }
-    match sh.files.change(|s| Ok(s.merge(theirs))) {
+    let take = |s: &mut FileSettings| {
+        // asked here: nothing comes in after this device left the network
+        let g = sh.members.read().unwrap_or_else(|e| e.into_inner());
+        Ok(g.may(peer, Action::Manage) && s.merge(theirs))
+    };
+    match sh.files.change(take) {
         Ok(true) => {
             sh.files.wake.notify_one();
             sh.files.fetch.notify_one();
@@ -421,21 +463,24 @@ async fn pull_changes(sh: &Arc<Shared>, peer: NodeId) -> Result<(), CallError> {
             told.changes.more,
         );
         let changes = Mutex::new(Some(told.changes));
+        let sh2 = sh.clone();
         sh.public(true, move |s, d| {
             let c = changes.lock().unwrap_or_else(|e| e.into_inner()).take();
-            c.map_or(Ok(()), |c| s.merge(d, c))
+            let still = || sh2.is_member(&peer);
+            c.map_or(Ok(()), |c| s.merge(d, c, &still))
         })
         .await
         .map_err(|_| CallError::Failed)?;
+        if !sh.is_member(&peer) {
+            return Err(CallError::Failed);
+        }
         sh.is_there(peer);
-        let mut g = sh.files.peers();
-        let p = g.entry(peer).or_default();
-        p.old = Some(false);
-        p.since = Since {
+        let since = Since {
             run,
             upto,
             ..Default::default()
         };
+        sh.files.set_old(peer, false, Some(since));
         if !more {
             return Ok(());
         }
@@ -459,7 +504,7 @@ pub(super) fn trigger(sh: &Arc<Shared>, peer: NodeId) {
             match pull_changes(&sh2, peer).await {
                 Ok(()) => sh2.files.fetch.notify_one(),
                 Err(CallError::Old) => {
-                    sh2.files.peers().entry(peer).or_default().old = Some(true);
+                    sh2.files.set_old(peer, true, None);
                     sync::pull_from_older(&sh2, peer).await;
                 }
                 Err(CallError::Failed) => {}
@@ -753,13 +798,13 @@ pub(super) async fn files_loop(sh: Arc<Shared>) {
                 let _ = ask_holders(&sh2, asks).await;
             }));
         }
-        // at most a tenth of the time goes into looking, however busy the folder is
-        let rest = (start.elapsed() * 9).max(DEBOUNCE);
+        // at most a tenth of the time goes into looking, unless one look takes long
+        let rest = (start.elapsed() * 9).clamp(DEBOUNCE, SCAN_EVERY);
         tokio::select! {
             _ = tokio::time::sleep(next.max(rest)) => continue,
             _ = watch.changed.notified() => {}
             _ = sh.files.wake.notified() => continue,
-            r = settings.changed() => if r.is_err() { return },
+            r = settings.changed() => if r.is_err() { return } else { continue },
         }
         tokio::time::sleep(rest).await;
     }
@@ -1112,5 +1157,27 @@ impl Node {
             done,
             total,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_devices_are_known_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id =
+            |n: u8| NodeId::parse(&crate::node::node_id(&tmp.path().join(n.to_string())).unwrap());
+        let (a, b) = (id(1).unwrap(), id(2).unwrap());
+        let old = |s: &State, p| s.peers().get(&p).and_then(|p| p.old);
+        let s = State::load(tmp.path()).unwrap();
+        s.set_old(a, true, None);
+        s.set_old(b, true, None);
+        s.set_old(b, false, None);
+        let s = State::load(tmp.path()).unwrap();
+        assert_eq!((old(&s, a), old(&s, b)), (Some(true), None));
+        s.leave();
+        assert_eq!(old(&State::load(tmp.path()).unwrap(), a), None);
     }
 }

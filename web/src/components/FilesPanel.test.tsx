@@ -289,6 +289,27 @@ describe('FilesPanel', () => {
       vi.unstubAllGlobals();
     });
 
+    it('a device that has the content, perhaps under another name, is asked to put the file there', async () => {
+      const fetchMock = vi.fn(async (url: string) =>
+        url === '/api/settings' ? new Response(JSON.stringify({ public_sync: false })) : url.endsWith('/fetch') ? new Response(null, { status: 204 }) : new Response('[]'),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      useFilesStore.setState({
+        loadOthers,
+        entries: { private: [], public: [{ ...f('c.md'), here: false, on: ['pc'], version: 'v' }] },
+        others: { private: [], public: [] },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      await vi.waitFor(() => expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'public', path: 'c.md' }]));
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/nodes/pc/files/public/fetch',
+        expect.objectContaining({ body: JSON.stringify({ path: 'c.md', from: ['pc'] }) }),
+      );
+      vi.unstubAllGlobals();
+    });
+
     it('when a picked file has an offline holder, shows reason line and still attaches the rest', async () => {
       const fetchMock = vi.fn(async (url: string) => {
         if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));

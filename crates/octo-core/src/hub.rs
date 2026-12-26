@@ -278,7 +278,7 @@ impl Hub {
             next.save(&self.config.settings_path())?;
             *s = next;
         }
-        self.files.set_public(opened, moved_from.is_some())?;
+        self.files.set_public(opened, moved_from.map(|(_, r)| r))?;
         if let Some((old, renamed)) = moved_from
             && let Err(e) = self.follow_moved_threads(old, new_public, renamed)
         {
@@ -945,7 +945,8 @@ impl Hub {
                 Loaded::Text(t) => files.push((path, t)),
                 Loaded::Image { mime, data } => {
                     if space == Space::Public {
-                        let abs = self.files.public_dir().join(&path);
+                        // it may have another name on this disk
+                        let abs = self.files.public_path(&path)?;
                         image_paths.push(abs.to_string_lossy().into_owned());
                     }
                     images.push(ImageData { mime, data });

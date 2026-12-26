@@ -549,3 +549,40 @@ async fn a_version_moves_to_private_from_wherever_it_is() {
     assert_eq!(got.unwrap(), b"one");
     assert_eq!(a.text("n.txt"), None, "Public did not come here for that");
 }
+
+#[tokio::test]
+async fn get_of_content_that_is_here_under_another_name_is_done_at_once() {
+    let (_, a, b) = two(false).await;
+    a.put("mine.txt", "same");
+    a.version("mine.txt").await;
+    b.put("d/theirs.txt", "same");
+    b.put("d/z.txt", "other");
+    for p in ["d/theirs.txt", "d/z.txt"] {
+        until(&a, p, |e| e["version"].is_string()).await;
+        let get = json!({"space": "public", "path": p, "version": a.version(p).await});
+        let t = a.ok("POST", "/api/files/fetch", Some(get.clone())).await;
+        let end = a.settle(t["id"].as_str().unwrap()).await;
+        assert_eq!(end.last().unwrap()["state"], "done", "{end:?}");
+        // now it is there
+        let (s, _) = a.json("POST", "/api/files/fetch", Some(get)).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+    }
+    assert_eq!(a.text("d/theirs.txt").as_deref(), Some("same"));
+    assert_eq!(a.text("mine.txt").as_deref(), Some("same"));
+}
+
+#[tokio::test]
+async fn leaving_while_the_folder_moves_forgets_the_files_of_the_others() {
+    let (_, a, b) = two(false).await;
+    a.put("mine.txt", "a");
+    b.put("theirs.txt", "b");
+    until(&a, "theirs.txt", |e| e["version"].is_string()).await;
+    a.version("mine.txt").await;
+    a.hub.files().set_public_moving(true);
+    a.ok("POST", "/api/network/leave", None).await;
+    a.hub.files().set_public_moving(false);
+    assert_eq!(a.entry("theirs.txt").await, Value::Null);
+    assert_eq!(a.entry("mine.txt").await["here"], true);
+    let state = std::fs::read_to_string(a.dir.path().join("files/public.json")).unwrap();
+    assert!(!state.contains("theirs.txt"));
+}

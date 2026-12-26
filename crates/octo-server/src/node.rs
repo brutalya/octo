@@ -544,7 +544,7 @@ impl Shared {
         // Public files here stay; what the others have is no longer this device's to know.
         self.files.leave();
         let hub_files = self.hub.files();
-        if let Err(e) = hub_files.public_do(|s, d| s.leave_network(d)) {
+        if let Err(e) = hub_files.public_read(|s, d| s.leave_network(d)) {
             eprintln!("octo: leaving the Public list: {e}");
         }
         let patch = octo_core::settings::SettingsPatch {

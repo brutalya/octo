@@ -349,22 +349,30 @@ async fn content_of(
     get: bool,
 ) -> Result<(What, Vec<NodeId>), NodeError> {
     let p = path.to_string();
+    let me = sh.key.node_id();
     let (hash, holders) = sh
         .public(get, move |s, d| {
             let (hash, _) = s.version(d, &v)?.ok_or(FilesError::NotFound)?;
             if get {
+                let there = s.has(d, &hash)? && s.local(d, &p)?.is_some();
                 s.get(d, &p, Some(&v))?;
-                if s.has(d, &hash)? {
+                if there {
                     return Err(FilesError::Exists);
+                }
+                if s.has(d, &hash)? {
+                    // it was here under another name
+                    return Ok((hash, None));
                 }
             }
             let holders = s.holders(d, &hash)?;
-            Ok((hash, holders))
+            Ok((hash, Some(holders)))
         })
         .await?;
-    let me = sh.key.node_id();
+    let Some(holders) = holders else {
+        return Ok((What::Content(hash), vec![me]));
+    };
     let mut peers = files::online_first(sh, &holders);
-    if holders.contains(&me.to_string()) {
+    if !get && holders.contains(&me.to_string()) {
         peers.insert(0, me);
     }
     if peers.is_empty() {
@@ -414,7 +422,10 @@ async fn run(
             e.view.from_name = name.clone();
         });
         progress.done.store(0, Ordering::Relaxed);
-        let res = if peer == sh.key.node_id() {
+        let own = peer == sh.key.node_id();
+        let res = if own && matches!((what, to_space), (What::Content(_), Space::Public)) {
+            Ok(()) // the list shows it already
+        } else if own {
             let src = match what {
                 What::Path(p) => pull::Local::File(space, p.clone()),
                 What::Content(h) => pull::Local::Content(h.clone()),

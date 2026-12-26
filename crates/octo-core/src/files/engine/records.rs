@@ -60,6 +60,12 @@ impl Version {
         )
     }
 
+    pub(in crate::files) fn print(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.ver, &self.hash, &self.path, self.size, self.modified).hash(h);
+        (&self.device, &self.parents).hash(h);
+    }
+
     fn valid(&self) -> bool {
         normalize(&self.path).is_ok_and(|n| n == self.path && !n.is_empty())
             && (self.hash.is_empty() || is_hash(&self.hash))

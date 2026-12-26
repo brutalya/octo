@@ -323,7 +323,7 @@ pub fn tally(dir: &Path) -> Result<Tally, RootError> {
     Ok(t)
 }
 
-/// Folders a move kept under a new name (`name (2)`), as paths relative to the old and the
+/// Files and folders a move kept under a new name (`name (2)`), as paths relative to the old and the
 /// new Public folder.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Renamed(pub Vec<(PathBuf, PathBuf)>);
@@ -480,7 +480,12 @@ impl Mover<'_> {
                 let target = match fs::symlink_metadata(&wanted) {
                     Err(e) if e.kind() == ErrorKind::NotFound => wanted,
                     Err(e) => return Err(e.into()),
-                    Ok(_) => free_name(dst, &name, true),
+                    Ok(_) => {
+                        let free = free_name(dst, &name, true);
+                        let now = rel_dst.join(free.file_name().unwrap_or(&name));
+                        self.renamed.0.push((rel_src.join(&name), now));
+                        free
+                    }
                 };
                 move_file(&from, &target, self.copy)?;
                 self.done += 1;

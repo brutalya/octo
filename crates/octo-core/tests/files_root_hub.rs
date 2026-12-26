@@ -473,3 +473,31 @@ fn streamed_public_writes_respect_a_move() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// The files of the drive are not in the folder that stood in for it: nobody removed them.
+#[tokio::test]
+async fn a_move_away_from_the_stand_in_removes_nothing_of_the_missing_drive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let x = picked(tmp.path());
+    {
+        let hub = hub_at(tmp.path());
+        hub.set_files_root(&x, false).unwrap();
+        let f = hub.files();
+        f.public_do(|s, d| s.set_autosync(d, true)).unwrap();
+        f.public_do(|s, d| s.write(d, "n.txt", &mut &b"one"[..], false))
+            .unwrap();
+    }
+    fs::rename(&x, tmp.path().join("away")).unwrap();
+    let hub = hub_at(tmp.path());
+    assert!(hub.files().public_stands_in());
+    let y = tmp.path().join("other");
+    fs::create_dir(&y).unwrap();
+    hub.set_files_root(&y, true).unwrap();
+    assert_eq!(finished(&hub).await.state, MoveState::Done);
+    hub.files()
+        .public_do(|s, d| s.scan(d, true, &|| false))
+        .unwrap();
+    // still wanted here, as soon as some device has it
+    let f = hub.files().public_do(|s, d| s.fetches(d)).unwrap();
+    assert_eq!(f.len(), 1);
+}

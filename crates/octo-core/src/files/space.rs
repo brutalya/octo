@@ -202,8 +202,8 @@ const STEPS: usize = 64;
 struct Journal {
     run: String,
     next: u64,
-    /// Number of versions, deletions and what those cover, by entry: they only grow.
-    prints: HashMap<String, (usize, usize, usize)>,
+    /// The versions, and the number of deletions and of what those cover, by entry.
+    prints: HashMap<String, (u64, usize, usize)>,
     changed: HashMap<String, u64>,
     order: BTreeMap<u64, String>,
     last: BTreeMap<String, Holding>,
@@ -226,7 +226,10 @@ impl Journal {
     fn note(&mut self, r: &Records) {
         for (id, e) in &r.entries {
             let seen = e.deletions.iter().map(|d| d.seen.len()).sum();
-            let print = (e.versions.len(), e.deletions.len(), seen);
+            // a version can be replaced by another one with its stamp
+            let mut h = std::hash::DefaultHasher::new();
+            e.versions.iter().for_each(|v| v.print(&mut h));
+            let print = (std::hash::Hasher::finish(&h), e.deletions.len(), seen);
             if self.prints.get(id) == Some(&print) {
                 continue;
             }
@@ -364,6 +367,8 @@ pub struct Space {
     saved: Mutex<Option<(u64, Instant)>>,
     /// Files on the disk that are not in the engine yet.
     waiting: Mutex<BTreeMap<String, Stat>>,
+    /// What could not be written, logged already.
+    blocked: Mutex<HashSet<String>>,
     changed: watch::Sender<u64>,
     #[cfg(test)]
     pub(crate) rules: Mutex<Option<NameRules>>,
@@ -458,6 +463,8 @@ struct Work<'a> {
     st: &'a mut State,
     /// The disk did not look as expected: scan again.
     stale: bool,
+    /// Folders that cannot be read now: nothing below them counts as gone.
+    blind: BTreeSet<String>,
 }
 
 impl Space {
@@ -479,6 +486,7 @@ impl Space {
             scanning: Mutex::new(()),
             saved: Mutex::new(None),
             waiting: Mutex::new(BTreeMap::new()),
+            blocked: Mutex::new(HashSet::new()),
             changed: watch::Sender::new(0),
             #[cfg(test)]
             rules: Mutex::new(None),
@@ -580,6 +588,7 @@ impl Space {
             net: self.net(),
             st,
             stale: false,
+            blind: BTreeSet::new(),
         };
         let r = f(&mut w);
         let stale = w.stale;
@@ -618,13 +627,27 @@ impl Space {
     }
 
     /// The Public folder is another one now, by the user's choice. `moved`: with everything
-    /// that was in the old one. Else the old folder keeps its files: they are not here any
+    /// that was in the old one, these under other names. Else the old folder keeps its files: they are not here any
     /// more, but nobody removed them.
-    pub fn adopt(&self, disk: &PublicFiles, moved: bool) -> Result<(), FilesError> {
+    pub fn adopt(
+        &self,
+        disk: &PublicFiles,
+        moved: Option<&super::root::Renamed>,
+    ) -> Result<(), FilesError> {
         self.with(disk, |w| {
             w.st.root.clear();
             w.mark()?;
-            if !moved {
+            if let Some(renamed) = moved {
+                // what was there under these names is not Octo's
+                let place = |l: &String| {
+                    let to = renamed.place(Path::new(l));
+                    let parts: Vec<_> = to.iter().map(|c| c.to_string_lossy()).collect();
+                    parts.join("/")
+                };
+                let files = std::mem::take(&mut w.st.files).into_iter();
+                w.st.files = files.map(|(l, s)| (place(&l), s)).collect();
+                w.st.dirs = w.st.dirs.iter().map(place).collect();
+            } else {
                 w.st.files.clear();
                 w.st.dirs.clear();
                 w.st.kept.clear();
@@ -634,13 +657,14 @@ impl Space {
         })
     }
 
-    /// This device left its network, see [`Engine::leave_network`].
+    /// This device left its network, see [`Engine::leave_network`]. Leaves the disk alone, so
+    /// that it also works while the folder moves.
     pub fn leave_network(&self, disk: &PublicFiles) -> Result<(), FilesError> {
         self.with(disk, |w| {
             w.st.engine.leave_network(now_ms());
             // entries that went are not told as changes
             *self.journal() = Journal::new();
-            w.settle()
+            self.save(w.st)
         })
     }
 
@@ -666,7 +690,8 @@ impl Space {
         }
         let dir = disk.dir()?;
         let (mut files, mut dirs) = (BTreeMap::new(), BTreeSet::new());
-        walk(&dir, "", &mut files, &mut dirs)?;
+        let mut blind = BTreeSet::new();
+        walk(&dir, "", &mut files, &mut dirs, &mut blind)?;
         let (known, recent) = self.with(disk, |w| {
             let known = w.st.files.clone();
             let since = now_ms().saturating_sub(VERSION_EVERY.as_millis() as u64);
@@ -700,6 +725,13 @@ impl Space {
             }
         }
         *self.waiting() = later;
+        if !blind.is_empty() {
+            let hidden = |l: &str| blind.contains(l) || above(l).any(|d| blind.contains(d));
+            for (l, s) in known.iter().filter(|(l, _)| hidden(l)) {
+                let (size, time) = (s.size, s.time);
+                files.insert(l.clone(), Stat { size, time });
+            }
+        }
         let mut found = vec![];
         let mut since = Instant::now();
         for (i, local) in todo.iter().enumerate() {
@@ -725,6 +757,7 @@ impl Space {
             }
         }
         let stale = self.with(disk, |w| {
+            w.blind = blind;
             w.take(found, &files, Some(&dirs))?;
             Ok(w.stale)
         })?;
@@ -1198,7 +1231,12 @@ impl Space {
             if let Some((p, _)) = onto {
                 w.look(p)?;
             }
-            // folders first: files make theirs themselves
+            // folders first, outer ones before inner ones: else a file in one takes its name
+            let mut what: Vec<&Ref> = what.iter().collect();
+            what.sort_by_key(|r| {
+                let v = w.st.engine.records().version(r);
+                v.map(|v| (!v.is_dir(), v.path.len()))
+            });
             for r in what {
                 w.st.engine.restore(r, onto, now_ms())?;
             }
@@ -1225,9 +1263,18 @@ impl Space {
         })
     }
 
-    /// Takes what another device answered.
-    pub fn merge(&self, disk: &PublicFiles, c: Changes) -> Result<(), FilesError> {
+    /// Takes what another device answered, if it is `still` a member: asked here, so that
+    /// nothing comes in after [`Space::leave_network`].
+    pub fn merge(
+        &self,
+        disk: &PublicFiles,
+        c: Changes,
+        still: &dyn Fn() -> bool,
+    ) -> Result<(), FilesError> {
         self.with(disk, |w| {
+            if !still() {
+                return Err(FilesError::Invalid);
+            }
             let mut r = c.records;
             r.holdings.clear();
             for s in c.holdings {
@@ -1460,16 +1507,21 @@ pub fn deleted_together(mut all: Vec<Old>) -> Vec<(String, Vec<Old>)> {
 }
 
 /// Files and folders below `dir`: links, Octo's own files and names that are not UTF-8 are
-/// left out.
+/// left out. `blind` gets what cannot be read.
 fn walk(
     dir: &Path,
     prefix: &str,
     files: &mut BTreeMap<String, Stat>,
     dirs: &mut BTreeSet<String>,
+    blind: &mut BTreeSet<String>,
 ) -> std::io::Result<()> {
     let entries = match super::public::read_listing(dir) {
         // below the root a folder may go meanwhile
         Err(e) if e.kind() == ErrorKind::NotFound && !prefix.is_empty() => return Ok(()),
+        Err(_) if !prefix.is_empty() => {
+            blind.insert(prefix.into());
+            return Ok(());
+        }
         r => r?,
     };
     for e in entries {
@@ -1479,16 +1531,20 @@ fn walk(
         if super::public::is_own(&name) {
             continue;
         }
-        let md = match e.metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            r => r?,
-        };
         let path = match prefix.is_empty() {
             true => name,
             false => format!("{prefix}/{name}"),
         };
+        let md = match e.metadata() {
+            Ok(md) => md,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                blind.insert(path);
+                continue;
+            }
+        };
         if md.is_dir() {
-            walk(&e.path(), &path, files, dirs)?;
+            walk(&e.path(), &path, files, dirs, blind)?;
             dirs.insert(path);
         } else if md.is_file() {
             files.insert(path, Stat::of(&md));
@@ -1808,7 +1864,9 @@ impl Work<'_> {
         }
         if let Some(dirs) = dirs {
             // Octo may have made or removed some since the disk was looked at
-            let is_dir = |d: &&String| self.is_dir(d);
+            let blind =
+                |d: &str| self.blind.contains(d) || above(d).any(|p| self.blind.contains(p));
+            let is_dir = |d: &&String| self.is_dir(d) || (self.st.dirs.contains(*d) && blind(d));
             let now = dirs.union(&self.st.dirs).filter(is_dir).cloned().collect();
             let holds: BTreeSet<&str> = disk.keys().flat_map(|l| above(l)).collect();
             self.take_dirs(&now, &holds, &list, &to_list, &dirs_moved, &mut news);
@@ -2086,11 +2144,13 @@ impl Work<'_> {
                 }
                 Some(_) => {}
             }
-            match self.st.engine.has(&s.hash) {
-                true => self.keep(&p, &s.hash)?,
-                false => fs::remove_file(&p)?,
+            let r = match self.st.engine.has(&s.hash) {
+                true => self.keep(&p, &s.hash),
+                false => fs::remove_file(&p).map_err(FilesError::from),
+            };
+            if self.went_well(&l, r)? {
+                self.st.files.remove(&l);
             }
-            self.st.files.remove(&l);
         }
         // 2. show what is missing
         for (l, w) in want {
@@ -2098,23 +2158,19 @@ impl Work<'_> {
                 continue;
             }
             let p = self.root.join(&l);
-            if fs::symlink_metadata(&p).is_ok() {
-                self.stale = true; // something a program put there
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                // something a program put there; a scan does not see a link
+                self.stale |= md.is_file() || md.is_dir();
                 continue;
             }
             let Some(from) = self.where_is(&w.hash) else {
                 self.stale = true;
                 continue;
             };
-            if let Some(d) = p.parent() {
-                match self.disk.make_dirs(d) {
-                    // a file is in the way
-                    Err(FilesError::NotDir) => {
-                        self.stale = true;
-                        continue;
-                    }
-                    r => r?,
-                }
+            if let Some(d) = parent(&l).map(String::from)
+                && !self.make_dir(&d)?
+            {
+                continue;
             }
             let kept = from == self.root.join(KEPT_DIR).join(&w.hash);
             let put = match kept {
@@ -2126,7 +2182,11 @@ impl Work<'_> {
                     self.stale = true;
                     continue;
                 }
-                r => r?,
+                r => {
+                    if !self.went_well(&l, r)? {
+                        continue;
+                    }
+                }
             }
             if kept {
                 self.st.kept.remove(&w.hash);
@@ -2149,7 +2209,11 @@ impl Work<'_> {
             );
         }
         // 3. kept content that is over, or in a file as well
-        let shown: HashSet<&String> = self.st.files.values().map(|s| &s.hash).collect();
+        let kept = &self.st.kept;
+        let files = self.st.files.iter().filter(|(_, s)| kept.contains(&s.hash));
+        // a file a program changed meanwhile does not have it any more
+        let files = files.filter(|(l, s)| !s.fresh && self.stat(l).is_some_and(|x| s.is(x)));
+        let shown: HashSet<&String> = files.map(|(_, s)| &s.hash).collect();
         let drop: Vec<String> = self
             .st
             .kept
@@ -2158,13 +2222,47 @@ impl Work<'_> {
             .cloned()
             .collect();
         for h in drop {
-            match fs::remove_file(self.root.join(KEPT_DIR).join(&h)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
+            let r = match fs::remove_file(self.root.join(KEPT_DIR).join(&h)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+            if self.went_well(&h, r)? {
+                self.st.kept.remove(&h);
             }
-            self.st.kept.remove(&h);
         }
         self.arrange_dirs(&list, &names)
+    }
+
+    /// Something that cannot be written does not hold up the rest: it is tried again with the
+    /// next round, and logged once.
+    fn went_well(&self, what: &str, r: Result<(), FilesError>) -> Result<bool, FilesError> {
+        let mut blocked = self.sp.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        match r {
+            Ok(()) => {
+                blocked.remove(what);
+                Ok(true)
+            }
+            Err(FilesError::Io(e)) => {
+                self.disk.dir()?; // unless the whole folder is gone
+                if blocked.insert(what.into()) {
+                    eprintln!("octo: a Public file cannot be changed on the disk: {e}");
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Makes the folder `local`; false if something is in the way.
+    fn make_dir(&mut self, local: &str) -> Result<bool, FilesError> {
+        match self.disk.make_dirs(&self.root.join(local)) {
+            Err(FilesError::NotDir) => {
+                // a file; a scan does not see a link
+                self.stale |= self.disk.resolve(local).is_ok();
+                Ok(false)
+            }
+            r => self.went_well(local, r),
+        }
     }
 
     fn arrange_dirs(
@@ -2185,10 +2283,7 @@ impl Work<'_> {
                 stay.insert(local.clone());
                 // one that was there and is not any more: a program did that, for the next scan
                 if !self.st.hidden.contains(&x.path) && !self.st.dirs.contains(local) {
-                    match self.disk.make_dirs(&self.root.join(local)) {
-                        Err(FilesError::NotDir) => self.stale = true,
-                        r => r?,
-                    }
+                    self.make_dir(local)?;
                 }
             }
         }

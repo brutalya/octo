@@ -3,7 +3,7 @@
 use super::FilesError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// Periods to choose from, in days.
@@ -129,11 +129,11 @@ impl NetSettingsFile {
         if let Some(d) = self.0.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec(s).map_err(|_| FilesError::Serialize)?,
-        )?;
-        std::fs::File::open(&tmp)?.sync_all()?;
+        let json = serde_json::to_vec(s).map_err(|_| FilesError::Serialize)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, &self.0)?;
         Ok(())
     }

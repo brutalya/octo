@@ -235,7 +235,8 @@ export function FilesPanel({
           : e.share.file.holders.includes(chatNode)
         : chatNode === null
           ? e.here
-          : e.on.some((h) => h.id === chatNode);
+          : // one that keeps in step may have the content under another name only: it says itself
+            e.on.some((h) => h.id === chatNode && !h.synced);
       if (heldOnChat) {
         ready.push(e);
         continue;
@@ -256,7 +257,7 @@ export function FilesPanel({
         const candidates: { id: string; name: string; stale?: Reach }[] = [];
         if (e.here && me && me !== chatNodeId) candidates.push({ id: me, name: device });
         for (const h of e.on) {
-          if (h.id && h.id !== chatNodeId) candidates.push({ id: h.id, name: h.name, stale: h.stale });
+          if (h.id && (h.id !== chatNodeId || h.synced)) candidates.push({ id: h.id, name: h.name, stale: h.stale });
         }
         const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
         if (onlineHolders.length === 0) {

@@ -804,6 +804,8 @@ impl Engine {
             seen.entry(r.file_id.clone()).or_default().push(r);
         }
         let mut deletions = vec![];
+        // stamps without a gap are one action, see `deleted_together`
+        self.last_ts += 1;
         for (id, refs) in seen {
             let at = self.stamp(&refs, now)?;
             let seen = refs.into_iter().map(|r| r.ver).collect();

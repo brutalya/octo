@@ -423,7 +423,11 @@ impl Actor {
                 Some((&PLAIN_CTL, rest)) => self.on_ctl(from, rest).await,
                 _ => {}
             },
-            Ok(Handled::Ignored) => {}
+            // The peer is there now. If it did not know this device when our msg1 came, it
+            // dropped it: the next redial sends it again instead of waiting for the retry.
+            Ok(Handled::Ignored) => {
+                self.connecting.remove(&from);
+            }
             // Our msg1 may have been lost; the peer is reachable now, so send it again.
             Ok(Handled::Redial(f)) => {
                 self.connecting.insert(from, Instant::now());

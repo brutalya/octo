@@ -69,7 +69,7 @@ impl Dev {
 
     fn on_disk(&self) -> Vec<String> {
         let (mut f, mut d) = (BTreeMap::new(), BTreeSet::new());
-        walk(self.disk.root(), "", &mut f, &mut d).unwrap();
+        walk(self.disk.root(), "", &mut f, &mut d, &mut BTreeSet::new()).unwrap();
         let mut out: Vec<String> = f.into_keys().chain(d).collect();
         out.sort();
         out
@@ -119,7 +119,7 @@ fn tell(from: &Dev, to: &mut Dev) {
         since.upto = c.upto;
         to.since.insert(from.id.clone(), since);
         let more = c.more;
-        to.sp.merge(&to.disk, c).unwrap();
+        to.sp.merge(&to.disk, c, &|| true).unwrap();
         if !more {
             return;
         }
@@ -618,7 +618,7 @@ fn another_folder_without_the_files_removes_nothing() {
     fs::create_dir(&next).unwrap();
     let old = b.at("n.txt");
     b.disk = PublicFiles::open_existing(&next).unwrap();
-    b.sp.adopt(&b.disk, false).unwrap();
+    b.sp.adopt(&b.disk, None).unwrap();
     b.scan();
     sync(&mut [&mut a, &mut b]);
     assert!(old.exists());
@@ -1016,4 +1016,182 @@ fn what_arrives_replaces_wrong_content_under_its_name() {
     fs::write(&at, "wrong").unwrap();
     a.sp.arrived(&a.disk, &h, &mut &b"right"[..]).unwrap();
     assert_eq!(fs::read(at).unwrap(), b"right");
+}
+
+#[test]
+fn a_deleted_file_is_kept_when_its_twin_was_just_edited() {
+    let a = Dev::new("a");
+    a.write("a.txt", "same");
+    a.write("b.txt", "same");
+    a.put("b.txt", "other text");
+    a.sp.delete(&a.disk, "a.txt", None).unwrap();
+    a.scan();
+    let h = content_hash(b"same");
+    let p = a.sp.content(&a.disk, &h).unwrap();
+    assert_eq!(fs::read(p).unwrap(), b"same");
+}
+
+#[test]
+fn a_move_beside_a_file_of_that_name_keeps_them_apart() {
+    let mut a = Dev::new("a");
+    a.write("report.txt", "ours");
+    a.write("d/x.txt", "x");
+    let next = a.tmp.path().join("next");
+    fs::create_dir(&next).unwrap();
+    fs::write(next.join("report.txt"), "theirs, longer").unwrap();
+    let old = a.disk.root().to_path_buf();
+    let renamed = super::super::root::move_tree(&old, &next, &mut |_, _| {}).unwrap();
+    a.disk = PublicFiles::open_existing(&next).unwrap();
+    a.sp.adopt(&a.disk, Some(&renamed)).unwrap();
+    a.scan();
+    a.scan();
+    let l = a.list();
+    let line = |p: &str| l.iter().find(|x| x.path == p).unwrap();
+    let hash = |x: &Line| {
+        let r = x.shown.as_ref().unwrap();
+        a.sp.version(&a.disk, r).unwrap().unwrap().0
+    };
+    // ours keeps its name, and the other file is no version of it
+    assert_eq!(hash(line("report.txt")), content_hash(b"ours"));
+    assert_eq!(a.versions("report.txt").len(), 1);
+    assert_eq!(
+        l.iter().filter(|x| x.kind == FileKind::File).count(),
+        3,
+        "{l:?}"
+    );
+    let all: BTreeSet<_> = a.on_disk().into_iter().filter_map(|p| a.text(&p)).collect();
+    assert!(all.contains("ours") && all.contains("theirs, longer"));
+}
+
+#[cfg(unix)]
+fn mode(p: &Path, m: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_written_holds_up_nothing_else() {
+    let (mut a, mut b) = pair();
+    a.write("b/one.txt", "1");
+    sync(&mut [&mut a, &mut b]);
+    mode(&b.at("b"), 0o555);
+    if fs::write(b.at("b/probe"), "").is_ok() {
+        return; // root writes anywhere
+    }
+    a.write("b/two.txt", "2");
+    a.write("c.txt", "3");
+    a.sp.delete(&a.disk, "b/one.txt", None).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.text("c.txt").unwrap(), "3");
+    b.write("mine.txt", "4");
+    mode(&b.at("b"), 0o755);
+    b.scan();
+    b.sp.upkeep(&b.disk).unwrap();
+    assert_eq!(b.on_disk(), ["b", "b/two.txt", "c.txt", "mine.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_holds_up_nothing_else() {
+    let a = Dev::new("a");
+    a.put("shut/in/n.txt", "1");
+    fs::create_dir(a.at("shut/empty")).unwrap();
+    a.scan();
+    let before = a.names();
+    mode(&a.at("shut"), 0);
+    if fs::read_dir(a.at("shut")).is_ok() {
+        return; // root reads anything
+    }
+    a.put("new.txt", "2");
+    a.scan();
+    let now = a.names();
+    mode(&a.at("shut"), 0o755);
+    let mut want = before.clone();
+    want.push("new.txt".into());
+    want.sort();
+    let mut now = now;
+    now.sort();
+    assert_eq!(now, want);
+    a.scan();
+    assert_eq!(a.text("shut/in/n.txt").unwrap(), "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_way_does_not_keep_the_devices_busy() {
+    let (mut a, mut b) = pair();
+    let out = b.tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    std::os::unix::fs::symlink(&out, b.at("n.txt")).unwrap();
+    std::os::unix::fs::symlink(&out, b.at("d")).unwrap();
+    a.write("n.txt", "one");
+    a.write("d/x.txt", "x");
+    sync(&mut [&mut a, &mut b]);
+    b.scan();
+    let mut told = b.sp.changes();
+    told.mark_unchanged();
+    let s = b.sp.scan(&b.disk, true, &|| false).unwrap();
+    assert_eq!(s.again, None);
+    b.sp.upkeep(&b.disk).unwrap();
+    assert!(!told.has_changed().unwrap());
+    assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+}
+
+#[test]
+fn a_folder_comes_back_under_its_name_and_alone() {
+    // ids are random: the order they come in must not matter
+    for _ in 0..8 {
+        let a = Dev::new("a");
+        a.sp.mkdir(&a.disk, "docs").unwrap();
+        a.sp.mkdir(&a.disk, "docs/in").unwrap();
+        a.write("docs/in/a.txt", "a");
+        a.write("notes.txt", "n");
+        let before = a.names();
+        a.sp.delete(&a.disk, "docs", None).unwrap();
+        a.sp.delete(&a.disk, "notes.txt", None).unwrap();
+        let g = deleted_together(a.sp.deleted(&a.disk).unwrap());
+        let names: Vec<&str> = g.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, ["notes.txt", "docs"]);
+        for (_, all) in &g {
+            let what: Vec<Ref> = all.iter().map(|o| o.shown.clone()).collect();
+            a.sp.restore(&a.disk, &what, None).unwrap();
+        }
+        assert_eq!(a.names(), before);
+    }
+}
+
+/// Two contents under one stamp, after a device was restored from a copy.
+#[test]
+fn a_replaced_version_is_told() {
+    let a = Dev::new("a");
+    a.write("n.txt", "one");
+    let first = a.sp.since(&a.disk, &Since::default()).unwrap();
+    let mut other = first.clone();
+    other.holdings.clear();
+    for v in other
+        .records
+        .entries
+        .values_mut()
+        .flat_map(|e| &mut e.versions)
+    {
+        v.hash = "f".repeat(64);
+    }
+    a.sp.merge(&a.disk, other, &|| true).unwrap();
+    let s = Since {
+        run: first.run,
+        upto: first.upto,
+        ..Default::default()
+    };
+    let next = a.sp.since(&a.disk, &s).unwrap();
+    assert_eq!(next.records.entries.len(), 1);
+}
+
+#[test]
+fn nothing_of_a_device_that_is_no_member_comes_in() {
+    let (a, b) = (Dev::new("a"), Dev::new("b"));
+    a.write("n.txt", "one");
+    let c = a.sp.since(&a.disk, &Since::default()).unwrap();
+    assert!(b.sp.merge(&b.disk, c, &|| false).is_err());
+    assert!(b.names().is_empty());
 }
