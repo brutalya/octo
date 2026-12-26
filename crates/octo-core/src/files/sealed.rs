@@ -135,7 +135,7 @@ impl SealedStore {
             })?,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Ok(Kept {
-                    state: Storage::new(&self.me),
+                    state: Storage::started(&self.me, now_ms()),
                     run: super::engine::new_id(),
                 });
             }

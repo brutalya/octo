@@ -15,7 +15,7 @@ use super::files::{self, blob_reply, json_reply, range_from, refuse};
 use super::pull::{Progress, PullError};
 use super::*;
 use octo_core::crypto::stream::encrypted_len;
-use octo_core::files::engine::{Ask, Purge, Records};
+use octo_core::files::engine::{Ask, OnlyOn, Purge, Records};
 use octo_core::files::sealed::{Kept, SealKeys, SealedStore, is_id};
 use octo_core::nodes::{StorageView, WaitReason};
 use octo_core::storage::Space;
@@ -123,11 +123,24 @@ impl Shared {
         g.is_guest() && g.stores_here()
     }
 
-    /// Whether `peer` keeps Private sealed for this device.
+    /// Whether what `peer` has of Private is sealed, for this device to read: also what it
+    /// kept before its storage was turned off.
     fn sealed_at(&self, peer: &NodeId) -> bool {
         let g = self.members.read().unwrap_or_else(|e| e.into_inner());
-        let out = |m: &octo_net::membership::Member| !m.in_private();
-        !g.is_guest() && g.get(peer).is_some_and(out) && self.stores_private(&g, peer)
+        !g.is_guest() && g.get(peer).is_some_and(|m| !m.in_private())
+    }
+
+    /// Whether `peer` keeps Private sealed for this device now.
+    fn stores_at(&self, peer: &NodeId) -> bool {
+        self.sealed_at(peer) && {
+            let g = self.members.read().unwrap_or_else(|e| e.into_inner());
+            self.stores_private(&g, peer)
+        }
+    }
+
+    /// Whether `node` has any Private content, as far as this device knows.
+    pub(super) fn still_has(&self, node: &str) -> bool {
+        self.hub.files().private().is_ok_and(|p| p.has_any(node))
     }
 
     /// Whether member `id` stores Private, as far as this device knows.
@@ -321,7 +334,9 @@ pub(super) async fn serve(
             if sh.membership().stores_here() {
                 return reply(StatusCode::CONFLICT, "storage is on");
             }
-            answer(blocking(move || store.clear()).await)
+            let r = blocking(move || store.clear()).await;
+            sh.stores.changed.notify_one();
+            answer(r)
         }
         _ => reply(StatusCode::NOT_FOUND, "not found"),
     }
@@ -542,7 +557,7 @@ pub(super) async fn pull(
 /// Whether the storage device `peer` keeps the content this device wants to remove, and knows
 /// what this device needs of it.
 pub(super) async fn confirms(sh: &Arc<Shared>, peer: NodeId, a: &Ask) -> bool {
-    let Some(keys) = sh.seal_keys().filter(|_| sh.sealed_at(&peer)) else {
+    let Some(keys) = sh.seal_keys().filter(|_| sh.stores_at(&peer)) else {
         return false;
     };
     if let Err(e) = put_records(sh, peer, &keys).await {
@@ -570,7 +585,7 @@ async fn put_records(
         Ok((rev, keys.seal_records(&me, rev, &r)?))
     });
     let (rev, b) = sealed.await?;
-    if !sh.sealed_at(&peer) {
+    if !sh.stores_at(&peer) {
         return Err(StoreError::Out);
     }
     let uri = format!("records?rev={rev}&size={}", b.len());
@@ -610,8 +625,15 @@ pub(super) async fn stores_loop(sh: Arc<Shared>) {
                 }
             }
         }
-        let members = all.members().iter().map(|m| m.node_id);
-        let targets: Vec<NodeId> = members.filter(|p| sh.sealed_at(p)).collect();
+        let sh2 = sh.clone();
+        let targets = blocking(move || {
+            let members = all.members().iter().map(|m| m.node_id);
+            let holds = |p: &NodeId| {
+                sh2.stores_at(p) || (sh2.sealed_at(p) && sh2.still_has(&p.to_string()))
+            };
+            Ok(members.filter(holds).collect::<Vec<NodeId>>())
+        });
+        let targets = targets.await.unwrap_or_default();
         tasks.retain(|p, t| {
             let keep = targets.contains(p) && !t.is_finished();
             if !keep {
@@ -765,6 +787,11 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
             of,
             ..Default::default()
         };
+    }
+    if !sh.stores_at(&peer) {
+        // turned off: only what is still there matters
+        merge(sh, peer, &keys, vec![], &kept).await?;
+        return Ok(false);
     }
     let blind = read_records(sh, peer, &keys, &kept, seen).await?;
     // Listed first, then its own records, then content: what is complete there is also in the
@@ -954,7 +981,7 @@ async fn send(
     let (size, _, mut reader) = sh
         .on(Space::Private, false, move |s| s.content(&h, 0))
         .await?;
-    if !sh.sealed_at(&peer) {
+    if !sh.stores_at(&peer) {
         return Err(StoreError::Out);
     }
     let (w, body) = crate::bridge::writer_body();
@@ -1042,8 +1069,17 @@ impl Node {
             free: room.map(|r| r.free),
             done,
             total,
-            waits: self.sh.stores.waits().get(&peer).copied(),
+            waits: self.sh.stores.waits().get(&peer).copied().filter(|_| on),
         })
+    }
+
+    /// What would be lost with everything a member keeps sealed: no other device has it.
+    pub async fn stored_only(&self, id: &str) -> Result<OnlyOn, NodeError> {
+        self.sh.storage_member(id)?;
+        let node = id.to_string();
+        let files = self.sh.hub.files().clone();
+        self.sh.on(Space::Private, false, |_| Ok(())).await?; // the network as it is now
+        blocking(move || Ok(files.private()?.only_on(&node))).await
     }
 
     /// Deletes everything a device (a member, or this one) keeps sealed; only while its storage
@@ -1058,7 +1094,15 @@ impl Node {
             return blocking(move || store.clear()).await;
         }
         match call(&self.sh, peer, "DELETE", "stored", Body::empty()).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // Gone already: the list shows it at once if it can, else with the next round.
+                if let Some(keys) = self.sh.seal_keys()
+                    && let Ok(kept) = ask::<Kept>(&self.sh, peer, "GET", "state", &()).await
+                {
+                    let _ = merge(&self.sh, peer, &keys, vec![], &kept).await;
+                }
+                Ok(())
+            }
             Err(StoreError::Refused(409)) => Err(NodeError::StorageOn),
             Err(StoreError::Refused(403 | 404)) => Err(NodeError::OlderOcto(
                 self.sh.device_name(id).unwrap_or_default(),

@@ -245,7 +245,8 @@ impl Shared {
             let id = m.node_id.to_string();
             if space == Space::Private {
                 let stores = self.stores_private(&all, &m.node_id);
-                if all.is_guest() || !(stores || m.in_private()) {
+                // turned off, a storage device still has what it kept
+                if all.is_guest() || !(stores || m.in_private() || self.still_has(&id)) {
                     continue;
                 }
                 if stores {

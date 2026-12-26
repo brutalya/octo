@@ -1111,6 +1111,7 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/recovery/phrase/replace", post(replace_phrase))
         .route("/recovery/join", post(recovery_join))
         .route("/storage/{id}", get(private_storage).delete(delete_stored))
+        .route("/storage/{id}/only", get(stored_only))
         .with_state(node)
 }
 
@@ -1316,6 +1317,14 @@ async fn private_storage(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, NodeError> {
     Ok(Json(n.private_storage(&id).await?))
+}
+
+/// What no other device has of the files a device keeps sealed.
+async fn stored_only(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.stored_only(&id).await?))
 }
 
 /// Deletes everything a device keeps sealed for the others; only while its storage is off.

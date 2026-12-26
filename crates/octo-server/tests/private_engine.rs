@@ -745,6 +745,56 @@ async fn stored_files_are_deleted_only_when_asked_or_over() {
 }
 
 #[tokio::test]
+async fn storage_turned_off_still_has_its_files_until_they_are_deleted() {
+    let (_, a, b, c) = three().await;
+    let (id_b, id_c) = (b.id().await, c.id().await);
+    a.phrase().await;
+    b.has_key_of(&a).await;
+    a.stores(&id_c, true).await;
+    a.write("only.txt", "only there");
+    a.write("both.txt", "both");
+    a.write("old.txt", "first");
+    a.full(&id_c, 19).await;
+    a.write("old.txt", "second");
+    a.full(&id_c, 25).await;
+    let remove = json!({"path": "only.txt"});
+    a.ok("POST", &format!("{LIST}/remove"), Some(remove)).await;
+    assert_eq!(a.text("only.txt"), None);
+
+    println!("[Step 1/3] off: the file stays in the list of both, and can be fetched");
+    a.stores(&id_c, false).await;
+    b.storage(&id_c, "off", |v| v["on"] == false).await;
+    for n in [&a, &b] {
+        n.until("only.txt", "there", |e| e["on"] == json!([id_c]))
+            .await;
+    }
+    let only = format!("/api/storage/{id_c}/only");
+    let v = a.ok("GET", &only, None).await;
+    assert_eq!(v["files"], 1, "{v}");
+    assert_eq!(v["bytes"], 10, "{v}");
+    assert_eq!(b.get("only.txt").await["state"], "done");
+    a.until("only.txt", "on b, too", |e| {
+        e["on"].to_string().contains(&id_b)
+    })
+    .await;
+    assert_eq!(a.ok("GET", &only, None).await["files"], 0);
+
+    println!("[Step 2/3] deleted there: no list names c any more");
+    a.ok("DELETE", &format!("/api/storage/{id_c}"), None).await;
+    for n in [&a, &b] {
+        n.until("both.txt", "not on c", |e| {
+            !e["on"].to_string().contains(&id_c)
+        })
+        .await;
+    }
+
+    println!("[Step 3/3] on again: everything is sent anew");
+    a.stores(&id_c, true).await;
+    a.storage(&id_c, "full", |v| v["done"] == v["total"] && v["done"] != 0)
+        .await;
+}
+
+#[tokio::test]
 async fn a_chat_device_fetches_an_attachment_itself() {
     let (_, a, b, c) = three().await;
     let (id_b, id_c) = (b.id().await, c.id().await);

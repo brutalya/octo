@@ -8,8 +8,8 @@
 //! removed at the next start.
 use super::changes::Journal;
 use super::engine::{
-    Ask, Content, Engine, Fetch, Found, Item, Net, Purge, Records, Ref, Removal, Scan, Storage,
-    items, new_id,
+    Ask, Content, Engine, Fetch, Found, Item, Net, OnlyOn, Purge, Records, Ref, Removal, Scan,
+    Storage, items, new_id,
 };
 use super::path::normalize;
 use super::private::{BlobReader, copy_hashed, stream_err};
@@ -345,6 +345,19 @@ impl PrivateSpace {
 
     pub fn lost_with(&self, period_ms: u64) -> usize {
         self.read(|st, net| st.engine.lost_with(period_ms, net))
+    }
+
+    /// What would be lost with everything `node` has.
+    pub fn only_on(&self, node: &str) -> OnlyOn {
+        self.read(|st, net| st.engine.only_on(node, net))
+    }
+
+    /// Whether `node` has any content, as far as this device knows.
+    pub fn has_any(&self, node: &str) -> bool {
+        self.read(|st, _| {
+            let h = st.engine.records().holdings.get(node);
+            h.is_some_and(|h| !h.files.is_empty())
+        })
     }
 
     /// Bytes `node` has of what a storage device must keep, and those in all.

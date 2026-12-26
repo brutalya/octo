@@ -136,6 +136,14 @@ pub struct Place {
     pub show: Option<Ref>,
 }
 
+/// Files and earlier or deleted versions whose content only one device has.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OnlyOn {
+    pub files: usize,
+    pub bytes: u64,
+    pub old: usize,
+}
+
 /// Missing content this device should have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetch {
@@ -1282,6 +1290,32 @@ impl Engine {
                     && self.expired(r, period_ms)
             })
             .count()
+    }
+
+    /// What no member but `node` has.
+    pub fn only_on(&self, node: &str, net: &Net) -> OnlyOn {
+        let mut others = net.clone();
+        others.members.remove(node);
+        let (held, mine) = (
+            self.held_by_members(&others),
+            self.records.holdings.get(node),
+        );
+        let only = |h: &String| !held.contains(h) && mine.is_some_and(|m| m.files.contains(h));
+        let mut out = OnlyOn::default();
+        for x in items(&self.records) {
+            if !x.is_dir() && only(&x.hash) {
+                out.files += 1;
+                out.bytes += x.size;
+            }
+        }
+        let old = self.records.versions().filter(|(r, v)| {
+            self.retired.contains_key(r)
+                && !v.is_dir()
+                && only(&v.hash)
+                && !self.expired(r, net.period_ms)
+        });
+        out.old = old.count();
+        out
     }
 
     fn held_by_members(&self, net: &Net) -> HashSet<&String> {

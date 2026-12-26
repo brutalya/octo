@@ -47,6 +47,13 @@ impl Storage {
         }
     }
 
+    /// One that starts at `now`: what devices still believe of an earlier state is over.
+    pub fn started(node: &str, now: u64) -> Self {
+        let mut s = Self::new(node);
+        s.next_seq(now);
+        s
+    }
+
     pub fn node(&self) -> &str {
         &self.holding.node
     }
