@@ -111,10 +111,7 @@ async fn changes_made_by_programs_reach_the_other_device() {
     b.has_text("docs/n.txt", Some("one")).await;
     // a guest changes files, too; renamed with its folder outside Octo
     b.put("docs/n.txt", "two!");
-    until(&a, "docs/n.txt", |e| e["here"] == false).await;
-    let v = a.version("docs/n.txt").await;
-    let get = json!({"space": "public", "path": "docs/n.txt", "version": v});
-    a.ok("POST", "/api/files/fetch", Some(get)).await;
+    // a has the file, so it gets the change without auto-sync or a Get
     a.has_text("docs/n.txt", Some("two!")).await;
     std::fs::rename(b.at("docs"), b.at("papers")).unwrap();
     a.has_text("papers/n.txt", Some("two!")).await;
