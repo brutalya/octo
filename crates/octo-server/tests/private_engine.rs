@@ -127,8 +127,22 @@ impl N {
         self.dir.path().join("private-store")
     }
 
+    /// Only read: a second store on the files of a running one takes what is just being
+    /// written for left over, and removes it.
     fn kept(&self) -> Kept {
-        SealedStore::new(&self.sealed(), "x").kept().unwrap()
+        match std::fs::read(self.sealed().join("state.json")) {
+            Ok(b) => serde_json::from_slice(&b).unwrap(),
+            Err(_) => SealedStore::new(&self.dir.path().join("none"), "x")
+                .kept()
+                .unwrap(),
+        }
+    }
+
+    /// The sealed records of `node` as they are on the disk now.
+    fn records_of(&self, node: &str) -> Option<(u64, Vec<u8>)> {
+        let rev = self.kept().state.records().get(node)?.rev;
+        let f = self.sealed().join("records").join(format!("{node}.{rev}"));
+        Some((rev, std::fs::read(f).ok()?))
     }
 
     async fn is_guest(&self, want: bool) {
@@ -944,16 +958,23 @@ async fn under_a_new_phrase_everything_is_sealed_again() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let s = SealedStore::new(&c.sealed(), "x");
+    let blob = std::fs::File::open(c.sealed().join("blobs").join(&id)).unwrap();
     let mut plain = String::new();
-    let mut r = new.open(&id, s.open_blob(&id).unwrap().1).unwrap();
+    let mut r = new.open(&id, blob).unwrap();
     std::io::Read::read_to_string(&mut r, &mut plain).unwrap();
     assert_eq!(plain, "note");
-    let (rev, sealed) = s.records(&a.id().await).unwrap();
-    assert!(
-        old.open_records(&a.id().await, rev, &sealed, &|_, _, _| true)
-            .is_err()
-    );
+    let id_a = a.id().await;
+    let opens = |k: &SealKeys| {
+        let r = c.records_of(&id_a);
+        r.is_some_and(|(rev, r)| k.open_records(&id_a, rev, &r, &|_, _, _| true).is_ok())
+    };
+    for _ in 0..400 {
+        if opens(&new) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(opens(&new) && !opens(&old));
     println!("[Extra] and the other device reads what comes after");
     b.write("b.txt", "b");
     a.full(&id_c, 5).await;

@@ -443,10 +443,20 @@ impl SealedStore {
 
     /// The sealed records of `node` and their revision.
     pub fn records(&self, node: &str) -> Result<(u64, Vec<u8>), FilesError> {
-        let g = self.lock()?;
-        let r = g.as_ref().and_then(|k| k.state.records().get(node));
-        let rev = r.ok_or(FilesError::NotFound)?.rev;
-        Ok((rev, fs::read(self.records_at(node, rev))?))
+        let mut g = self.lock()?;
+        let k = g.as_mut().ok_or(FilesError::Corrupt)?;
+        let rev = k.state.records().get(node).ok_or(FilesError::NotFound)?.rev;
+        match fs::read(self.records_at(node, rev)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // as when it starts: its device sends them again
+                let mut next = k.clone();
+                next.state.lost_records(node);
+                self.save(&next)?;
+                *k = next;
+                Err(FilesError::NotFound)
+            }
+            r => Ok((rev, r?)),
+        }
     }
 
     pub fn confirm(&self, id: &str, node: &str, rev: u64) -> Result<bool, FilesError> {
@@ -667,6 +677,22 @@ mod tests {
         let s = SealedStore::new(tmp.path(), "cccc");
         assert!(s.kept().unwrap().state.records().is_empty());
         put(&s);
+        assert_eq!(s.records("aaaa").unwrap(), (5, b"r5".to_vec()));
+    }
+
+    #[test]
+    fn records_that_vanish_while_it_runs_are_taken_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        let put = || s.put_records("aaaa", 5, &mut &b"r5"[..], 2).unwrap();
+        put().unwrap();
+        let seen = s.kept().unwrap().state;
+        fs::remove_file(s.records_at("aaaa", 5)).unwrap();
+        assert!(matches!(s.records("aaaa"), Err(FilesError::NotFound)));
+        let now = s.kept().unwrap().state;
+        assert!(now.records().is_empty());
+        assert!(now.rev() > seen.rev(), "the others look again");
+        put().unwrap();
         assert_eq!(s.records("aaaa").unwrap(), (5, b"r5".to_vec()));
     }
 
