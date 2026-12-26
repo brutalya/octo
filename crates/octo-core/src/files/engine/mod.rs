@@ -11,7 +11,7 @@ mod names;
 mod records;
 mod storage;
 
-pub use names::{Item, NameRules, items, local_paths};
+pub use names::{Item, NameRules, fold_case, items, local_paths};
 pub use records::{Deletion, Entry, Holding, Records, Ref, Ver, Version};
 pub use storage::{Changed, Purge, SealedRecords, Storage};
 

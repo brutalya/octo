@@ -454,8 +454,47 @@ fn names_other_systems_do_not_take() {
     b.put(&l.local.unwrap(), "edited");
     b.scan();
     sync(&mut [&mut a, &mut b]);
-    assert_eq!(a.text("d?/x.txt").unwrap(), "edited");
+    // this system may be one of those, too
+    let on = |d: &Dev, p: &str| {
+        let l = d.list().into_iter().find(|l| l.path == p).unwrap();
+        d.text(&l.local.unwrap()).unwrap()
+    };
+    for d in [&a, &b] {
+        assert_eq!(on(d, "d?/x.txt"), "edited");
+        assert_eq!(on(d, "what?.txt"), "1");
+        assert_eq!(on(d, "A.txt"), "2");
+        assert_eq!(on(d, "a.txt"), "3");
+    }
     assert_eq!(a.names().len(), 5, "{:?}", a.names());
+    a.sp.rename(&a.disk, "what?.txt", None, "why?.txt").unwrap();
+    assert_eq!(on(&a, "why?.txt"), "1");
+}
+
+/// Also where case does not count (Windows, macOS).
+#[test]
+fn a_rename_that_changes_only_the_case() {
+    let (mut a, mut b) = pair();
+    a.write("a.txt", "1");
+    a.write("Docs/Sub/x.txt", "2");
+    a.sp.mkdir(&a.disk, "Empty").unwrap();
+    sync(&mut [&mut a, &mut b]);
+    for (from, to) in [("a.txt", "A.txt"), ("Docs", "docs"), ("Empty", "empty")] {
+        a.sp.rename(&a.disk, from, None, to).unwrap();
+    }
+    let want = ["A.txt", "docs", "docs/Sub", "docs/Sub/x.txt", "empty"];
+    for _ in 0..2 {
+        a.scan();
+        b.scan();
+        sync(&mut [&mut a, &mut b]);
+        for d in [&a, &b] {
+            assert_eq!(d.on_disk(), want);
+            let mut files = d.names();
+            files.retain(|p| p.ends_with(".txt") || p == "empty");
+            assert_eq!(files, ["A.txt", "docs/Sub/x.txt", "empty"]);
+            assert_eq!(d.text("A.txt").unwrap(), "1");
+            assert_eq!(d.text("docs/Sub/x.txt").unwrap(), "2");
+        }
+    }
 }
 
 #[test]

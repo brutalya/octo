@@ -9,7 +9,7 @@
 //! sent or deleted. After a crash the next scan finds what was under way.
 use super::engine::{
     Ask, Content, Engine, EngineError, Fetch, Found, Holding, Item, NameRules, Net, Records, Ref,
-    Removal, Scan, items, local_paths, new_id,
+    Removal, Scan, fold_case, items, local_paths, new_id,
 };
 use super::path::normalize;
 use super::private::Hasher;
@@ -1683,12 +1683,56 @@ impl Work<'_> {
         if at.is_some_and(Item::is_dir) || list.iter().any(|x| below(&x.path, path)) {
             return Err(FilesError::IsDir);
         }
-        let there = fs::symlink_metadata(self.root.join(path)).is_ok();
+        let there = fs::symlink_metadata(self.root.join(path)).is_ok() && !self.is_ours(path);
         let held = |x: &Item| held(&self.st.engine, x, &self.net);
         if new && (at.is_some_and(held) || there) {
             return Err(FilesError::Exists);
         }
         Ok(())
+    }
+
+    /// A file at `path` of the disk that the list does not know.
+    fn unknown_at(&self, path: &str) -> bool {
+        self.stat(path).is_some() && !self.is_ours(path)
+    }
+
+    /// What the disk has at `path` is a file of the list, perhaps of another name: `a.txt` is
+    /// `A.txt` where case does not count.
+    fn is_ours(&self, path: &str) -> bool {
+        let f = &self.st.files;
+        f.contains_key(path) || {
+            self.rules().ignores_case && {
+                let p = fold_case(path);
+                f.keys().any(|l| fold_case(l) == p)
+            }
+        }
+    }
+
+    /// `Docs` renamed to `docs` where case does not count: the emptied folder goes first, or
+    /// it would keep its old name, and the next scan would take that for a rename back.
+    fn recase_dirs(&mut self, names: &BTreeMap<String, String>) {
+        if !self.rules().ignores_case {
+            return;
+        }
+        let mut next: HashSet<&str> = HashSet::new();
+        for local in names.values() {
+            next.extend(above(local));
+            next.insert(local);
+        }
+        let folded: HashSet<String> = next.iter().map(|d| fold_case(d)).collect();
+        let old: Vec<String> = self
+            .st
+            .dirs
+            .iter()
+            .filter(|d| !next.contains(d.as_str()) && folded.contains(&fold_case(d)))
+            .cloned()
+            .collect();
+        for d in old.iter().rev() {
+            if self.is_dir(d) {
+                let _ = fs::remove_dir(self.root.join(d)); // only an empty one
+            }
+            self.st.dirs.remove(d);
+        }
     }
 
     /// Frees `path` of a file no device has any more, which the list does not show.
@@ -1730,7 +1774,7 @@ impl Work<'_> {
                 locals.push(l.clone());
             }
         }
-        if known.is_empty() && self.stat(path).is_some() {
+        if known.is_empty() && self.unknown_at(path) {
             locals.push(path.into());
         }
         let mut found = vec![];
@@ -2152,6 +2196,7 @@ impl Work<'_> {
                 self.st.files.remove(&l);
             }
         }
+        self.recase_dirs(&names);
         // 2. show what is missing
         for (l, w) in want {
             if self.st.files.contains_key(&l) {

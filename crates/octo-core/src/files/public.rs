@@ -153,7 +153,10 @@ impl PublicFiles {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::NotADirectory
+                            // a name this system does not take: nothing can be there
+                            | std::io::ErrorKind::InvalidFilename
                     ) => {}
                 Err(e) => return Err(e.into()),
             }
