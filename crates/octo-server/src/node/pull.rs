@@ -50,6 +50,14 @@ pub(crate) enum PullError {
 }
 
 impl PullError {
+    /// What the holder has is damaged: another one may have a good copy.
+    pub(super) fn is_bad_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::Files(FilesError::Crypto(_) | FilesError::HashMismatch)
+        )
+    }
+
     /// What the UI shows, naming the holder.
     pub fn reason(&self, name: &str) -> String {
         match self {

@@ -218,6 +218,12 @@ impl SealedStore {
             .cloned()
             .collect();
         k.state.lost(&lost, now_ms());
+        let records = k.state.records().iter();
+        let lost: Vec<String> = records
+            .filter(|(n, r)| !self.records_at(n, r.rev).is_file())
+            .map(|(n, _)| n.clone())
+            .collect();
+        lost.iter().for_each(|n| k.state.lost_records(n));
         self.sweep(&k)?;
         Ok(k)
     }
@@ -332,6 +338,23 @@ impl SealedStore {
         }
         r?;
         self.took(id)
+    }
+
+    /// See [`Storage::take_turn`].
+    pub fn take_turn(&self, last: u64) -> Result<(), FilesError> {
+        let mut g = self.lock()?;
+        let k = g.as_mut().ok_or(FilesError::Corrupt)?;
+        k.state.take_turn(last, now_ms());
+        // an empty one leaves nothing on the disk: it starts by the clock anyway
+        match k.state.contents().is_empty() && k.state.records().is_empty() {
+            true => Ok(()),
+            false => self.save(k),
+        }
+    }
+
+    /// Content that a device with access could not open: devices send it again.
+    pub fn damaged(&self, id: &str) -> Result<(), FilesError> {
+        self.lose(&[id.to_string()])
     }
 
     /// The state no longer counts on `ids`.
@@ -571,6 +594,23 @@ mod tests {
         assert!(s.confirm(&id, "aaaa", 6).unwrap());
         assert!(!s.confirm(&id, "aaaa", 7).unwrap());
         assert!(!s.confirm(&id, "bbbb", 1).unwrap());
+    }
+
+    #[test]
+    fn lost_records_are_taken_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        let put = |s: &SealedStore| {
+            s.put_records("aaaa", 5, &mut &b"r5"[..], 2)
+                .unwrap()
+                .unwrap()
+        };
+        put(&s);
+        fs::remove_file(s.records_at("aaaa", 5)).unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        assert!(s.kept().unwrap().state.records().is_empty());
+        put(&s);
+        assert_eq!(s.records("aaaa").unwrap(), (5, b"r5".to_vec()));
     }
 
     #[test]

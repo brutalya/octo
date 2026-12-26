@@ -75,13 +75,20 @@ impl SealedStore {
             .collect();
         todo.retain(|(_, id)| kept.contents().contains(id));
         all &= todo.len() == kept.contents().len();
+        let mut full = None;
+        let (mut got, mut moved) = (vec![], vec![]);
         for part in todo.chunks(BATCH) {
-            let mut got = vec![];
-            let mut moved = vec![];
             for (hash, id) in part {
                 if !sp.has(hash) {
                     let (size, f) = self.open_blob(id)?;
-                    self.ensure_space(size, reserve)?;
+                    if self.ensure_space(size, reserve).is_err() {
+                        // what moved so far is here twice
+                        self.moved(sp, &mut got, &mut moved)?;
+                    }
+                    if let Err(e) = self.ensure_space(size, reserve) {
+                        full = Some(e); // a smaller one may fit
+                        continue;
+                    }
                     let opened = keys.open(id, f).map_err(super::private::stream_err);
                     match opened.and_then(|mut r| sp.arrived(hash, &mut r)) {
                         Ok(()) => got.push(hash.clone()),
@@ -94,13 +101,35 @@ impl SealedStore {
                 }
                 moved.push(id.clone());
             }
-            sp.stored(&got)?;
-            self.drop_blobs(&moved)?;
+            self.moved(sp, &mut got, &mut moved)?;
+        }
+        if let Some(e) = full {
+            return Err(e);
         }
         if all {
             self.clear()?;
         }
         Ok(all)
+    }
+
+    /// `got` arrived in the space, `moved` is not needed here any more. Without auto-sync the
+    /// files would otherwise be on the disk and not in the list as here.
+    fn moved(
+        &self,
+        sp: &PrivateSpace,
+        got: &mut Vec<String>,
+        moved: &mut Vec<String>,
+    ) -> Result<(), FilesError> {
+        if !got.is_empty() {
+            sp.stored(got)?;
+            sp.keep_here(got)?;
+        }
+        if !moved.is_empty() {
+            self.drop_blobs(moved)?;
+        }
+        got.clear();
+        moved.clear();
+        Ok(())
     }
 
     /// Removes content that has another place now.
@@ -190,6 +219,7 @@ mod tests {
         let l = b.list().unwrap();
         let on = |p: &str| l.iter().find(|x| x.path == p).unwrap().holders.clone();
         assert_eq!(on("two.txt"), ["aaaa", "bbbb"]);
+        assert!(l.iter().all(|x| x.here), "{l:?}");
     }
 
     #[test]
@@ -202,6 +232,29 @@ mod tests {
         assert!(b.list().unwrap().is_empty());
         assert!(s.give_to(&keys("07"), &b, 0, &signed, &|_| true).unwrap());
         assert_eq!(text(&b, "two.txt").as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_damaged_one_does_not_hold_up_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = keys("07");
+        let (a, s) = filled(tmp.path(), &k);
+        let records = a.records().1;
+        let id = k.id_of(records.by_hash().into_keys().next().unwrap());
+        let mut b = std::fs::read(s.blob(&id)).unwrap();
+        *b.last_mut().unwrap() ^= 1;
+        std::fs::write(s.blob(&id), b).unwrap();
+        let b = space(tmp.path(), "bbbb");
+        assert!(!s.give_to(&k, &b, 0, &signed, &|_| true).unwrap());
+        assert_eq!(
+            b.list()
+                .unwrap()
+                .iter()
+                .filter(|x| x.here && x.shown.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(s.kept().unwrap().state.contents().len(), 1);
     }
 
     #[test]
@@ -260,14 +313,17 @@ mod tests {
         b.write("new.txt", &mut &b"new"[..], false).unwrap();
         b.write("gone.txt", &mut &b"gone"[..], false).unwrap();
         b.delete("gone.txt", of("gone.txt").shown.as_ref()).unwrap();
-        let state = crate::files::engine::Storage::new("cccc");
+        let mut state = crate::files::engine::Storage::new("bbbb");
+        for h in b.records().1.by_hash().into_keys() {
+            state.stored(h, 1);
+        }
         let take = |r: Records, access: bool| {
             a.merge_storage(&[(r, access)], &state, &|h| h.into(), &|| true)
                 .unwrap();
             let l = a.list().unwrap();
             l.into_iter().map(|x| x.path).collect::<Vec<_>>()
         };
-        assert_eq!(take(b.records().1, false), ["m.txt", "new.txt", "n.txt"]);
+        assert_eq!(take(b.records().1, false), ["m.txt", "n.txt", "new.txt"]);
         assert_eq!(text(&a, "m.txt").as_deref(), Some("two"));
         // a new file that says it was made from an existing one would replace that
         let mut r = b.records().1;

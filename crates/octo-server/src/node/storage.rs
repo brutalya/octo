@@ -47,6 +47,8 @@ pub(super) fn hint() -> &'static [u8] {
     HINT
 }
 
+type Sent = Arc<tokio::sync::Mutex<(u64, String)>>;
+
 pub(super) struct Stores {
     /// What this device keeps for the others while it has no access itself.
     here: Arc<SealedStore>,
@@ -61,6 +63,9 @@ pub(super) struct Stores {
     found: Mutex<std::collections::HashSet<NodeId>>,
     /// Members that answered that since they connected.
     asked: Mutex<std::collections::HashSet<NodeId>>,
+    /// Revision (under which key) of the records of this device that each one took: one upload
+    /// serves all questions of an action.
+    sent: Mutex<HashMap<NodeId, Sent>>,
     /// Changes when this device leaves Private: what a round remembers is void.
     left: std::sync::atomic::AtomicU64,
 }
@@ -77,6 +82,7 @@ impl Stores {
             waits: Mutex::default(),
             found: Mutex::default(),
             asked: Mutex::default(),
+            sent: Mutex::default(),
             left: Default::default(),
         }
     }
@@ -93,9 +99,18 @@ impl Stores {
         self.asked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn sent(&self, peer: NodeId) -> Sent {
+        let mut g = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        g.entry(peer).or_default().clone()
+    }
+
     /// `peer` is here again.
     pub(super) fn connected(&self, peer: &NodeId) {
         self.asked().remove(peer);
+        self.sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
         self.wake.notify_one();
     }
 
@@ -161,7 +176,23 @@ impl Shared {
         ids.filter(|p| !asked.contains(p)).collect()
     }
 
-    fn seal_keys(&self) -> Option<Arc<SealKeys>> {
+    /// Whether what device `node` wrote on storage device `peer` counts in full. Whoever had
+    /// access once can still seal: records of a device without it, or that left, only add files.
+    /// This device may not know yet who has access (it got back in with the recovery phrase):
+    /// then every member counts but those that keep Private sealed.
+    fn writes(&self, node: &str, peer: &NodeId) -> bool {
+        let Ok(n) = NodeId::parse(node) else {
+            return false;
+        };
+        let g = self.members.read().unwrap_or_else(|e| e.into_inner());
+        n == self.key.node_id()
+            || g.get(&n).is_some_and(|m| {
+                let unknown = n != *peer && g.change_of(&n).is_none();
+                m.in_private() || (unknown && !self.stores_private(&g, &n))
+            })
+    }
+
+    pub(super) fn seal_keys(&self) -> Option<Arc<SealKeys>> {
         match self.master() {
             Ok(s) => s.map(|s| Arc::new(SealKeys::from_master(&s.key))),
             Err(e) => {
@@ -213,6 +244,11 @@ struct Purges {
 struct Forget {
     node: String,
     seen: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Damaged {
+    id: String,
 }
 
 /// Records of a newer revision are here.
@@ -317,6 +353,14 @@ pub(super) async fn serve(
             let r = blocking(move || store.purge(&q.what, q.seen)).await;
             sh.stores.changed.notify_one();
             answer(r.map(|r| Yes { yes: r.is_some() }))
+        }
+        ("POST", ["damaged"]) => {
+            let Ok(q) = serde_json::from_slice::<Damaged>(&bytes) else {
+                return bad();
+            };
+            let r = blocking(move || store.damaged(&q.id)).await;
+            sh.stores.changed.notify_one();
+            answer(r.map(|()| Yes { yes: true }))
         }
         ("POST", ["forget"]) => {
             let Ok(q) = serde_json::from_slice::<Forget>(&bytes) else {
@@ -441,6 +485,8 @@ enum StoreError {
     /// It has newer records of this device.
     #[error("newer records there")]
     Newer(u64),
+    #[error("no recovery phrase here yet")]
+    NoPhrase,
     #[error("out of Private")]
     Out,
     #[error("the content is not what it should be")]
@@ -451,6 +497,7 @@ impl StoreError {
     fn reason(&self) -> WaitReason {
         match self {
             Self::Node(NodeError::Unreachable) => WaitReason::Offline,
+            Self::NoPhrase => WaitReason::NoPhrase,
             Self::Refused(507) => WaitReason::NoSpace,
             Self::Refused(409) => WaitReason::NotReady,
             Self::Refused(403 | 404) => WaitReason::OldVersion,
@@ -537,10 +584,6 @@ fn signed(node: &str, msg: &[u8], proof: &[u8]) -> bool {
     NodeId::parse(node).is_ok_and(|n| n.signed(msg, proof))
 }
 
-fn sealed_uri(keys: &SealKeys, hash: &str) -> String {
-    format!("{PREFIX}blob/{}", keys.id_of(hash))
-}
-
 /// Fetches content from the store of `peer` to this device and opens it.
 pub(super) async fn pull(
     sh: &Arc<Shared>,
@@ -553,7 +596,8 @@ pub(super) async fn pull(
     let Some(keys) = sh.seal_keys().filter(|_| sh.sealed_at(&peer)) else {
         return Err(PullError::Offline { moved: false });
     };
-    let uri = sealed_uri(&keys, hash);
+    let sealed_id = keys.id_of(hash);
+    let uri = format!("{PREFIX}blob/{sealed_id}");
     let files = sh.hub.files().clone();
     let h = hash.to_string();
     let sink = move |total: Option<u64>, reader: crate::bridge::ChannelReader| {
@@ -566,7 +610,26 @@ pub(super) async fn pull(
         let mut plain = keys.open(&keys.id_of(&h), reader).map_err(bad)?;
         files::arrived(&files, Space::Private, &h, &mut plain)
     };
-    super::pull::pull_resuming(sh, peer, &uri, progress, cancel, (wait, || false), sink).await
+    let r = super::pull::pull_resuming(sh, peer, &uri, progress, cancel, (wait, || false), sink);
+    let r = r.await;
+    if r.as_ref().is_err_and(PullError::is_bad_copy) {
+        tell_damaged(sh, peer, hash, sealed_id).await;
+    }
+    r
+}
+
+/// What `peer` keeps of `hash` does not open. If another device has it, `peer` is to take it
+/// again; the only copy is left as it is.
+async fn tell_damaged(sh: &Arc<Shared>, peer: NodeId, hash: &str, id: String) {
+    eprintln!("octo: storage {peer}: damaged content");
+    let (h, p) = (hash.to_string(), peer.to_string());
+    let others = sh.on(Space::Private, false, move |s| s.holders(&h)).await;
+    if !others.is_ok_and(|l| l.iter().any(|n| *n != p)) {
+        return;
+    }
+    if let Err(e) = ask::<Yes>(sh, peer, "POST", "damaged", &Damaged { id }).await {
+        eprintln!("octo: storage {peer}: {e}");
+    }
 }
 
 /// Whether the storage device `peer` keeps the content this device wants to remove, and knows
@@ -575,9 +638,18 @@ pub(super) async fn confirms(sh: &Arc<Shared>, peer: NodeId, a: &Ask) -> bool {
     let Some(keys) = sh.seal_keys().filter(|_| sh.stores_at(&peer)) else {
         return false;
     };
-    if let Err(e) = put_records(sh, peer, &keys).await {
-        eprintln!("octo: storage {peer}: {e}");
-        return false;
+    {
+        let sent = sh.stores.sent(peer);
+        let mut sent = sent.lock().await;
+        if sent.1 != keys.key_id || sent.0 < a.rev {
+            match put_records(sh, peer, &keys).await {
+                Ok(rev) => *sent = (rev, keys.key_id.clone()),
+                Err(e) => {
+                    eprintln!("octo: storage {peer}: {e}");
+                    return false;
+                }
+            }
+        }
     }
     let q = AskKept {
         id: keys.id_of(&a.hash),
@@ -587,12 +659,12 @@ pub(super) async fn confirms(sh: &Arc<Shared>, peer: NodeId, a: &Ask) -> bool {
     r.is_ok_and(|r| r.yes)
 }
 
-/// Puts the records of this device there, as they are now.
+/// Puts the records of this device there, as they are now. Returns their revision.
 async fn put_records(
     sh: &Arc<Shared>,
     peer: NodeId,
     keys: &Arc<SealKeys>,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     let (files, keys, key) = (sh.hub.files().clone(), keys.clone(), sh.key.clone());
     let me = sh.key.node_id().to_string();
     let sealed = blocking(move || {
@@ -604,7 +676,8 @@ async fn put_records(
         return Err(StoreError::Out);
     }
     let uri = format!("records?rev={rev}&size={}", b.len());
-    call(sh, peer, "PUT", &uri, Body::from(b)).await.map(|_| ())
+    call(sh, peer, "PUT", &uri, Body::from(b)).await?;
+    Ok(rev)
 }
 
 /// What the rounds with one storage device remember.
@@ -614,8 +687,34 @@ struct Seen {
     of: (String, String, u64),
     /// Revisions of the records merged here, and whether their device had access.
     revs: HashMap<String, (u64, bool)>,
-    /// Content that another storage device has only spoiled.
-    bad: std::collections::HashSet<(NodeId, String)>,
+    /// Records that do not open, by device.
+    blind: HashMap<String, u64>,
+    /// Content that could not be read from this device or that storage device: when to try
+    /// again, and how often it failed.
+    bad: HashMap<(NodeId, String), (Instant, u32)>,
+}
+
+impl Seen {
+    /// Whether it is not yet time to try this again.
+    fn rests(&self, from: NodeId, hash: &str) -> bool {
+        let b = self.bad.get(&(from, hash.to_string()));
+        b.is_some_and(|b| b.0 > Instant::now())
+    }
+
+    /// Later each time: a damaged large file would be read and sent without end.
+    fn failed(&mut self, from: NodeId, hash: String, retry: Duration) {
+        let b = self.bad.entry((from, hash));
+        let b = b.or_insert_with(|| (Instant::now(), 0));
+        b.0 = Instant::now() + retry.saturating_mul(1 << b.1.min(8));
+        b.1 += 1;
+    }
+
+    /// When a round is due again: soon, or when something that failed is.
+    fn next(&self, soon: bool) -> Option<Duration> {
+        let first = self.bad.values().map(|b| b.0).min();
+        let first = first.map(|t| t.saturating_duration_since(Instant::now()).max(DEBOUNCE));
+        soon.then_some(DEBOUNCE).or(first)
+    }
 }
 
 /// Keeps one task per storage device, and moves what is stored here when the access of this
@@ -715,6 +814,8 @@ async fn out_of_private(sh: &Arc<Shared>, keys: Option<Arc<SealKeys>>) {
             // the files stay on this device in any case
             eprintln!("octo: sealing Private for the other devices: {e}");
         }
+        // the others believed what this device said itself until now
+        store.take_turn(sp.seq())?;
         sp.leave_network()?;
         Ok(true)
     });
@@ -740,9 +841,9 @@ async fn into_private(sh: &Arc<Shared>, keys: &Arc<SealKeys>) {
         if kept.contents().is_empty() && kept.records().is_empty() {
             return Ok(true);
         }
-        let access =
-            |n: &str| NodeId::parse(n).is_ok_and(|n| n == sh2.key.node_id() || sh2.in_private(&n));
-        store.give_to(&keys, &*files.private()?, reserve, &signed, &access)
+        let access = |n: &str| sh2.writes(n, &sh2.key.node_id());
+        // What moves is here twice only for a moment, and until it moved nobody finds it.
+        store.give_to(&keys, &*files.private()?, reserve / 4, &signed, &access)
     });
     match moved.await {
         Ok(true) => {}
@@ -768,7 +869,7 @@ async fn rounds(sh: Arc<Shared>, peer: NodeId, mut go: watch::Receiver<u64>) {
         let again = match round(&sh, peer, &mut seen).await {
             Ok(again) => {
                 sh.stores.waits().remove(&peer);
-                again.then_some(DEBOUNCE)
+                again
             }
             Err(why) => {
                 let was = sh.stores.waits().insert(peer, why.reason());
@@ -790,13 +891,13 @@ async fn rounds(sh: Arc<Shared>, peer: NodeId, mut go: watch::Receiver<u64>) {
     }
 }
 
-/// Brings this device and the store of `peer` in step. True: once more soon.
-async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, StoreError> {
-    let Some(keys) = sh.seal_keys() else {
-        // Making or getting the key wakes the loop.
-        sh.stores.waits().insert(peer, WaitReason::NoPhrase);
-        return std::future::pending().await;
-    };
+/// Brings this device and the store of `peer` in step. Returns when to do it once more.
+async fn round(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    seen: &mut Seen,
+) -> Result<Option<Duration>, StoreError> {
+    let keys = sh.seal_keys().ok_or(StoreError::NoPhrase)?;
     let left = sh.stores.left.load(std::sync::atomic::Ordering::Relaxed);
     let kept = state_of(sh, peer).await?;
     let of = (kept.run.clone(), keys.key_id.clone(), left);
@@ -809,7 +910,7 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
     if !sh.stores_at(&peer) {
         // turned off: only what is still there matters
         merge(sh, peer, &keys, vec![], &kept).await?;
-        return Ok(false);
+        return Ok(None);
     }
     let blind = read_records(sh, peer, &keys, &kept, seen).await?;
     // Listed first, then its own records, then content: what is complete there is also in the
@@ -818,14 +919,25 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
     let me = sh.key.node_id().to_string();
     let files = sh.hub.files().clone();
     let rev = blocking(move || Ok(files.private()?.records().0)).await?;
-    if kept.state.records().get(&me).is_none_or(|r| r.rev < rev) {
-        match put_records(sh, peer, &keys).await {
-            Err(StoreError::Newer(rev)) => {
-                sh.on(Space::Private, true, move |s| s.rev_above(rev))
-                    .await?;
-                return Ok(true);
-            }
-            r => r?,
+    let there = kept.state.records().get(&me).map(|r| r.rev);
+    if there != Some(rev) {
+        let newer = match there.filter(|r| *r > rev) {
+            Some(r) => Some(r),
+            None => match put_records(sh, peer, &keys).await {
+                Err(StoreError::Newer(r)) => Some(r),
+                r => r.map(|_| None)?,
+            },
+        };
+        // This device was restored from a copy: go on above, or its records go nowhere.
+        if let Some(r) = newer {
+            let files = sh.hub.files().clone();
+            sh.on(Space::Private, true, move |s| s.rev_above(r)).await?;
+            let rev = blocking(move || Ok(files.private()?.records().0)).await?;
+            // no clock gives such a revision
+            return match rev > r {
+                true => Ok(Some(DEBOUNCE)),
+                false => Err(StoreError::Content),
+            };
         }
     }
     let changed = fill(sh, peer, &keys, todo, blind.is_empty(), seen).await?;
@@ -841,26 +953,27 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
                 seen: kept.state.rev(),
             };
             let _: Yes = ask(sh, peer, "POST", "forget", &q).await?;
-            return Ok(true);
+            return Ok(Some(DEBOUNCE));
         }
     }
     let same = kept.state.records().iter();
-    let same = same
-        .filter(|(n, _)| **n != me)
-        .all(|(n, r)| seen.revs.get(n).is_some_and(|x| x.0 == r.rev));
+    let same = same.filter(|(n, _)| **n != me).all(|(n, r)| {
+        let read = seen.revs.get(n).is_some_and(|x| x.0 == r.rev);
+        read || seen.blind.get(n) == Some(&r.rev)
+    });
     if !blind.is_empty() || !same {
-        return Ok(!same || changed);
+        return Ok(seen.next(!same || changed));
     }
     let (_, purge) = work(sh, &keys, &kept).await?;
     if purge.is_empty() {
-        return Ok(changed);
+        return Ok(seen.next(changed));
     }
     let q = Purges {
         what: purge,
         seen: kept.state.rev(),
     };
     let _: Yes = ask(sh, peer, "POST", "purge", &q).await?;
-    Ok(true)
+    Ok(Some(DEBOUNCE))
 }
 
 /// Merges the records kept there that this device has not seen, and what the store has. Returns
@@ -875,11 +988,13 @@ async fn read_records(
     let me = sh.key.node_id().to_string();
     let (mut read, mut blind, mut revs) = (vec![], vec![], vec![]);
     for (node, r) in kept.state.records() {
-        // Whoever had access once can still seal: records of a device without it, or that left,
-        // only add files.
-        let access = *node == me || NodeId::parse(node).is_ok_and(|n| sh.in_private(&n));
+        let access = sh.writes(node, &peer);
         let now = (r.rev, access);
         if seen.revs.get(node) == Some(&now) || (*node == me && seen.revs.contains_key(&me)) {
+            continue;
+        }
+        if seen.blind.get(node) == Some(&r.rev) {
+            blind.push(node.clone());
             continue;
         }
         let b = call(sh, peer, "GET", &format!("records/{node}"), Body::empty()).await?;
@@ -897,7 +1012,10 @@ async fn read_records(
                     .await?;
                 revs.push((node.clone(), now));
             }
-            None => blind.push(node.clone()),
+            None => {
+                seen.blind.insert(node.clone(), rev);
+                blind.push(node.clone());
+            }
         }
     }
     merge(sh, peer, keys, read, kept).await?;
@@ -932,7 +1050,7 @@ async fn work(sh: &Arc<Shared>, keys: &Arc<SealKeys>, kept: &Kept) -> Result<Wor
     Ok(r.await?)
 }
 
-/// Sends `todo`, what the store lacks. True: something was sent, or could not be now.
+/// Sends `todo`, what the store lacks. True: something was sent.
 async fn fill(
     sh: &Arc<Shared>,
     peer: NodeId,
@@ -941,20 +1059,17 @@ async fn fill(
     all_read: bool,
     seen: &mut Seen,
 ) -> Result<bool, StoreError> {
-    let me = sh.key.node_id().to_string();
+    let me = sh.key.node_id();
+    seen.bad.retain(|b, _| todo.iter().any(|f| f.hash == b.1));
     let jobs = todo.into_iter().filter_map(|f| {
-        let own = f.from.contains(&me);
-        let ids: Vec<NodeId> = f
-            .from
-            .iter()
-            .filter_map(|n| NodeId::parse(n).ok())
-            .collect();
+        let own = f.from.contains(&me.to_string()) && !seen.rests(me, &f.hash);
+        let ids = f.from.iter().filter_map(|n| NodeId::parse(n).ok());
+        let ids: Vec<NodeId> = ids.filter(|n| *n != me).collect();
         // a device with access that has it sends it itself
         let others = ids.iter().any(|p| sh.in_private(p));
         // what is over by records that do not open here would only be sent in vain
-        let spoiled = |p: &NodeId| seen.bad.contains(&(*p, f.hash.clone()));
         let mut from = ids.into_iter();
-        let from = from.find(|p| *p != peer && sh.sealed_at(p) && !spoiled(p));
+        let from = from.find(|p| *p != peer && sh.sealed_at(p) && !seen.rests(*p, &f.hash));
         match own {
             true => Some((f.hash, None)),
             false if !others && all_read => from.map(|p| (f.hash, Some(p))),
@@ -962,28 +1077,28 @@ async fn fill(
         }
     });
     let mut jobs: Vec<_> = jobs.collect();
-    let any = !jobs.is_empty();
+    let mut any = false;
+    let retry = sh.opts.storage_retry;
     while !jobs.is_empty() {
         let rest = jobs.split_off(jobs.len().min(TELL_AFTER));
         let part = std::mem::replace(&mut jobs, rest);
         let sends = part.into_iter().map(|(hash, from)| async move {
-            match from {
-                None => send(sh, peer, keys, &hash).await.map(|()| None),
-                Some(p) => match pass_on(sh, p, peer, keys, &hash).await {
-                    Ok(true) => Ok(None),
-                    Ok(false) => Ok(Some((p, hash))),
-                    Err(e) => Err(e),
-                },
-            }
+            let r = match from {
+                None => send(sh, peer, keys, &hash).await,
+                Some(p) => pass_on(sh, p, peer, keys, &hash).await,
+            };
+            (from.unwrap_or(me), hash, r)
         });
         let sends = futures_util::stream::iter(sends);
         let mut sends = futures_util::StreamExt::buffer_unordered(sends, SEND_AT_ONCE);
         let mut failed = None;
-        while let Some(r) = futures_util::StreamExt::next(&mut sends).await {
+        while let Some((from, hash, r)) = futures_util::StreamExt::next(&mut sends).await {
             match r {
-                Ok(bad) => seen.bad.extend(bad),
+                Ok(()) => any = true,
                 // removed or purged since it was listed, or its holder went away
-                Err(StoreError::Content | StoreError::Node(NodeError::Files(_))) => {}
+                Err(StoreError::Content | StoreError::Node(NodeError::Files(_))) => {
+                    seen.failed(from, hash, retry)
+                }
                 Err(e) => failed = Some(e),
             }
         }
@@ -1042,14 +1157,13 @@ async fn send(
 }
 
 /// Passes sealed content on from one storage device to another.
-/// False: what `from` has is not that content.
 async fn pass_on(
     sh: &Arc<Shared>,
     from: NodeId,
     to: NodeId,
     keys: &Arc<SealKeys>,
     hash: &str,
-) -> Result<bool, StoreError> {
+) -> Result<(), StoreError> {
     let (_keep, cancel) = super::pull::no_cancel();
     let (tx, rx) = oneshot::channel();
     let (mut w, body) = crate::bridge::writer_body();
@@ -1081,11 +1195,11 @@ async fn pass_on(
     };
     let (got, put) = tokio::join!(get, put);
     if matches!(got, Ok(false)) {
-        eprintln!("octo: storage {from}: spoiled content is not passed on");
-        return Ok(false);
+        tell_damaged(sh, from, hash, id).await;
+        return Err(StoreError::Content);
     }
     match put {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(()),
         Err(StoreError::Refused(400)) => Err(StoreError::Content), // cut off
         Err(e) => Err(e),
     }

@@ -316,6 +316,18 @@ describe('files store', () => {
         ]);
       });
 
+      it('a file on no device is renamed and deleted through the own list', async () => {
+        const f = lists([], () => json({ kept: 0 }));
+        vi.stubGlobal('fetch', f);
+        const e = { ...file, here: false, on: [] };
+        await useFilesStore.getState().renameEverywhere('private', e, 'd/s.pdf');
+        await useFilesStore.getState().removeEverywhere('private', e);
+        expect(sent(f)).toEqual([
+          'POST /api/spaces/private/rename {"path":"d/r.pdf","version":"x:1:me","to":"d/s.pdf"}',
+          'DELETE /api/spaces/private?path=d%2Fr.pdf&version=x%3A1%3Ame',
+        ]);
+      });
+
       it('they are not asked for a list, and their old one goes', async () => {
         useFilesStore.setState({ others: { private: [], public: [{ ...pc, entries }] } });
         const f = vi.fn(async () => json(entries));

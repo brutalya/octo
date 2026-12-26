@@ -221,3 +221,30 @@ fn files_of_the_first_version_are_read() {
     drop(sp);
     assert_eq!(all(&start(tmp.path())).len(), 2);
 }
+
+/// Another device that took over the same folder told of its files before this one could.
+#[test]
+fn what_another_device_told_of_is_taken_too() {
+    let other = old();
+    let theirs = start(other.path());
+    theirs
+        .write("notes.txt", &mut &b"newer"[..], false)
+        .unwrap();
+    theirs.delete("work/plan.txt", None).unwrap();
+    let tmp = old();
+    let sp = PrivateSpace::open(&tmp.path().join("space"), key(), ME).unwrap();
+    let mut r = theirs.records().1;
+    r.holdings.clear();
+    let none = crate::files::engine::Storage::new("cccc");
+    sp.merge_storage(&[(r, true)], &none, &|h| h.into(), &|| true)
+        .unwrap();
+    move_in(&sp, tmp.path(), &key(), ME);
+    assert_eq!(left(tmp.path()), BTreeSet::new());
+    let l = sp.list().unwrap();
+    let here = |p: &str| l.iter().find(|x| x.path == p).map(|x| x.here);
+    assert_eq!(here("Trip/day1.txt"), Some(true));
+    assert_eq!(here("work/plan.txt"), None);
+    for text in ["first day, better", "my notes", "the plan"] {
+        assert!(sp.has(&content_hash(text.as_bytes())), "{text}");
+    }
+}

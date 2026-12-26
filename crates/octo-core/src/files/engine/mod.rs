@@ -444,6 +444,30 @@ impl Engine {
         });
     }
 
+    /// Content this device has belongs here, unless the user removed it from this device.
+    pub fn keep_here(&mut self, hashes: &[String], now: u64) {
+        let marks = self.marks_of_all();
+        for x in items(&self.records) {
+            if hashes.contains(&x.hash) && self.mark(&x, &marks).is_none() {
+                self.marks.insert(x.heads[0].clone(), Mark::Want);
+            }
+        }
+        self.changed(now);
+    }
+
+    /// Whether the list has this content at `path`, and whether the user removed it from this
+    /// device.
+    pub fn listed(&self, path: &str, hash: &str) -> Option<bool> {
+        let x = items(&self.records);
+        let x = x.iter().find(|x| x.path == path && x.hash == hash)?;
+        Some(self.mark(x, &self.marks_of_all()) == Some(Mark::Skip))
+    }
+
+    /// Number of what this device last said it has.
+    pub fn seq(&self) -> u64 {
+        self.mine().map_or(0, |h| h.seq)
+    }
+
     // ------------------------------------------------------------ what the user does
 
     fn find(&self, path: &str) -> Res<Item> {

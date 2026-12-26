@@ -58,6 +58,20 @@ impl Storage {
         &self.holding.node
     }
 
+    /// This device had Private itself until now, and told the others at up to `last` what it
+    /// has: from here on this counts.
+    pub fn take_turn(&mut self, last: u64, now: u64) {
+        self.holding.seq = self.holding.seq.max(last);
+        self.next_seq(now);
+    }
+
+    /// Records that are not on the disk any more: their devices send them again.
+    pub fn lost_records(&mut self, node: &str) {
+        if self.records.remove(node).is_some() {
+            self.rev += 1;
+        }
+    }
+
     /// Number of the present state of the contents.
     pub fn seq(&self) -> u64 {
         self.holding.seq

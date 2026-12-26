@@ -241,12 +241,15 @@ impl Shared {
         };
         let up = self.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let all = self.membership();
+        // without a phrase nothing is sealed: a device that lost access has nothing to give
+        let sealed = space == Space::Private && self.seal_keys().is_some();
         for m in all.members() {
             let id = m.node_id.to_string();
             if space == Space::Private {
                 let stores = self.stores_private(&all, &m.node_id);
                 // turned off, a storage device still has what it kept
-                if all.is_guest() || !(stores || m.in_private() || self.still_has(&id)) {
+                let kept = sealed && (stores || self.still_has(&id));
+                if all.is_guest() || !(m.in_private() || kept) {
                     continue;
                 }
                 if stores {
@@ -1268,6 +1271,7 @@ impl Node {
         let h = hash.to_string();
         let holders = self.sh.on(space, false, move |s| s.holders(&h)).await?;
         let (_keep, cancel) = pull::no_cancel();
+        let mut bad = Ok(());
         for peer in online_first(&self.sh, &holders) {
             let p = Progress::default();
             match pull_blob(
@@ -1281,11 +1285,15 @@ impl Node {
             .await
             {
                 Ok(()) => return Ok(()),
+                Err(e) if e.is_bad_copy() => bad = Err(e),
                 Err(PullError::Files(e)) => return Err(NodeError::Files(e)),
                 Err(_) => {}
             }
         }
-        Err(NodeError::NobodyOn)
+        match bad {
+            Err(PullError::Files(e)) => Err(NodeError::Files(e)),
+            _ => Err(NodeError::NobodyOn),
+        }
     }
 
     // ------------------------------------------------------------ settings

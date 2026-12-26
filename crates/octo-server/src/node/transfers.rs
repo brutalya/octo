@@ -461,10 +461,11 @@ async fn run(
                 return;
             }
             // Nothing moved yet (offline, or it answered 404/403/5xx): the next holder may
-            // have it. A cancel, a local store error or bytes already moved stop here.
+            // have it. So may it when this copy is damaged. A cancel, a local store error or bytes already moved stop here.
             Err(e @ (PullError::Offline { moved: false } | PullError::Refused { .. })) => {
                 last = Some((e, name))
             }
+            Err(e) if e.is_bad_copy() => last = Some((e, name)),
             Err(e) => {
                 last = Some((e, name));
                 break;

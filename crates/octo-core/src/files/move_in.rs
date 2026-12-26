@@ -155,10 +155,15 @@ pub(super) fn move_in(sp: &PrivateSpace, old: &Path, key: &Key, me: &str) {
 fn take(sp: &PrivateSpace, key: &Key, s: Source) -> Result<(), FilesError> {
     let mut broken = s.broken;
     let (mut found, mut blobs, mut all) = (vec![], BTreeMap::<String, Blob>::new(), vec![]);
+    let mut here = vec![];
     for f in s.files {
         let path = normalize(&f.path)?;
         all.push((path.clone(), f.hash.clone()));
-        if sp.knows(&path, &f.hash) {
+        let known = sp.knows(&path, &f.hash);
+        let listed = sp.listed(&path, &f.hash);
+        // Known is not here: another device may have told of it. What the user removed from
+        // this device since stays removed.
+        if known && (f.at.is_none() || sp.has(&f.hash) || listed == Some(true)) {
             continue;
         }
         if let Some(at) = &f.at
@@ -176,6 +181,12 @@ fn take(sp: &PrivateSpace, key: &Key, s: Source) -> Result<(), FilesError> {
                 Err(e) => return Err(e),
             }
         }
+        if f.at.is_some() {
+            here.push(f.hash.clone());
+        }
+        if known && listed.is_none() {
+            continue; // an earlier version by now, or deleted: only its content counts
+        }
         let size = match blobs.get(&f.hash) {
             Some(b) => b.size,
             None => sp.content_size(&f.hash).or(f.size).unwrap_or(0),
@@ -191,14 +202,14 @@ fn take(sp: &PrivateSpace, key: &Key, s: Source) -> Result<(), FilesError> {
             id: new_id(),
         });
     }
-    if !found.is_empty() {
+    if !found.is_empty() || !blobs.is_empty() {
         sp.take_over(&found, blobs)?;
     }
     if broken {
         return Ok(());
     }
     // the state on the disk is what counts from here on
-    sp.check_saved(&all)?;
+    sp.check_saved(&all, &here)?;
     for p in s.data {
         let r = match p.is_dir() {
             true => fs::remove_dir_all(&p),

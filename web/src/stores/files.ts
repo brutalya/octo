@@ -94,8 +94,9 @@ const live = (e: SharedEntry) =>
 
 /** Holders that have to be told of every change. */
 const told = (e: SharedEntry) => e.on.filter((h) => !h.synced);
-/** This device's own list has it, so a change goes to every device through it. */
-const listed = (e: SharedEntry) => e.here || e.on.some((h) => h.synced);
+/** This device's own list has it, so a change goes to every device through it. Only that list
+ *  gives a version, also to a file that is on no device now. */
+const listed = (e: SharedEntry) => e.here || !!e.version || e.on.some((h) => h.synced);
 
 async function selfId(): Promise<string> {
   const me = (await api.nodes()).find((n) => n.is_self);

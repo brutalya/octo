@@ -450,6 +450,175 @@ async fn what_only_one_storage_device_has_is_passed_on_to_the_other() {
     drop((d, dir_a));
 }
 
+/// Others stop counting on a device that lost access and stores nothing, with a phrase or not.
+#[tokio::test]
+async fn a_device_that_lost_access_has_nothing_for_the_others() {
+    for phrase in [true, false] {
+        let (_, a, b, c) = three().await;
+        let id_c = c.id().await;
+        if phrase {
+            a.phrase().await;
+        }
+        a.access(&id_c, "full").await;
+        c.is_guest(false).await;
+        c.write("by-c.txt", "by c");
+        for n in [&a, &b] {
+            n.until("by-c.txt", "on c", |e| e["on"].to_string().contains(&id_c))
+                .await;
+        }
+        a.access(&id_c, "public").await;
+        c.is_guest(true).await;
+        for n in [&a, &b] {
+            n.until("by-c.txt", "on nobody", |e| {
+                !e["on"].to_string().contains(&id_c)
+            })
+            .await;
+        }
+        assert_eq!(c.text("by-c.txt").as_deref(), Some("by c"));
+        assert!(!c.sealed().exists());
+    }
+}
+
+/// Get goes on to the next holder, and the storage device gets the content again.
+#[tokio::test]
+async fn a_damaged_copy_is_replaced() {
+    let (url, a, b, c) = three().await;
+    let (id_a, id_c) = (a.id().await, c.id().await);
+    let k = a.phrase().await;
+    a.stores(&id_c, true).await;
+    b.has_key_of(&a).await;
+    a.write("f.txt", "fine");
+    a.write("g.txt", "good");
+    a.full(&id_c, 8).await;
+    let mut damaged = vec![];
+    for (p, text) in [("f.txt", "fine"), ("g.txt", "good")] {
+        b.until(p, "on both", |e| {
+            e["on"].as_array().is_some_and(|l| l.len() == 2)
+        })
+        .await;
+        let at = c.sealed().join("blobs").join(id_of(&k, text));
+        let mut bytes = std::fs::read(&at).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&at, &bytes).unwrap();
+        damaged.push((at, bytes));
+    }
+    println!("[Step 1/2] whichever is asked first, the good copy arrives");
+    assert_eq!(b.get("f.txt").await["state"], "done");
+    assert_eq!(b.text("f.txt").as_deref(), Some("fine"));
+    println!("[Step 2/2] only the damaged one can be asked: it is sent there again");
+    let dir = stop(a);
+    online(&b, &id_a, false).await;
+    assert_eq!(b.get("g.txt").await["state"], "failed");
+    assert!(!c.kept().state.contents().contains(&id_of(&k, "good")));
+    let _a = start_in(&url, "alpha", opts(), dir).await;
+    let (at, bytes) = &damaged[1];
+    for _ in 0..400 {
+        // sealed anew: never the same bytes
+        let new = std::fs::read(at).is_ok_and(|b| b != *bytes);
+        if new && c.kept().state.contents().contains(&id_of(&k, "good")) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the damaged content was never replaced");
+}
+
+/// Its records there are above its own: it goes on above them.
+#[tokio::test]
+async fn a_device_restored_from_a_copy_is_heard_again() {
+    let (url, a, b, c) = three().await;
+    let (id_a, id_c) = (a.id().await, c.id().await);
+    let k = a.phrase().await;
+    a.stores(&id_c, true).await;
+    b.has_key_of(&a).await;
+    a.write("one.txt", "one");
+    a.full(&id_c, 3).await;
+    let (rev, r) = a.hub.files().private().unwrap().records();
+    let dir_a = stop(a);
+    let dir_c = stop(c);
+    let s = SealedStore::new(&dir_c.path().join("private-store"), &id_c);
+    let f = dir_a.path().join("keys/node.key");
+    let key = octo_net::identity::NodeKey::load_or_create(&f).unwrap();
+    let rev = rev + 100_000_000;
+    let sealed = k.seal_records(&id_a, rev, &r, &|m| key.sign(m)).unwrap();
+    s.put_records(&id_a, rev, &mut &sealed[..], sealed.len() as u64)
+        .unwrap()
+        .unwrap();
+    let c = start_in(&url, "gamma", opts(), dir_c).await;
+    let a = start_in(&url, "alpha", opts(), dir_a).await;
+    a.write("two.txt", "two");
+    a.full(&id_c, 6).await;
+    for _ in 0..400 {
+        if c.kept().state.records()[&id_a].rev > rev {
+            drop(b);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no newer records of a");
+}
+
+/// It hears of the others only through a storage device, and takes their edits and deletions.
+#[tokio::test]
+async fn a_device_back_by_the_phrase_reads_everything_from_storage() {
+    let (url, a, b, c) = three().await;
+    let id_c = c.id().await;
+    let v = a.ok("POST", "/api/recovery/phrase/draft", None).await;
+    let words = words(&v);
+    a.ok(
+        "POST",
+        "/api/recovery/phrase",
+        Some(json!({"words": words})),
+    )
+    .await;
+    a.stores(&id_c, true).await;
+    b.has_key_of(&a).await;
+    a.write("edited.txt", "old");
+    a.write("back.txt", "back");
+    a.write("gone.txt", "gone");
+    b.until("edited.txt", "listed", |e| !e.is_null()).await;
+    b.write("edited.txt", "newer");
+    let uri = format!("{LIST}?path=gone.txt");
+    a.ok("DELETE", &uri, None).await;
+    a.ok("DELETE", &format!("{LIST}?path=back.txt"), None).await;
+    let del = a.ok("GET", &format!("{LIST}/deleted"), None).await;
+    let l = del.as_array().unwrap().iter();
+    let back = l.clone().find(|d| d["path"] == "back.txt").unwrap();
+    let r = json!({"versions": back["versions"]});
+    a.ok("POST", &format!("{LIST}/restore"), Some(r)).await;
+    // both wrote their last records there
+    for n in [&a, &b] {
+        n.until("edited.txt", "the new one", |e| e["size"] == 5)
+            .await;
+        n.until("gone.txt", "deleted", Value::is_null).await;
+        n.until("back.txt", "back", |e| !e.is_null()).await;
+    }
+    for n in [&a, &b] {
+        let id = n.id().await;
+        for i in 0.. {
+            let rev = n.hub.files().private().unwrap().records().0;
+            let kept = c.kept().state;
+            if kept.records().get(&id).is_some_and(|r| r.rev == rev) {
+                break;
+            }
+            assert!(i < 400, "records of {id} never came");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    println!("[Step 1/2] a and b are off; d gets in through c");
+    let _dirs = (stop(a), stop(b));
+    let d = start_with(&url, "delta", opts()).await;
+    let join = json!({"relay_url": url, "words": words, "name": "delta"});
+    d.ok("POST", "/api/recovery/join", Some(join)).await;
+    println!("[Step 2/2] its list is theirs");
+    d.until("edited.txt", "the new one", |e| e["size"] == 5)
+        .await;
+    d.until("back.txt", "listed", |e| !e.is_null()).await;
+    assert_eq!(d.entry("gone.txt").await, Value::Null);
+    assert_eq!(d.get("edited.txt").await["state"], "done");
+    assert_eq!(d.text("edited.txt").as_deref(), Some("newer"));
+}
+
 /// Two storage devices; one that is spoiled must not spoil the other.
 #[tokio::test]
 async fn spoiled_content_is_not_passed_on() {

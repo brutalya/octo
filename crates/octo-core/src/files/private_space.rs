@@ -221,6 +221,14 @@ impl PrivateSpace {
         }
     }
 
+    /// Like `store`, of a source that is decrypted on the way: damage is told from a full disk.
+    fn store_from(&self, src: &mut dyn Read) -> Result<(String, Blob), FilesError> {
+        self.store(src).map_err(|e| match e {
+            FilesError::Io(e) => stream_err(e),
+            e => e,
+        })
+    }
+
     fn open_blob(&self, b: &Blob, at: u64) -> Result<BlobReader, FilesError> {
         let f = fs::File::open(self.blob(&b.id))?;
         if b.whole {
@@ -637,7 +645,7 @@ impl PrivateSpace {
         if !crate::ids::is_hash(hash) {
             return Err(FilesError::Invalid);
         }
-        let (got, blob) = self.store(src)?;
+        let (got, blob) = self.store_from(src)?;
         if got != hash {
             let _ = fs::remove_file(self.blob(&blob.id));
             return Err(FilesError::HashMismatch);
@@ -751,6 +759,23 @@ impl PrivateSpace {
         self.lock().blobs.get(hash).map(|b| b.size)
     }
 
+    /// See [`Engine::listed`].
+    pub(super) fn listed(&self, path: &str, hash: &str) -> Option<bool> {
+        self.read(|st, _| st.engine.listed(path, hash))
+    }
+
+    /// See [`Engine::keep_here`].
+    pub(super) fn keep_here(&self, hashes: &[String]) -> Result<(), FilesError> {
+        self.with(|st, _| {
+            st.engine.keep_here(hashes, now_ms());
+            Ok(())
+        })
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.read(|st, _| st.engine.seq())
+    }
+
     /// Takes the encrypted file as it is, without a second copy where the disk can.
     pub(super) fn adopt_blob(&self, from: &Path, b: &Blob) -> Result<(), FilesError> {
         let to = self.blob(&b.id);
@@ -767,10 +792,7 @@ impl PrivateSpace {
     }
 
     pub(super) fn store_checked(&self, hash: &str, src: &mut dyn Read) -> Result<Blob, FilesError> {
-        let (got, blob) = self.store(src).map_err(|e| match e {
-            FilesError::Io(e) => stream_err(e),
-            e => e,
-        })?;
+        let (got, blob) = self.store_from(src)?;
         if got != hash {
             let _ = fs::remove_file(self.blob(&blob.id));
             return Err(FilesError::HashMismatch);
@@ -784,18 +806,25 @@ impl PrivateSpace {
         files: &[Found],
         blobs: BTreeMap<String, Blob>,
     ) -> Result<(), FilesError> {
-        self.with(|st, _| {
+        self.with(|st, net| {
+            let hashes: Vec<String> = blobs.keys().cloned().collect();
             for (h, b) in blobs {
                 st.blobs.entry(h).or_insert(b);
             }
             st.engine.found(files, now_ms())?;
+            // also what is an earlier version by now
+            st.engine.stored(&hashes, net, now_ms());
             Ok(())
         })
     }
 
-    /// Reads the state back from the disk: it knows these paths with their content, and all
-    /// content it has is there.
-    pub(super) fn check_saved(&self, files: &[(String, String)]) -> Result<(), FilesError> {
+    /// Reads the state back from the disk: it knows these paths with their content, has the
+    /// content of `here`, and all content it has is there.
+    pub(super) fn check_saved(
+        &self,
+        files: &[(String, String)],
+        here: &[String],
+    ) -> Result<(), FilesError> {
         let _g = self.lock();
         let st = parse(&self.key, &fs::read(self.root.join("state.bin"))?)?;
         let there = |b: &Blob| {
@@ -811,7 +840,8 @@ impl PrivateSpace {
             .flat_map(|e| e.versions.iter().map(|v| (&v.path[..], &v.hash[..])))
             .collect();
         let known = files.iter().all(|(p, h)| known.contains(&(&p[..], &h[..])));
-        match known && st.blobs.values().all(there) {
+        let has = |h: &String| st.engine.has(h) && st.blobs.contains_key(h);
+        match known && here.iter().all(has) && st.blobs.values().all(there) {
             true => Ok(()),
             false => Err(FilesError::Corrupt),
         }
