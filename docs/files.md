@@ -1,6 +1,6 @@
 # Files: rules, storage and plan
 
-Accepted by the owner on 2026-12-25. Steps 1 to 3 are built (the engine is not used by a space yet); until a later step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
+Accepted by the owner on 2026-12-25. Steps 1 to 4 are built: Public works by these rules, see [Public as built](#public-as-built). Private follows in step 5; until a later step below is merged, the current behaviour is described in [stage1.md](stage1.md), [stage4.md](stage4.md) and [private-folders.md](private-folders.md). Where they differ from this document, this document is the target.
 
 ## Rules
 
@@ -55,6 +55,18 @@ One engine in `octo-core` (`files/engine`), without network, disk or UI, for bot
 
 **Public on disk.** Agents and programs change these files directly, so the node looks for changes: a watcher, plus a scan (size and time, then hash) at start and on a timer. A new hash is a new version. Content changed through Octo is always kept. An edit by another program replaces the content before Octo sees it, so the old version comes from a storage device or another holder; keeping a second local copy of all Public would double its size. A file missing on disk counts as removed from this device, never as Delete everywhere. A missing or suddenly empty root (an unplugged drive) stops the scan and changes nothing, until the content is back or the folder is known to be really empty.
 
+## Public as built
+
+`files/space.rs` joins the engine to the Public folder; `octo-server/src/node/files.rs` joins it to the other devices.
+
+- **State.** `<data>/files/public.json` (records, holdings, what the disk showed last) and `<data>/files/network.json` (the period and which devices store Public). Content that no file shows (earlier versions, deleted files, what just arrived) is in `.octo-versions` in the Public folder, named by its hash, so it moves with the folder. The file `id` in it tells this folder from another one: with a new folder the state starts from what is there. A state that cannot be read is an error and is never started anew.
+- **Looking.** A watcher and a scan every minute, and at once before an action on a file. A file saved less than 2 seconds ago waits; one saved again and again is a new version at most once a minute. A folder a program renames is a rename, if its files are otherwise unchanged.
+- **First start.** The files that are there join the list. The same content at one path on two devices is one file; different content stays twice.
+- **Between devices** (tunnel only, every member): `POST /api/public-sync/changes` (what changed since I asked last, with the settings), `GET .../blob/{hash}` (only by hash, resumes with `Range`), `POST .../confirm` (keep this until I removed mine) and `GET .../room`. After a change a device sends the hint `files_hint` and the others ask. Settings count only from a device that may manage the network.
+- **An older device** answers 403 to these routes. Its files are read from its own list, auto-sync only adds what this device never had, and nothing is deleted or renamed there unless the user does it while it is online.
+- **Local API** (never through the tunnel): `GET /api/public` (list), `DELETE /api/public?path=&version=`, `POST /api/public/{rename,remove,restore}`, `GET /api/public/{deleted,versions}`, `GET|PUT /api/public/period`, `GET /api/public/period/loses?days=`, `GET /api/public/storage/{node}`; `PATCH /api/nodes/{id}/storage {public}`. `version` is the one the user saw; another one there now is 409. `POST /api/files/fetch` takes a `version` too.
+- **UI.** Files panel: Recently deleted in the menu of Public, Previous versions, Remove from this device and Delete everywhere in the menu of a file. Device page: the Storage card with a switch per space (this device: Public only). Settings, Files: the period.
+
 ## Storage device
 
 - Private content is sealed under a key derived from the master key, with ids that reveal nothing (as the vault today).
@@ -87,6 +99,10 @@ One engine in `octo-core` (`files/engine`), without network, disk or UI, for bot
 - Records of old versions are kept after their content is gone, so a device that was away cannot bring them back. They are small, but a file saved very often adds up.
 - A file renamed on a device that does not have it, while it was deleted or replaced elsewhere longer ago than the period, comes back without content.
 - A Public file edited by another program keeps its old version only if a storage device or another device already had it.
+- If a program removes the only copy of the newest version, the file stays in the list as "on no device" as long as an earlier version is kept, and can be restored to that.
+- A device with an older Octo that still has a deleted file brings it back when it is updated: it knew nothing of the deletion.
+- Move to Private leaves the Public file in Recently deleted, readable by every member, for the period.
+- Choosing another Public folder without moving the files leaves earlier versions and deleted files in the old folder.
 
 ## Plan
 
@@ -97,12 +113,12 @@ One PR per step, in this order. Every step: tests first, `/code-review`, QA on s
 | 1. Storage apart from access (S), done | Changing access deletes nothing; uploads at once; progress | #223 |
 | 2. Storage card and access switch, done | The new screens for step 1; access moves to Settings | #209 |
 | 3. Engine with simulation, done | Nothing visible: the rules, proven | #224 |
-| 4. Public on the engine (S) | Changes reach all devices; versions, Recently deleted, Public storage | #225 |
+| 4. Public on the engine (S), done | Changes reach all devices; versions, Recently deleted, Public storage | #225 |
 | 5. Private on the engine (S) | One Private list; shared folders move in after asking; Get with the phone off | #226 |
 | 6. Auto-sync Private, clean-up | New files arrive by themselves; the old mechanisms are removed | #227 |
 
-A release after step 2, then a pause to use it on real files. Then 4, then 5 and 6 together.
+A release after step 2; the next one after step 6.
 
 **Simulation (step 3).** Several devices and storage devices in one process with a controlled clock, network and disk. Random adds, edits, renames, removes, deletes, disconnects, crashes in the middle of a write, wrong clocks, full disks, empty roots. After each run: all lists are equal, no content is gone except by rule 5, no last copy was removed. A failing run prints its seed and becomes a fixed test. A short run is part of CI, a long one (`crates/octo-core/tests/file_engine_sim.rs`) is started by hand before steps 4 and 5 are merged. Steps 4 and 5 may not change the engine's rules to pass.
 
-Mockups (approved 2026-12-25): [mockups/files/](mockups/files/). Still to draw and approve in their steps: the Public switch on the Storage card, previous versions and Recently deleted (step 4), moving shared folders (step 5).
+Mockups (approved 2026-12-25): [mockups/files/](mockups/files/). Step 4 (approved 2026-12-25): `public-menu`, `public-file-menu`, `recently-deleted`, `versions`, `delete-everywhere`, `storage-public-off`, `storage-public-on`, `period`. Still to draw and approve: moving shared folders (step 5).

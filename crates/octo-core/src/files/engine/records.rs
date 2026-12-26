@@ -226,7 +226,7 @@ impl Records {
     }
 
     /// `from` and everything it was made from.
-    pub(super) fn ancestry(&self, from: &[Ref]) -> HashSet<Ref> {
+    pub fn ancestry(&self, from: &[Ref]) -> HashSet<Ref> {
         let mut seen: HashSet<Ref> = HashSet::new();
         let mut todo: Vec<Ref> = from.to_vec();
         while let Some(r) = todo.pop() {

@@ -754,10 +754,8 @@ impl Space {
                 .engine
                 .list(net)
                 .into_iter()
-                // no device has it any more: a program removed the last copy
                 .filter(|l| {
-                    let path = l.item.path.as_str();
-                    l.item.is_dir() || !l.holders.is_empty() || local.contains_key(path)
+                    l.item.is_dir() || !l.holders.is_empty() || held(&st.engine, &l.item, net)
                 })
                 .map(|l| {
                     let dir = l.item.is_dir();
@@ -1383,6 +1381,18 @@ fn holders(e: &Engine, hash: &str, net: &Net) -> Vec<String> {
         .collect()
 }
 
+/// A device has the file, or an earlier version of it. A program can remove the last copy: such
+/// a file is not listed and its name is free.
+fn held(e: &Engine, x: &Item, net: &Net) -> bool {
+    let has = |hash: &str| !holders(e, hash, net).is_empty();
+    let earlier = || e.records().ancestry(&x.heads).into_iter();
+    has(&x.hash)
+        || earlier().any(|r| {
+            let v = e.records().version(&r);
+            v.is_some_and(|v| has(&v.hash))
+        })
+}
+
 fn old(e: &Engine, r: &Ref, net: &Net) -> Option<Old> {
     let v = e.records().version(r)?;
     let deletions = e.records().entries.get(&r.file_id).map(|e| &e.deletions);
@@ -1603,7 +1613,7 @@ impl Work<'_> {
             return Err(FilesError::IsDir);
         }
         let there = fs::symlink_metadata(self.root.join(path)).is_ok();
-        let held = |x: &Item| !holders(&self.st.engine, &x.hash, &self.net).is_empty();
+        let held = |x: &Item| held(&self.st.engine, x, &self.net);
         if new && (at.is_some_and(held) || there) {
             return Err(FilesError::Exists);
         }
@@ -1614,7 +1624,7 @@ impl Work<'_> {
     fn drop_ghost(&mut self, path: &str) -> Result<(), FilesError> {
         let l = items(self.st.engine.records());
         if let Some(x) = l.iter().find(|x| x.path == path && !x.is_dir())
-            && holders(&self.st.engine, &x.hash, &self.net).is_empty()
+            && !held(&self.st.engine, x, &self.net)
             && self.seen_at(path).is_none()
         {
             self.st.engine.delete(path, Some(&x.heads[0]), now_ms())?;

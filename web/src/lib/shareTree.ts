@@ -83,7 +83,25 @@ export function mergedSpaceEntries(
   // The list names this device, too, by its id.
   const lines = entries.map((e: Line) => (e.on ? { ...e, on: e.on.filter((id) => id !== me) } : e));
   const own = mergeDevices({ id: null, name: device, entries: lines }, others, held);
-  return space === 'private' ? withShares(own, units, files, me, nodes) : own;
+  return space === 'private' ? withShares(own, units, files, me, nodes) : withFolderHolders(own);
+}
+
+/** Folders that are not here get the devices that have something in them. */
+function withFolderHolders(entries: SharedEntry[]): SharedEntry[] {
+  const away = new Map<string, Map<string | null, Held>>();
+  for (const e of entries) if (e.kind === 'dir' && !e.here) away.set(e.path, new Map(e.on.map((h) => [h.id, h])));
+  if (away.size === 0) return entries;
+  for (const e of entries) {
+    if (e.kind === 'dir') continue;
+    for (let i = e.path.lastIndexOf('/'); i > 0; i = e.path.lastIndexOf('/', i - 1)) {
+      const dir = away.get(e.path.slice(0, i));
+      if (dir) for (const h of e.on) if (!dir.has(h.id)) dir.set(h.id, h);
+    }
+  }
+  return entries.map((e) => {
+    const on = away.get(e.path);
+    return on && e.kind === 'dir' ? { ...e, on: [...on.values()] } : e;
+  });
 }
 
 /**

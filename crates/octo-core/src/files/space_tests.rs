@@ -248,15 +248,19 @@ fn a_program_that_removes_and_makes_a_file_changes_it() {
     sync(&mut [&mut a, &mut b]);
     assert_eq!(a.names(), ["n.txt"]);
     assert_eq!(a.text("n.txt").unwrap(), "three");
-    // the name of a file nobody has is free
+    // the name of a file nobody has is free; of n.txt an earlier version is kept
+    a.write("k.txt", "k");
+    sync(&mut [&mut a, &mut b]);
     for d in [&a, &b] {
         fs::remove_file(d.at("n.txt")).unwrap();
+        fs::remove_file(d.at("k.txt")).unwrap();
         d.scan();
     }
     sync(&mut [&mut a, &mut b]);
     a.write("m.txt", "m");
-    a.sp.rename(&a.disk, "m.txt", None, "n.txt").unwrap();
-    assert_eq!(a.names(), ["n.txt"]);
+    assert!(a.sp.rename(&a.disk, "m.txt", None, "n.txt").is_err());
+    a.sp.rename(&a.disk, "m.txt", None, "k.txt").unwrap();
+    assert_eq!(a.names(), ["k.txt", "(n.txt)"]);
 }
 
 #[test]
@@ -788,7 +792,8 @@ fn a_change_within_the_same_tick_is_found_later() {
 #[test]
 fn storms() {
     let n = std::env::var("STORMS").ok().and_then(|s| s.parse().ok());
-    for seed in 0..n.unwrap_or(40) {
+    // seeds that failed once, then new ones
+    for seed in [80].into_iter().chain(0..n.unwrap_or(40)) {
         storm(seed);
     }
 }
@@ -899,4 +904,40 @@ fn a_folder_a_program_renamed_is_not_made_again() {
     sync(&mut [&mut a, &mut b]);
     assert_eq!(a.on_disk(), ["papers", "papers/n.txt"]);
     assert_eq!(b.names(), ["empty", "papers", "(papers/n.txt)", "z.txt"]);
+}
+
+/// A program removes the only copy of the newest version while another device has the one before.
+#[test]
+fn a_file_with_only_an_earlier_version_left_is_listed_by_all() {
+    let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
+    net_of(&[&mut a, &mut b], &[], 30);
+    a.write("n.txt", "one");
+    sync(&mut [&mut a, &mut b]);
+    b.sp.get(&b.disk, "n.txt", None).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    a.write("n.txt", "two!");
+    // the content before is the one b has
+    let kept = a.disk.root().join(KEPT_DIR).join(content_hash(b"one"));
+    assert!(kept.exists());
+    fs::remove_file(a.at("n.txt")).unwrap();
+    a.scan();
+    let l = |d: &Dev| {
+        d.list()
+            .into_iter()
+            .map(|l| (l.path, l.here, l.holders))
+            .collect::<Vec<_>>()
+    };
+    sync(&mut [&mut a, &mut b]);
+    let want = vec![("n.txt".to_string(), false, vec![])];
+    assert_eq!((l(&a), l(&b)), (want.clone(), want));
+    let old = b.versions("n.txt");
+    b.sp.restore(
+        &b.disk,
+        &[old[1].shown.clone()],
+        Some(("n.txt", &old[0].shown)),
+    )
+    .unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.text("n.txt").unwrap(), "one");
+    assert!(l(&b)[0].1);
 }

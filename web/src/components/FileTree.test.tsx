@@ -461,11 +461,29 @@ describe('FileTree', () => {
       expect(await screen.findByRole('status')).toHaveTextContent('n.md stays: no other device that is on has it');
     });
 
+    it('a folder that is only elsewhere names the devices that have its files', () => {
+      show(
+        { path: 'd', kind: 'dir', version: null, here: false, on: [] },
+        { path: 'd/e', kind: 'dir', version: null, here: false, on: [] },
+        { path: 'd/e/x', here: false, on: ['home'] },
+        { path: 'd/y', here: false, on: ['home', 'phone'] },
+      );
+      expect(screen.getByRole('button', { name: /^d/ })).toHaveTextContent('dhome-server, phone');
+    });
+
     it('a folder is removed here only if something of it is here', () => {
       show({ path: 'd', kind: 'dir', version: null, on: [] }, { path: 'd/x', here: false, on: ['home'] });
       menu('d');
       expect(items()).not.toContain('Remove from laptop');
       expect(items()).toContain('Delete everywhere...');
+    });
+
+    it('a file of which only an earlier version is left offers that', async () => {
+      show({ here: false, on: [] });
+      const row = screen.getByRole('button', { name: /n\.md/ });
+      expect(row).toHaveTextContent('on no device');
+      await userEvent.click(row);
+      expect(items()).toEqual(['Rename', 'Move to folder', 'Previous versions', 'Delete everywhere...']);
     });
 
     it('its menu opens the deleted files, a file its versions', async () => {

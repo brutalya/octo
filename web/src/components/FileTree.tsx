@@ -287,6 +287,8 @@ export function FileTree({
 
   const elsewhere = (e: SharedEntry) => {
     if (e.here) return null;
+    // Only an earlier version of it is left somewhere.
+    if (e.on.length === 0) return e.kind === 'file' ? <span className="shrink-0 text-xs text-slate-400">on no device</span> : null;
     const names = e.on.map((h) => h.name).join(', ');
     const offline = cachedOnly(e) && e.on.every(isOffline);
     return (
@@ -385,7 +387,7 @@ export function FileTree({
                 else if (outdated) openMenu(e.currentTarget, entry); // the choice comes first
                 else if (entry.here && shareFile && entry.share) void useSharesStore.getState().open(entry.share.unit.id, shareFile, entry.path);
                 else if (entry.here) void useFilesStore.getState().open(space, entry.path);
-                else if (!fetchable(entry)) setNotice(blocker(entry.on)); // only offline devices have it
+                else if (entry.on.length > 0 && !fetchable(entry)) setNotice(blocker(entry.on)); // only offline devices have it
                 else openMenu(e.currentTarget, entry); // not here: what can be done with it
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-left"
@@ -827,14 +829,15 @@ export function FileTree({
         </>
       );
     }
-    const where = e.here ? (e.on.length ? `on ${device} and ${e.on.map((h) => h.name).join(', ')}` : `on ${device}`) : `on ${e.on.map((h) => h.name).join(', ')} · not on ${device}`;
+    const names = e.on.map((h) => h.name).join(', ');
+    const where = e.here ? (names ? `on ${device} and ${names}` : `on ${device}`) : names ? `on ${names} · not on ${device}` : 'on no device';
     return (
       <>
         <div className="border-b border-slate-200 px-3 pb-1.5 pt-1 text-xs text-slate-400">
           <div className="truncate text-sm font-medium text-slate-700">{name}</div>
           {fmtSize(e.size)} · {where}
         </div>
-        {!e.here && (
+        {!e.here && e.on.length > 0 && (
           <button role="menuitem" className={item} onClick={unless(fetchable(e) ? [] : e.on, askGet([e]))}>
             Get on {device}
           </button>
@@ -854,7 +857,7 @@ export function FileTree({
         </button>
         {moveItem}
         {shareItem}
-        {space === 'public' && (
+        {space === 'public' && (e.here || e.on.length > 0) && (
           <button role="menuitem" className={item} onClick={unless(silent(e), act(() => void st.moveToPrivate(e)))}>
             Move to Private
           </button>

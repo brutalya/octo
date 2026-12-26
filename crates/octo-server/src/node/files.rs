@@ -322,7 +322,7 @@ async fn serve_blob(sh: &Arc<Shared>, hash: &str, head: &ReqHead) -> Response<Bo
             .header("content-type", "application/octet-stream")
             .header("content-length", size - start)
             .header("etag", format!("\"{hash}\""))
-            .body(Body::from(crate::bridge::reader_body(f)))
+            .body(crate::bridge::reader_body(f))
             .unwrap_or_else(|_| Response::new(Body::empty())),
         Err(e) => refuse(&e),
     }
