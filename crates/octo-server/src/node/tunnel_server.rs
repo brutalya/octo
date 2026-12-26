@@ -268,6 +268,8 @@ async fn respond(
     let (method, uri) = (head.method.clone(), head.uri.clone());
     let resp = if vault::is_vault_route(&head.uri) {
         vault::serve_vault(sh, peer, &head, body).await
+    } else if files::is_route(&head.uri) {
+        files::serve(sh, peer, &head, body).await
     } else if shares::is_share_route(&head.uri) {
         shares::serve_share(sh, peer, &head).await
     } else {

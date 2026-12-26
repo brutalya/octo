@@ -41,6 +41,9 @@ const VERSION_EVERY: Duration = Duration::from_secs(60);
 /// files shows progress and is not lost with a restart.
 const HAND_OVER: Duration = Duration::from_secs(5);
 
+/// The time the engine counts is saved at least this often.
+const SAVE_EVERY: Duration = Duration::from_secs(3600);
+
 /// Bytes of entries in one [`Changes`].
 const CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
@@ -152,8 +155,10 @@ pub struct Old {
     pub holders: Vec<String>,
     /// Milliseconds until it is gone; none for the current version.
     pub left: Option<u64>,
-    /// For a deleted one: the device that deleted it, and that deletion's stamp (equal for
-    /// everything deleted together).
+    /// Name of the device that made it, at that time.
+    pub device: String,
+    /// For a deleted one: the device that deleted it, and that deletion's stamp (consecutive
+    /// for everything deleted together).
     pub deleted: Option<(String, u64)>,
 }
 
@@ -355,6 +360,8 @@ pub struct Space {
     device: RwLock<Option<String>>,
     /// One scan at a time.
     scanning: Mutex<()>,
+    /// Revision of the engine in the file, and when it was written.
+    saved: Mutex<Option<(u64, Instant)>>,
     /// Files on the disk that are not in the engine yet.
     waiting: Mutex<BTreeMap<String, Stat>>,
     changed: watch::Sender<u64>,
@@ -470,6 +477,7 @@ impl Space {
             }),
             device: RwLock::new(None),
             scanning: Mutex::new(()),
+            saved: Mutex::new(None),
             waiting: Mutex::new(BTreeMap::new()),
             changed: watch::Sender::new(0),
             #[cfg(test)]
@@ -539,6 +547,8 @@ impl Space {
         f.get_ref().sync_all()?;
         drop(f);
         fs::rename(&tmp, self.file())?;
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        *saved = Some((st.engine.rev(), Instant::now()));
         Ok(())
     }
 
@@ -1154,6 +1164,27 @@ impl Space {
         })
     }
 
+    /// Undoes [`Space::get`] of a file whose content did not come.
+    pub fn unwant(&self, disk: &PublicFiles, path: &str) -> Result<(), FilesError> {
+        let path = normalize(path)?;
+        self.with(disk, |w| {
+            let Some(x) = head(&w.st.engine, &path) else {
+                return Ok(());
+            };
+            let v = w.st.engine.records().version(&x);
+            // a version before is here and waits for this one
+            let shown = w.seen_at(&path).is_some();
+            if shown
+                || w.net.storage.contains(&self.me)
+                || v.is_some_and(|v| w.st.engine.has(&v.hash))
+            {
+                return Ok(());
+            }
+            w.st.engine.remove(&path, &x, &w.net, now_ms())?;
+            w.settle()
+        })
+    }
+
     /// Brings back a deleted file, or an earlier version of the file at `onto`; its content
     /// must be here ([`Space::arrived`]).
     pub fn restore(
@@ -1324,7 +1355,7 @@ impl Space {
             }
             w.st.engine.purge(&w.net, now_ms());
             let asks = w.st.engine.release(&w.net, now_ms());
-            w.settle()?;
+            w.settle_changes(false)?;
             Ok(asks)
         })
     }
@@ -1370,8 +1401,44 @@ fn old(e: &Engine, r: &Ref, net: &Net) -> Option<Old> {
         hash: v.hash.clone(),
         holders: holders(e, &v.hash, net),
         left: e.left(r, net),
+        device: v.device.clone(),
         deleted,
     })
+}
+
+/// Deleted files as the user deleted them: everything in a folder is one group, with the path
+/// of that folder.
+pub fn deleted_together(mut all: Vec<Old>) -> Vec<(String, Vec<Old>)> {
+    let at = |o: &Old| o.deleted.clone().unwrap_or_default();
+    all.sort_by_key(at);
+    let mut out: Vec<Vec<Old>> = vec![];
+    for o in all {
+        let (by, ts) = at(&o);
+        match out.last_mut() {
+            Some(g) if g.last().map(at) == Some((by, ts.wrapping_sub(1))) => g.push(o),
+            _ => out.push(vec![o]),
+        }
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(at(&g[0]).1));
+    out.into_iter()
+        .map(|g| {
+            if let [one] = &g[..] {
+                return (one.path.clone(), g);
+            }
+            let dir = |o: &Old| match o.kind {
+                FileKind::Dir => o.path.clone(),
+                FileKind::File => parent(&o.path).unwrap_or_default().to_string(),
+            };
+            let mut common = dir(&g[0]);
+            for o in &g {
+                let d = dir(o);
+                while !common.is_empty() && d != common && !below(&d, &common) {
+                    common = parent(&common).unwrap_or_default().to_string();
+                }
+            }
+            (common, g)
+        })
+        .collect()
 }
 
 /// Files and folders below `dir`: links, Octo's own files and names that are not UTF-8 are
@@ -1649,6 +1716,7 @@ impl Work<'_> {
             local.into()
         };
         let taken: HashSet<String> = self.st.files.values().map(|s| s.at.clone()).collect();
+        let before = (self.st.dirs.clone(), self.st.hidden.clone());
         let mut news: Vec<Found> = vec![];
         let mut placed: Vec<(String, Stat, String)> = vec![];
         let mut dirs_moved: BTreeMap<String, String> = BTreeMap::new();
@@ -1748,7 +1816,8 @@ impl Work<'_> {
             };
             self.st.engine.scan(&scan, now_ms());
         }
-        self.settle()
+        let same = before == (self.st.dirs.clone(), self.st.hidden.clone());
+        self.settle_changes(!same || !news.is_empty())
     }
 
     /// Local folder -> its path in the list, where the two differ.
@@ -1893,7 +1962,18 @@ impl Work<'_> {
     /// Saves the state, then makes the folder show what the engine says, then removes content
     /// it let go. A file that is not as it was seen stays untouched until the next scan.
     fn settle(&mut self) -> Result<(), FilesError> {
-        self.save()?;
+        self.settle_changes(true)
+    }
+
+    /// [`Self::settle`] after regular work, which mostly changes nothing. `changed`: something
+    /// the revision of the engine does not tell.
+    fn settle_changes(&mut self, changed: bool) -> Result<(), FilesError> {
+        let saved = *self.sp.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let is_saved =
+            |(rev, at): (u64, Instant)| rev == self.st.engine.rev() && at.elapsed() < SAVE_EVERY;
+        if changed || !saved.is_some_and(is_saved) {
+            self.save()?;
+        }
         if self.st.engine.is_stopped() || !self.present()? {
             return Ok(());
         }

@@ -288,6 +288,8 @@ fn delete_everywhere_and_restore() {
         let del = d.sp.deleted(&d.disk).unwrap();
         assert_eq!(del.len(), 2);
         assert!(del.iter().all(|o| o.deleted.as_ref().unwrap().0 == "b"));
+        let g = deleted_together(del);
+        assert_eq!((g.len(), g[0].0.as_str(), g[0].1.len()), (1, "d", 2));
         assert_eq!(d.kept(), 2);
     }
     let all = a.sp.deleted(&a.disk).unwrap();
@@ -514,6 +516,19 @@ fn a_crash_at_any_moment_loses_and_doubles_nothing() {
             assert_eq!(d.text("n.txt").unwrap(), "two!");
         }
     }
+}
+
+#[test]
+fn quiet_rounds_write_nothing() {
+    let a = Dev::new("a");
+    a.put("d/n.txt", "one");
+    a.scan();
+    a.scan(); // reads a fresh file once more
+    let time = || fs::metadata(a.sp.file()).unwrap().modified().unwrap();
+    let before = time();
+    a.scan();
+    a.sp.upkeep(&a.disk).unwrap();
+    assert_eq!(time(), before);
 }
 
 #[test]

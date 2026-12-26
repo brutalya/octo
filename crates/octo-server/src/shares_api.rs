@@ -55,6 +55,9 @@ pub(crate) fn files_status(f: &FilesError) -> StatusCode {
         FilesError::Exists
         | FilesError::NotEmpty
         | FilesError::Moving
+        | FilesError::Changed
+        | FilesError::Busy
+        | FilesError::KeepsAll
         | FilesError::Unavailable => StatusCode::CONFLICT,
         FilesError::Path(_)
         | FilesError::IsDir

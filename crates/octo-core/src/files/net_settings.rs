@@ -71,6 +71,15 @@ impl NetSettings {
         }
     }
 
+    /// This device left the network. The period stays, so that nothing is lost at once, but any
+    /// decision of the next network goes before it.
+    pub fn leave(&mut self) {
+        self.public.clear();
+        if let Some(p) = &mut self.period {
+            p.ts = 0;
+        }
+    }
+
     /// Takes the newer decisions of another device; whether there were any. The caller checked
     /// that it may decide.
     pub fn merge(&mut self, other: &Self) -> bool {
@@ -149,6 +158,13 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!((a.period_days(), a.stores_public(B)), (90, true));
         assert!(!a.merge(&b0), "nothing new");
+        // what was decided in a network left does not go before the next one's
+        let mut c = NetSettings::default();
+        c.set_period(0, A, 1 << 50).unwrap();
+        c.leave();
+        assert_eq!(c.period_days(), 0);
+        assert!(c.merge(&a));
+        assert_eq!(c.period_days(), 90);
         // a clock that is behind still decides
         a.set_public(B, false, A, 5);
         assert!(b.merge(&a));
