@@ -92,6 +92,10 @@ pub struct Ask {
     pub refs: Vec<Ref>,
     /// Revision of the asking device's records, for storage devices that cannot read them.
     pub rev: u64,
+    /// Only the answer of a storage device counts: nobody asked for the removal, and any member
+    /// can say that it has the content. For the asking device itself.
+    #[serde(skip)]
+    pub storage_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +294,8 @@ impl Engine {
     fn changed(&mut self, now: u64) {
         self.rev = now.min(MAX_NOW).max(self.rev + 1);
         let live: HashSet<Ref> = self.records.live().into_iter().map(|(r, _)| r).collect();
+        // one that is current again starts anew when it is replaced
+        self.retired.retain(|r, _| !live.contains(r));
         for (r, _) in self.records.versions() {
             if !live.contains(&r) && !self.retired.contains_key(&r) {
                 self.retired.insert(r, self.elapsed);
@@ -965,6 +971,7 @@ impl Engine {
         // each question changed the records; one upload serves them all
         for a in &mut asks {
             a.rev = self.rev;
+            a.storage_only = !live.contains(&a.hash);
         }
         asks
     }
@@ -986,6 +993,7 @@ impl Engine {
             seq,
             refs,
             rev: self.rev,
+            storage_only: false,
         };
         let p = Pending {
             ask: ask.clone(),

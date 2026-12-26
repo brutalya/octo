@@ -907,3 +907,50 @@ fn a_rewritten_version_does_not_end_a_period() {
         }
     }
 }
+
+/// Replaced, then not: records a member can make, and what leaving a network can do.
+#[test]
+fn a_version_that_is_current_again_starts_a_new_period() {
+    let n = net(&["a", "b"], &[]);
+    let mut a = dev("a");
+    write(&mut a, "n.txt", 7, T);
+    let x = head(&a, "n.txt");
+    let mut b = dev("b");
+    sync(&mut a, &mut b, T);
+    write(&mut b, "n.txt", 8, T + 1);
+    let mut child = b.records().clone();
+    child.holdings.clear();
+    a.merge(&child, T + 1);
+    assert_ne!(head(&a, "n.txt"), x);
+    for v in child.entries.values_mut().flat_map(|e| &mut e.versions) {
+        if v.hash == h(8) {
+            v.parents.clear();
+            v.path = "z.txt".into();
+        }
+    }
+    a.merge(&child, T + 2);
+    assert_eq!(head(&a, "n.txt"), x);
+    let now = days(&mut a, T, 31);
+    assert!(a.purge(&n, now).is_empty());
+    delete(&mut a, "n.txt", now);
+    let now = days(&mut a, now, 29);
+    assert!(a.purge(&n, now).is_empty());
+    let now = days(&mut a, now, 2);
+    assert_eq!(a.purge(&n, now), [h(7)]);
+}
+
+/// Nobody asked for its removal: another device that says it has it is not enough.
+#[test]
+fn deleted_content_is_released_only_to_a_storage_device() {
+    let n = net(&["a", "b", "s"], &["s"]);
+    let (mut a, mut b, mut s) = (dev("a"), dev("b"), dev("s"));
+    write(&mut a, "n.txt", 7, T);
+    sync(&mut a, &mut b, T);
+    sync(&mut a, &mut s, T);
+    s.stored(&[h(7)], &n, T);
+    delete(&mut a, "n.txt", T + 1);
+    sync(&mut a, &mut s, T + 1);
+    let asks = a.release(&n, T + 1);
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].storage_only);
+}

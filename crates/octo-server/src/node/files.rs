@@ -634,7 +634,8 @@ async fn ask_holders(sh: &Arc<Shared>, asks: Vec<Ask>) -> Result<usize, NodeErro
             let hash = a.hash.clone();
             let holders = sh.public(false, move |s, d| s.holders(d, &hash)).await;
             let mut holders = holders.unwrap_or_default();
-            holders.retain(|h| net.online.contains(h));
+            holders
+                .retain(|h| net.online.contains(h) && (!a.storage_only || net.storage.contains(h)));
             // a storage device keeps it in any case
             holders.sort_by_key(|h| !net.storage.contains(h));
             let mut yes = false;
