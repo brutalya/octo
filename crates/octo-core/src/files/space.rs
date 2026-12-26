@@ -1317,8 +1317,14 @@ impl Space {
         let r = match got == hash {
             false => Err(FilesError::HashMismatch),
             true => match move_new(&tmp, &at) {
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e.into()),
-                _ => Ok(()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    match hash_file(&at, &|| false)? {
+                        Some((_, h)) if h == hash => Ok(()),
+                        // damaged, or not Octo's
+                        _ => Ok(fs::rename(&tmp, &at)?),
+                    }
+                }
+                r => Ok(r?),
             },
         };
         let _ = fs::remove_file(&tmp);
@@ -1496,6 +1502,15 @@ impl Work<'_> {
         self.sp.save(self.st)
     }
 
+    /// The file at `local`, never one behind a link a program put there.
+    fn stat(&self, local: &str) -> Option<Stat> {
+        Stat::at(&self.disk.resolve(local).ok()?)
+    }
+
+    fn is_dir(&self, local: &str) -> bool {
+        self.disk.resolve(local).is_ok_and(|p| p.is_dir())
+    }
+
     fn rules(&self) -> NameRules {
         #[cfg(test)]
         if let Some(r) = *self.sp.rules.lock().unwrap() {
@@ -1537,7 +1552,7 @@ impl Work<'_> {
                         .st
                         .files
                         .iter()
-                        .any(|(l, s)| Stat::at(&self.root.join(l)).is_some_and(|x| s.is(x)))
+                        .any(|(l, s)| self.stat(l).is_some_and(|x| s.is(x)))
             };
             if !ours && known() {
                 self.mark()?;
@@ -1643,6 +1658,9 @@ impl Work<'_> {
     /// Takes what programs did to the file at `path` of the list, or to the files in that
     /// folder, before the user's action on it.
     fn look(&mut self, path: &str) -> Result<(), FilesError> {
+        if path.split('/').any(super::public::is_own) {
+            return Ok(());
+        }
         let known: Vec<(String, Seen)> = self
             .st
             .files
@@ -1652,11 +1670,11 @@ impl Work<'_> {
             .collect();
         let mut locals: Vec<String> = vec![];
         for (l, s) in &known {
-            if Stat::at(&self.root.join(l)).is_some_and(|x| !s.is(x) || s.fresh) {
+            if self.stat(l).is_some_and(|x| !s.is(x) || s.fresh) {
                 locals.push(l.clone());
             }
         }
-        if known.is_empty() && Stat::at(&self.root.join(path)).is_some() {
+        if known.is_empty() && self.stat(path).is_some() {
             locals.push(path.into());
         }
         let mut found = vec![];
@@ -1684,7 +1702,7 @@ impl Work<'_> {
         }
         // it may have changed since it was read, or was taken already
         found.retain(|f| {
-            Stat::at(&self.root.join(&f.local)) == Some(f.stat)
+            self.stat(&f.local) == Some(f.stat)
                 && !self
                     .st
                     .files
@@ -1695,7 +1713,7 @@ impl Work<'_> {
         let mut missing: BTreeMap<String, Seen> = BTreeMap::new();
         let mut moved_by_us = vec![];
         for (l, s) in &self.st.files {
-            if disk.contains_key(l) || Stat::at(&self.root.join(l)).is_some() {
+            if disk.contains_key(l) || self.stat(l).is_some() {
                 continue;
             }
             // a move to the kept content that a crash cut off
@@ -1790,7 +1808,7 @@ impl Work<'_> {
         }
         if let Some(dirs) = dirs {
             // Octo may have made or removed some since the disk was looked at
-            let is_dir = |d: &&String| self.root.join(d).is_dir();
+            let is_dir = |d: &&String| self.is_dir(d);
             let now = dirs.union(&self.st.dirs).filter(is_dir).cloned().collect();
             let holds: BTreeSet<&str> = disk.keys().flat_map(|l| above(l)).collect();
             self.take_dirs(&now, &holds, &list, &to_list, &dirs_moved, &mut news);
@@ -1967,8 +1985,8 @@ impl Work<'_> {
     fn where_is(&self, hash: &str) -> Option<PathBuf> {
         let mut files = self.st.files.iter().filter(|(_, s)| s.hash == hash);
         let file = files.find_map(|(l, s)| {
-            let p = self.root.join(l);
-            Stat::at(&p).filter(|x| s.is(*x)).map(|_| p)
+            let same = self.stat(l).filter(|x| s.is(*x));
+            same.map(|_| self.root.join(l))
         });
         file.or_else(|| {
             let p = self.root.join(KEPT_DIR).join(hash);
@@ -2053,7 +2071,7 @@ impl Work<'_> {
                 continue;
             }
             let p = self.root.join(&l);
-            match Stat::at(&p) {
+            match self.stat(&l) {
                 None => {
                     // a program removed it: the next scan takes that, unless it is over anyway
                     self.stale = true;
@@ -2177,11 +2195,13 @@ impl Work<'_> {
         // deepest first; one that is not empty is no longer only ours
         let over: Vec<String> = self.st.dirs.difference(&stay).cloned().collect();
         for d in over.iter().rev() {
-            let _ = fs::remove_dir(self.root.join(d));
+            if self.is_dir(d) {
+                let _ = fs::remove_dir(self.root.join(d));
+            }
         }
         self.st.dirs = stay
             .into_iter()
-            .filter(|d| self.st.dirs.contains(d) || self.root.join(d).is_dir())
+            .filter(|d| self.st.dirs.contains(d) || self.is_dir(d))
             .collect();
         let there: HashSet<&str> = list.iter().map(|x| x.path.as_str()).collect();
         self.st.hidden.retain(|d| there.contains(d.as_str()));

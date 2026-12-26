@@ -98,6 +98,7 @@ One engine in `octo-core` (`files/engine`), without network, disk or UI, for bot
 - A file held by one device and no storage is lost with that device.
 - Records of old versions are kept after their content is gone, so a device that was away cannot bring them back. They are small, but a file saved very often adds up.
 - A file renamed on a device that does not have it, while it was deleted or replaced elsewhere longer ago than the period, comes back without content.
+- Any member can send any Public record. That cannot make a device drop content before its period is over, but it can hide which file the content belonged to; signed records would prevent that.
 - A Public file edited by another program keeps its old version only if a storage device or another device already had it.
 - If a program removes the only copy of the newest version, the file stays in the list as "on no device" as long as an earlier version is kept, and can be restored to that.
 - A device with an older Octo that still has a deleted file brings it back when it is updated: it knew nothing of the deletion.

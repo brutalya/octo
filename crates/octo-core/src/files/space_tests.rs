@@ -941,3 +941,79 @@ fn a_file_with_only_an_earlier_version_left_is_listed_by_all() {
     assert_eq!(b.text("n.txt").unwrap(), "one");
     assert!(l(&b)[0].1);
 }
+
+/// A program put a link into the folder: nothing behind it is Octo's.
+#[cfg(unix)]
+#[test]
+fn actions_do_not_go_through_links() {
+    let (mut a, mut b) = pair();
+    let out = a.tmp.path().join("work");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("secret.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(&out, a.at("link")).unwrap();
+    a.scan();
+    let p = "link/secret.txt";
+    assert!(a.sp.delete(&a.disk, p, None).is_err());
+    assert!(a.sp.delete_empty(&a.disk, p).is_err());
+    assert!(a.sp.rename(&a.disk, p, None, "mine.txt").is_err());
+    assert!(a.sp.remove(&a.disk, p, None).is_err());
+    // a folder with known files and an empty one, replaced by a link
+    a.put("d/n.txt", "one");
+    fs::create_dir(a.at("d/e")).unwrap();
+    a.scan();
+    fs::rename(a.at("d"), a.tmp.path().join("before")).unwrap();
+    fs::write(out.join("n.txt"), "theirs").unwrap();
+    fs::create_dir(out.join("e")).unwrap();
+    std::os::unix::fs::symlink(&out, a.at("d")).unwrap();
+    let _ = a.sp.delete(&a.disk, "d/n.txt", None);
+    let _ = a.sp.delete(&a.disk, "d", None);
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    let text = |n: &str| fs::read_to_string(out.join(n)).unwrap();
+    assert_eq!(
+        (text("secret.txt"), text("n.txt")),
+        ("secret".into(), "theirs".into())
+    );
+    assert!(out.join("e").is_dir());
+    for t in ["secret", "theirs"] {
+        assert!(a.sp.content(&a.disk, &content_hash(t.as_bytes())).is_err());
+    }
+}
+
+#[test]
+fn kept_content_has_no_path() {
+    let a = Dev::new("a");
+    a.write("n.txt", "one");
+    a.sp.delete(&a.disk, "n.txt", None).unwrap();
+    let h = content_hash(b"one");
+    for dir in [KEPT_DIR, ".Octo-Versions"] {
+        let p = format!("{dir}/{h}");
+        assert!(a.sp.delete(&a.disk, &p, None).is_err());
+        assert!(a.sp.rename(&a.disk, &p, None, "mine.txt").is_err());
+        assert!(a.sp.remove(&a.disk, &p, None).is_err());
+    }
+    assert_eq!(fs::read(a.at(KEPT_DIR).join(&h)).unwrap(), b"one");
+    // names Windows takes for the same folder
+    for dir in [
+        "OCTO-V~1",
+        "octo-v~2",
+        "OC1A2B~1",
+        ".octo-versions.",
+        ".octo-versions ",
+    ] {
+        let p = format!("{dir}/x");
+        let r = a.sp.write(&a.disk, &p, &mut &b"x"[..], false);
+        assert!(r.is_err(), "{dir}");
+    }
+}
+
+#[test]
+fn what_arrives_replaces_wrong_content_under_its_name() {
+    let a = Dev::new("a");
+    a.write("x", "x");
+    let h = content_hash(b"right");
+    let at = a.at(KEPT_DIR).join(&h);
+    fs::write(&at, "wrong").unwrap();
+    a.sp.arrived(&a.disk, &h, &mut &b"right"[..]).unwrap();
+    assert_eq!(fs::read(at).unwrap(), b"right");
+}

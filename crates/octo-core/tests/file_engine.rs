@@ -871,3 +871,39 @@ fn a_shorter_period_says_what_it_takes() {
     assert_eq!(a.lost_with(0, &n), 2);
     assert_eq!(a.lost_with(90 * DAY_MS, &n), 0);
 }
+
+/// A member may send any records, also versions of others with other content.
+#[test]
+fn a_rewritten_version_does_not_end_a_period() {
+    // expired versions, one of the content itself; the content is current in b.txt
+    for old in [1, 7] {
+        let n = net(&["a", "b"], &[]);
+        let mut a = dev("a");
+        write(&mut a, "old.txt", old, T);
+        delete(&mut a, "old.txt", T + 1);
+        let now = days(&mut a, T, 31);
+        write(&mut a, "b.txt", 7, now);
+        let mut all = a.records().clone();
+        all.holdings.clear();
+        // first the old one gets the content, then the current one loses it; and at once
+        let mut first = all.clone();
+        for v in first.entries.values_mut().flat_map(|e| &mut e.versions) {
+            v.hash = h(7);
+        }
+        let mut second = first.clone();
+        for v in second.entries.values_mut().flat_map(|e| &mut e.versions) {
+            if v.path == "b.txt" {
+                v.hash = h(9);
+            }
+        }
+        let mut at_once = a.clone();
+        at_once.merge(&second, now);
+        a.merge(&first, now);
+        a.merge(&second, now);
+        for mut e in [a, at_once] {
+            assert!(!e.purge(&n, now).contains(&h(7)), "{old}");
+            let now = days(&mut e, now, 29);
+            assert!(!e.purge(&n, now).contains(&h(7)), "{old}");
+        }
+    }
+}

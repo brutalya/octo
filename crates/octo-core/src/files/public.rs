@@ -10,9 +10,16 @@ use std::time::UNIX_EPOCH;
 /// addressable; leftovers of writes are removed on open.
 pub use super::root::PART_PREFIX;
 
-/// A name Octo uses for itself in the Public folder.
+/// A name Octo uses for itself in the Public folder, also as Windows understands it: without
+/// dots and spaces at the end, or the short name it gives (`OCTO-V~1`, `OC1A2B~1`).
 pub(super) fn is_own(name: &str) -> bool {
-    name.starts_with(PART_PREFIX) || name.eq_ignore_ascii_case(super::root::KEPT_DIR)
+    let n = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let short = n.split_once('~').is_some_and(|(a, b)| {
+        let hex = |s: &str| s.len() == 4 && s.bytes().all(|c| c.is_ascii_hexdigit());
+        b.starts_with(|c: char| c.is_ascii_digit())
+            && (a == "octo-v" || a.strip_prefix("oc").is_some_and(hex))
+    });
+    short || n.starts_with(PART_PREFIX) || n == super::root::KEPT_DIR
 }
 
 /// Plain files under a root directory. Symlinks are never followed or listed.

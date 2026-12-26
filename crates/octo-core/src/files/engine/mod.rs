@@ -1082,9 +1082,11 @@ impl Engine {
     pub fn merge(&mut self, other: &Records, now: u64) {
         self.tick(now);
         let own = self.mine().cloned().unwrap_or_default();
+        let before = self.rewritten(other);
         if !self.records.merge(other) {
             return;
         }
+        self.restart_periods(before);
         // a restored copy of this device: go on above what others remember of it
         let seen = self.mine().map_or(0, |h| h.seq);
         self.records.holdings.insert(self.me.clone(), own);
@@ -1105,6 +1107,40 @@ impl Engine {
             self.hold(now.max(seen + 1), |_| {});
         } else {
             self.changed(now);
+        }
+    }
+
+    /// Versions known here that `other` has with other content, and their content here.
+    fn rewritten(&self, other: &Records) -> Vec<(Ref, String)> {
+        let theirs = other.versions();
+        let changes = theirs.filter_map(|(r, v)| {
+            let mine = self.records.version(&r)?;
+            (mine.hash != v.hash).then(|| (r, mine.hash.clone()))
+        });
+        changes.collect()
+    }
+
+    /// Content that lost a version, and versions that got other content, are kept for a whole
+    /// period from now: whoever sends such records does not end a period with them.
+    fn restart_periods(&mut self, before: Vec<(Ref, String)>) {
+        let mut refs: HashSet<Ref> = HashSet::new();
+        let mut lost: HashSet<String> = HashSet::new();
+        for (r, hash) in before {
+            if self.records.version(&r).is_some_and(|v| v.hash != hash) {
+                refs.insert(r);
+                lost.insert(hash);
+            }
+        }
+        if refs.is_empty() {
+            return;
+        }
+        let records = &self.records;
+        let now = self.elapsed;
+        for (r, t) in &mut self.retired {
+            let of_lost = || records.version(r).is_some_and(|v| lost.contains(&v.hash));
+            if refs.contains(r) || of_lost() {
+                *t = now;
+            }
         }
     }
 
