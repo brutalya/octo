@@ -272,9 +272,15 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
         }
         _ => None,
     };
-    let (what, peers) = match version {
-        Some(v) => content_of(sh, &path, v, to_space == Space::Public).await?,
-        None => (What::Path(path.clone()), holders(sh, req.space, &req.from)?),
+    let (what, peers, coming) = match version {
+        Some(v) => {
+            let (what, peers, coming) = content_of(sh, &path, v, to_space == Space::Public).await?;
+            (what, peers, Some(coming))
+        }
+        None => {
+            let peers = holders(sh, req.space, &req.from)?;
+            (What::Path(path.clone()), peers, None)
+        }
     };
     let files = sh.hub.files().clone();
     if to_space == Space::Public && files.public_moving() {
@@ -326,16 +332,11 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
         id
     };
     reg.changed.send_replace(());
-    if let What::Content(h) = &what {
-        sh.files.fetching().insert(h.clone());
-    }
     let sh2 = sh.clone();
     let id2 = id.clone();
     sh.spawn(async move {
         run(&sh2, &id2, (req.space, &what), (to_space, &to_path), peers).await;
-        if let What::Content(h) = &what {
-            sh2.files.fetching().remove(h);
-        }
+        drop(coming);
     });
     Ok(id)
 }
@@ -347,12 +348,14 @@ async fn content_of(
     path: &str,
     v: Ref,
     get: bool,
-) -> Result<(What, Vec<NodeId>), NodeError> {
+) -> Result<(What, Vec<NodeId>, files::Coming), NodeError> {
     let p = path.to_string();
     let me = sh.key.node_id();
-    let (hash, holders) = sh
+    let sh2 = sh.clone();
+    let (hash, holders, coming) = sh
         .public(get, move |s, d| {
             let (hash, _) = s.version(d, &v)?.ok_or(FilesError::NotFound)?;
+            let coming = files::Coming::new(&sh2, &hash);
             if get {
                 let there = s.has(d, &hash)? && s.local(d, &p)?.is_some();
                 s.get(d, &p, Some(&v))?;
@@ -361,15 +364,15 @@ async fn content_of(
                 }
                 if s.has(d, &hash)? {
                     // it was here under another name
-                    return Ok((hash, None));
+                    return Ok((hash, None, coming));
                 }
             }
             let holders = s.holders(d, &hash)?;
-            Ok((hash, Some(holders)))
+            Ok((hash, Some(holders), coming))
         })
         .await?;
     let Some(holders) = holders else {
-        return Ok((What::Content(hash), vec![me]));
+        return Ok((What::Content(hash), vec![me], coming));
     };
     let mut peers = files::online_first(sh, &holders);
     if !get && holders.contains(&me.to_string()) {
@@ -378,7 +381,7 @@ async fn content_of(
     if peers.is_empty() {
         return Err(NodeError::Share(octo_core::shares::ShareError::Offline));
     }
-    Ok((What::Content(hash), peers))
+    Ok((What::Content(hash), peers, coming))
 }
 
 async fn run(

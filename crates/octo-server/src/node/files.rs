@@ -18,7 +18,7 @@ use octo_core::nodes::{
 };
 use octo_core::storage::Space;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 const PREFIX: &str = "/api/public-sync/";
 /// Largest answer to `changes`.
@@ -53,8 +53,8 @@ pub(super) struct State {
     file: octo_core::files::net_settings::NetSettingsFile,
     settings: Mutex<FileSettings>,
     peers: Mutex<HashMap<NodeId, Peer>>,
-    /// Content a transfer the user started brings.
-    pub(super) fetching: Mutex<HashSet<String>>,
+    /// Content that comes for the user now, and for how many: see [`Coming`].
+    fetching: Mutex<HashMap<String, usize>>,
     /// Look at the folder and the network again.
     pub(super) wake: tokio::sync::Notify,
     fetch: tokio::sync::Notify,
@@ -89,7 +89,7 @@ impl State {
             file,
             settings: Mutex::new(settings),
             peers: Mutex::new(peers),
-            fetching: Mutex::new(HashSet::new()),
+            fetching: Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             fetch: tokio::sync::Notify::new(),
         })
@@ -119,7 +119,7 @@ impl State {
         self.peers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn fetching(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn fetching(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
         self.fetching.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -163,6 +163,35 @@ impl State {
             eprintln!("octo: file settings: {e}");
         }
         self.wake.notify_one();
+    }
+}
+
+/// While it lives, the regular fetching leaves this content alone. Taken before the engine
+/// hears that the file belongs here, or both would bring it.
+pub(super) struct Coming {
+    sh: Arc<Shared>,
+    hash: String,
+}
+
+impl Coming {
+    pub(super) fn new(sh: &Arc<Shared>, hash: &str) -> Self {
+        *sh.files.fetching().entry(hash.into()).or_default() += 1;
+        Self {
+            sh: sh.clone(),
+            hash: hash.into(),
+        }
+    }
+}
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        let mut g = self.sh.files.fetching();
+        if let Some(n) = g.get_mut(&self.hash) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&self.hash);
+            }
+        }
     }
 }
 
@@ -627,7 +656,7 @@ async fn fetch_round(sh: &Arc<Shared>) -> bool {
     };
     {
         let busy = sh.files.fetching();
-        todo.retain(|f| !f.from.is_empty() && !busy.contains(&f.hash));
+        todo.retain(|f| !f.from.is_empty() && !busy.contains_key(&f.hash));
     }
     todo.truncate(1000);
     let (_keep, cancel) = pull::no_cancel();
@@ -635,6 +664,9 @@ async fn fetch_round(sh: &Arc<Shared>) -> bool {
     let jobs = todo.into_iter().map(|f| {
         let cancel = cancel.clone();
         async move {
+            if sh.files.fetching().contains_key(&f.hash) {
+                return None; // the user asked for it meanwhile
+            }
             for peer in online_first(sh, &f.from) {
                 let p = Progress::default();
                 match pull_blob(sh, peer, &f.hash, &p, cancel.clone(), wait).await {
@@ -1041,14 +1073,16 @@ impl Node {
             return Ok(false);
         };
         let p = path.to_string();
+        let sh = self.sh.clone();
         let hash = self
             .public(true, move |s, d| {
-                s.get(d, &p, Some(&v))?;
                 let (hash, _) = s.version(d, &v)?.ok_or(FilesError::NotFound)?;
-                Ok((!s.has(d, &hash)?).then_some(hash))
+                let coming = Coming::new(&sh, &hash);
+                s.get(d, &p, Some(&v))?;
+                Ok((!s.has(d, &hash)?).then_some((hash, coming)))
             })
             .await?;
-        if let Some(hash) = hash {
+        if let Some((hash, _coming)) = hash {
             self.bring(&hash).await?;
             take_stored(&self.sh, vec![hash]).await?;
         }
