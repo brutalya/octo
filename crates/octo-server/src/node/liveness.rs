@@ -122,6 +122,12 @@ pub(super) async fn liveness(sh: Arc<Shared>) {
 }
 
 impl Shared {
+    /// `peer` asked or answered just now: it is online, without waiting for the next ping.
+    pub(super) fn is_there(&self, peer: NodeId) {
+        let mut g = self.pings.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(peer, (true, 0));
+    }
+
     pub(super) fn heard(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, u64>> {
         self.heard.lock().unwrap_or_else(|e| e.into_inner())
     }

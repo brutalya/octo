@@ -225,7 +225,7 @@ async fn ask_rest(
 /// [`pull_stream`] that goes on where it stopped when the holder is back within `wait`.
 /// `sink` keeps what it has and waits for the rest, unless
 /// `frozen` (the store is needed for something else). Not after a restart of this app.
-async fn pull_resuming<T: Send + 'static>(
+pub(super) async fn pull_resuming<T: Send + 'static>(
     sh: &Arc<Shared>,
     peer: NodeId,
     uri: &str,
@@ -328,20 +328,37 @@ async fn pull_resuming<T: Send + 'static>(
     }
 }
 
+/// A file on this device to copy.
+pub(crate) enum Local {
+    File(Space, String),
+    /// Content of Public, by hash.
+    Content(String),
+}
+
 /// Copies a file this device holds into `to_space`/`to_path` (Move to Private of a file
 /// that is here), streamed with progress and cancellation like a pull.
 pub(crate) async fn copy_local(
     sh: &Arc<Shared>,
-    (space, path): (Space, &str),
+    from: Local,
     (to_space, to_path): (Space, &str),
     progress: &Arc<Progress>,
     cancel: watch::Receiver<bool>,
-) -> Result<FileEntry, PullError> {
+) -> Result<(), PullError> {
     let files = sh.hub.files().clone();
-    let (src, dest) = (path.to_string(), to_path.to_string());
+    let dest = to_path.to_string();
     let progress = progress.clone();
     tokio::task::spawn_blocking(move || {
-        let (size, inner) = files.open_read(space, &src).map_err(|e| match e {
+        let open = || -> Result<(u64, octo_core::files::private::BlobReader), FilesError> {
+            match &from {
+                Local::File(space, path) => files.open_read(*space, path),
+                Local::Content(hash) => {
+                    let f =
+                        files.public_read(|s, d| Ok(std::fs::File::open(s.content(d, hash)?)?))?;
+                    Ok((f.metadata()?.len(), Box::new(f)))
+                }
+            }
+        };
+        let (size, inner) = open().map_err(|e| match e {
             FilesError::NotFound => PullError::Refused {
                 status: 404,
                 msg: None,
@@ -359,6 +376,7 @@ pub(crate) async fn copy_local(
         };
         files
             .write_new_from(to_space, &dest, &mut reader)
+            .map(|_| ())
             .map_err(|e| match *cancel.borrow() {
                 true => PullError::Cancelled,
                 false => PullError::Files(e),

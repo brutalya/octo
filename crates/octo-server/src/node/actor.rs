@@ -138,7 +138,7 @@ pub(super) async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::R
                 let online: Vec<NodeId> = a.peers.keys().copied().collect();
                 for p in online {
                     trigger_sync(&a.sh, p);
-                    trigger_public(&a.sh, p);
+                    files::trigger(&a.sh, p);
                 }
                 a.remind_guests().await;
             }
@@ -150,7 +150,7 @@ pub(super) async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::R
                     a.check_own_name().await;
                     // Auto-sync may have just been turned on: pull from who is online now.
                     for p in a.peers.keys().copied() {
-                        trigger_public(&a.sh, p);
+                        files::trigger(&a.sh, p);
                     }
                 }
             }
@@ -289,6 +289,15 @@ impl Actor {
                     }
                 }
             }
+            Cmd::FilesHint => {
+                // Members offline now ask when their session opens.
+                let all = self.sh.membership();
+                for m in all.members() {
+                    if self.sessions.is_established(&m.node_id) {
+                        self.send_ctl(m.node_id, files::hint()).await;
+                    }
+                }
+            }
             Cmd::Downgraded(peer) => self.ctl.clear_shares(&peer),
             Cmd::Removed(peer) => {
                 self.ctl.clear(&peer);
@@ -414,7 +423,11 @@ impl Actor {
                 Some((&PLAIN_CTL, rest)) => self.on_ctl(from, rest).await,
                 _ => {}
             },
-            Ok(Handled::Ignored) => {}
+            // The peer is there now. If it did not know this device when our msg1 came, it
+            // dropped it: the next redial sends it again instead of waiting for the retry.
+            Ok(Handled::Ignored) => {
+                self.connecting.remove(&from);
+            }
             // Our msg1 may have been lost; the peer is reachable now, so send it again.
             Ok(Handled::Redial(f)) => {
                 self.connecting.insert(from, Instant::now());
@@ -438,6 +451,11 @@ impl Actor {
             Some("share_hint") => {
                 if self.sh.may(&from, Action::ChangePrivate) {
                     trigger_sync(&self.sh, from);
+                }
+            }
+            Some("files_hint") => {
+                if self.sh.may(&from, Action::ChangePublic) {
+                    files::trigger(&self.sh, from);
                 }
             }
             Some("share_log" | "share_key") => {
@@ -678,7 +696,7 @@ impl Actor {
         for m in shares::catch_up(&self.sh, &peer) {
             self.send_ctl(peer, &m).await;
         }
-        trigger_public(&self.sh, peer);
+        files::trigger(&self.sh, peer);
         if self.sh.in_private(&peer) {
             trigger_sync(&self.sh, peer);
         }

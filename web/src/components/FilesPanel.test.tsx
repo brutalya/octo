@@ -19,7 +19,7 @@ const realLoadOthers = useFilesStore.getState().loadOthers;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useFilesStore.setState({ entries: { private: [], public: [] }, preview: null, load, upload });
+  useFilesStore.setState({ entries: { private: [], public: [] }, older: [], preview: null, load, upload });
   useThreadsStore.setState({ threads: [th('a', 'public'), th('b', 'private')], activeId: 'a' });
 });
 
@@ -121,13 +121,15 @@ describe('FilesPanel', () => {
       });
     });
 
-    it('passes every other device (never this one, whichever is open for chats) with whether it is online (an offline one keeps its last list)', () => {
-      useFilesStore.setState({ loadOthers });
+    it('passes every other device (never this one, whichever is open for chats) with whether it is online, and whether this list has its files', async () => {
+      useFilesStore.setState({ loadOthers, older: ['off'] });
       render(<FilesPanel />);
-      expect(loadOthers).toHaveBeenCalledWith('public', [
-        { id: 'pc', name: 'pc', online: true },
-        { id: 'off', name: 'laptop', online: false },
-      ]);
+      await vi.waitFor(() =>
+        expect(loadOthers).toHaveBeenCalledWith('public', [
+          { id: 'pc', name: 'pc', online: true, listed: true },
+          { id: 'off', name: 'laptop', online: false, listed: false },
+        ]),
+      );
     });
 
     it('picked files go to the chat; ones only elsewhere are pulled to this node first as a transfer with progress', async () => {
@@ -287,6 +289,27 @@ describe('FilesPanel', () => {
       vi.unstubAllGlobals();
     });
 
+    it('a device that has the content, perhaps under another name, is asked to put the file there', async () => {
+      const fetchMock = vi.fn(async (url: string) =>
+        url === '/api/settings' ? new Response(JSON.stringify({ public_sync: false })) : url.endsWith('/fetch') ? new Response(null, { status: 204 }) : new Response('[]'),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      useFilesStore.setState({
+        loadOthers,
+        entries: { private: [], public: [{ ...f('c.md'), here: false, on: ['pc'], version: 'v' }] },
+        others: { private: [], public: [] },
+      });
+      render(<FilesPanel />);
+      await userEvent.click(screen.getByRole('checkbox', { name: 'Select all in Public' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
+      await vi.waitFor(() => expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'public', path: 'c.md' }]));
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/nodes/pc/files/public/fetch',
+        expect.objectContaining({ body: JSON.stringify({ path: 'c.md', from: ['pc'] }) }),
+      );
+      vi.unstubAllGlobals();
+    });
+
     it('when a picked file has an offline holder, shows reason line and still attaches the rest', async () => {
       const fetchMock = vi.fn(async (url: string) => {
         if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
@@ -441,7 +464,7 @@ describe('FilesPanel', () => {
           return new Response('[]');
         }),
       );
-      useFilesStore.setState({ loadOthers: realLoadOthers, links: {}, others: { private: [], public: [] } });
+      useFilesStore.setState({ loadOthers: realLoadOthers, older: ['beta'], links: {}, others: { private: [], public: [] } });
       useNodesStore.setState({ nodes: [me, beta], selectedId: null });
       render(<FilesPanel />);
       expect(await screen.findByText('Beta is offline')).toBeInTheDocument();
@@ -483,7 +506,7 @@ describe('FilesPanel', () => {
       loadOthers.mockClear();
       await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
       expect(reconnect).toHaveBeenCalledWith('lin');
-      expect(loadOthers).toHaveBeenCalledWith('public', [{ id: 'lin', name: 'linux', online: true }]);
+      await vi.waitFor(() => expect(loadOthers).toHaveBeenCalledWith('public', [{ id: 'lin', name: 'linux', online: true, listed: true }]));
     });
 
     it('says it is connecting while the device is tried, without Reconnect', () => {
@@ -532,7 +555,7 @@ describe('FilesPanel', () => {
         }),
       );
       useNodesStore.setState({ nodes: [me, lin], selectedId: null, trying: [], reconnect: realReconnect });
-      useFilesStore.setState({ loadOthers: realLoadOthers, links: {}, others: { private: [], public: [] }, error: null });
+      useFilesStore.setState({ loadOthers: realLoadOthers, older: ['lin'], links: {}, others: { private: [], public: [] }, error: null });
     });
     afterEach(async () => {
       hung.forEach((go) => go());

@@ -16,6 +16,9 @@ pub const ROOT_DIR: &str = "octo";
 pub const PUBLIC_DIR: &str = "public";
 /// Hidden in-progress files (uploads, copies): never counted, listed as content or moved.
 pub const PART_PREFIX: &str = ".octo-part-";
+/// In the Public folder: content kept for others and earlier versions, by hash (see
+/// [`super::space`]). Never listed or counted, but moved with the folder.
+pub const KEPT_DIR: &str = ".octo-versions";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RootError {
@@ -304,7 +307,7 @@ pub fn tally(dir: &Path) -> Result<Tally, RootError> {
     };
     for e in rd {
         let e = e?;
-        if is_part(&e.file_name()) {
+        if is_part(&e.file_name()) || e.file_name() == KEPT_DIR {
             continue;
         }
         let md = fs::symlink_metadata(e.path())?;
@@ -320,7 +323,7 @@ pub fn tally(dir: &Path) -> Result<Tally, RootError> {
     Ok(t)
 }
 
-/// Folders a move kept under a new name (`name (2)`), as paths relative to the old and the
+/// Files and folders a move kept under a new name (`name (2)`), as paths relative to the old and the
 /// new Public folder.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Renamed(pub Vec<(PathBuf, PathBuf)>);
@@ -388,7 +391,35 @@ fn move_with(
         renamed: Renamed::default(),
     };
     m.dir(from, to, Path::new(""), Path::new(""))?;
+    move_kept(&from.join(KEPT_DIR), &to.join(KEPT_DIR), copy)?;
     Ok(m.renamed)
+}
+
+/// Moves the kept content: names are hashes, so equal names are equal files. The mark that
+/// tells the folder is not content and goes with the old one.
+fn move_kept(from: &Path, to: &Path, copy: bool) -> Result<(), RootError> {
+    let entries = match fs::read_dir(from) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        r => r?.collect::<Result<Vec<_>, _>>()?,
+    };
+    fs::create_dir_all(to)?;
+    for e in entries {
+        let name = e.file_name();
+        let content = name.to_str().is_some_and(crate::shares::is_hash);
+        if !content || !e.file_type()?.is_file() {
+            continue;
+        }
+        let dst = to.join(&name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            fs::remove_file(e.path())?;
+        } else {
+            move_file(&e.path(), &dst, copy)?;
+        }
+    }
+    let _ = fs::remove_file(from.join(super::space::MARK));
+    // only when nothing else is in it
+    let _ = fs::remove_dir(from);
+    Ok(())
 }
 
 /// Removes the temp files an interrupted move left below `dir` (links are not followed).
@@ -423,7 +454,7 @@ impl Mover<'_> {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let name = e.file_name();
-            if is_part(&name) {
+            if is_part(&name) || (rel_src.as_os_str().is_empty() && name == KEPT_DIR) {
                 continue;
             }
             let from = e.path();
@@ -449,7 +480,12 @@ impl Mover<'_> {
                 let target = match fs::symlink_metadata(&wanted) {
                     Err(e) if e.kind() == ErrorKind::NotFound => wanted,
                     Err(e) => return Err(e.into()),
-                    Ok(_) => free_name(dst, &name, true),
+                    Ok(_) => {
+                        let free = free_name(dst, &name, true);
+                        let now = rel_dst.join(free.file_name().unwrap_or(&name));
+                        self.renamed.0.push((rel_src.join(&name), now));
+                        free
+                    }
                 };
                 move_file(&from, &target, self.copy)?;
                 self.done += 1;

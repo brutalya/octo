@@ -60,6 +60,12 @@ impl Version {
         )
     }
 
+    pub(in crate::files) fn print(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.ver, &self.hash, &self.path, self.size, self.modified).hash(h);
+        (&self.device, &self.parents).hash(h);
+    }
+
     fn valid(&self) -> bool {
         normalize(&self.path).is_ok_and(|n| n == self.path && !n.is_empty())
             && (self.hash.is_empty() || is_hash(&self.hash))
@@ -226,7 +232,7 @@ impl Records {
     }
 
     /// `from` and everything it was made from.
-    pub(super) fn ancestry(&self, from: &[Ref]) -> HashSet<Ref> {
+    pub fn ancestry(&self, from: &[Ref]) -> HashSet<Ref> {
         let mut seen: HashSet<Ref> = HashSet::new();
         let mut todo: Vec<Ref> = from.to_vec();
         while let Some(r) = todo.pop() {

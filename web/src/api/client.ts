@@ -1,6 +1,6 @@
 import { readAgentEvents, readTerminalEvents, type TerminalEvent } from './sse';
 import type {
-  ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
+  ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicList, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, StorageView, Thread,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
@@ -347,6 +347,41 @@ export const api = {
   setNodeStorage: async (id: string, on: boolean): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}/storage`, jsonInit('PATCH', { private: on }), true);
   },
+  /** Turns the Public storage of a device on or off; its files stay. */
+  setPublicStorage: async (id: string, on: boolean): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/storage`, jsonInit('PATCH', { public: on }), true);
+  },
+  publicStorage: async (id: string): Promise<PublicStorageView> =>
+    (await request(`/public/storage/${encodeURIComponent(id)}`, undefined, true)).json(),
+  // Public across the devices; `version` is the one shown (null for a folder): another one now is refused.
+  publicList: async (): Promise<PublicList> => (await request('/public', undefined, true)).json(),
+  publicRename: async (path: string, version: string | null, to: string): Promise<void> => {
+    await request('/public/rename', jsonInit('POST', { path, version, to }), true);
+  },
+  /** Deletes on every device; it can be restored for the period. */
+  publicDelete: async (path: string, version: string | null): Promise<void> => {
+    const v = version === null ? '' : `&version=${encodeURIComponent(version)}`;
+    await request(`/public?path=${encodeURIComponent(path)}${v}`, { method: 'DELETE' }, true);
+  },
+  /** Removes the copies here; returns how many stay, as no other device that is on has them. */
+  publicRemove: async (path: string, version: string | null): Promise<number> =>
+    ((await (await request('/public/remove', jsonInit('POST', { path, version }), true)).json()) as RemovedCopies).kept,
+  publicDeleted: async (): Promise<DeletedFile[]> => (await request('/public/deleted', undefined, true)).json(),
+  publicVersions: async (path: string): Promise<FileVersion[]> =>
+    (await request(`/public/versions?path=${encodeURIComponent(path)}`, undefined, true)).json(),
+  /** Brings back deleted files, or an earlier version of the file at `onto`. */
+  publicRestore: async (versions: string[], onto?: { path: string; version: string }): Promise<void> => {
+    await request('/public/restore', jsonInit('POST', { versions, onto }), true);
+  },
+  /** Days deleted files and old versions are kept, on every device. */
+  publicPeriod: async (): Promise<number> =>
+    ((await (await request('/public/period', undefined, true)).json()) as { days: number }).days,
+  setPublicPeriod: async (days: number): Promise<void> => {
+    await request('/public/period', jsonInit('PUT', { days }), true);
+  },
+  /** How many deleted files and old versions a period of `days` takes at once. */
+  publicPeriodLoses: async (days: number): Promise<number> =>
+    ((await (await request(`/public/period/loses?days=${days}`, undefined, true)).json()) as { files: number }).files,
   storage: async (keeper: string): Promise<StorageView> =>
     (await request(`/vault/${encodeURIComponent(keeper)}/storage`, undefined, true)).json(),
   /** Files `owner` deleted or replaced that `keeper` still has. */

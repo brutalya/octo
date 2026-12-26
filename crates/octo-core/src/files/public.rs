@@ -10,12 +10,26 @@ use std::time::UNIX_EPOCH;
 /// addressable; leftovers of writes are removed on open.
 pub use super::root::PART_PREFIX;
 
+/// A name Octo uses for itself in the Public folder, also as Windows understands it: without
+/// dots and spaces at the end, or the short name it gives (`OCTO-V~1`, `OC1A2B~1`).
+pub(super) fn is_own(name: &str) -> bool {
+    let n = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let short = n.split_once('~').is_some_and(|(a, b)| {
+        let hex = |s: &str| s.len() == 4 && s.bytes().all(|c| c.is_ascii_hexdigit());
+        b.starts_with(|c: char| c.is_ascii_digit())
+            && (a == "octo-v" || a.strip_prefix("oc").is_some_and(hex))
+    });
+    short || n.starts_with(PART_PREFIX) || n == super::root::KEPT_DIR
+}
+
 /// Plain files under a root directory. Symlinks are never followed or listed.
 pub struct PublicFiles {
     root: PathBuf,
     /// A chosen folder (maybe on a drive that gets unplugged): never created by Octo, and
     /// every operation fails while it is missing.
     fixed: bool,
+    /// Used while the chosen folder is missing.
+    stand_in: bool,
 }
 
 fn modified(md: &fs::Metadata) -> i64 {
@@ -43,7 +57,26 @@ impl PublicFiles {
         Ok(Self {
             root: root.into(),
             fixed: false,
+            stand_in: false,
         })
+    }
+
+    /// Octo's own folder in place of the chosen one, which is missing: what the engine knows
+    /// is not about it.
+    pub fn stand_in(root: &Path) -> Result<Self, FilesError> {
+        Ok(Self {
+            stand_in: true,
+            ..Self::open(root)?
+        })
+    }
+
+    pub fn is_stand_in(&self) -> bool {
+        self.stand_in
+    }
+
+    /// Octo's own folder, on no drive that gets unplugged.
+    pub(super) fn is_own_dir(&self) -> bool {
+        !self.fixed
     }
 
     /// A chosen folder: it must exist and is never created again (see `fixed`). Also
@@ -52,6 +85,7 @@ impl PublicFiles {
         let s = Self {
             root: root.into(),
             fixed: true,
+            stand_in: false,
         };
         s.present()?;
         sweep_parts(root);
@@ -73,7 +107,7 @@ impl PublicFiles {
     }
 
     /// Creates `dir` and its missing parents below the root, never the root itself.
-    fn make_dirs(&self, dir: &Path) -> Result<(), FilesError> {
+    pub(super) fn make_dirs(&self, dir: &Path) -> Result<(), FilesError> {
         self.present()?;
         let rel = dir
             .strip_prefix(&self.root)
@@ -109,7 +143,7 @@ impl PublicFiles {
     }
 
     /// Joins a normalized path to the root, refusing any existing symlink component.
-    fn resolve(&self, norm: &str) -> Result<PathBuf, FilesError> {
+    pub(super) fn resolve(&self, norm: &str) -> Result<PathBuf, FilesError> {
         let mut p = self.root.clone();
         for c in norm.split('/').filter(|c| !c.is_empty()) {
             p.push(c);
@@ -119,7 +153,10 @@ impl PublicFiles {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::NotADirectory
+                            // a name this system does not take: nothing can be there
+                            | std::io::ErrorKind::InvalidFilename
                     ) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -130,7 +167,7 @@ impl PublicFiles {
     fn target(&self, path: &str) -> Result<(String, PathBuf), FilesError> {
         self.present()?;
         let norm = normalize(path)?;
-        if norm.is_empty() || norm.split('/').any(|c| c.starts_with(PART_PREFIX)) {
+        if norm.is_empty() || norm.split('/').any(is_own) {
             return Err(FilesError::Invalid);
         }
         let p = self.resolve(&norm)?;
@@ -348,7 +385,7 @@ fn gone<T>(r: std::io::Result<T>) -> Result<Option<T>, FilesError> {
 /// The entries of `dir`. A folder being removed can refuse to be read for a moment before it
 /// is gone (Windows: "Access is denied" while its delete is pending), so a failure other than
 /// NotFound is retried briefly; one that lasts is a real error.
-fn read_listing(dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
+pub(super) fn read_listing(dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
     let mut wait_ms = 1;
     loop {
         match fs::read_dir(dir).and_then(|r| r.collect::<std::io::Result<Vec<_>>>()) {
@@ -384,7 +421,7 @@ fn walk_entries(
         let Ok(name) = e.file_name().into_string() else {
             continue;
         };
-        if name.starts_with(PART_PREFIX) {
+        if is_own(&name) {
             continue;
         }
         let path = if prefix.is_empty() {

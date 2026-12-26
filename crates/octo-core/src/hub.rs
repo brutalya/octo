@@ -90,14 +90,16 @@ impl Hub {
                 Ok(PublicFiles::open_existing(&root::prepare(r)?)?)
             },
         );
+        let missing = settings.files_root.is_some();
         let public = match chosen {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 eprintln!(
                     "octo: files folder cannot be used ({e}); Public files are in Octo's data folder"
                 );
-                PublicFiles::open(&config.data_dir.join("public"))?
+                PublicFiles::stand_in(&config.data_dir.join("public"))?
             }
+            None if missing => PublicFiles::stand_in(&public)?,
             None => PublicFiles::open(&public)?,
         };
         let files = Files::open_with_public(&config.data_dir, public, node_id);
@@ -276,13 +278,27 @@ impl Hub {
             next.save(&self.config.settings_path())?;
             *s = next;
         }
-        self.files.set_public(opened);
+        self.files.set_public(opened, moved_from.map(|(_, r)| r))?;
         if let Some((old, renamed)) = moved_from
             && let Err(e) = self.follow_moved_threads(old, new_public, renamed)
         {
             eprintln!("octo: Public files moved, but thread folders were not all updated: {e}");
         }
         Ok(())
+    }
+
+    /// Goes back to the chosen files folder once it is there again (a drive plugged in after
+    /// the start).
+    pub fn find_files_root(&self) {
+        if !self.files.public_stands_in() {
+            return;
+        }
+        let root = self.settings.read().unwrap_or_else(|e| e.into_inner());
+        let root = root.files_root.clone().filter(|r| r.is_dir());
+        let back = root.and_then(|r| PublicFiles::open_existing(&root::prepare(&r).ok()?).ok());
+        if let Some(back) = back {
+            self.files.public_is_back(back);
+        }
     }
 
     /// Threads working inside `old` now work in the same place inside `new`.
@@ -929,7 +945,8 @@ impl Hub {
                 Loaded::Text(t) => files.push((path, t)),
                 Loaded::Image { mime, data } => {
                     if space == Space::Public {
-                        let abs = self.files.public_dir().join(&path);
+                        // it may have another name on this disk
+                        let abs = self.files.public_path(&path)?;
                         image_paths.push(abs.to_string_lossy().into_owned());
                     }
                     images.push(ImageData { mime, data });

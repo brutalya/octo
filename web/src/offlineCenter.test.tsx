@@ -36,6 +36,7 @@ beforeEach(() => {
       if (url === '/api/nodes') return json(nodes);
       if (url === '/api/threads') return json([t('mine', 'Local chat')]);
       if (url === '/api/providers') return json([]);
+      if (url === '/api/public') return json({ available: true, older: [], entries: [] });
       if (url === '/api/threads/mine/messages') return json([]);
       if (url.endsWith('/storage')) return json({ error: 'forbidden' }, 403);
       const m = /^\/api\/nodes\/([^/]+)\//.exec(url);

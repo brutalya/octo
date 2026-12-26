@@ -7,6 +7,8 @@ export type FetchRequest = {
   space: Space;
   path: string;
   from: string[];
+  /** For Public: the version shown; it comes from any device that has it. */
+  version?: string;
   /** Where it lands here (default: the same space and path). */
   to_space?: Space;
   to_path?: string;

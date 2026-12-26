@@ -4,8 +4,9 @@
 //! (an app in the background asks for the list only once it is back); a failed one stays
 //! (with its reason) until it is dismissed or tried again, for at most a day or until restart.
 use super::pull::{self, Progress, PullError};
-use super::{NodeError, Shared};
+use super::{NodeError, Shared, files};
 use octo_core::files::FilesError;
+use octo_core::files::engine::Ref;
 use octo_core::storage::Space;
 use octo_net::identity::NodeId;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,18 @@ pub struct FetchRequest {
     /// What the caller knows of the size, shown until the holder announces it.
     #[serde(default)]
     pub size: Option<u64>,
+    /// For Public: the version shown, which comes from any device that has it.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// What a transfer brings.
+#[derive(Clone)]
+enum What {
+    /// The file at this path of a holder.
+    Path(String),
+    /// This content of Public.
+    Content(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -174,7 +187,11 @@ impl Registry {
 
 /// Holders for a file of `space`: the given members (this device too, for a local copy) or
 /// all other members, online ones first; Private data is only taken from devices in Private.
-fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, NodeError> {
+pub(super) fn holders(
+    sh: &Shared,
+    space: Space,
+    from: &[String],
+) -> Result<Vec<NodeId>, NodeError> {
     let me = sh.key.node_id();
     let mut out: Vec<NodeId> = Vec::new();
     if from.is_empty() {
@@ -246,7 +263,25 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
     if req.space == Space::Private && to_space == Space::Public {
         return Err(NodeError::NotInPrivate);
     }
-    let peers = holders(sh, req.space, &req.from)?;
+    // a path of the list means what the list shows there
+    let version = match (&req.version, req.space) {
+        (Some(v), Space::Public) => Some(files::parse_version(v)?),
+        (None, Space::Public) => {
+            let from = holders(sh, req.space, &req.from)?;
+            files::find(sh, &path, &from).await?
+        }
+        _ => None,
+    };
+    let (what, peers, coming) = match version {
+        Some(v) => {
+            let (what, peers, coming) = content_of(sh, &path, v, to_space == Space::Public).await?;
+            (what, peers, Some(coming))
+        }
+        None => {
+            let peers = holders(sh, req.space, &req.from)?;
+            (What::Path(path.clone()), peers, None)
+        }
+    };
     let files = sh.hub.files().clone();
     if to_space == Space::Public && files.public_moving() {
         return Err(NodeError::Files(FilesError::Moving));
@@ -256,6 +291,8 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
         .await
         .map_err(|_| NodeError::Internal)?;
     match here {
+        // the version before stays until this one is here
+        Ok(_) if matches!(what, What::Content(_)) && to_space == Space::Public => {}
         Ok(_) => return Err(NodeError::Files(FilesError::Exists)),
         Err(FilesError::NotFound) => {}
         Err(e) => return Err(NodeError::Files(e)),
@@ -298,18 +335,60 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
     let sh2 = sh.clone();
     let id2 = id.clone();
     sh.spawn(async move {
-        run(&sh2, &id2, req.space, &path, to_space, &to_path, peers).await;
+        run(&sh2, &id2, (req.space, &what), (to_space, &to_path), peers).await;
+        drop(coming);
     });
     Ok(id)
+}
+
+/// The content of `version`, shown at `path`, and the devices that have it, online ones first.
+/// `get`: it belongs on this device from now on.
+async fn content_of(
+    sh: &Arc<Shared>,
+    path: &str,
+    v: Ref,
+    get: bool,
+) -> Result<(What, Vec<NodeId>, files::Coming), NodeError> {
+    let p = path.to_string();
+    let me = sh.key.node_id();
+    let sh2 = sh.clone();
+    let (hash, holders, coming) = sh
+        .public(get, move |s, d| {
+            let (hash, _) = s.version(d, &v)?.ok_or(FilesError::NotFound)?;
+            let coming = files::Coming::new(&sh2, &hash);
+            if get {
+                let there = s.has(d, &hash)? && s.local(d, &p)?.is_some();
+                s.get(d, &p, Some(&v))?;
+                if there {
+                    return Err(FilesError::Exists);
+                }
+                if s.has(d, &hash)? {
+                    // it was here under another name
+                    return Ok((hash, None, coming));
+                }
+            }
+            let holders = s.holders(d, &hash)?;
+            Ok((hash, Some(holders), coming))
+        })
+        .await?;
+    let Some(holders) = holders else {
+        return Ok((What::Content(hash), vec![me], coming));
+    };
+    let mut peers = files::online_first(sh, &holders);
+    if !get && holders.contains(&me.to_string()) {
+        peers.insert(0, me);
+    }
+    if peers.is_empty() {
+        return Err(NodeError::Share(octo_core::shares::ShareError::Offline));
+    }
+    Ok((What::Content(hash), peers, coming))
 }
 
 async fn run(
     sh: &Arc<Shared>,
     id: &str,
-    space: Space,
-    path: &str,
-    to_space: Space,
-    to_path: &str,
+    (space, what): (Space, &What),
+    (to_space, to_path): (Space, &str),
     peers: Vec<NodeId>,
 ) {
     let reg = &sh.transfers;
@@ -327,10 +406,16 @@ async fn run(
         _ = cancel.wait_for(|c| *c) => None,
     };
     let Some(_permit) = permit else {
+        if let (What::Content(_), Space::Public) = (what, to_space) {
+            files::no_longer_wanted(sh, to_path).await;
+        }
         reg.end(id, TransferState::Cancelled, None);
         return;
     };
-    let uri = pull::content_uri(space, path);
+    let uri = match what {
+        What::Path(p) => pull::content_uri(space, p),
+        What::Content(h) => files::blob_uri(h),
+    };
     let mut last: Option<(PullError, String)> = None;
     for peer in peers {
         let name = member_name(sh, &peer);
@@ -340,15 +425,35 @@ async fn run(
             e.view.from_name = name.clone();
         });
         progress.done.store(0, Ordering::Relaxed);
-        let res = if peer == sh.key.node_id() {
-            let (src, dest) = ((space, path), (to_space, to_path));
+        let own = peer == sh.key.node_id();
+        let res = if own && matches!((what, to_space), (What::Content(_), Space::Public)) {
+            Ok(()) // the list shows it already
+        } else if own {
+            let src = match what {
+                What::Path(p) => pull::Local::File(space, p.clone()),
+                What::Content(h) => pull::Local::Content(h.clone()),
+            };
+            let dest = (to_space, to_path);
             pull::copy_local(sh, src, dest, &progress, cancel.clone()).await
+        } else if let (What::Content(h), Space::Public) = (what, to_space) {
+            let (stop, wait) = (cancel.clone(), sh.opts.resume_wait);
+            match files::pull_blob(sh, peer, h, &progress, stop, wait).await {
+                Ok(()) => files::take_stored(sh, vec![h.clone()])
+                    .await
+                    .map_err(|e| match e {
+                        NodeError::Files(e) => PullError::Files(e),
+                        _ => PullError::Internal,
+                    }),
+                Err(e) => Err(e),
+            }
         } else {
             let (stop, wait) = (cancel.clone(), sh.opts.resume_wait);
-            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, stop, wait).await
+            pull::pull_file(sh, peer, &uri, to_space, to_path, &progress, stop, wait)
+                .await
+                .map(|_| ())
         };
         match res {
-            Ok(_) => {
+            Ok(()) => {
                 reg.end(id, TransferState::Done, None);
                 return;
             }
@@ -364,7 +469,12 @@ async fn run(
         }
     }
     match last {
-        Some((PullError::Cancelled, _)) => reg.end(id, TransferState::Cancelled, None),
+        Some((PullError::Cancelled, _)) => {
+            if let (What::Content(_), Space::Public) = (what, to_space) {
+                files::no_longer_wanted(sh, to_path).await;
+            }
+            reg.end(id, TransferState::Cancelled, None)
+        }
         Some((e, name)) => reg.end(id, TransferState::Failed, Some(e.reason(&name))),
         None => reg.end(id, TransferState::Failed, Some("no holder".into())),
     }

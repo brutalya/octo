@@ -22,6 +22,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
+notify = "8"
 
 [dev-dependencies]
 russh = "0.67.1"

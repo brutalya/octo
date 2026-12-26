@@ -1012,6 +1012,7 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
         | NodeError::NoPhrase
         | NodeError::NotDrafted
         | NodeError::StorageOn
+        | NodeError::OlderOcto(_)
         | NodeError::VaultSealed => StatusCode::CONFLICT,
         NodeError::NoPending
         | NodeError::UnknownNode
@@ -1034,7 +1035,13 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
             eprintln!("octo: node error: {e}");
             "network error".to_string()
         }
-        NodeError::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
+        NodeError::Files(
+            e @ (FilesError::Moving
+            | FilesError::Unavailable
+            | FilesError::Changed
+            | FilesError::Busy
+            | FilesError::KeepsAll),
+        ) => e.to_string(),
         // 502: the text says which device or file could not be reached
         _ if status == StatusCode::BAD_GATEWAY => e.to_string(),
         _ if status.is_server_error() => {
@@ -1063,6 +1070,7 @@ fn node_routes(node: Arc<Node>) -> Router {
             "/nodes/{id}/storage",
             axum::routing::patch(set_node_storage),
         )
+        .merge(public_routes())
         .route("/nodes/{id}/agents", axum::routing::patch(set_node_agents))
         .route("/nodes/{id}/{*rest}", any(forward_to_node))
         .route("/relay", get(relay_status))
@@ -1097,6 +1105,136 @@ fn node_routes(node: Arc<Node>) -> Router {
             axum::routing::delete(vault_delete_stored),
         )
         .with_state(node)
+}
+
+/// Public with versions, for this device's own UI only: members use the routes of `/files`.
+fn public_routes() -> Router<Arc<Node>> {
+    Router::new()
+        .route("/public", get(public_list).delete(public_delete))
+        .route("/public/rename", post(public_rename))
+        .route("/public/remove", post(public_remove))
+        .route("/public/deleted", get(public_deleted))
+        .route("/public/versions", get(public_versions))
+        .route("/public/restore", post(public_restore))
+        .route("/public/period", get(public_period).put(set_public_period))
+        .route("/public/period/loses", get(public_period_loses))
+        .route("/public/storage/{id}", get(public_storage))
+}
+
+#[derive(Deserialize)]
+struct PublicFile {
+    path: String,
+    /// The version the user saw (none for a folder): another one now is refused.
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PublicRename {
+    #[serde(flatten)]
+    file: PublicFile,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct PublicRestore {
+    versions: Vec<String>,
+    /// The file that gets the earlier version, as shown; none for deleted files.
+    #[serde(default)]
+    onto: Option<Onto>,
+}
+
+#[derive(Deserialize)]
+struct Onto {
+    path: String,
+    version: String,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct Period {
+    days: u32,
+}
+
+async fn public_list(State(n): State<Arc<Node>>) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.public_list().await?))
+}
+
+async fn public_rename(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<PublicRename>,
+) -> Result<StatusCode, NodeError> {
+    n.public_rename(&b.file.path, b.file.version.as_deref(), &b.to)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_delete(
+    State(n): State<Arc<Node>>,
+    Query(q): Query<PublicFile>,
+) -> Result<StatusCode, NodeError> {
+    n.public_delete(&q.path, q.version.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_remove(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<PublicFile>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.public_remove(&b.path, b.version.as_deref()).await?))
+}
+
+async fn public_deleted(State(n): State<Arc<Node>>) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.public_deleted().await?))
+}
+
+async fn public_versions(
+    State(n): State<Arc<Node>>,
+    Query(q): Query<PublicFile>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.public_versions(&q.path).await?))
+}
+
+async fn public_restore(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<PublicRestore>,
+) -> Result<StatusCode, NodeError> {
+    let onto = b
+        .onto
+        .as_ref()
+        .map(|o| (o.path.as_str(), o.version.as_str()));
+    n.public_restore(&b.versions, onto).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_period(State(n): State<Arc<Node>>) -> impl IntoResponse {
+    Json(Period {
+        days: n.public_period(),
+    })
+}
+
+async fn set_public_period(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<Period>,
+) -> Result<StatusCode, NodeError> {
+    n.set_public_period(b.days).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// How many deleted files and old versions a shorter period takes at once.
+async fn public_period_loses(
+    State(n): State<Arc<Node>>,
+    Query(q): Query<Period>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(
+        json!({ "files": n.public_period_loses(q.days).await? }),
+    ))
+}
+
+async fn public_storage(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.public_storage(&id).await?))
 }
 
 /// The master key this device holds (its public id only), or `null`, the network's public
@@ -1386,16 +1524,24 @@ async fn set_node_private(
 
 #[derive(Deserialize)]
 struct StorageBody {
-    private: bool,
+    #[serde(default)]
+    private: Option<bool>,
+    #[serde(default)]
+    public: Option<bool>,
 }
 
-/// Turns the Private storage of a device on or off; nothing stored is deleted.
+/// Turns the storage of a space on a device on or off; nothing stored is deleted.
 async fn set_node_storage(
     State(n): State<Arc<Node>>,
     Path(id): Path<String>,
     Json(b): Json<StorageBody>,
 ) -> Result<StatusCode, NodeError> {
-    n.set_storage(&id, b.private).await?;
+    if let Some(on) = b.public {
+        n.set_public_storage(&id, on).await?;
+    }
+    if let Some(on) = b.private {
+        n.set_storage(&id, on).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

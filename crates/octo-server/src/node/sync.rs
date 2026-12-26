@@ -66,36 +66,16 @@ pub(super) fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
 struct RemoteEntry {
     path: String,
     kind: octo_core::files::FileKind,
+    size: u64,
 }
 
-/// Pulls Public files `peer` has and this device lacks, when auto-sync is on. Additive only:
-/// nothing here is overwritten or deleted (Delete and Rename in the UI act on every device).
-pub(super) fn trigger_public(sh: &Arc<Shared>, peer: NodeId) {
-    if !sh.net().public_sync {
-        return;
-    }
-    if !sh
-        .public_pulls
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(peer)
-    {
-        return; // one is running
-    }
-    let sh2 = sh.clone();
-    sh.spawn(async move {
-        public_once(&sh2, peer).await;
-        sh2.public_pulls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&peer);
-    });
-}
-
-async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
+/// Pulls Public files a peer with an older Octo has and this device lacks, when auto-sync is
+/// on. Additive only: nothing here or there is overwritten or deleted, and a file that was in
+/// the list before (it was deleted, renamed or changed) does not come back.
+pub(super) async fn pull_from_older(sh: &Arc<Shared>, peer: NodeId) {
     use octo_core::files::FileKind;
     use octo_core::storage::Space;
-    if sh.hub.files().public_moving() {
+    if !sh.net().public_sync || sh.hub.files().public_moving() {
         return; // paused: the next round after the move fetches into the new folder
     }
     let Some(list) = peer_get(sh, peer, "/api/files/public", MAX_MANIFEST).await else {
@@ -105,7 +85,11 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
         return;
     };
     let files = sh.hub.files().clone();
-    let Ok(Ok(local)) = tokio::task::spawn_blocking(move || files.list(Space::Public)).await else {
+    let local = tokio::task::spawn_blocking(move || {
+        let known = files.public_read(|s, d| s.knows(d))?;
+        Ok::<_, FilesError>((files.list(Space::Public)?, known))
+    });
+    let Ok(Ok((local, known))) = local.await else {
         return;
     };
     let have: std::collections::HashSet<String> = local.into_iter().map(|e| e.path).collect();
@@ -119,6 +103,11 @@ async fn public_once(sh: &Arc<Shared>, peer: NodeId) {
         if temp || e.kind != FileKind::File || have.contains(&e.path) {
             continue;
         }
+        let seen = (e.path, e.size);
+        if known.contains(&seen) {
+            continue;
+        }
+        let e = RemoteEntry { path: seen.0, ..e };
         if !sh.net().public_sync || sh.hub.files().public_moving() {
             return; // turned off or moving meanwhile
         }

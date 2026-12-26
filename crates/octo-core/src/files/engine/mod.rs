@@ -11,7 +11,7 @@ mod names;
 mod records;
 mod storage;
 
-pub use names::{Item, NameRules, items, local_paths};
+pub use names::{Item, NameRules, fold_case, items, local_paths};
 pub use records::{Deletion, Entry, Holding, Records, Ref, Ver, Version};
 pub use storage::{Changed, Purge, SealedRecords, Storage};
 
@@ -92,6 +92,10 @@ pub struct Ask {
     pub refs: Vec<Ref>,
     /// Revision of the asking device's records, for storage devices that cannot read them.
     pub rev: u64,
+    /// Only the answer of a storage device counts: nobody asked for the removal, and any member
+    /// can say that it has the content. For the asking device itself.
+    #[serde(skip)]
+    pub storage_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +112,28 @@ pub struct Content {
     pub hash: String,
     pub size: u64,
     pub modified: i64,
+}
+
+/// A file as a program left it on the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub path: String,
+    pub content: Content,
+    /// The version the file was before: edited in place, or moved here from elsewhere. None:
+    /// a file Octo did not know.
+    pub base: Option<Ref>,
+    /// A fresh [`new_id`], used for a new file.
+    pub id: String,
+}
+
+/// What the disk of this device shows of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub item: Item,
+    pub wanted: bool,
+    /// The version whose content is here: the current one, or the newest earlier one while
+    /// an update is on its way.
+    pub show: Option<Ref>,
 }
 
 /// Missing content this device should have.
@@ -268,6 +294,8 @@ impl Engine {
     fn changed(&mut self, now: u64) {
         self.rev = now.min(MAX_NOW).max(self.rev + 1);
         let live: HashSet<Ref> = self.records.live().into_iter().map(|(r, _)| r).collect();
+        // one that is current again starts anew when it is replaced
+        self.retired.retain(|r, _| !live.contains(r));
         for (r, _) in self.records.versions() {
             if !live.contains(&r) && !self.retired.contains_key(&r) {
                 self.retired.insert(r, self.elapsed);
@@ -516,6 +544,172 @@ impl Engine {
         Ok(r)
     }
 
+    /// The user chose another folder and left the content in the old one: this device does
+    /// not have it any more, and nothing counts as removed.
+    pub fn leave_folder(&mut self, now: u64) {
+        self.tick(now);
+        self.stopped = false;
+        self.pending.clear();
+        self.hold(now, |h| {
+            h.files.clear();
+            h.leaving.clear();
+        });
+    }
+
+    /// This device left the network: what it has stays, what it only knew of goes, so that
+    /// the names of files there do not reach another network.
+    pub fn leave_network(&mut self, now: u64) {
+        self.tick(now);
+        let mine = self.mine().cloned().unwrap_or_default();
+        let live: HashSet<String> = self
+            .records
+            .live()
+            .into_iter()
+            .filter(|(_, v)| v.is_dir())
+            .map(|(r, _)| r.file_id)
+            .collect();
+        self.records.entries.retain(|id, e| {
+            live.contains(id) || e.versions.iter().any(|v| mine.files.contains(&v.hash))
+        });
+        let me = self.me.clone();
+        self.records.holdings.retain(|n, _| *n == me);
+        let known: HashSet<Ref> = self.records.all_refs().into_iter().collect();
+        self.marks.retain(|r, _| known.contains(r));
+        self.retired.retain(|r, _| known.contains(r));
+        self.promises.clear();
+        self.pending.clear();
+        self.hold(now, |h| h.leaving.clear());
+    }
+
+    /// Whether this device says it has the content.
+    pub fn has(&self, hash: &str) -> bool {
+        self.holds(hash)
+    }
+
+    /// Takes files that programs outside Octo made, edited or moved, all found together; the
+    /// content is on the disk. Unlike in [`Engine::write`] nobody chose to replace anything:
+    /// a new file at a path that is taken in the list stays beside the one there.
+    pub fn found(&mut self, files: &[Found], now: u64) -> Res<Vec<Ref>> {
+        self.tick(now);
+        if self.stopped {
+            return Err(EngineError::Stopped);
+        }
+        let list = items(&self.records);
+        let by_path: HashMap<&str, &Item> = list.iter().map(|x| (x.path.as_str(), x)).collect();
+        let by_head: HashMap<&Ref, &Item> = list
+            .iter()
+            .flat_map(|x| x.heads.iter().map(move |r| (r, x)))
+            .collect();
+        /// What becomes of a file: it is a version known already, or a new one.
+        enum Made {
+            Same(Ref),
+            New(String, Vec<Ref>, String),
+        }
+        let mut plan = vec![];
+        for f in files {
+            let hash = &f.content.hash;
+            // no hash: a folder
+            let known = hash.is_empty() || crate::shares::is_hash(hash);
+            if !known || !crate::shares::valid_id(&f.id) {
+                return Err(EngineError::Invalid);
+            }
+            let path = path_of(&f.path)?;
+            plan.push(match &f.base {
+                Some(b) => {
+                    let v = self.records.version(b).ok_or(EngineError::NotFound)?;
+                    let item = by_head.get(b);
+                    let parents = item.map_or_else(|| vec![b.clone()], |x| x.heads.clone());
+                    let was = item.map_or(&v.path, |x| &x.path);
+                    if v.hash == *hash && *was == path {
+                        Made::Same(parents[0].clone())
+                    } else {
+                        Made::New(parents[0].file_id.clone(), parents, path)
+                    }
+                }
+                None => match by_path.get(path.as_str()) {
+                    Some(x) if x.hash == *hash => Made::Same(x.heads[0].clone()),
+                    _ => Made::New(f.id.clone(), vec![], path),
+                },
+            });
+        }
+        let mut out = vec![];
+        for (f, made) in files.iter().zip(plan) {
+            let r = match made {
+                Made::Same(r) => r,
+                Made::New(id, parents, path) => {
+                    let v = Version {
+                        ver: self.stamp(&parents, now)?,
+                        parents,
+                        path,
+                        size: f.content.size,
+                        modified: f.content.modified,
+                        hash: f.content.hash.clone(),
+                        device: self.device.clone(),
+                    };
+                    self.add(&id, v)
+                }
+            };
+            self.marks.insert(r.clone(), Mark::Want);
+            self.pending.remove(&f.content.hash);
+            out.push(r);
+        }
+        self.hold(now, |h| {
+            for f in files.iter().filter(|f| !f.content.hash.is_empty()) {
+                h.files.insert(f.content.hash.clone());
+                h.leaving.remove(&f.content.hash);
+            }
+        });
+        Ok(out)
+    }
+
+    /// Programs outside Octo removed these files from the disk of this device (path and the
+    /// version that was there): they count as removed from this device, like in
+    /// [`Engine::scan`], also when their content is still here in another file.
+    pub fn gone(&mut self, files: &[(String, Ref)], now: u64) {
+        self.tick(now);
+        if self.stopped {
+            return;
+        }
+        let gone: HashMap<&str, &Ref> = files.iter().map(|(p, r)| (p.as_str(), r)).collect();
+        for x in items(&self.records) {
+            let Some(r) = gone.get(x.path.as_str()) else {
+                continue;
+            };
+            if x.heads.contains(r) || self.records.ancestry(&x.heads).contains(*r) {
+                for r in x.heads {
+                    self.marks.insert(r, Mark::Skip);
+                }
+            }
+        }
+        self.changed(now);
+    }
+
+    /// What belongs on the disk of this device.
+    pub fn places(&self, net: &Net) -> Vec<Place> {
+        let marks = self.marks_of_all();
+        items(&self.records)
+            .into_iter()
+            .map(|item| {
+                let wanted = self.wants(&item, &marks, net);
+                let show = if !wanted && !item.is_dir() {
+                    None
+                } else if item.is_dir() || self.holds(&item.hash) {
+                    item.heads.first().cloned()
+                } else {
+                    self.earlier(&item)
+                };
+                Place { item, wanted, show }
+            })
+            .collect()
+    }
+
+    /// The newest earlier version of `x` whose content is here.
+    fn earlier(&self, x: &Item) -> Option<Ref> {
+        let line = self.records.ancestry(&x.heads).into_iter();
+        line.filter(|r| self.records.version(r).is_some_and(|v| self.holds(&v.hash)))
+            .max_by(|a, b| a.ver.cmp(&b.ver))
+    }
+
     /// The version of the item at `path` whose content this device has: the current one, or
     /// the newest earlier one while an update is on its way.
     pub fn present(&self, path: &str) -> Option<Ref> {
@@ -523,9 +717,7 @@ impl Engine {
         if x.is_dir() || self.holds(&x.hash) {
             return x.heads.first().cloned();
         }
-        let line = self.records.ancestry(&x.heads).into_iter();
-        line.filter(|r| self.records.version(r).is_some_and(|v| self.holds(&v.hash)))
-            .max_by(|a, b| a.ver.cmp(&b.ver))
+        self.earlier(&x)
     }
 
     /// Makes a folder as a new entry `id`.
@@ -612,6 +804,8 @@ impl Engine {
             seen.entry(r.file_id.clone()).or_default().push(r);
         }
         let mut deletions = vec![];
+        // stamps without a gap are one action, see `deleted_together`
+        self.last_ts += 1;
         for (id, refs) in seen {
             let at = self.stamp(&refs, now)?;
             let seen = refs.into_iter().map(|r| r.ver).collect();
@@ -722,9 +916,10 @@ impl Engine {
         self.ask(&x.hash, x.heads, net, now).map(Removal::Ask)
     }
 
-    /// Content this device keeps for others only: removed files, and old versions a storage
-    /// device has as well. Questions to ask, as in [`Engine::remove`], when another holder
-    /// is online; a part at a time.
+    /// Content this device keeps for others only: removed files and old versions. Questions to
+    /// ask, as in [`Engine::remove`], when a storage device that has it is online; a part at a
+    /// time. Another holder is not enough: nobody asks for this removal now, and records of any
+    /// member can make content look removed here.
     pub fn release(&mut self, net: &Net, now: u64) -> Vec<Ask> {
         self.tick(now);
         if self.stopped || net.storage.contains(&self.me) {
@@ -762,7 +957,7 @@ impl Engine {
             .filter(|h| {
                 let old = !live.contains(h);
                 let mut others = others(h).into_iter();
-                others.any(|n| skipped.contains(h) || (old && net.storage.contains(&n)))
+                (old || skipped.contains(h)) && others.any(|n| net.storage.contains(&n))
             })
             .collect();
         // go on where the last call ended, so that refused ones do not hold up the rest
@@ -779,6 +974,7 @@ impl Engine {
         // each question changed the records; one upload serves them all
         for a in &mut asks {
             a.rev = self.rev;
+            a.storage_only = true;
         }
         asks
     }
@@ -800,6 +996,7 @@ impl Engine {
             seq,
             refs,
             rev: self.rev,
+            storage_only: false,
         };
         let p = Pending {
             ask: ask.clone(),
@@ -896,9 +1093,11 @@ impl Engine {
     pub fn merge(&mut self, other: &Records, now: u64) {
         self.tick(now);
         let own = self.mine().cloned().unwrap_or_default();
+        let before = self.rewritten(other);
         if !self.records.merge(other) {
             return;
         }
+        self.restart_periods(before);
         // a restored copy of this device: go on above what others remember of it
         let seen = self.mine().map_or(0, |h| h.seq);
         self.records.holdings.insert(self.me.clone(), own);
@@ -919,6 +1118,40 @@ impl Engine {
             self.hold(now.max(seen + 1), |_| {});
         } else {
             self.changed(now);
+        }
+    }
+
+    /// Versions known here that `other` has with other content, and their content here.
+    fn rewritten(&self, other: &Records) -> Vec<(Ref, String)> {
+        let theirs = other.versions();
+        let changes = theirs.filter_map(|(r, v)| {
+            let mine = self.records.version(&r)?;
+            (mine.hash != v.hash).then(|| (r, mine.hash.clone()))
+        });
+        changes.collect()
+    }
+
+    /// Content that lost a version, and versions that got other content, are kept for a whole
+    /// period from now: whoever sends such records does not end a period with them.
+    fn restart_periods(&mut self, before: Vec<(Ref, String)>) {
+        let mut refs: HashSet<Ref> = HashSet::new();
+        let mut lost: HashSet<String> = HashSet::new();
+        for (r, hash) in before {
+            if self.records.version(&r).is_some_and(|v| v.hash != hash) {
+                refs.insert(r);
+                lost.insert(hash);
+            }
+        }
+        if refs.is_empty() {
+            return;
+        }
+        let records = &self.records;
+        let now = self.elapsed;
+        for (r, t) in &mut self.retired {
+            let of_lost = || records.version(r).is_some_and(|v| lost.contains(&v.hash));
+            if refs.contains(r) || of_lost() {
+                *t = now;
+            }
         }
     }
 
@@ -1016,13 +1249,7 @@ impl Engine {
 
     /// Deleted files in their period, as long as someone has the content.
     pub fn recently_deleted(&self, net: &Net) -> Vec<Ref> {
-        let held: HashSet<&String> = self
-            .records
-            .holdings
-            .values()
-            .filter(|h| net.members.contains(&h.node))
-            .flat_map(|h| &h.files)
-            .collect();
+        let held = self.held_by_members(net);
         self.records
             .heads()
             .into_iter()
@@ -1032,6 +1259,37 @@ impl Engine {
                     && (v.is_dir() || held.contains(&v.hash))
             })
             .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// How long a deleted or replaced version is still kept here; none for a current one.
+    pub fn left(&self, r: &Ref, net: &Net) -> Option<u64> {
+        let t = self.retired.get(r)?;
+        Some(net.period_ms.saturating_sub(self.elapsed - t))
+    }
+
+    /// Deleted and replaced versions that can be restored now and could not be with this
+    /// shorter period.
+    pub fn lost_with(&self, period_ms: u64, net: &Net) -> usize {
+        let held = self.held_by_members(net);
+        self.records
+            .versions()
+            .filter(|(r, v)| {
+                self.retired.contains_key(r)
+                    && !v.is_dir()
+                    && held.contains(&v.hash)
+                    && !self.expired(r, net.period_ms)
+                    && self.expired(r, period_ms)
+            })
+            .count()
+    }
+
+    fn held_by_members(&self, net: &Net) -> HashSet<&String> {
+        self.records
+            .holdings
+            .values()
+            .filter(|h| net.members.contains(&h.node))
+            .flat_map(|h| &h.files)
             .collect()
     }
 

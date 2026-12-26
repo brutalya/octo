@@ -1,4 +1,5 @@
 //! API types of the node / pairing endpoints (the logic lives in `octo-server`).
+use crate::files::FileKind;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -136,6 +137,101 @@ pub struct StorageView {
     #[ts(type = "number | null")]
     pub free: Option<u64>,
     pub owners: Vec<StorageOwner>,
+}
+
+/// A line of the Public list.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PublicEntry {
+    pub path: String,
+    pub kind: FileKind,
+    #[ts(type = "number")]
+    pub size: u64,
+    /// Unix milliseconds.
+    #[ts(type = "number")]
+    pub modified: i64,
+    /// Names the version shown; none for a folder and for a file this device still reads.
+    pub version: Option<String>,
+    pub here: bool,
+    /// Ids of the devices that have the content.
+    pub on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PublicList {
+    /// False while the folder of this device is away (an unplugged drive).
+    pub available: bool,
+    pub entries: Vec<PublicEntry>,
+    /// Ids of the members with an older Octo, whose files come from their own list.
+    pub older: Vec<String>,
+}
+
+/// Something deleted everywhere that can be restored; a folder is one row.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeletedFile {
+    pub path: String,
+    pub kind: FileKind,
+    pub files: u32,
+    #[ts(type = "number")]
+    pub size: u64,
+    /// Unix milliseconds.
+    #[ts(type = "number")]
+    pub deleted_at: u64,
+    /// Name of the device it was deleted on.
+    pub device: String,
+    /// Milliseconds until it is gone.
+    #[ts(type = "number")]
+    pub left: u64,
+    /// The content is on a device that is on.
+    pub available: bool,
+    /// Else: names of the devices that have it.
+    pub only_on: Vec<String>,
+    pub versions: Vec<String>,
+}
+
+/// A version of a file, the current one first.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FileVersion {
+    pub version: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    /// Unix milliseconds.
+    #[ts(type = "number")]
+    pub made_at: u64,
+    /// Name of the device it was made on.
+    pub device: String,
+    /// Milliseconds until it is gone; none for the current one.
+    #[ts(type = "number | null")]
+    pub left: Option<u64>,
+    pub available: bool,
+    pub only_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemovedCopies {
+    /// Copies that stay, as no other device that is on has them.
+    pub kept: u32,
+}
+
+/// The Public storage of a device.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PublicStorageView {
+    pub on: bool,
+    /// It runs an older Octo, which cannot store Public.
+    pub old_version: bool,
+    /// Bytes free on its disk; unknown while it cannot be reached.
+    #[ts(type = "number | null")]
+    pub free: Option<u64>,
+    /// Bytes it has, and bytes of everything a storage device keeps.
+    #[ts(type = "number")]
+    pub done: u64,
+    #[ts(type = "number")]
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

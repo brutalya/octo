@@ -114,12 +114,22 @@ Continues from S1. On B create a Private and a Public thread, and a Private and 
 | F2 | Same path on A and B | Listed once, with both markers |
 | F3 | Get a file only on A to B | Arrives on B, same SHA-256; then listed on both |
 | F4 | 10 MB binary from A to B | Same SHA-256; transfer completes |
-| F5 | Delete on A | Gone from B's list after the next refresh, also from the browser cache |
+| F5 | Delete everywhere on A | Gone from B's list and folder within 10 s, also from the browser cache; listed in Recently deleted on both |
 | F6 | Stop A | A's files stay listed with the offline marker; opening one says "A is offline" |
 | F7 | Make a folder on A, refresh B | Folder listed |
 | F8 | Private files of B with A `public` | Never listed on A, not even in the cache |
 | F10 | Unshared Private files of B with A `full`, wait 70 s | Not copied to A (no whole-space Private sync); A's Private tab shows only A's own files and shares |
 | F9 | Attach a file to a chat that runs on B | The agent on B can read it |
+| F11 | Get `n.txt` on B; a program changes it in B's folder | A's file has the new text < 15 s after the file is 2 s old; Previous versions on A offers the earlier one, Restore brings it to both |
+| F12 | A program renames a file, then a folder, in A's folder | Renamed on B, nothing left under the old name |
+| F13 | B offline; Delete everywhere on A; start B | The file leaves B's folder. The same, but B edits the file while offline: it comes back on A with B's text |
+| F14 | A and B both offline to each other edit one file | Both texts stay, one under the name with the device's name in it |
+| F15 | Remove from this device on B, file also on A; then on A | B: gone from the folder, listed as on A. A: refused with the reason (the last copy) |
+| F16 | Turn on Public storage on C | C gets all Public files, earlier versions and deleted files from now on; A off, B still Gets from C |
+| F17 | Move B's files folder away (an unplugged drive), wait 90 s, put it back | Nothing is deleted anywhere; B goes on |
+| F18 | Period to 7 days on A | Same value on B and C; a guest cannot change it |
+| F19 | C runs an older version | Its files are listed; nothing is deleted or renamed on it unless the user does that while it is online; after the update the same content at one path is one file, different content is kept twice |
+| F20 | `DELETE /api/files/public?path=link/x` where a program made `link` a link out of the folder; the same with `.octo-versions/<hash>` | 4xx, nothing outside the folder and no kept version is touched |
 
 ## 7. Private shares
 

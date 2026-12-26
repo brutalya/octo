@@ -38,13 +38,17 @@ const RETRY_MS = 3_000;
 async function pull(space: Space) {
   const st = useFilesStore.getState();
   const all = useNodesStore.getState().nodes;
-  const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: n.online }));
+  if (space === 'private') {
+    await Promise.all([st.load(space), useSharesStore.getState().load()]);
+    return;
+  }
+  // This device's own list has the files of the others; only a member with an older Octo is asked.
+  await st.load(space);
   // An empty node list means it is not loaded yet: nothing may be dropped from the cache for that.
-  await Promise.all([
-    st.load(space),
-    space === 'public' && all.length > 0 ? st.loadOthers('public', others) : undefined,
-    space === 'private' ? useSharesStore.getState().load() : undefined,
-  ]);
+  if (all.length === 0) return;
+  const { older } = useFilesStore.getState();
+  const others = all.filter((n) => !n.is_self);
+  await st.loadOthers('public', others.map((n) => ({ id: n.node_id, name: n.name, online: n.online, listed: !older.includes(n.node_id) })));
 }
 
 const TABS: { space: Space; label: string }[] = [
@@ -231,7 +235,8 @@ export function FilesPanel({
           : e.share.file.holders.includes(chatNode)
         : chatNode === null
           ? e.here
-          : e.on.some((h) => h.id === chatNode);
+          : // one that keeps in step may have the content under another name only: it says itself
+            e.on.some((h) => h.id === chatNode && !h.synced);
       if (heldOnChat) {
         ready.push(e);
         continue;
@@ -252,7 +257,7 @@ export function FilesPanel({
         const candidates: { id: string; name: string; stale?: Reach }[] = [];
         if (e.here && me && me !== chatNodeId) candidates.push({ id: me, name: device });
         for (const h of e.on) {
-          if (h.id && h.id !== chatNodeId) candidates.push({ id: h.id, name: h.name, stale: h.stale });
+          if (h.id && (h.id !== chatNodeId || h.synced)) candidates.push({ id: h.id, name: h.name, stale: h.stale });
         }
         const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
         if (onlineHolders.length === 0) {
@@ -280,7 +285,7 @@ export function FilesPanel({
               // landed here meanwhile, which is all attaching needs.
               await useTransfersStore
                 .getState()
-                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds }, item.entry.size ?? 0)
+                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds, version: item.entry.version ?? undefined }, item.entry.size ?? 0)
                 .catch((err: unknown) => {
                   if (!(err instanceof ApiError && err.status === 409)) throw err;
                 });

@@ -2,6 +2,7 @@
 //! pairing state machine. One actor task owns the relay handle and the sessions; HTTP handlers
 //! talk to it through commands. Tunneled requests are dispatched into the local router in-process.
 mod actor;
+mod files;
 mod liveness;
 mod master;
 mod pairing_flow;
@@ -21,9 +22,7 @@ pub use transfers::{FetchRequest, TransferState, TransferView};
 
 use actor::run;
 use liveness::{TunnelOpen, liveness, open_stream, start_ping};
-use sync::{
-    CHUNK_TIMEOUT, MAX_MANIFEST, SYNC_EVERY, debounce_hints, peer_get, trigger_public, trigger_sync,
-};
+use sync::{CHUNK_TIMEOUT, MAX_MANIFEST, SYNC_EVERY, debounce_hints, peer_get, trigger_sync};
 use tunnel_server::{Caller, dispatch, reply, serve_stream};
 
 use crate::policy::{self, TunnelReq};
@@ -215,6 +214,8 @@ pub enum NodeError {
     Share(ShareError),
     #[error("files: {0}")]
     Files(FilesError),
+    #[error("{0} runs an older Octo; update it first")]
+    OlderOcto(String),
     #[error("internal error")]
     Internal,
 }
@@ -242,6 +243,8 @@ enum Cmd {
     Downgraded(NodeId),
     /// Tell online members of the units changed here to pull (`share_hint`).
     Hint,
+    /// Tell online members that Public changed here (`files_hint`).
+    FilesHint,
     /// The UI is in front again: check the relay link now, reconnect without waiting.
     Wake,
 }
@@ -307,8 +310,10 @@ struct Shared {
     heard: Mutex<HashMap<NodeId, u64>>,
     /// Open tunneled requests per peer; an entry means its liveness watcher runs.
     tunnels: Mutex<HashMap<NodeId, usize>>,
-    /// Peers a Public auto-sync pull is running from (at most one per peer).
-    public_pulls: Mutex<std::collections::HashSet<NodeId>>,
+    /// Peers asked for changes of Public (at most once at a time per peer).
+    public_pulls: Mutex<HashMap<NodeId, SyncSlot>>,
+    /// Public files between devices.
+    files: files::State,
     /// Every task spawned on behalf of the node (sync runs, streams, peer tasks, body pumps);
     /// aborted when the node is dropped.
     tasks: Mutex<tokio::task::JoinSet<()>>,
@@ -536,6 +541,12 @@ impl Shared {
             Ok(s) => s.depart_all(),
             Err(e) => eprintln!("octo: leaving the shares: {e}"),
         }
+        // Public files here stay; what the others have is no longer this device's to know.
+        self.files.leave();
+        let hub_files = self.hub.files();
+        if let Err(e) = hub_files.public_read(|s, d| s.leave_network(d)) {
+            eprintln!("octo: leaving the Public list: {e}");
+        }
         let patch = octo_core::settings::SettingsPatch {
             relay_url: Some(String::new()),
             network_name: Some(String::new()),
@@ -571,6 +582,8 @@ impl Node {
         members.set_me(key.node_id());
         let ts_path = data_dir.join("keys").join("ik_ts.json");
         let sessions = Sessions::with_store(key.clone(), &ts_path)?;
+        let files = files::State::load(data_dir)
+            .map_err(|e| NetError::Io(std::io::Error::other(e.to_string())))?;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (share_tx, share_rx) = mpsc::unbounded_channel();
         let sh = Arc::new(Shared {
@@ -594,7 +607,8 @@ impl Node {
             hint_units: Mutex::new(std::collections::HashSet::new()),
             share_tx,
             sync: Mutex::new(HashMap::new()),
-            public_pulls: Mutex::new(std::collections::HashSet::new()),
+            public_pulls: Mutex::new(HashMap::new()),
+            files,
             pings: Mutex::new(HashMap::new()),
             pinging: Mutex::new(std::collections::HashSet::new()),
             ping_started: Mutex::new(HashMap::new()),
@@ -634,6 +648,7 @@ impl Node {
         sh.spawn(shares::share_worker(sh.clone(), share_rx));
         sh.spawn(liveness(sh.clone()));
         sh.spawn(vault::vault_loop(sh.clone()));
+        sh.spawn(files::files_loop(sh.clone()));
         sh.spawn(recover::listen_loop(sh.clone()));
         Ok(Arc::new(Self {
             sh,
@@ -734,6 +749,9 @@ impl Node {
             Ok(_) => return Ok(()),
             Err(FilesError::NotFound) => {}
             Err(e) => return Err(NodeError::Files(e)),
+        }
+        if self.get_shown(&norm, from).await? {
+            return Ok(());
         }
         let me = self.node_id();
         let mut candidates: Vec<NodeId> = Vec::new();

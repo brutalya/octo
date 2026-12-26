@@ -9,6 +9,14 @@ const entries: FileEntry[] = [
 ];
 const json = (v: unknown) =>
   new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
+/** What `/api/public` answers. */
+const listed = (entries: unknown[], older: string[] = []) => json({ available: true, entries, older });
+/** A server whose lists are `entries`, where a change is `change`. */
+const lists = (of: unknown[], change = () => new Response(null, { status: 200 })) =>
+  vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method) return change();
+    return url === '/api/public' ? listed(of) : json(of);
+  });
 const call = (f: ReturnType<typeof vi.fn>, i = 0) => f.mock.calls[i] as unknown as [string, RequestInit];
 const posted = (f: ReturnType<typeof vi.fn>, url: string) =>
   (f.mock.calls as unknown as [string, RequestInit | undefined][])
@@ -63,10 +71,10 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('files store', () => {
   it('load fetches the tree of a space', async () => {
-    const f = vi.fn(async () => json(entries));
+    const f = lists(entries);
     vi.stubGlobal('fetch', f);
     await useFilesStore.getState().load('public');
-    expect(call(f)[0]).toBe('/api/files/public');
+    expect(call(f)[0]).toBe('/api/public');
     expect(useFilesStore.getState().entries.public).toEqual(entries);
     expect(useFilesStore.getState().entries.private).toEqual([]);
   });
@@ -97,31 +105,10 @@ describe('files store', () => {
   it('a refused upload says why', async () => {
     FakeXhr.answer = { status: 507, body: { error: 'not enough space', code: 'insufficient_space', needed: 9, free: 1 } };
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    vi.stubGlobal('fetch', vi.fn(async () => json([])));
+    vi.stubGlobal('fetch', lists([]));
     const got = await useFilesStore.getState().upload('public', '', [new File(['hi'], 'n.txt')]);
     expect(got).toEqual([]);
     expect(useFilesStore.getState().error).toBe('not enough space');
-  });
-
-  it('rename PATCHes new_path and reloads', async () => {
-    const f = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json(entries)));
-    vi.stubGlobal('fetch', f);
-    await useFilesStore.getState().rename('public', 'docs/a.md', 'docs/b.md');
-    const [url, init] = call(f);
-    expect(url).toBe('/api/files/public?path=docs%2Fa.md');
-    expect(init.method).toBe('PATCH');
-    expect(JSON.parse(init.body as string)).toEqual({ new_path: 'docs/b.md' });
-    expect(useFilesStore.getState().entries.public).toEqual(entries);
-  });
-
-  it('remove DELETEs and reloads; closes a preview of the removed file', async () => {
-    const f = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
-    vi.stubGlobal('fetch', f);
-    useFilesStore.setState({ preview: { space: 'public', path: 'docs/a.md', text: 'x' } });
-    await useFilesStore.getState().remove('public', 'docs/a.md');
-    expect(call(f)[1].method).toBe('DELETE');
-    expect(useFilesStore.getState().entries.public).toEqual([]);
-    expect(useFilesStore.getState().preview).toBeNull();
   });
 
   it('mkdir POSTs to /dir', async () => {
@@ -142,7 +129,7 @@ describe('files store', () => {
 
   it('a change while the Public folder moves shows the server reason', async () => {
     const moving = () => new Response('{"error":"Public folder is moving"}', { status: 409 });
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => (init?.method ? moving() : json(entries))));
+    vi.stubGlobal('fetch', lists(entries, moving));
     // uploads go through XMLHttpRequest (progress)
     FakeXhr.answer = { status: 409, body: { error: 'Public folder is moving' } };
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
@@ -156,7 +143,7 @@ describe('files store', () => {
   it('upload reloads even when a file fails', async () => {
     FakeXhr.answer = { status: 500, body: 'no' };
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    vi.stubGlobal('fetch', vi.fn(async () => json(entries)));
+    vi.stubGlobal('fetch', lists(entries));
     await useFilesStore.getState().upload('public', '', [new File(['x'], 'a')]);
     expect(useFilesStore.getState().entries.public).toEqual(entries);
     expect(useFilesStore.getState().error).toBe('no');
@@ -261,11 +248,77 @@ describe('files store', () => {
     it('removeEverywhere deletes here and on every device that has it', async () => {
       const f = vi.fn(async (url: string) => (url.includes('?') ? new Response(null, { status: 200 }) : json([])));
       vi.stubGlobal('fetch', f);
+      useFilesStore.setState({ preview: { space: 'public', path: 'r.pdf', text: 'x' } });
       await useFilesStore.getState().removeEverywhere('public', {
         path: 'r.pdf', kind: 'file', size: 1, modified: 1, here: true, on: [lin],
       });
+      expect(useFilesStore.getState().preview).toBeNull();
       const deletes = f.mock.calls.filter((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE').map((c) => c[0]);
-      expect(deletes).toEqual(['/api/files/public?path=r.pdf', '/api/nodes/lin/files/public?path=r.pdf']);
+      expect(deletes).toEqual(['/api/public?path=r.pdf', '/api/nodes/lin/files/public?path=r.pdf']);
+    });
+
+    describe('with devices that follow by themselves', () => {
+      const home = { id: 'home', name: 'home', synced: true as const };
+      const file = { path: 'd/r.pdf', kind: 'file' as const, size: 1, modified: 1, version: 'x:1:me', here: true, on: [home, lin] };
+      const sent = (f: ReturnType<typeof vi.fn>) =>
+        (f.mock.calls as unknown as [string, RequestInit | undefined][])
+          .filter(([, i]) => i?.method)
+          .map(([u, i]) => `${i?.method} ${u} ${(i?.body as string) ?? ''}`.trim());
+
+      it('a delete names the version shown; only an older device is told itself', async () => {
+        const f = lists([]);
+        vi.stubGlobal('fetch', f);
+        expect(await useFilesStore.getState().removeEverywhere('public', file)).toBe(true);
+        expect(sent(f)).toEqual(['DELETE /api/public?path=d%2Fr.pdf&version=x%3A1%3Ame', 'DELETE /api/nodes/lin/files/public?path=d%2Fr.pdf']);
+      });
+
+      it('so does a rename', async () => {
+        const f = lists([]);
+        vi.stubGlobal('fetch', f);
+        await useFilesStore.getState().renameEverywhere('public', { ...file, on: [home] }, 'd/s.pdf');
+        expect(sent(f)).toEqual(['POST /api/public/rename {"path":"d/r.pdf","version":"x:1:me","to":"d/s.pdf"}']);
+      });
+
+      it('a Get asks for the version shown', async () => {
+        const f = vi.fn(async (url: string) => (url === '/api/files/fetch' ? json({ id: 't1' }) : json([])));
+        vi.stubGlobal('fetch', f);
+        await useFilesStore.getState().getHere('public', [{ ...file, here: false }]);
+        expect(posted(f, '/api/files/fetch')).toEqual([{ space: 'public', path: 'd/r.pdf', from: ['home', 'lin'], version: 'x:1:me', size: 1 }]);
+      });
+
+      it('removed here: the preview closes once the copy is gone, and what stays is counted', async () => {
+        const kept = (n: number) => () => json({ kept: n });
+        const e = { ...file, on: ['home'] };
+        useFilesStore.setState({ preview: { space: 'public', path: file.path, text: 'x' } });
+        vi.stubGlobal('fetch', lists([e], kept(1)));
+        expect(await useFilesStore.getState().removeHere(file)).toBe(1);
+        expect(useFilesStore.getState().preview).not.toBeNull();
+        const f = lists([{ ...e, here: false }], kept(0));
+        vi.stubGlobal('fetch', f);
+        expect(await useFilesStore.getState().removeHere(file)).toBe(0);
+        expect(sent(f)).toEqual(['POST /api/public/remove {"path":"d/r.pdf","version":"x:1:me"}']);
+        expect(useFilesStore.getState().preview).toBeNull();
+      });
+
+      it('they are not asked for a list, and their old one goes', async () => {
+        useFilesStore.setState({ others: { private: [], public: [{ ...pc, entries }] } });
+        const f = vi.fn(async () => json(entries));
+        vi.stubGlobal('fetch', f);
+        await useFilesStore.getState().loadOthers('public', [{ ...pc, online: true, listed: true }, { ...lin, online: false, listed: true }]);
+        expect(f).not.toHaveBeenCalled();
+        expect(useFilesStore.getState().others.public).toEqual([]);
+        expect(useFilesStore.getState().links).toEqual({ pc: { name: 'pc', state: 'online' }, lin: { name: 'linux', state: 'offline' } });
+      });
+
+      it('an unplugged drive is said, and the list of the others stays', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => json({ available: false, older: [], entries: [{ ...file, here: false, on: ['home'] }] })));
+        await useFilesStore.getState().load('public');
+        expect(useFilesStore.getState().error).toBe('Public folder is not available');
+        expect(useFilesStore.getState().entries.public).toHaveLength(1);
+        vi.stubGlobal('fetch', lists([]));
+        await useFilesStore.getState().load('public');
+        expect(useFilesStore.getState().error).toBeNull();
+      });
     });
 
     it('removeEverywhere says whether the delete went through', async () => {
@@ -325,7 +378,7 @@ describe('files store', () => {
         { space: 'public', path: 'docs/a.md', from: ['me'], to_space: 'private', to_path: 'docs/a (1).md', size: 3 },
       ]);
       const deletes = f.mock.calls.filter((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE').map((c) => c[0]);
-      expect(deletes).toEqual(['/api/files/public?path=docs%2Fa.md', '/api/nodes/lin/files/public?path=docs%2Fa.md']);
+      expect(deletes).toEqual(['/api/public?path=docs%2Fa.md', '/api/nodes/lin/files/public?path=docs%2Fa.md']);
     });
 
     it('moveToPrivate of a file only elsewhere pulls it from the devices that have it', async () => {
@@ -394,7 +447,7 @@ describe('files store', () => {
       vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"disk failure"}', { status: 500 })));
       await state().load('public');
       expect(state().error).toBe('disk failure');
-      vi.stubGlobal('fetch', vi.fn(async () => json(entries)));
+      vi.stubGlobal('fetch', lists(entries));
       await state().load('public');
       expect(state().error).toBeNull();
     });
@@ -403,15 +456,16 @@ describe('files store', () => {
       console.log('[Step 1/3] pc is open for chats');
       const { setNodeBase } = await import('../api/client');
       setNodeBase('lin');
-      const f = vi.fn(async (_url: string, init?: RequestInit) => (init?.method ? json([]) : json(entries)));
+      const f = lists(entries, () => json([]));
       vi.stubGlobal('fetch', f);
       console.log('[Step 2/3] list, preview, upload, mkdir, rename, delete');
       await state().load('public');
       await state().load('private');
       await state().upload('public', '', [new File(['x'], 'a')]);
       await state().mkdir('public', 'd');
-      await state().rename('public', 'a', 'b');
-      await state().remove('public', 'b');
+      const a = { path: 'a', kind: 'file' as const, size: 1, modified: 1, here: true, on: [] };
+      await state().renameEverywhere('public', a, 'b');
+      await state().removeEverywhere('public', { ...a, path: 'b' });
       setNodeBase(null);
       console.log('[Step 3/3] nothing went through the open device, nothing cached for it');
       expect(f.mock.calls.map((c) => c[0] as string).filter((u) => u.includes('/nodes/'))).toEqual([]);
