@@ -86,7 +86,7 @@ beforeEach(() => {
     if (url === '/api/nodes') return json(nodes);
     if (url.endsWith('/access')) return json({ agents: true, private_files: true });
     if (url === '/api/network') return json({ joined: true, name: 'Home net', relay_host: 'r', devices: 2, removed_by: null, guest: false });
-    if (/\/(threads|providers|files|vault\/.*)$/.test(url)) return json([]);
+    if (/\/(threads|providers|files|storage\/.*)$/.test(url)) return json([]);
     return json({}, 404);
   }));
   useNodesStore.setState({ nodes: [], selectedId: null, trying: [] });

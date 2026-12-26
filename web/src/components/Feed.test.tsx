@@ -48,7 +48,7 @@ describe('Feed', () => {
             content: 'Check these files',
             attachments: [
               { space: 'public', path: 'docs/spec.txt' },
-              { space: 'private', path: 'Plans/notes.md', unit: 'u1', file_id: 'f1' },
+              { space: 'private', path: 'Plans/notes.md' },
             ],
           }),
           msg({ id: 'm2', role: 'assistant', content: 'Looks good' }),

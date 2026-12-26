@@ -2,9 +2,9 @@
 import type { FileKind } from "./FileKind";
 
 /**
- * A line of the Public list.
+ * A line of the list of a space.
  */
-export type PublicEntry = { path: string, kind: FileKind, size: number, 
+export type SpaceEntry = { path: string, kind: FileKind, size: number, 
 /**
  * Unix milliseconds.
  */

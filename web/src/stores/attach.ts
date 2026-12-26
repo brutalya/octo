@@ -9,8 +9,7 @@ interface AttachState {
 }
 
 export const sameAttachment = (a: AttachmentRef, b: AttachmentRef): boolean =>
-  a.space === b.space &&
-  (a.unit || b.unit ? a.unit === b.unit && a.file_id === b.file_id : a.path === b.path);
+  a.space === b.space && a.path === b.path;
 
 export const useAttachStore = create<AttachState>((set) => ({
   fromFiles: [],

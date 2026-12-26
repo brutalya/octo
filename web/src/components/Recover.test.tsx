@@ -6,13 +6,13 @@ import { Recover } from './Recover';
 const PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 let answer: () => Promise<Response>;
 let f: ReturnType<typeof vi.fn>;
-let joined: Mock<(via: string) => void>;
+let joined: Mock<() => void>;
 
 beforeEach(() => {
-  answer = async () => new Response(JSON.stringify({ via: 'box' }), { status: 200 });
+  answer = async () => new Response('{}', { status: 200 });
   f = vi.fn(async (url: string) => (url === '/api/recovery/join' ? answer() : new Response('{}', { status: 404 })));
   vi.stubGlobal('fetch', f);
-  joined = vi.fn<(via: string) => void>();
+  joined = vi.fn<() => void>();
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -62,8 +62,8 @@ describe('Recover', () => {
     await userEvent.click(go());
     expect(screen.getByText('Looking for a device of your network...')).toBeInTheDocument();
     expect(JSON.parse(sent()[0][1].body as string)).toEqual({ relay_url: 'wss://relay.example.com/relay?key=abc', words: PHRASE });
-    done(new Response(JSON.stringify({ via: 'box' }), { status: 200 }));
-    await waitFor(() => expect(joined).toHaveBeenCalledWith('box'));
+    done(new Response('{}', { status: 200 }));
+    await waitFor(() => expect(joined).toHaveBeenCalled());
   });
 
   it('no device answered: says what to check, and the words stay', async () => {

@@ -1,5 +1,4 @@
-import type { FileEntry, PublicEntry } from '../api/types';
-import type { ShareFile, ShareUnit } from '../api/shares';
+import type { FileEntry, SpaceEntry } from '../api/types';
 
 /** A device and its files in one space; `id` is the API node id (null = this device). */
 export interface Holder {
@@ -22,17 +21,15 @@ export interface Held {
   synced?: true;
 }
 
-/** A line of this device's own list; for Public it also tells which devices have the file. */
-export type Line = FileEntry & Partial<Pick<PublicEntry, 'here' | 'on' | 'version'>>;
+/** A line of this device's own list, which also tells which devices have the file. */
+export type Line = FileEntry & Partial<Pick<SpaceEntry, 'here' | 'on' | 'version'>>;
 
 /** A path of the shared tree: `here` = on the open device; `on` = other devices that have it. */
 export interface SharedEntry extends FileEntry {
   here: boolean;
   on: Held[];
-  /** Public: the version shown (none for a folder, or a file only older devices have). */
+  /** The version shown (none for a folder, or a file only older devices have). */
   version?: string | null;
-  /** Part of a shared Private unit: the unit's folder itself (no `file`) or one of its entries. */
-  share?: { unit: ShareUnit; file?: ShareFile };
 }
 
 /** One tree of every device's files, seen from the open device (`here`). `held` tells about a

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { File as FileIcon, Folder } from 'lucide-react';
 import { api } from '../api/client';
-import type { DeletedFile, FileVersion } from '../api/types';
+import type { DeletedFile, FileVersion, Space } from '../api/types';
 import { errMsg } from '../lib/format';
 import { useFilesStore } from '../stores/files';
 import { Dialog } from './Dialog';
@@ -26,7 +26,7 @@ function when(ms: number, now = new Date()): string {
 const only = (names: string[]) => `nly on ${names.join(', ')}, offline`;
 
 /** What `load` gives, and a restore that reloads it; one restore at a time. */
-function useRestore<T>(load: () => Promise<T[]>) {
+function useRestore<T>(space: Space, load: () => Promise<T[]>) {
   const [rows, setRows] = useState<T[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +49,7 @@ function useRestore<T>(load: () => Promise<T[]>) {
     } catch (e) {
       setError(errMsg(e));
     }
-    await Promise.all([reload(), useFilesStore.getState().load('public')]);
+    await Promise.all([reload(), useFilesStore.getState().load(space)]);
     setBusy(null);
   };
   return { rows, busy, error, restore };
@@ -98,11 +98,10 @@ function List({ label, error, none, children }: { label: string; error: string |
   );
 }
 
-const loadDeleted = () => api.publicDeleted();
-
-/** Public files deleted everywhere, each with Restore; a folder deleted as a whole is one row. */
-export function RecentlyDeleted({ onClose }: { onClose: () => void }) {
-  const { rows, busy, error, restore } = useRestore<DeletedFile>(loadDeleted);
+/** Files deleted everywhere, each with Restore; a folder deleted as a whole is one row. */
+export function RecentlyDeleted({ space, onClose }: { space: Space; onClose: () => void }) {
+  const load = useCallback(() => api.spaceDeleted(space), [space]);
+  const { rows, busy, error, restore } = useRestore<DeletedFile>(space, load);
   return (
     <Dialog title="Recently deleted" onClose={onClose}>
       <List label="Recently deleted" error={error} none={rows?.length === 0 ? 'Nothing deleted' : null}>
@@ -125,7 +124,7 @@ export function RecentlyDeleted({ onClose }: { onClose: () => void }) {
                   of={name}
                   busy={busy === key}
                   disabled={!f.available || busy !== null}
-                  onClick={() => void restore(key, () => api.publicRestore(f.versions))}
+                  onClick={() => void restore(key, () => api.spaceRestore(space, f.versions))}
                 />
               }
             >
@@ -144,10 +143,10 @@ export function RecentlyDeleted({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** The versions of a Public file; restoring one keeps the current one as a version. */
-export function Versions({ path, onClose }: { path: string; onClose: () => void }) {
-  const load = useCallback(() => api.publicVersions(path), [path]);
-  const { rows, busy, error, restore } = useRestore<FileVersion>(load);
+/** The versions of a file; restoring one keeps the current one as a version. */
+export function Versions({ space, path, onClose }: { space: Space; path: string; onClose: () => void }) {
+  const load = useCallback(() => api.spaceVersions(space, path), [space, path]);
+  const { rows, busy, error, restore } = useRestore<FileVersion>(space, load);
   const current = rows?.find((v) => v.left === null);
   return (
     <Dialog title={`Versions of ${path.slice(path.lastIndexOf('/') + 1)}`} onClose={onClose}>
@@ -167,7 +166,7 @@ export function Versions({ path, onClose }: { path: string; onClose: () => void 
                     busy={busy === v.version}
                     disabled={!v.available || !current || busy !== null}
                     onClick={() =>
-                      current && void restore(v.version, () => api.publicRestore([v.version], { path, version: current.version }))
+                      current && void restore(v.version, () => api.spaceRestore(space, [v.version], { path, version: current.version }))
                     }
                   />
                 )

@@ -9,7 +9,7 @@ import { portTab, terminalTab, useViewStore, type DeviceTab } from '../stores/vi
 import { pushLayer, sweepLayers } from './back';
 
 /** What the main area shows: a device page, or a chat of a device (`null`: this one). */
-type Screen = { device: string; tab: DeviceTab; keeper?: boolean } | { node: string | null; chat: string };
+type Screen = { device: string; tab: DeviceTab } | { node: string | null; chat: string };
 
 /** A device of the network, or a server known by SSH only. */
 function isDevice(id: string): boolean {
@@ -26,7 +26,7 @@ const isTab = (tab: DeviceTab): boolean =>
 function here(): Screen | null {
   const { page } = useViewStore.getState();
   const { selectedId } = useNodesStore.getState();
-  if (page && isDevice(page.device)) return { device: page.device, tab: page.tab, keeper: page.keeper };
+  if (page && isDevice(page.device)) return { device: page.device, tab: page.tab };
   const chat = useThreadsStore.getState().activeId;
   return chat === null ? null : { node: selectedId, chat };
 }
@@ -55,7 +55,7 @@ function show(s: Screen): boolean {
   if (same(s, here()) || !exists(s)) return false;
   const view = useViewStore.getState();
   if ('device' in s) {
-    view.showPage(s.device, s.tab, s.keeper);
+    view.showPage(s.device, s.tab);
     return true;
   }
   const loads = s.node !== useNodesStore.getState().selectedId;

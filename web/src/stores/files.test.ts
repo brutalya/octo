@@ -9,13 +9,13 @@ const entries: FileEntry[] = [
 ];
 const json = (v: unknown) =>
   new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
-/** What `/api/public` answers. */
+/** What `/api/spaces/…` answers. */
 const listed = (entries: unknown[], older: string[] = []) => json({ available: true, entries, older });
 /** A server whose lists are `entries`, where a change is `change`. */
 const lists = (of: unknown[], change = () => new Response(null, { status: 200 })) =>
   vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method) return change();
-    return url === '/api/public' ? listed(of) : json(of);
+    return url.startsWith('/api/spaces/') ? listed(of) : json(of);
   });
 const call = (f: ReturnType<typeof vi.fn>, i = 0) => f.mock.calls[i] as unknown as [string, RequestInit];
 const posted = (f: ReturnType<typeof vi.fn>, url: string) =>
@@ -74,7 +74,7 @@ describe('files store', () => {
     const f = lists(entries);
     vi.stubGlobal('fetch', f);
     await useFilesStore.getState().load('public');
-    expect(call(f)[0]).toBe('/api/public');
+    expect(call(f)[0]).toBe('/api/spaces/public');
     expect(useFilesStore.getState().entries.public).toEqual(entries);
     expect(useFilesStore.getState().entries.private).toEqual([]);
   });
@@ -85,7 +85,7 @@ describe('files store', () => {
     FakeXhr.sent = [];
     FakeXhr.answer = { status: 200, body: saved };
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    const f = vi.fn(async () => json(entries));
+    const f = lists(entries);
     vi.stubGlobal('fetch', f);
     const seen: number[] = [];
     const stop = useTransfersStore.subscribe((s) => seen.push(...s.uploads.map((u) => u.done)));
@@ -98,7 +98,7 @@ describe('files store', () => {
     expect(x.body).toBeInstanceOf(FormData);
     expect(seen).toContain(1);
     expect(useTransfersStore.getState().uploads).toEqual([]);
-    expect(call(f)[0]).toBe('/api/files/private');
+    expect(call(f)[0]).toBe('/api/spaces/private');
     expect(useFilesStore.getState().entries.private).toEqual(entries);
   });
 
@@ -254,7 +254,7 @@ describe('files store', () => {
       });
       expect(useFilesStore.getState().preview).toBeNull();
       const deletes = f.mock.calls.filter((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE').map((c) => c[0]);
-      expect(deletes).toEqual(['/api/public?path=r.pdf', '/api/nodes/lin/files/public?path=r.pdf']);
+      expect(deletes).toEqual(['/api/spaces/public?path=r.pdf', '/api/nodes/lin/files/public?path=r.pdf']);
     });
 
     describe('with devices that follow by themselves', () => {
@@ -269,14 +269,14 @@ describe('files store', () => {
         const f = lists([]);
         vi.stubGlobal('fetch', f);
         expect(await useFilesStore.getState().removeEverywhere('public', file)).toBe(true);
-        expect(sent(f)).toEqual(['DELETE /api/public?path=d%2Fr.pdf&version=x%3A1%3Ame', 'DELETE /api/nodes/lin/files/public?path=d%2Fr.pdf']);
+        expect(sent(f)).toEqual(['DELETE /api/spaces/public?path=d%2Fr.pdf&version=x%3A1%3Ame', 'DELETE /api/nodes/lin/files/public?path=d%2Fr.pdf']);
       });
 
       it('so does a rename', async () => {
         const f = lists([]);
         vi.stubGlobal('fetch', f);
         await useFilesStore.getState().renameEverywhere('public', { ...file, on: [home] }, 'd/s.pdf');
-        expect(sent(f)).toEqual(['POST /api/public/rename {"path":"d/r.pdf","version":"x:1:me","to":"d/s.pdf"}']);
+        expect(sent(f)).toEqual(['POST /api/spaces/public/rename {"path":"d/r.pdf","version":"x:1:me","to":"d/s.pdf"}']);
       });
 
       it('a Get asks for the version shown', async () => {
@@ -291,13 +291,29 @@ describe('files store', () => {
         const e = { ...file, on: ['home'] };
         useFilesStore.setState({ preview: { space: 'public', path: file.path, text: 'x' } });
         vi.stubGlobal('fetch', lists([e], kept(1)));
-        expect(await useFilesStore.getState().removeHere(file)).toBe(1);
+        expect(await useFilesStore.getState().removeHere('public', file)).toBe(1);
         expect(useFilesStore.getState().preview).not.toBeNull();
         const f = lists([{ ...e, here: false }], kept(0));
         vi.stubGlobal('fetch', f);
-        expect(await useFilesStore.getState().removeHere(file)).toBe(0);
-        expect(sent(f)).toEqual(['POST /api/public/remove {"path":"d/r.pdf","version":"x:1:me"}']);
+        expect(await useFilesStore.getState().removeHere('public', file)).toBe(0);
+        expect(sent(f)).toEqual(['POST /api/spaces/public/remove {"path":"d/r.pdf","version":"x:1:me"}']);
         expect(useFilesStore.getState().preview).toBeNull();
+      });
+
+      it('Private works the same', async () => {
+        const f = lists([{ ...file, on: ['home'] }], () => json({ kept: 0 }));
+        vi.stubGlobal('fetch', f);
+        const e = { ...file, on: [home] };
+        await useFilesStore.getState().load('private');
+        expect(useFilesStore.getState().entries.private).toHaveLength(1);
+        await useFilesStore.getState().renameEverywhere('private', e, 'd/s.pdf');
+        await useFilesStore.getState().removeHere('private', e);
+        await useFilesStore.getState().removeEverywhere('private', e);
+        expect(sent(f)).toEqual([
+          'POST /api/spaces/private/rename {"path":"d/r.pdf","version":"x:1:me","to":"d/s.pdf"}',
+          'POST /api/spaces/private/remove {"path":"d/r.pdf","version":"x:1:me"}',
+          'DELETE /api/spaces/private?path=d%2Fr.pdf&version=x%3A1%3Ame',
+        ]);
       });
 
       it('they are not asked for a list, and their old one goes', async () => {
@@ -357,7 +373,8 @@ describe('files store', () => {
     const moveServer = (state: string) =>
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url === '/api/nodes') return json([{ node_id: 'me', name: 'pc', is_self: true, online: true }]);
-        if (url === '/api/files/private') return json([{ path: 'docs/a.md', kind: 'file', size: 1, modified: 1 }]);
+        if (url === '/api/spaces/private') return listed([{ path: 'docs/a.md', kind: 'file', size: 1, modified: 1, here: false, on: ['lin'] }]);
+        if (url === '/api/spaces/public') return listed([]);
         if (url === '/api/files/fetch') return json({ id: 't1' });
         if (url === '/api/transfers') {
           return json([{ id: 't1', space: 'public', path: 'docs/a.md', to_space: 'private', to_path: 'docs/a (1).md', from: 'me', from_name: 'pc', bytes_done: 3, total: 3, state, reason: state === 'failed' ? 'saving failed' : undefined }]);
@@ -378,7 +395,7 @@ describe('files store', () => {
         { space: 'public', path: 'docs/a.md', from: ['me'], to_space: 'private', to_path: 'docs/a (1).md', size: 3 },
       ]);
       const deletes = f.mock.calls.filter((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'DELETE').map((c) => c[0]);
-      expect(deletes).toEqual(['/api/public?path=docs%2Fa.md', '/api/nodes/lin/files/public?path=docs%2Fa.md']);
+      expect(deletes).toEqual(['/api/spaces/public?path=docs%2Fa.md', '/api/nodes/lin/files/public?path=docs%2Fa.md']);
     });
 
     it('moveToPrivate of a file only elsewhere pulls it from the devices that have it', async () => {
@@ -402,7 +419,7 @@ describe('files store', () => {
       const f = vi.fn(async (url: string) => {
         if (url === '/api/nodes') return json([{ node_id: 'me', name: 'pc', is_self: true, online: true }]);
         if (url === '/api/files/fetch') return new Response('{"error":"not enough space"}', { status: 507 });
-        return json([]);
+        return url.startsWith('/api/spaces/') ? listed([]) : json([]);
       });
       vi.stubGlobal('fetch', f);
       await useFilesStore.getState().moveToPrivate({ path: 'a.md', kind: 'file', size: 3, modified: 1, here: true, on: [] });
@@ -654,11 +671,11 @@ describe('files Octo has no preview for', () => {
     expect(posted(f, OPEN)).toEqual([]);
   });
 
-  it('of a shared folder name the shared file', async () => {
+  it('of Private too, where other apps may have them', async () => {
     useFilesStore.setState({ otherApps: { public: true, private: true } });
     const f = setup(zip);
-    await useFilesStore.getState().openShared({ id: 'u1', fid: 'f1' }, 'Trip/a.zip');
-    expect(posted(f, OPEN)).toEqual([{ space: 'private', path: 'Trip/a.zip', share: { id: 'u1', fid: 'f1' }, choose: false }]);
+    await useFilesStore.getState().open('private', 'Trip/a.zip');
+    expect(posted(f, OPEN)).toEqual([{ space: 'private', path: 'Trip/a.zip', choose: false }]);
   });
 
   it('from the menu always ask for the app, and a refusal is shown', async () => {

@@ -171,7 +171,7 @@ beforeEach(() => {
       if (init?.method === 'PUT') pins = JSON.parse(init.body as string) as Pin[];
       return json(pins);
     }
-    if (/\/(threads|providers|files|vault\/.*)$/.test(url)) return json([]);
+    if (/\/(threads|providers|files|storage\/.*)$/.test(url)) return json([]);
     return json({}, 404);
   }));
 });

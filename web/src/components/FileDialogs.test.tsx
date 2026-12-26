@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { RecentlyDeleted, Versions } from './PublicDialogs';
+import { RecentlyDeleted, Versions } from './FileDialogs';
 import type { DeletedFile, FileVersion } from '../api/types';
 
 const DAY = 86_400_000;
@@ -9,19 +9,22 @@ const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { sta
 let rows: unknown[];
 let refuse: string | null;
 let sent: unknown[];
+let asked: string[];
 beforeEach(() => {
   refuse = null;
   sent = [];
+  asked = [];
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
-      if (url === '/api/public/restore') {
+      asked.push(url);
+      if (url === '/api/spaces/public/restore' || url === '/api/spaces/private/restore') {
         sent.push(JSON.parse(init?.body as string));
         if (refuse) return json({ error: refuse }, 409);
         rows = rows.slice(1);
         return new Response(null, { status: 204 });
       }
-      if (url === '/api/public') return json({ available: true, older: [], entries: [] });
+      if (url === '/api/spaces/public' || url === '/api/spaces/private') return json({ available: true, older: [], entries: [] });
       return json(rows);
     }),
   );
@@ -41,7 +44,7 @@ describe('Recently deleted', () => {
       gone({}),
       gone({ path: 'scan.png', device: 'phone', left: 1000, available: false, only_on: ['phone'], versions: ['s:1:x'] }),
     ];
-    render(<RecentlyDeleted onClose={() => {}} />);
+    render(<RecentlyDeleted space="public" onClose={() => {}} />);
     expect(await text('Recently deleted')).toEqual([
       'Trip 2025128 files, 640 MBDeleted on phone · 29 days leftRestore',
       'invoice.pdfDocuments · 212 KBDeleted on laptop · 24 days leftRestore',
@@ -56,7 +59,7 @@ describe('Recently deleted', () => {
   it('a refused restore says why and leaves the list', async () => {
     rows = [gone({})];
     refuse = 'Public folder is moving';
-    render(<RecentlyDeleted onClose={() => {}} />);
+    render(<RecentlyDeleted space="public" onClose={() => {}} />);
     await userEvent.click(await screen.findByRole('button', { name: 'Restore invoice.pdf' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Public folder is moving');
     expect(screen.getByRole('button', { name: 'Restore invoice.pdf' })).toBeEnabled();
@@ -69,7 +72,7 @@ describe('Versions', () => {
     at.setHours(14, 20, 0, 0);
     const v = (o: Partial<FileVersion>): FileVersion => ({ version: 'f:2:x', size: 3174, made_at: at.getTime(), device: 'desktop', left: null, available: true, only_on: [], ...o });
     rows = [v({}), v({ version: 'f:1:x', device: 'laptop', left: 15 * DAY, made_at: new Date(2024, 11, 12, 8, 15).getTime() }), v({ version: 'f:0:x', left: DAY, available: false, only_on: ['phone', 'nas'] })];
-    render(<Versions path="docs/notes.md" onClose={() => {}} />);
+    render(<Versions space="private" path="docs/notes.md" onClose={() => {}} />);
     expect(await text('Versions')).toEqual([
       'Today, 14:203 KB · desktopCurrent',
       '12 Dec 2024, 08:153 KB · laptop · 15 days leftRestore',
@@ -78,5 +81,6 @@ describe('Versions', () => {
     expect(screen.getByRole('button', { name: 'Restore Today, 14:20' })).toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: 'Restore 12 Dec 2024, 08:15' }));
     expect(sent).toEqual([{ versions: ['f:1:x'], onto: { path: 'docs/notes.md', version: 'f:2:x' } }]);
+    expect(asked.every((u) => u.startsWith('/api/spaces/private'))).toBe(true);
   });
 });
