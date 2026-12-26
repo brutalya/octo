@@ -1,0 +1,748 @@
+//! Real folders, and devices that tell each other what they know.
+use super::super::engine::DAY_MS;
+use super::super::private::content_hash;
+use super::*;
+
+struct Dev {
+    id: String,
+    tmp: tempfile::TempDir,
+    disk: PublicFiles,
+    sp: Space,
+    since: HashMap<String, Since>,
+}
+
+impl Dev {
+    fn new(id: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("usb");
+        fs::create_dir(&root).unwrap();
+        let disk = PublicFiles::open_existing(&root).unwrap();
+        let sp = Space::new(&tmp.path().join("data"), id);
+        sp.set_device(&disk, &format!("dev {id}")).unwrap();
+        Self {
+            id: id.into(),
+            tmp,
+            disk,
+            sp,
+            since: HashMap::new(),
+        }
+    }
+
+    fn at(&self, p: &str) -> PathBuf {
+        self.disk.root().join(p)
+    }
+
+    /// A program saves a file.
+    fn put(&self, p: &str, text: &str) {
+        let at = self.at(p);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    }
+
+    fn text(&self, p: &str) -> Option<String> {
+        fs::read_to_string(self.at(p)).ok()
+    }
+
+    fn scan(&self) {
+        self.sp.scan(&self.disk, true, &|| false).unwrap();
+    }
+
+    fn write(&self, p: &str, text: &str) {
+        self.sp
+            .write(&self.disk, p, &mut text.as_bytes(), false)
+            .unwrap();
+    }
+
+    fn list(&self) -> Vec<Line> {
+        self.sp.list(&self.disk).unwrap()
+    }
+
+    /// `path`, or `(path)` when it is not on this device.
+    fn names(&self) -> Vec<String> {
+        let l = self.list().into_iter();
+        l.map(|l| match l.here {
+            true => l.path,
+            false => format!("({})", l.path),
+        })
+        .collect()
+    }
+
+    fn on_disk(&self) -> Vec<String> {
+        let (mut f, mut d) = (BTreeMap::new(), BTreeSet::new());
+        walk(self.disk.root(), "", &mut f, &mut d).unwrap();
+        let mut out: Vec<String> = f.into_keys().chain(d).collect();
+        out.sort();
+        out
+    }
+
+    fn kept(&self) -> usize {
+        let rd = fs::read_dir(self.at(KEPT_DIR)).unwrap();
+        rd.filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            crate::shares::is_hash(n.to_str().unwrap())
+        })
+        .count()
+    }
+
+    /// Octo starts again.
+    fn restart(&mut self) {
+        self.disk = PublicFiles::open_existing(self.disk.root()).unwrap();
+        self.sp = Space::new(&self.tmp.path().join("data"), &self.id);
+        self.since.clear();
+    }
+
+    fn versions(&self, p: &str) -> Vec<Old> {
+        self.sp.versions(&self.disk, p).unwrap()
+    }
+}
+
+fn net_of(devs: &[&mut Dev], storage: &[&str], days: u64) {
+    let all: BTreeSet<String> = devs.iter().map(|d| d.id.clone()).collect();
+    for d in devs {
+        d.sp.set_net(Net {
+            members: all.clone(),
+            online: all.clone(),
+            storage: storage.iter().map(|s| s.to_string()).collect(),
+            period_ms: days * DAY_MS,
+        });
+    }
+}
+
+fn tell(from: &Dev, to: &mut Dev) {
+    loop {
+        let mut since = to.since.get(&from.id).cloned().unwrap_or_default();
+        since.holdings = to.sp.known(&to.disk).unwrap();
+        let c = from.sp.since(&from.disk, &since).unwrap();
+        // over the network
+        let c: Changes = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        since.run = c.run.clone();
+        since.upto = c.upto;
+        to.since.insert(from.id.clone(), since);
+        let more = c.more;
+        to.sp.merge(&to.disk, c).unwrap();
+        if !more {
+            return;
+        }
+    }
+}
+
+/// Everyone tells everyone and fetches until nothing is missing.
+fn sync(devs: &mut [&mut Dev]) {
+    for _ in 0..3 {
+        for i in 0..devs.len() {
+            for j in 0..devs.len() {
+                if i != j {
+                    let (a, b) = devs.split_at_mut(i.max(j));
+                    let (from, to) = match i < j {
+                        true => (&*a[i], &mut *b[0]),
+                        false => (&*b[0], &mut *a[j]),
+                    };
+                    tell(from, to);
+                }
+            }
+        }
+        for i in 0..devs.len() {
+            for f in devs[i].sp.fetches(&devs[i].disk).unwrap() {
+                fetch(devs, i, &f.hash);
+            }
+        }
+    }
+}
+
+fn fetch(devs: &[&mut Dev], i: usize, hash: &str) {
+    let has = |d: &&&mut Dev| d.id != devs[i].id && d.sp.has(&d.disk, hash).unwrap();
+    let Some(from) = devs.iter().find(has) else {
+        return;
+    };
+    // a program moved it a moment ago: after the next scan
+    let Ok(p) = from.sp.content(&from.disk, hash) else {
+        return;
+    };
+    let to = &devs[i];
+    let mut f = fs::File::open(p).unwrap();
+    to.sp.arrived(&to.disk, hash, &mut f).unwrap();
+    to.sp.stored(&to.disk, &[hash.to_string()]).unwrap();
+}
+
+fn pair() -> (Dev, Dev) {
+    let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
+    net_of(&[&mut a, &mut b], &[], 30);
+    b.sp.set_autosync(&b.disk, true).unwrap();
+    a.sp.set_autosync(&a.disk, true).unwrap();
+    (a, b)
+}
+
+#[test]
+fn what_programs_do_reaches_other_devices() {
+    let (mut a, mut b) = pair();
+    a.put("n.txt", "one");
+    a.put("d/x.txt", "x");
+    fs::create_dir(a.at("empty")).unwrap();
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.names(), ["d", "d/x.txt", "empty", "n.txt"]);
+    assert_eq!(b.text("n.txt").unwrap(), "one");
+    assert!(b.at("empty").is_dir());
+
+    // edited there, moved with its folder here
+    b.put("n.txt", "two!");
+    b.scan();
+    fs::rename(a.at("d"), a.at("e")).unwrap();
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    for d in [&a, &b] {
+        assert_eq!(d.on_disk(), ["e", "e/x.txt", "empty", "n.txt"], "{}", d.id);
+        assert_eq!(d.names(), ["e", "e/x.txt", "empty", "n.txt"]);
+        assert_eq!(d.text("n.txt").unwrap(), "two!");
+    }
+    // the content before is there to go back to
+    let v = b.versions("n.txt");
+    assert_eq!(v.len(), 2);
+    assert_eq!((v[0].left, v[0].by.as_str()), (None, "b"));
+    assert!(v[1].left.is_some() && v[1].by == "a");
+    fetch(&[&mut a, &mut b], 1, &v[1].hash);
+    b.sp.restore(&b.disk, &[v[1].shown.clone()], Some(("n.txt", &v[0].shown)))
+        .unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.text("n.txt").unwrap(), "one");
+}
+
+#[test]
+fn a_file_a_program_removes_stays_on_other_devices() {
+    let (mut a, mut b) = pair();
+    a.put("n.txt", "one");
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    fs::remove_file(b.at("n.txt")).unwrap();
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.names(), ["n.txt"]);
+    assert_eq!(b.names(), ["(n.txt)"]);
+    assert!(b.on_disk().is_empty());
+    // Get brings it
+    let f = b.sp.get(&b.disk, "n.txt", None).unwrap();
+    assert_eq!(f.len(), 1);
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.text("n.txt").unwrap(), "one");
+}
+
+#[test]
+fn delete_everywhere_and_restore() {
+    let (mut a, mut b) = pair();
+    a.write("d/x.txt", "x");
+    a.write("d/y.txt", "y");
+    sync(&mut [&mut a, &mut b]);
+    b.sp.delete(&b.disk, "d", None).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    for d in [&a, &b] {
+        assert!(d.on_disk().is_empty(), "{:?}", d.on_disk());
+        let del = d.sp.deleted(&d.disk).unwrap();
+        assert_eq!(del.len(), 2);
+        assert!(del.iter().all(|o| o.deleted.as_ref().unwrap().0 == "b"));
+        assert_eq!(d.kept(), 2);
+    }
+    let all = a.sp.deleted(&a.disk).unwrap();
+    let all: Vec<Ref> = all.into_iter().map(|o| o.shown).collect();
+    a.sp.restore(&a.disk, &all, None).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    for d in [&a, &b] {
+        assert_eq!(d.on_disk(), ["d", "d/x.txt", "d/y.txt"]);
+        assert_eq!(d.text("d/y.txt").unwrap(), "y");
+        assert!(d.sp.deleted(&d.disk).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_device_away_during_a_delete_does_not_bring_it_back() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    a.write("m.txt", "m");
+    sync(&mut [&mut a, &mut b]);
+    a.sp.delete(&a.disk, "n.txt", None).unwrap();
+    b.restart();
+    net_of(&[&mut a, &mut b], &[], 30);
+    b.scan();
+    // edited while away: stays
+    b.put("m.txt", "edited");
+    a.sp.delete(&a.disk, "m.txt", None).unwrap();
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    for d in [&a, &b] {
+        assert_eq!(d.names(), ["m.txt"]);
+        assert_eq!(d.text("m.txt").unwrap(), "edited");
+    }
+}
+
+#[test]
+fn an_unplugged_folder_changes_nothing() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    sync(&mut [&mut a, &mut b]);
+    let away = b.tmp.path().join("away");
+    let root = b.disk.root().to_path_buf();
+    fs::rename(&root, &away).unwrap();
+    b.scan();
+    assert!(!b.sp.available(&b.disk).unwrap());
+    assert!(matches!(
+        b.sp.write(&b.disk, "x.txt", &mut &b"x"[..], false),
+        Err(FilesError::Unavailable)
+    ));
+    // an empty mount point, then another folder there
+    fs::create_dir(&root).unwrap();
+    b.scan();
+    assert!(!b.sp.available(&b.disk).unwrap());
+    fs::write(root.join("other.txt"), "other").unwrap();
+    b.scan();
+    assert!(!b.sp.available(&b.disk).unwrap());
+    // renamed elsewhere meanwhile
+    a.sp.rename(&a.disk, "n.txt", None, "m.txt").unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.names(), ["m.txt"]);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(&root).unwrap();
+    fs::rename(&away, &root).unwrap();
+    b.scan();
+    assert!(b.sp.available(&b.disk).unwrap());
+    assert_eq!(b.on_disk(), ["m.txt"]);
+    assert_eq!(b.names(), ["m.txt"]);
+}
+
+#[test]
+fn a_folder_emptied_on_purpose_is_no_unplugged_drive() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    sync(&mut [&mut a, &mut b]);
+    fs::remove_file(b.at("n.txt")).unwrap();
+    b.scan();
+    assert!(b.sp.available(&b.disk).unwrap());
+    assert_eq!(b.names(), ["(n.txt)"]);
+    // only the mark is gone: files tell the folder
+    fs::remove_dir_all(a.at(KEPT_DIR)).unwrap();
+    a.scan();
+    assert_eq!(a.names(), ["n.txt"]);
+    assert!(a.at(KEPT_DIR).join(MARK).exists());
+}
+
+#[test]
+fn first_start_with_files_on_both() {
+    let (mut a, mut b) = pair();
+    for d in [&a, &b] {
+        d.put("same.txt", "same");
+        d.put("differs.txt", &format!("on {}", d.id));
+        d.scan();
+    }
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.names(), b.names());
+    assert_eq!(a.names().len(), 3, "{:?}", a.names());
+    assert_eq!(a.on_disk(), b.on_disk());
+    let texts =
+        |d: &Dev| -> BTreeSet<String> { d.on_disk().iter().map(|p| d.text(p).unwrap()).collect() };
+    assert_eq!(texts(&a), ["on a", "on b", "same"].map(String::from).into());
+    assert_eq!(texts(&a), texts(&b));
+}
+
+#[test]
+fn names_other_systems_do_not_take() {
+    let (mut a, mut b) = pair();
+    *b.sp.rules.lock().unwrap() = Some(NameRules {
+        ignores_case: true,
+        reserved: true,
+    });
+    a.write("what?.txt", "1");
+    a.write("A.txt", "2");
+    a.write("a.txt", "3");
+    a.write("d?/x.txt", "4");
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.names(), a.names());
+    let there = b.on_disk();
+    assert!(there.iter().all(|p| !p.contains('?')), "{there:?}");
+    let low: BTreeSet<String> = there.iter().map(|p| p.to_lowercase()).collect();
+    assert_eq!(low.len(), 5, "{there:?}");
+    // an edit there keeps the name of the list
+    let l = b.list().into_iter().find(|l| l.path == "d?/x.txt").unwrap();
+    b.put(&l.local.unwrap(), "edited");
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.text("d?/x.txt").unwrap(), "edited");
+    assert_eq!(a.names().len(), 5, "{:?}", a.names());
+}
+
+#[test]
+fn removing_a_copy_needs_another_one() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    sync(&mut [&mut a, &mut b]);
+    let ask = |x: &Dev| match x.sp.remove(&x.disk, "n.txt", None).unwrap() {
+        Removed::Ask(a) => a[0].clone(),
+        r => panic!("{r:?}"),
+    };
+    let q = ask(&a);
+    assert!(b.sp.confirm(&b.disk, &q).unwrap());
+    let stay =
+        a.sp.answered(&a.disk, &[(q.hash.clone(), q.seq, true)])
+            .unwrap();
+    assert_eq!(stay, 0);
+    assert!(a.on_disk().is_empty());
+    assert_eq!(a.names(), ["(n.txt)"]);
+    // the last one stays
+    sync(&mut [&mut a, &mut b]);
+    let q = ask(&b);
+    assert!(!a.sp.confirm(&a.disk, &q).unwrap());
+    b.sp.answered(&b.disk, &[(q.hash, q.seq, false)]).unwrap();
+    assert_eq!(b.text("n.txt").unwrap(), "one");
+    // auto-sync does not bring a removed one back
+    assert!(a.on_disk().is_empty());
+}
+
+#[test]
+fn a_storage_device_keeps_everything() {
+    let (mut a, mut s) = (Dev::new("a"), Dev::new("s"));
+    net_of(&[&mut a, &mut s], &["s"], 30);
+    a.write("n.txt", "one");
+    a.write("n.txt", "two!");
+    a.write("gone.txt", "gone");
+    a.sp.delete(&a.disk, "gone.txt", None).unwrap();
+    sync(&mut [&mut a, &mut s]);
+    assert_eq!(s.on_disk(), ["n.txt"]);
+    assert_eq!(s.kept(), 2);
+    assert_eq!(a.sp.progress(&a.disk, "s").unwrap(), (11, 11));
+    assert!(matches!(
+        s.sp.remove(&s.disk, "n.txt", None),
+        Err(FilesError::KeepsAll)
+    ));
+    // the old versions need not stay here, too
+    for q in a.sp.upkeep(&a.disk).unwrap() {
+        let yes = s.sp.confirm(&s.disk, &q).unwrap();
+        a.sp.answered(&a.disk, &[(q.hash, q.seq, yes)]).unwrap();
+    }
+    assert_eq!(a.kept(), 0);
+    // no longer a storage device: the files stay
+    net_of(&[&mut a, &mut s], &[], 30);
+    s.sp.upkeep(&s.disk).unwrap();
+    s.scan();
+    assert_eq!(s.on_disk(), ["n.txt"]);
+}
+
+#[test]
+fn nothing_is_kept_with_a_period_of_zero() {
+    let (mut a, mut b) = pair();
+    net_of(&[&mut a, &mut b], &[], 0);
+    a.write("n.txt", "one");
+    sync(&mut [&mut a, &mut b]);
+    a.sp.delete(&a.disk, "n.txt", None).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    for _ in 0..2 {
+        a.sp.upkeep(&a.disk).unwrap();
+        b.sp.upkeep(&b.disk).unwrap();
+        sync(&mut [&mut a, &mut b]);
+    }
+    assert_eq!((a.kept(), b.kept()), (0, 0));
+    assert!(a.sp.deleted(&a.disk).unwrap().is_empty());
+}
+
+#[test]
+fn a_crash_at_any_moment_loses_and_doubles_nothing() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    a.write("m.txt", "m");
+    sync(&mut [&mut a, &mut b]);
+    let state = b.sp.file();
+    let before = fs::read(&state).unwrap();
+    // an update and a rename come in and are saved, but not what was done on the disk
+    a.write("n.txt", "two!");
+    a.sp.rename(&a.disk, "m.txt", None, "d/k.txt").unwrap();
+    sync(&mut [&mut a, &mut b]);
+    let after = fs::read(&state).unwrap();
+    for saved in [before, after] {
+        fs::write(&state, saved).unwrap();
+        b.restart();
+        net_of(&[&mut a, &mut b], &[], 30);
+        b.scan();
+        sync(&mut [&mut a, &mut b]);
+        for d in [&a, &b] {
+            assert_eq!(d.names(), ["d", "d/k.txt", "n.txt"], "{}", d.id);
+            assert_eq!(d.on_disk(), ["d", "d/k.txt", "n.txt"]);
+            assert_eq!(d.text("n.txt").unwrap(), "two!");
+        }
+    }
+}
+
+#[test]
+fn a_state_that_cannot_be_read_is_not_started_anew() {
+    let mut a = Dev::new("a");
+    a.write("n.txt", "one");
+    fs::write(a.sp.file(), "{").unwrap();
+    a.restart();
+    assert!(matches!(a.sp.list(&a.disk), Err(FilesError::Corrupt)));
+    assert!(a.sp.scan(&a.disk, true, &|| false).is_err());
+    assert_eq!(a.text("n.txt").unwrap(), "one");
+    assert_eq!(fs::read_to_string(a.sp.file()).unwrap(), "{");
+}
+
+#[test]
+fn paths_from_other_devices_do_not_reach_octos_own_files() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    let r = a.list()[0].shown.clone().unwrap();
+    a.sp.with(&a.disk, |w| {
+        w.st.engine
+            .rename("n.txt", Some(&r), &format!("{KEPT_DIR}/id"), now_ms())
+            .unwrap();
+        w.save()
+    })
+    .unwrap();
+    let id = fs::read(b.at(KEPT_DIR).join(MARK)).ok();
+    sync(&mut [&mut a, &mut b]);
+    b.scan();
+    let now = fs::read(b.at(KEPT_DIR).join(MARK)).unwrap();
+    assert!(id.is_none_or(|i| i == now));
+    assert_ne!(now, b"one");
+}
+
+#[test]
+fn files_in_use_wait_and_are_shown_meanwhile() {
+    let a = Dev::new("a");
+    a.put("n.txt", "one");
+    let s = a.sp.scan(&a.disk, false, &|| false).unwrap();
+    assert_eq!(s.again, Some(QUIET));
+    let l = a.list();
+    assert!(l[0].here && l[0].shown.is_none());
+    // an action on it does not wait
+    a.sp.scan(&a.disk, true, &|| false).unwrap();
+    assert!(a.list()[0].shown.is_some());
+    // saved again a moment later: one version a minute
+    std::thread::sleep(QUIET);
+    a.put("n.txt", "two!");
+    let old = SystemTime::now() - Duration::from_secs(10);
+    let f = fs::File::options().write(true).open(a.at("n.txt")).unwrap();
+    f.set_modified(old).unwrap();
+    let s = a.sp.scan(&a.disk, false, &|| false).unwrap();
+    assert_eq!(s.again, Some(VERSION_EVERY));
+    // unless the user does something with it
+    a.sp.rename(&a.disk, "n.txt", None, "m.txt").unwrap();
+    assert_eq!(a.text("m.txt").unwrap(), "two!");
+    assert_eq!(a.versions("m.txt").len(), 2);
+}
+
+#[test]
+fn content_that_is_not_what_it_says_is_refused() {
+    let a = Dev::new("a");
+    a.write("x", "x");
+    let h = content_hash(b"right");
+    assert!(matches!(
+        a.sp.arrived(&a.disk, &h, &mut &b"wrong"[..]),
+        Err(FilesError::HashMismatch)
+    ));
+    assert!(
+        a.sp.arrived(&a.disk, "../../x", &mut &b"wrong"[..])
+            .is_err()
+    );
+    assert_eq!(a.kept(), 0);
+}
+
+#[test]
+fn another_folder_without_the_files_removes_nothing() {
+    let (mut a, mut b) = pair();
+    a.write("n.txt", "one");
+    sync(&mut [&mut a, &mut b]);
+    let next = b.tmp.path().join("next");
+    fs::create_dir(&next).unwrap();
+    let old = b.at("n.txt");
+    b.disk = PublicFiles::open_existing(&next).unwrap();
+    b.sp.adopt(&b.disk, false).unwrap();
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert!(old.exists());
+    assert_eq!(b.text("n.txt").unwrap(), "one");
+    assert_eq!(a.names(), ["n.txt"]);
+}
+
+/// Programs, users, crashes and unplugged folders in any order: in the end the devices show
+/// the same, on the disk as in the list, and no content is lost.
+fn storm(seed: u64) {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut roll = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 33) as usize % n
+    };
+    const PATHS: [&str; 7] = ["a", "b.txt", "d/a", "d/b.txt", "e/f/a", "e/f", "d"];
+    let mut devs = [Dev::new("a"), Dev::new("b"), Dev::new("c")];
+    let [a, b, c] = &mut devs;
+    net_of(&[a, b, c], &[], 30);
+    for d in &devs {
+        d.sp.set_autosync(&d.disk, true).unwrap();
+    }
+    let mut made: BTreeSet<String> = BTreeSet::new();
+    let mut log = vec![];
+    for n in 0..40u64 {
+        let i = roll(3);
+        let d = &mut devs[i];
+        let p = PATHS[roll(PATHS.len())];
+        let q = PATHS[roll(PATHS.len())];
+        let text = format!("content {n}");
+        let what = roll(12);
+        log.push(format!("{n}: {i} does {what} {p} {q}"));
+        match what {
+            0 | 1 => {
+                let mut src = text.as_bytes();
+                if d.sp.write(&d.disk, p, &mut src, false).is_ok() {
+                    made.insert(text);
+                }
+            }
+            2 | 3 => {
+                // a program: edits or makes, never over what Octo has not seen
+                d.scan();
+                let at = d.at(p);
+                if let Some(t) = d.text(p) {
+                    made.remove(&t); // overwritten by the program, perhaps the only copy
+                }
+                if !at.is_dir()
+                    && fs::create_dir_all(at.parent().unwrap()).is_ok()
+                    && fs::write(&at, &text).is_ok()
+                {
+                    // two changes within one tick of the clock look the same
+                    let t = SystemTime::now() - Duration::from_secs(1000 - n);
+                    let f = fs::File::options().write(true).open(&at).unwrap();
+                    f.set_modified(t).unwrap();
+                    made.insert(text);
+                }
+            }
+            4 => {
+                if !d.at(q).exists() && d.at(q).parent().unwrap().is_dir() {
+                    let _ = fs::rename(d.at(p), d.at(q));
+                }
+            }
+            5 => {
+                d.scan();
+                let _ = d.sp.rename(&d.disk, p, None, q);
+            }
+            6 => {
+                d.scan();
+                let _ = d.sp.delete(&d.disk, p, None);
+            }
+            7 => {
+                if let Some(t) = d.text(p) {
+                    fs::remove_file(d.at(p)).unwrap();
+                    made.remove(&t); // perhaps the only copy
+                }
+            }
+            8 => {
+                // the state is older than the folder
+                let old = fs::read(d.sp.file()).unwrap();
+                d.scan();
+                if roll(2) == 0 {
+                    fs::write(d.sp.file(), old).unwrap();
+                }
+                d.restart();
+                let [a, b, c] = &mut devs;
+                net_of(&[a, b, c], &[], 30);
+            }
+            9 => {
+                let away = d.tmp.path().join("away");
+                fs::rename(d.disk.root(), &away).unwrap();
+                fs::create_dir(d.disk.root()).unwrap();
+                d.scan();
+                fs::remove_dir_all(d.disk.root()).unwrap();
+                fs::rename(&away, d.disk.root()).unwrap();
+            }
+            10 => {
+                let [a, b, c] = &mut devs;
+                let _ = c;
+                sync(&mut [a, b]);
+            }
+            _ => {
+                let [a, b, c] = &mut devs;
+                let _ = a;
+                sync(&mut [b, c]);
+            }
+        }
+    }
+    for _ in 0..3 {
+        for d in &devs {
+            d.scan();
+        }
+        let [a, b, c] = &mut devs;
+        sync(&mut [a, b, c]);
+    }
+    let log = log.join("\n");
+    let shown = |d: &Dev| -> Vec<(String, Option<Ref>)> {
+        d.list().into_iter().map(|l| (l.path, l.shown)).collect()
+    };
+    let mut held = BTreeSet::new();
+    for d in &devs {
+        assert_eq!(shown(d), shown(&devs[0]), "seed {seed}: lists\n{log}");
+        // while an update is on its way the disk has the version before
+        let here = d.list().into_iter().filter(|l| l.local.is_some());
+        let here: BTreeSet<String> = here.map(|l| l.path).collect();
+        let files = d.on_disk().into_iter().filter(|p| d.at(p).is_file());
+        assert_eq!(
+            files.collect::<BTreeSet<_>>(),
+            here,
+            "seed {seed}: disk\n{log}"
+        );
+        d.sp.read(&d.disk, |st, _| {
+            held.extend(st.engine.records().holdings[&d.id].files.clone());
+        })
+        .unwrap();
+        for h in &held {
+            if d.sp.has(&d.disk, h).unwrap() {
+                let p = d.sp.content(&d.disk, h).expect("held");
+                assert_eq!(content_hash(&fs::read(p).unwrap()), *h, "seed {seed}");
+            }
+        }
+    }
+    for t in made {
+        assert!(
+            held.contains(&content_hash(t.as_bytes())),
+            "seed {seed}: {t} is lost\n{log}"
+        );
+    }
+}
+
+#[test]
+fn a_change_within_the_same_tick_is_found_later() {
+    let a = Dev::new("a");
+    let t = SystemTime::now();
+    for text in ["one", "two"] {
+        a.put("n.txt", text);
+        let f = fs::File::options().write(true).open(a.at("n.txt")).unwrap();
+        f.set_modified(t).unwrap();
+        a.scan();
+    }
+    assert_eq!(
+        a.list()[0]
+            .shown
+            .as_ref()
+            .map(|r| a.sp.version(&a.disk, r).unwrap().unwrap().0),
+        Some(content_hash(b"two"))
+    );
+}
+
+#[test]
+fn storms() {
+    let n = std::env::var("STORMS").ok().and_then(|s| s.parse().ok());
+    for seed in 0..n.unwrap_or(40) {
+        storm(seed);
+    }
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn time_with_20000_files() {
+    let a = Dev::new("a");
+    for i in 0..20_000 {
+        a.put(&format!("d{}/f{i}.txt", i % 1000), &i.to_string());
+    }
+    let time = |what: &str, f: &dyn Fn()| {
+        let t = Instant::now();
+        f();
+        println!("{what}: {:?}", t.elapsed());
+    };
+    time("first scan", &|| a.scan());
+    time("scan again", &|| a.scan());
+    time("list", &|| drop(a.list()));
+    time("write", &|| a.write("new.txt", "new"));
+    time("upkeep", &|| drop(a.sp.upkeep(&a.disk).unwrap()));
+}

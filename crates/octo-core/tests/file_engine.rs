@@ -1,7 +1,7 @@
 //! Single rules of the file engine; `file_engine_sim.rs` checks them together.
 use octo_core::files::engine::{
-    Ask, Content, DAY_MS, Engine, EngineError, NameRules, Net, Purge, Records, Ref, Removal, Scan,
-    Storage, items, local_paths, new_id,
+    Ask, Content, DAY_MS, Engine, EngineError, Found, NameRules, Net, Purge, Records, Ref, Removal,
+    Scan, Storage, items, local_paths, new_id,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -762,4 +762,112 @@ fn time_with_50000_files() {
     time("stored, one batch", &mut || b.stored(&all, &n, T));
     time("write", &mut || write(&mut b, "new.txt", 1, T));
     time("purge", &mut || assert!(b.purge(&n, T).is_empty()));
+}
+
+fn left(path: &str, n: u8, base: Option<Ref>) -> Found {
+    Found {
+        path: path.into(),
+        content: content(n),
+        base,
+        id: new_id(),
+    }
+}
+
+#[test]
+fn a_program_that_makes_a_file_at_a_taken_path_replaces_nothing() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    // b does not have the content, so its disk shows no such file
+    b.found(&[left("n.txt", 2, None)], T + 5).unwrap();
+    assert_eq!(paths(&b), ["n (dev b).txt", "n.txt"]);
+    // the same content is the same file
+    b.found(&[left("n.txt", 1, None)], T + 6).unwrap();
+    assert_eq!(paths(&b).len(), 2);
+}
+
+#[test]
+fn a_program_edits_and_moves_files() {
+    let mut a = dev("a");
+    let first = [left("a.txt", 1, None), left("d/b.txt", 2, None)];
+    let r = a.found(&first, T).unwrap();
+    let moved = [
+        left("a.txt", 3, Some(r[0].clone())),
+        left("e/b.txt", 2, Some(r[1].clone())),
+    ];
+    let r2 = a.found(&moved, T + 5).unwrap();
+    assert_eq!(paths(&a), ["a.txt", "e/b.txt"]);
+    assert_eq!(
+        (&r2[0].file_id, &r2[1].file_id),
+        (&r[0].file_id, &r[1].file_id)
+    );
+    assert_eq!(a.history("a.txt").unwrap(), [r[0].clone()]);
+    // folders are found, too
+    a.found(
+        &[Found {
+            content: Content {
+                hash: String::new(),
+                size: 0,
+                modified: 0,
+            },
+            ..left("empty", 1, None)
+        }],
+        T + 7,
+    )
+    .unwrap();
+    assert_eq!(paths(&a), ["a.txt", "e/b.txt", "empty"]);
+    // nothing changed: nothing new
+    let again = a
+        .found(&[left("a.txt", 3, Some(r2[0].clone()))], T + 9)
+        .unwrap();
+    assert_eq!(again, [r2[0].clone()]);
+}
+
+#[test]
+fn a_file_removed_by_a_program_stays_removed_also_with_a_twin() {
+    let mut a = dev("a");
+    a.set_autosync(true);
+    let r = a
+        .found(&[left("a.txt", 1, None), left("b.txt", 1, None)], T)
+        .unwrap();
+    a.gone(&[("a.txt".into(), r[0].clone())], T + 5);
+    let n = net(&["a"], &[]);
+    let shown: Vec<bool> = a.places(&n).iter().map(|p| p.show.is_some()).collect();
+    assert_eq!(shown, [false, true]);
+    // a storage device gets it back
+    let n = net(&["a"], &["a"]);
+    assert!(a.places(&n).iter().all(|p| p.show.is_some()));
+}
+
+#[test]
+fn the_disk_shows_the_earlier_version_until_the_new_one_is_here() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    let n = net(&["a", "b"], &[]);
+    b.set_autosync(true);
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1)], &n, T);
+    let old = head(&a, "n.txt");
+    write(&mut a, "n.txt", 2, T + 5);
+    sync(&mut a, &mut b, T + 6);
+    assert_eq!(b.places(&n)[0].show, Some(old));
+    b.stored(&[h(2)], &n, T + 7);
+    assert_eq!(b.places(&n)[0].show, Some(head(&a, "n.txt")));
+}
+
+#[test]
+fn a_shorter_period_says_what_it_takes() {
+    let mut a = dev("a");
+    let n = net(&["a"], &[]);
+    write(&mut a, "n.txt", 1, T);
+    write(&mut a, "n.txt", 2, T + 1);
+    let old = a.history("n.txt").unwrap()[0].clone();
+    let t = days(&mut a, T, 10);
+    write(&mut a, "n.txt", 3, t);
+    // a millisecond had passed when it was replaced
+    assert_eq!(a.left(&old, &n), Some(20 * DAY_MS + 1));
+    assert_eq!(a.left(&head(&a, "n.txt"), &n), None);
+    assert_eq!(a.lost_with(7 * DAY_MS, &n), 1);
+    assert_eq!(a.lost_with(0, &n), 2);
+    assert_eq!(a.lost_with(90 * DAY_MS, &n), 0);
 }

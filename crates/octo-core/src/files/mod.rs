@@ -3,6 +3,7 @@ pub mod path;
 pub mod private;
 pub mod public;
 pub mod root;
+pub mod space;
 
 use crate::crypto::{CryptoError, Key};
 use crate::shares::{ShareError, Shares};
@@ -11,6 +12,7 @@ use path::PathError;
 use private::{BlobReader, PrivateFiles};
 use public::PublicFiles;
 use serde::Serialize;
+use space::Space as PublicSpace;
 use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +91,14 @@ pub enum FilesError {
     /// The chosen files folder is missing (an unplugged drive): nothing is created instead.
     #[error("Public folder is not available")]
     Unavailable,
+    /// Not the version the user saw.
+    #[error("the file changed meanwhile")]
+    Changed,
+    /// The content is not here yet, or another device relies on this copy.
+    #[error("the file is in use, try again")]
+    Busy,
+    #[error("this device keeps every Public file")]
+    KeepsAll,
 }
 
 /// Kept free on the target disk besides what a file needs (`Files::ensure_space`).
@@ -152,6 +162,7 @@ pub struct Files {
     private_changed: watch::Sender<()>,
     shares: Mutex<Option<Arc<Shares>>>,
     node_id: String,
+    space: PublicSpace,
 }
 
 impl Files {
@@ -176,6 +187,7 @@ impl Files {
             private_changed: watch::Sender::new(()),
             shares: Mutex::new(None),
             node_id: node_id.into(),
+            space: PublicSpace::new(data_dir, node_id),
         }
     }
 
@@ -214,9 +226,70 @@ impl Files {
         self.public().root().to_path_buf()
     }
 
-    /// Points the Public space at `next` from the next operation on.
-    pub fn set_public(&self, next: PublicFiles) {
-        *self.public.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    /// Points the Public space at `next`, chosen by the user, from the next operation on.
+    /// `moved`: the files went along; else the old folder keeps them and `next` starts with
+    /// what is in it.
+    pub fn set_public(&self, next: PublicFiles, moved: bool) -> Result<(), FilesError> {
+        let was = self.public_moving.swap(true, Ordering::SeqCst); // stops a scan
+        let gate = self.public_gate.write().unwrap_or_else(|e| e.into_inner());
+        let next = Arc::new(next);
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        let r = self.space.adopt(&next, moved);
+        self.public_moving.store(was, Ordering::SeqCst);
+        drop(gate);
+        r
+    }
+
+    /// The chosen folder is back in place of the stand-in.
+    pub fn public_is_back(&self, back: PublicFiles) {
+        let _gate = self.public_gate.write().unwrap_or_else(|e| e.into_inner());
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(back);
+    }
+
+    /// Whether Octo's own folder stands in for the chosen one.
+    pub fn public_stands_in(&self) -> bool {
+        self.public().is_stand_in()
+    }
+
+    /// What the file engine knows about Public, to read.
+    pub fn public_read<T>(
+        &self,
+        f: impl FnOnce(&PublicSpace, &PublicFiles) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        f(&self.space, &self.public())
+    }
+
+    /// A change of Public through the file engine; refused while a move runs.
+    pub fn public_do<T>(
+        &self,
+        f: impl FnOnce(&PublicSpace, &PublicFiles) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        let (_gate, public) = self.public_change()?;
+        f(&self.space, &public)
+    }
+
+    /// As [`Self::public_do`], for something at a path: what a program put there a moment ago
+    /// is looked for first if Octo does not know it.
+    pub fn public_at<T>(
+        &self,
+        f: impl Fn(&PublicSpace, &PublicFiles) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        self.public_do(|s, d| match f(s, d) {
+            Err(FilesError::NotFound) => {
+                s.scan(d, true, &|| self.public_moving())?;
+                f(s, d)
+            }
+            r => r,
+        })
+    }
+
+    /// Looks for what programs changed in Public (see [`PublicSpace::scan`]).
+    pub fn public_scan(&self) -> Result<space::Scanned, FilesError> {
+        self.public_do(|s, d| s.scan(d, false, &|| self.public_moving()))
+    }
+
+    pub fn public_space(&self) -> &PublicSpace {
+        &self.space
     }
 
     /// The node id given at open (stamps share records; must be the network node id).
@@ -255,10 +328,7 @@ impl Files {
 
     pub fn write(&self, space: Space, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.write(path, data)
-            }
+            Space::Public => self.write_from(space, path, &mut &data[..]),
             Space::Private => self.private()?.write(path, data),
         }
     }
@@ -271,7 +341,7 @@ impl Files {
         src: &mut dyn std::io::Read,
     ) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => self.public_stream(src, |public, src| public.write_from(path, src)),
+            Space::Public => self.public_stream(path, src, false),
             Space::Private => self.private()?.write_from(path, src),
         }
     }
@@ -281,17 +351,23 @@ impl Files {
     /// slow upload, and ends with `Moving` (its temp file removed).
     fn public_stream(
         &self,
+        path: &str,
         src: &mut dyn std::io::Read,
-        write: impl FnOnce(&PublicFiles, &mut dyn std::io::Read) -> Result<FileEntry, FilesError>,
+        new: bool,
     ) -> Result<FileEntry, FilesError> {
         let (_gate, public) = self.public_change()?;
         let mut src = Frozen {
             inner: src,
             moving: &self.public_moving,
         };
-        match write(&public, &mut src) {
+        match self.space.write(&public, path, &mut src, new) {
             Err(_) if self.public_moving() => Err(FilesError::Moving),
-            r => r,
+            r => r.map(|l| FileEntry {
+                path: l.path,
+                kind: l.kind,
+                size: l.size,
+                modified: l.modified,
+            }),
         }
     }
 
@@ -304,9 +380,7 @@ impl Files {
         src: &mut dyn std::io::Read,
     ) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => {
-                self.public_stream(src, |public, src| public.write_new_from(path, src))
-            }
+            Space::Public => self.public_stream(path, src, true),
             Space::Private => self.private()?.write_new_from(path, src),
         }
     }
@@ -429,30 +503,22 @@ impl Files {
 
     pub fn mkdir(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.mkdir(path)
-            }
+            Space::Public => self.public_do(|s, d| s.mkdir(d, path)),
             Space::Private => self.private()?.mkdir(path),
         }
     }
 
     pub fn rename(&self, space: Space, from: &str, to: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.rename(from, to)
-            }
+            Space::Public => self.public_at(|s, d| s.rename(d, from, None, to)),
             Space::Private => self.private()?.rename(from, to),
         }
     }
 
     pub fn delete(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.delete(path)
-            }
+            // a folder only when it is empty, as ever for callers that show no version
+            Space::Public => self.public_at(|s, d| s.delete_empty(d, path)),
             Space::Private => self.private()?.delete(path),
         }
     }
