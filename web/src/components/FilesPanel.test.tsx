@@ -419,7 +419,7 @@ describe('FilesPanel', () => {
     const patch = f.mock.calls.find((c) => c[1]?.method === 'PATCH');
     expect(JSON.parse(patch?.[1]?.body as string)).toEqual({ private_sync: true });
     act(() => useFilesStore.setState({ noSpace: { private: true, public: false } }));
-    expect(screen.getByText('Auto-sync waits, no space left')).toBeInTheDocument();
+    expect(screen.getByText('No space left')).toBeInTheDocument();
     vi.unstubAllGlobals();
   });
 

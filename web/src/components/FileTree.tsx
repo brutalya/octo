@@ -103,7 +103,7 @@ const fmtSize = (n: number) =>
 type Held = SharedEntry['on'][number];
 
 const syncState = (s: { on: boolean; noSpace?: boolean }) =>
-  !s.on ? 'Auto-sync off' : s.noSpace ? 'Auto-sync waits, no space left' : 'Auto-sync on';
+  !s.on ? 'Auto-sync off' : s.noSpace ? 'No space left' : 'Auto-sync on';
 
 /**
  * One tree of the space across devices, seen from this device (`device`): files that are

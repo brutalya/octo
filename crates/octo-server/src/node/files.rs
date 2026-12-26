@@ -21,7 +21,7 @@ use octo_core::nodes::{
 use octo_core::storage::Space;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const SPACES: [Space; 2] = [Space::Public, Space::Private];
 
@@ -826,6 +826,21 @@ async fn no_room(sh: &Arc<Shared>, space: Space, size: u64) -> bool {
     matches!(r, Ok(Err(FilesError::NoSpace { .. })))
 }
 
+/// Counts `size` as coming if it fits together with what is coming already. One that does not
+/// fit takes no room from the others.
+async fn reserve(
+    coming: &tokio::sync::Mutex<u64>,
+    size: u64,
+    fits: impl AsyncFnOnce(u64) -> bool,
+) -> bool {
+    let mut all = coming.lock().await;
+    let ok = fits(*all + size).await;
+    if ok {
+        *all += size;
+    }
+    ok
+}
+
 /// Brings content that belongs here. Ends early when auto-sync is turned off meanwhile.
 async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
     use futures_util::StreamExt as _;
@@ -852,7 +867,7 @@ async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
     let (stop, cancel) = pull::no_cancel();
     let wait = sh.opts.resume_wait.min(FETCH_AGAIN);
     // bytes on their way: the disk does not know of them yet
-    let coming = &AtomicU64::new(0);
+    let coming = &tokio::sync::Mutex::new(0);
     let jobs = todo.into_iter().map(|f| {
         let cancel = cancel.clone();
         async move {
@@ -860,12 +875,11 @@ async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
             if *cancel.borrow() || sh.files.fetching().contains_key(&(space, f.hash.clone())) {
                 return None;
             }
-            let all = coming.fetch_add(f.size, Ordering::Relaxed) + f.size;
-            let got = match no_room(sh, space, all).await {
-                true => None, // the next round, when those before it are here
-                false => fetch_one(sh, space, &f, &cancel, wait).await,
-            };
-            coming.fetch_sub(f.size, Ordering::Relaxed);
+            if !reserve(coming, f.size, async |all| !no_room(sh, space, all).await).await {
+                return None; // the next round, when those before it are here
+            }
+            let got = fetch_one(sh, space, &f, &cancel, wait).await;
+            *coming.lock().await -= f.size;
             got
         }
     });
@@ -1509,6 +1523,24 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// They are asked for at the same time, the large one first.
+    #[tokio::test]
+    async fn a_file_that_does_not_fit_keeps_no_other_out() {
+        let coming = tokio::sync::Mutex::new(0);
+        let fits = async |all: u64| {
+            tokio::task::yield_now().await;
+            all <= 10
+        };
+        let r = tokio::join!(
+            reserve(&coming, 14, fits),
+            reserve(&coming, 4, fits),
+            reserve(&coming, 6, fits),
+            reserve(&coming, 1, fits)
+        );
+        assert_eq!(r, (false, true, true, false));
+        assert_eq!(*coming.lock().await, 10);
+    }
 
     #[test]
     fn older_devices_are_known_after_a_restart() {
