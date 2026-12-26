@@ -1,209 +1,13 @@
 //! Public on the file engine between real devices: real folders, a real relay.
 #![cfg(unix)] // uses tests/fixtures/fake_cli.sh
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, Response, StatusCode};
-use http_body_util::BodyExt;
-use octo_core::{Config, Hub};
-use octo_net::relay::{Relay, router};
-use octo_server::node::{Node, NodeOpts};
+use axum::http::StatusCode;
+use net::*;
+use octo_server::node::NodeOpts;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
-use tower::ServiceExt;
 
-struct N {
-    app: Router,
-    hub: Arc<Hub>,
-    _node: Arc<Node>,
-    dir: tempfile::TempDir,
-}
-
-async fn relay() -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let app = router(Relay::new(Default::default()).unwrap());
-    tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
-    });
-    format!("ws://{addr}/relay")
-}
-
-fn fake() -> PathBuf {
-    PathBuf::from(format!(
-        "{}/../../tests/fixtures/fake_cli.sh",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-}
-
-async fn start(relay_url: &str, name: &str) -> N {
-    let opts = NodeOpts {
-        connect_timeout: Duration::from_millis(1500),
-        ..Default::default()
-    };
-    start_with(relay_url, name, opts).await
-}
-
-async fn start_with(relay_url: &str, name: &str, opts: NodeOpts) -> N {
-    let dir = tempfile::tempdir().unwrap();
-    start_in(relay_url, name, opts, dir).await
-}
-
-async fn start_in(relay_url: &str, name: &str, opts: NodeOpts, dir: tempfile::TempDir) -> N {
-    let cfg = Config {
-        data_dir: dir.path().to_path_buf(),
-        claude_bin: fake(),
-        agy_bin: fake(),
-        openrouter_base: String::new(),
-        ..Config::new(None)
-    };
-    let node_id = octo_server::node::node_id(dir.path()).unwrap();
-    let hub = Arc::new(Hub::new(cfg, &node_id).unwrap());
-    let node = Node::start(hub.clone(), dir.path(), opts).unwrap();
-    let app = octo_server::app(
-        hub.clone(),
-        octo_server::AppConfig {
-            node: Some(node.clone()),
-            ..Default::default()
-        },
-    );
-    let n = N {
-        app,
-        hub,
-        _node: node,
-        dir,
-    };
-    let r = n
-        .call(
-            "PATCH",
-            "/api/settings",
-            Some(json!({"relay_url": relay_url, "node_name": name})),
-        )
-        .await;
-    assert_eq!(r.status(), StatusCode::OK);
-    n
-}
-
-impl N {
-    async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> Response<Body> {
-        let mut b = Request::builder().method(method).uri(uri);
-        let body = match body {
-            Some(v) => {
-                b = b.header("content-type", "application/json");
-                Body::from(v.to_string())
-            }
-            None => Body::empty(),
-        };
-        self.app
-            .clone()
-            .oneshot(b.body(body).unwrap())
-            .await
-            .unwrap()
-    }
-
-    async fn json(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
-        let r = self.call(method, uri, body).await;
-        let s = r.status();
-        let b = r.into_body().collect().await.unwrap().to_bytes();
-        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
-    }
-
-    async fn id(&self) -> String {
-        let (_, v) = self.json("GET", "/api/nodes", None).await;
-        v.as_array()
-            .unwrap()
-            .iter()
-            .find(|n| n["is_self"] == true)
-            .unwrap()["node_id"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    }
-
-    async fn pending(&self) {
-        for _ in 0..100 {
-            if self
-                .call("GET", "/api/pairing/pending", None)
-                .await
-                .status()
-                == StatusCode::OK
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("no pending pairing");
-    }
-
-    async fn transfers(&self) -> Vec<Value> {
-        let (s, v) = self.json("GET", "/api/transfers", None).await;
-        assert_eq!(s, StatusCode::OK, "{v}");
-        v.as_array().unwrap().clone()
-    }
-
-    async fn transfer(&self, id: &str) -> Value {
-        self.transfers()
-            .await
-            .into_iter()
-            .find(|t| t["id"] == id)
-            .unwrap_or(Value::Null)
-    }
-
-    /// Polls a transfer until it is no longer queued or running; returns every view seen.
-    async fn settle(&self, id: &str) -> Vec<Value> {
-        let mut seen = vec![];
-        for _ in 0..1200 {
-            let t = self.transfer(id).await;
-            let state = t["state"].as_str().unwrap_or("").to_string();
-            seen.push(t);
-            if !matches!(state.as_str(), "queued" | "running") {
-                return seen;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("transfer {id} never ended: {:?}", seen.last());
-    }
-}
-
-async fn pair(a: &N, b: &N, full: bool) {
-    let (s, inv) = a.json("POST", "/api/pairing/invite", None).await;
-    assert_eq!(s, StatusCode::OK, "{inv}");
-    let code = inv["code"].as_str().unwrap().to_string();
-    let (s, _) = b
-        .json(
-            "POST",
-            "/api/pairing/join",
-            Some(json!({"code": code, "name": "beta"})),
-        )
-        .await;
-    assert!(s.is_success());
-    a.pending().await;
-    b.pending().await;
-    let r = a
-        .call(
-            "POST",
-            "/api/pairing/confirm",
-            Some(json!({"trust_private": full})),
-        )
-        .await;
-    assert!(r.status().is_success());
-    let r = b.call("POST", "/api/pairing/confirm", None).await;
-    assert!(r.status().is_success());
-    let id_b = b.id().await;
-    for _ in 0..100 {
-        let (_, v) = a.json("GET", "/api/nodes", None).await;
-        if v.as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["node_id"] == id_b.as_str() && n["online"] == true)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("peer never online");
-}
+mod net;
 
 impl N {
     fn at(&self, p: &str) -> PathBuf {
@@ -233,7 +37,7 @@ impl N {
     }
 
     async fn entry(&self, p: &str) -> Value {
-        let v = self.ok("GET", "/api/public", None).await;
+        let v = self.ok("GET", "/api/spaces/public", None).await;
         let l = v["entries"].as_array().unwrap();
         l.iter()
             .find(|e| e["path"] == p)
@@ -251,7 +55,7 @@ impl N {
         }
         panic!(
             "{p} has no version: {}",
-            self.ok("GET", "/api/public", None).await
+            self.ok("GET", "/api/spaces/public", None).await
         );
     }
 
@@ -262,7 +66,7 @@ impl N {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let l = self.ok("GET", "/api/public", None).await;
+        let l = self.ok("GET", "/api/spaces/public", None).await;
         panic!("{p} is {:?}, not {want:?}: {l}", self.text(p));
     }
 }
@@ -275,7 +79,7 @@ impl N {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let l = self.ok("GET", "/api/public", None).await;
+        let l = self.ok("GET", "/api/spaces/public", None).await;
         panic!("{p} is still there: {l}");
     }
 }
@@ -318,7 +122,7 @@ async fn changes_made_by_programs_reach_the_other_device() {
 
     // the version before
     let v = a
-        .ok("GET", "/api/public/versions?path=papers/n.txt", None)
+        .ok("GET", "/api/spaces/public/versions?path=papers/n.txt", None)
         .await;
     let v = v.as_array().unwrap();
     assert_eq!(v.len(), 2, "{v:?}");
@@ -328,11 +132,13 @@ async fn changes_made_by_programs_reach_the_other_device() {
     );
     assert_eq!(v[1]["available"], true);
     let back = json!({"versions": [v[1]["version"]], "onto": {"path": "papers/n.txt", "version": v[0]["version"]}});
-    a.ok("POST", "/api/public/restore", Some(back.clone()))
+    a.ok("POST", "/api/spaces/public/restore", Some(back.clone()))
         .await;
     b.has_text("papers/n.txt", Some("one")).await;
     // what the user saw is no longer there
-    let (s, _) = a.json("POST", "/api/public/restore", Some(back)).await;
+    let (s, _) = a
+        .json("POST", "/api/spaces/public/restore", Some(back))
+        .await;
     assert_eq!(s, StatusCode::CONFLICT);
 }
 
@@ -353,7 +159,7 @@ async fn delete_everywhere_reaches_a_device_that_was_away() {
         dir,
     } = b;
     drop((app, _node, hub));
-    a.ok("DELETE", "/api/public?path=d", None).await;
+    a.ok("DELETE", "/api/spaces/public?path=d", None).await;
     assert!(!a.at("d").exists());
     let b = start_in(&url, "beta", NodeOpts::default(), dir).await;
     b.has_text("d/x.txt", None).await;
@@ -362,7 +168,7 @@ async fn delete_everywhere_reaches_a_device_that_was_away() {
     assert_eq!(a.entry("d/x.txt").await, Value::Null);
 
     // one row for the folder, on both
-    let l = b.ok("GET", "/api/public/deleted", None).await;
+    let l = b.ok("GET", "/api/spaces/public/deleted", None).await;
     assert_eq!(l.as_array().unwrap().len(), 1, "{l}");
     assert_eq!(
         (&l[0]["path"], &l[0]["files"], &l[0]["available"]),
@@ -371,7 +177,7 @@ async fn delete_everywhere_reaches_a_device_that_was_away() {
     let days = l[0]["left"].as_u64().unwrap() / 86_400_000;
     assert!((29..=30).contains(&days), "{l}");
     let all = json!({"versions": l[0]["versions"]});
-    b.ok("POST", "/api/public/restore", Some(all)).await;
+    b.ok("POST", "/api/spaces/public/restore", Some(all)).await;
     b.has_text("d/x.txt", Some("x")).await;
     until(&a, "d/y.txt", |e| e["path"] == "d/y.txt").await;
 }
@@ -408,7 +214,7 @@ async fn first_start_with_files_on_both_keeps_all() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("{}", a.ok("GET", "/api/public", None).await);
+    panic!("{}", a.ok("GET", "/api/spaces/public", None).await);
 }
 
 #[tokio::test]
@@ -417,7 +223,7 @@ async fn a_storage_device_keeps_public_and_the_last_copy_stays() {
     a.put("n.txt", "one");
     let v = a.version("n.txt").await;
     let remove = |v: &str| Some(json!({"path": "n.txt", "version": v}));
-    let r = a.ok("POST", "/api/public/remove", remove(&v)).await;
+    let r = a.ok("POST", "/api/spaces/public/remove", remove(&v)).await;
     assert_eq!(r["kept"], 1, "nobody else has it");
     assert_eq!(a.text("n.txt").as_deref(), Some("one"));
 
@@ -441,7 +247,9 @@ async fn a_storage_device_keeps_public_and_the_last_copy_stays() {
     );
     assert!(s["free"].as_u64().unwrap() > 0);
     // the storage device itself cannot let go
-    let (st, e) = b.json("POST", "/api/public/remove", remove(&v)).await;
+    let (st, e) = b
+        .json("POST", "/api/spaces/public/remove", remove(&v))
+        .await;
     assert_eq!(
         (st, &e["error"]),
         (
@@ -449,7 +257,7 @@ async fn a_storage_device_keeps_public_and_the_last_copy_stays() {
             &json!("this device keeps every Public file")
         )
     );
-    let r = a.ok("POST", "/api/public/remove", remove(&v)).await;
+    let r = a.ok("POST", "/api/spaces/public/remove", remove(&v)).await;
     assert_eq!(r["kept"], 0);
     assert_eq!(a.text("n.txt"), None);
     let e = a.entry("n.txt").await;

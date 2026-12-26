@@ -1,63 +1,9 @@
-//! Share pulls and the public files auto-sync, over tunneled requests.
+//! Public files of devices with an older Octo, over tunneled requests.
 use super::*;
 
-// ---------------------------------------------------------------- share pulls
-
 pub(super) const SYNC_EVERY: Duration = Duration::from_secs(60);
-const HINT_DEBOUNCE: Duration = Duration::from_secs(1);
-pub(super) const MAX_MANIFEST: usize = 32 * 1024 * 1024;
-const SYNC_RETRIES: u32 = 6;
+const MAX_LIST: usize = 32 * 1024 * 1024;
 pub(super) const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
-
-pub(super) async fn debounce_hints(sh: Arc<Shared>) {
-    loop {
-        sh.hint.notified().await;
-        tokio::time::sleep(HINT_DEBOUNCE).await;
-        let _ = sh.cmd.send(Cmd::Hint).await;
-    }
-}
-
-/// Starts a share pull from `peer` (full members only) unless one is running; then it runs
-/// once more.
-pub(super) fn trigger_sync(sh: &Arc<Shared>, peer: NodeId) {
-    if !sh.in_private(&peer) {
-        return;
-    }
-    {
-        let mut g = sh.sync.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = g.entry(peer).or_default();
-        if slot.running {
-            slot.dirty = true;
-            return;
-        }
-        slot.running = true;
-    }
-    let sh2 = sh.clone();
-    sh.spawn(async move {
-        let sh = sh2;
-        let mut failures = 0u32;
-        loop {
-            let ok = shares::shares_once(&sh, peer).await.is_some();
-            // A failed run (session churn, peer restarting) is retried with backoff.
-            let retry = !ok && failures < SYNC_RETRIES;
-            if retry {
-                tokio::time::sleep(Duration::from_secs(1 << failures.min(4))).await;
-                failures += 1;
-            } else {
-                failures = 0;
-            }
-            let mut g = sh.sync.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = g.entry(peer).or_default();
-            let full = sh.in_private(&peer);
-            if full && (retry || slot.dirty) {
-                slot.dirty = false;
-            } else {
-                *slot = SyncSlot::default();
-                return;
-            }
-        }
-    });
-}
 
 // ---------------------------------------------------------------- public files auto-sync
 
@@ -78,7 +24,7 @@ pub(super) async fn pull_from_older(sh: &Arc<Shared>, peer: NodeId) {
     if !sh.net().public_sync || sh.hub.files().public_moving() {
         return; // paused: the next round after the move fetches into the new folder
     }
-    let Some(list) = peer_get(sh, peer, "/api/files/public", MAX_MANIFEST).await else {
+    let Some(list) = peer_get(sh, peer, "/api/files/public", MAX_LIST).await else {
         return;
     };
     let Ok(remote) = serde_json::from_slice::<Vec<RemoteEntry>>(&list) else {
@@ -152,12 +98,7 @@ pub(super) async fn pull_from_older(sh: &Arc<Shared>, peer: NodeId) {
 }
 
 /// GET `uri` on `peer` through the tunnel; the body is capped at `cap` bytes. `None` unless 200.
-pub(super) async fn peer_get(
-    sh: &Arc<Shared>,
-    peer: NodeId,
-    uri: &str,
-    cap: usize,
-) -> Option<Vec<u8>> {
+async fn peer_get(sh: &Arc<Shared>, peer: NodeId, uri: &str, cap: usize) -> Option<Vec<u8>> {
     let (stream, link) = sh.open(peer).await.ok()?;
     let r = read_response(sh, &peer, stream, uri, cap).await;
     if matches!(r, Err(true)) {

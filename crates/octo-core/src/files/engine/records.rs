@@ -260,7 +260,7 @@ impl Records {
     }
 
     /// Versions by content, folders left out.
-    pub(super) fn by_hash(&self) -> HashMap<&str, Vec<Ref>> {
+    pub fn by_hash(&self) -> HashMap<&str, Vec<Ref>> {
         let mut out: HashMap<&str, Vec<Ref>> = HashMap::new();
         for (r, v) in self.versions().filter(|(_, v)| !v.is_dir()) {
             out.entry(&v.hash).or_default().push(r);

@@ -25,10 +25,12 @@ pub struct TunnelReq<'a> {
 }
 
 /// Routes reachable through the tunnel (allow-list by first path segment after `/api/`):
-/// threads (incl. messages, cancel, run state), providers (incl. models), files, import, sync,
-/// ssh (only for [`Action::RemoteShell`]), and `POST /api/shares/{id}/files/{fid}/fetch`. Everything else (settings, pairing, nodes,
-/// other `/api/shares/*` routes, unknown paths) is denied, so new routes are private by default.
-const TUNNEL_ROUTES: [&str; 6] = ["threads", "providers", "files", "import", "sync", "ssh"];
+/// threads (incl. messages, cancel, run state), providers (incl. models), files, import and ssh
+/// (only for [`Action::RemoteShell`]). Everything else (settings, pairing, nodes, unknown paths)
+/// is denied, so new routes are private by default. What devices tell each other about files
+/// (`/api/public-sync/`, `/api/private-sync/`, `/api/sync/private-store/`) does not come here: the
+/// node answers it itself, each with its own check.
+const TUNNEL_ROUTES: [&str; 5] = ["threads", "providers", "files", "import", "ssh"];
 
 /// Path segments after `/api/` (query dropped); empty if the path is not under `/api/`.
 fn segments(path: &str) -> Vec<&str> {
@@ -36,12 +38,6 @@ fn segments(path: &str) -> Vec<&str> {
     p.strip_prefix("/api/")
         .map(|r| r.split('/').collect())
         .unwrap_or_default()
-}
-
-/// True when `path` addresses `/api/threads/{id}/messages`.
-pub fn is_thread_messages(path: &str) -> bool {
-    let seg = segments(path);
-    matches!(seg.as_slice(), ["threads", id, "messages"] if !id.is_empty())
 }
 
 /// True for a file upload (`POST /api/files/{space}`): its body is streamed through the
@@ -63,46 +59,12 @@ pub fn port_stream<'a>(method: &str, path: &'a str) -> Option<(&'a str, u16)> {
     }
 }
 
-/// Collects every share unit id referenced in `attachments` of a `POST /api/threads/{id}/messages`
-/// JSON body. Fails closed (`None`) if the body is not a JSON object, `attachments` is present and
-/// not an array, or any attachment's `unit` field is not null/string.
-pub fn message_share_units(body: &[u8]) -> Option<Vec<String>> {
-    let v: Value = serde_json::from_slice(body).ok()?;
-    if !v.is_object() {
-        return None;
-    }
-    let Some(atts) = v.get("attachments") else {
-        return Some(Vec::new());
-    };
-    let items = atts.as_array()?;
-    let mut units = Vec::new();
-    for item in items {
-        let obj = item.as_object()?;
-        match obj.get("unit") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(u)) => units.push(u.clone()),
-            Some(_) => return None,
-        }
-    }
-    Some(units)
-}
-
-/// Share unit id when `uri` is `/api/shares/{id}/files/{fid}/fetch`.
-pub fn share_fetch_unit(uri: &str) -> Option<&str> {
-    let seg = segments(uri);
-    match seg.as_slice() {
-        ["shares", id, "files", fid, "fetch"] if !id.is_empty() && !fid.is_empty() => Some(id),
-        _ => None,
-    }
-}
-
 /// Whether the tunnel exposes this path at all. Percent-escapes are refused outright: the
 /// private-space checks below compare raw segments, so `/api/files/%70rivate` must never reach
 /// a router that decodes it.
 pub fn path_allowed(uri: &str) -> bool {
     let seg = segments(uri);
-    let route_ok =
-        seg.first().is_some_and(|f| TUNNEL_ROUTES.contains(f)) || share_fetch_unit(uri).is_some();
+    let route_ok = seg.first().is_some_and(|f| TUNNEL_ROUTES.contains(f));
     route_ok
         && seg
             .iter()
@@ -113,17 +75,9 @@ fn is_cli(p: ProviderKind) -> bool {
     !p.is_http()
 }
 
-/// What a tunneled request does here, as the actions [`authorize`] decides on. An empty list
-/// means the tunnel never serves it (other `/api/shares/*` routes).
+/// What a tunneled request does here, as the actions [`authorize`] decides on.
 pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
     let seg = segments(req.path);
-    if seg.first() == Some(&"shares") {
-        return if req.method == "POST" && share_fetch_unit(req.path).is_some() {
-            vec![Action::ReadPrivate]
-        } else {
-            Vec::new()
-        };
-    }
     if seg.first() == Some(&"ssh") {
         return vec![Action::RemoteShell];
     }
@@ -148,8 +102,7 @@ pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
         out.push(Action::RunAgent);
     }
     let private_files = seg.first() == Some(&"files") && seg.get(1) == Some(&"private");
-    let sync = seg.first() == Some(&"sync");
-    if private_files || sync || req.thread_space == Some(Space::Private) || req.body_private {
+    if private_files || req.thread_space == Some(Space::Private) || req.body_private {
         out.push(if read {
             Action::ReadPrivate
         } else {

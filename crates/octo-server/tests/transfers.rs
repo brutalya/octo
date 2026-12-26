@@ -538,15 +538,15 @@ async fn a_cut_transfer_never_joins_two_versions_of_a_file() {
         w.up.send_replace(true);
         let last = a.settle(&id).await.pop().unwrap();
         let (s, got) = a.raw(&format!("{uri}/content?path=big.bin")).await;
-        if space == "private" {
-            assert_eq!(last["state"], "failed", "{last}");
-            assert_eq!(last["reason"], "the file changed on beta", "{last}");
-            assert_eq!(s, StatusCode::NOT_FOUND);
-        } else {
-            // the version asked for is still kept on beta, so it comes whole
-            assert_eq!(last["state"], "done", "{last}");
-            assert!(s == StatusCode::NOT_FOUND || got == old || got == new);
-        }
+        // the version asked for is still kept on beta, so it comes whole
+        assert_eq!(last["state"], "done", "{space}: {last}");
+        assert!(
+            // listed, or not yet, but the new version was not asked for
+            [StatusCode::NOT_FOUND, StatusCode::CONFLICT].contains(&s) || got == old || got == new,
+            "{space}: {s} {} bytes {:?}",
+            got.len(),
+            String::from_utf8_lossy(&got[..got.len().min(200)])
+        );
         assert_eq!(leftovers(a.dir.path()), Vec::<PathBuf>::new());
     }
 }

@@ -342,7 +342,7 @@ impl Node {
         // Its recovery key before any member's word on it.
         self.sh.sync_recovery();
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
-        self.sh.vault_wake.notify_one();
+        self.sh.stores.wake.notify_one();
         Ok(via)
     }
 }

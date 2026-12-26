@@ -25,7 +25,6 @@ pub(super) enum Caller {
     /// This node itself (`/api/nodes/<own id>/...`): no trust restrictions.
     Local,
     Member {
-        id: NodeId,
         access: access::Caller,
     },
 }
@@ -44,7 +43,7 @@ pub(super) async fn dispatch(
                 agents: true,
                 private_files: true,
             },
-            Caller::Member { access, .. } => AccessView {
+            Caller::Member { access } => AccessView {
                 agents: access::authorize(access, Action::RunAgent),
                 private_files: access::authorize(access, Action::ReadPrivate),
             },
@@ -70,7 +69,7 @@ pub(super) async fn dispatch(
     };
     let access = match caller {
         Caller::Local => access::Caller::LOCAL,
-        Caller::Member { id: peer, access } => {
+        Caller::Member { access } => {
             // Fail closed: if the thread cannot be looked up, nothing is decided from a guess.
             let meta = match policy::thread_id(&head.uri) {
                 Some(id) => {
@@ -100,28 +99,6 @@ pub(super) async fn dispatch(
             };
             if !policy::tunnel_allows_caller(access, &req) {
                 return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
-            }
-            let mut required_units = Vec::new();
-            if let Some(unit_id) = policy::share_fetch_unit(&head.uri) {
-                required_units.push(unit_id.to_owned());
-            }
-            if head.method == "POST" && policy::is_thread_messages(&head.uri) {
-                let Some(units) = policy::message_share_units(&bytes) else {
-                    return reply(StatusCode::FORBIDDEN, "not a member of this share");
-                };
-                required_units.extend(units);
-            }
-            if !required_units.is_empty() {
-                let caller = peer.to_string();
-                let peers = sh.peers();
-                let ok = sh.shares().is_ok_and(|s| {
-                    required_units
-                        .iter()
-                        .all(|u| s.is_effective_member(u, &caller, &peers))
-                });
-                if !ok {
-                    return reply(StatusCode::FORBIDDEN, "not a member of this share");
-                }
             }
             access
         }
@@ -195,16 +172,14 @@ pub(super) async fn serve_stream(sh: Arc<Shared>, peer: NodeId, stream: Stream) 
         port_stream::serve(&sh, peer, f, host, port).await;
         return;
     }
-    if (policy::is_upload(&head.method, &head.uri) && !shares::is_share_route(&head.uri))
-        || vault::streams(&head)
-    {
+    if policy::is_upload(&head.method, &head.uri) || storage::streams(&head) {
         // The body streams into the handler while it arrives; the answer may go out first.
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
         let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
         let w = f.writer();
         let pump = async {
-            // Owns the sender, so the body ends when the member's request does (a vault upload
-            // reads to the end; a multipart upload knows its end from the body itself).
+            // Owns the sender, so the body ends when the member's request does (an upload to
+            // the store reads to the end; a multipart upload knows its end from the body itself).
             let tx = tx;
             loop {
                 match f.next_body().await {
@@ -263,15 +238,13 @@ async fn respond(
 ) {
     let was_full = matches!(
         caller,
-        Caller::Member { access, .. } if access::authorize(access, Action::ReadPrivate)
+        Caller::Member { access } if access::authorize(access, Action::ReadPrivate)
     );
     let (method, uri) = (head.method.clone(), head.uri.clone());
-    let resp = if vault::is_vault_route(&head.uri) {
-        vault::serve_vault(sh, peer, &head, body).await
-    } else if files::is_route(&head.uri) {
-        files::serve(sh, peer, &head, body).await
-    } else if shares::is_share_route(&head.uri) {
-        shares::serve_share(sh, peer, &head).await
+    let resp = if storage::is_route(&head.uri) {
+        storage::serve(sh, peer, &head, body).await
+    } else if let Some(space) = files::route(&head.uri) {
+        files::serve(sh, peer, space, &head, body).await
     } else {
         dispatch(sh, caller, head, body).await
     };

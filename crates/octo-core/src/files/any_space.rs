@@ -1,7 +1,7 @@
 //! Both spaces as one: what devices tell each other and what the user does is the same for
 //! Public and Private.
 use super::FilesError;
-use super::engine::{Ask, Fetch, Ref};
+use super::engine::{Ask, Fetch, Purge, Records, Ref, Storage};
 use super::private::BlobReader;
 use super::private_space::PrivateSpace;
 use super::public::PublicFiles;
@@ -31,6 +31,47 @@ impl AnySpace<'_> {
                 let (size, r) = p.content_from(hash, &pick)?;
                 Ok((size, pick(size), r))
             }
+        }
+    }
+
+    /// Whether the content the list shows at `path` is a file on this device.
+    pub fn shown_here(&self, path: &str) -> Result<bool, FilesError> {
+        match self {
+            Self::Public(s, d) => Ok(s.local(d, path)?.is_some()),
+            Self::Private(p) => Ok(p.size(path).is_ok()),
+        }
+    }
+
+    /// See [`PrivateSpace::merge_storage`]; only Private is kept sealed.
+    pub fn merge_storage(
+        &self,
+        others: &[Records],
+        s: &Storage,
+        id_of: &dyn Fn(&str) -> String,
+        still: &dyn Fn() -> bool,
+    ) -> Result<bool, FilesError> {
+        match self {
+            Self::Public(..) => Err(FilesError::Invalid),
+            Self::Private(p) => p.merge_storage(others, s, id_of, still),
+        }
+    }
+
+    /// See [`PrivateSpace::storage_work`].
+    pub fn storage_work(
+        &self,
+        s: &Storage,
+        id_of: &dyn Fn(&str) -> String,
+    ) -> Result<(Vec<Fetch>, Vec<Purge>), FilesError> {
+        match self {
+            Self::Public(..) => Err(FilesError::Invalid),
+            Self::Private(p) => Ok(p.storage_work(s, id_of)),
+        }
+    }
+
+    pub fn rev_above(&self, rev: u64) -> Result<(), FilesError> {
+        match self {
+            Self::Public(..) => Err(FilesError::Invalid),
+            Self::Private(p) => p.rev_above(rev),
         }
     }
 

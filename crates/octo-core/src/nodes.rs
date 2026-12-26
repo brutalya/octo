@@ -68,19 +68,7 @@ pub struct NodeInfo {
     pub stores: Option<bool>,
 }
 
-/// Where the upload of one device to a storage device stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum UploadState {
-    /// The storage device has everything.
-    UpToDate,
-    Uploading,
-    /// It stands still; `StorageOwner::reason` says why, if known.
-    Waiting,
-}
-
-/// Why an upload waits.
+/// Why this device cannot bring a storage device up to date now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -91,32 +79,12 @@ pub enum WaitReason {
     NoSpace,
     /// It has not heard yet that it stores, or that this device has access.
     NotReady,
-    /// Its version cannot store next to full access.
+    /// It runs an older Octo, which cannot store the common Private.
     OldVersion,
     /// The network has no recovery phrase yet.
     NoPhrase,
     /// Something else went wrong; tried again.
     Error,
-}
-
-/// One device whose Private a storage device keeps.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct StorageOwner {
-    pub node_id: String,
-    /// `null` for a device that is not in the network (any more).
-    pub name: Option<String>,
-    pub is_self: bool,
-    pub state: UploadState,
-    /// Known only for the upload of the device that is asked.
-    pub reason: Option<WaitReason>,
-    #[ts(type = "number")]
-    pub bytes_done: u64,
-    #[ts(type = "number")]
-    pub bytes_total: u64,
-    /// When the storage device last had everything (Unix ms).
-    #[ts(type = "number | null")]
-    pub up_to_date_at: Option<u64>,
 }
 
 /// The Private storage of a device.
@@ -125,24 +93,28 @@ pub struct StorageOwner {
 pub struct StorageView {
     /// Turned on, as this device last heard.
     pub on: bool,
-    /// The device answered: without it `used` and `free` are unknown and `owners` is only
-    /// what this device knows of its own upload.
+    /// The device answered: else `used` and `free` are unknown.
     pub reachable: bool,
-    /// It answered, but runs an older Octo, which deletes what it stores when storage is turned
-    /// off.
+    /// It runs an older Octo, which cannot store the common Private.
     pub old_version: bool,
-    /// Bytes the stored files take there, and bytes free on that disk.
+    /// Bytes the sealed files take there, and bytes free on that disk.
     #[ts(type = "number | null")]
     pub used: Option<u64>,
     #[ts(type = "number | null")]
     pub free: Option<u64>,
-    pub owners: Vec<StorageOwner>,
+    /// Bytes it has, and bytes of everything a storage device keeps.
+    #[ts(type = "number")]
+    pub done: u64,
+    #[ts(type = "number")]
+    pub total: u64,
+    /// Why this device cannot send it what is missing, if so.
+    pub waits: Option<WaitReason>,
 }
 
-/// A line of the Public list.
+/// A line of the list of a space.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct PublicEntry {
+pub struct SpaceEntry {
     pub path: String,
     pub kind: FileKind,
     #[ts(type = "number")]
@@ -159,10 +131,10 @@ pub struct PublicEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct PublicList {
+pub struct SpaceList {
     /// False while the folder of this device is away (an unplugged drive).
     pub available: bool,
-    pub entries: Vec<PublicEntry>,
+    pub entries: Vec<SpaceEntry>,
     /// Ids of the members with an older Octo, whose files come from their own list.
     pub older: Vec<String>,
 }

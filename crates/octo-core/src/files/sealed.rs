@@ -111,7 +111,7 @@ impl SealedStore {
         }
     }
 
-    fn blob(&self, id: &str) -> PathBuf {
+    pub(super) fn blob(&self, id: &str) -> PathBuf {
         self.root.join("blobs").join(id)
     }
 
@@ -226,12 +226,48 @@ impl SealedStore {
             return Err(FilesError::Invalid);
         }
         self.put(&self.blob(id), src, size)?;
+        self.took(id)
+    }
+
+    fn took(&self, id: &str) -> Result<(), FilesError> {
         self.with(|s| {
             // purged by another device while it came
             if !self.blob(id).is_file() {
                 return Err(FilesError::Busy);
             }
             s.stored(id, now_ms());
+            Ok(())
+        })
+    }
+
+    /// Seals content of this device and keeps it.
+    pub fn seal_blob(
+        &self,
+        keys: &SealKeys,
+        id: &str,
+        src: &mut dyn Read,
+    ) -> Result<(), FilesError> {
+        let dir = self.root.join("blobs");
+        fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!("{}.part", uuid::Uuid::new_v4().simple()));
+        let mut write = || -> Result<(), FilesError> {
+            let mut e = keys.seal(id, crate::fsutil::create_new_private(&tmp)?)?;
+            io::copy(src, &mut e).map_err(super::private::stream_err)?;
+            e.finish()?.sync_all()?;
+            Ok(fs::rename(&tmp, self.blob(id))?)
+        };
+        let r = write();
+        if r.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        r?;
+        self.took(id)
+    }
+
+    /// The state no longer counts on `ids`.
+    pub(super) fn lose(&self, ids: &[String]) -> Result<(), FilesError> {
+        self.with(|s| {
+            s.lost(ids, now_ms());
             Ok(())
         })
     }

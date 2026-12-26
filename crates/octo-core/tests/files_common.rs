@@ -166,7 +166,7 @@ macro_rules! common_tests {
 
 enum Store {
     Public(PublicFiles),
-    Private(PrivateFiles),
+    Private(Box<PrivateFiles>),
 }
 
 macro_rules! delegate {
@@ -191,6 +191,6 @@ delegate! {
 common_tests!(public, |root| Store::Public(
     PublicFiles::open(root).unwrap()
 ));
-common_tests!(private, |root| Store::Private(
+common_tests!(private, |root| Store::Private(Box::new(
     PrivateFiles::open(root, Key::from_bytes([3u8; 32])).unwrap()
-));
+)));
