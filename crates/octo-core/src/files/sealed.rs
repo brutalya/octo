@@ -1,0 +1,498 @@
+//! Private on a storage device that cannot read it (`docs/files.md`): content and records
+//! sealed by devices with access, under keys derived from the master key. The storage device
+//! sees sizes, counts and which device wrote records; ids of content are keyed, so it cannot
+//! test a guess either.
+//!
+//! On its disk: `state.json` ([`Storage`], without the records themselves), `blobs/<id>` and
+//! `records/<device>.<rev>`. Files are written before the state that mentions them and deleted
+//! after the state that does not.
+use super::FilesError;
+use super::engine::{Changed, Purge, Records, Storage};
+use crate::crypto::Key;
+use crate::crypto::stream::{Decryptor, Encryptor};
+use crate::recovery::MasterKey;
+use blake2::{Blake2s256, Digest};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use zeroize::Zeroizing;
+
+/// Keys of what storage devices keep.
+pub struct SealKeys {
+    seal: Key,
+    ids: Zeroizing<[u8; 32]>,
+    /// Names the master key, so that content under another one is told apart.
+    pub key_id: String,
+}
+
+fn aad(what: &str, id: &str) -> Vec<u8> {
+    format!("octo-private-{what}-v1:{id}").into_bytes()
+}
+
+impl SealKeys {
+    pub fn from_master(m: &MasterKey) -> Self {
+        Self {
+            seal: Key::from_bytes(*m.derive(b"private-store-seal-v1")),
+            ids: m.derive(b"private-store-id-v1"),
+            key_id: m.id(),
+        }
+    }
+
+    /// The id content is kept under: 64 lowercase hex digits.
+    pub fn id_of(&self, hash: &str) -> String {
+        let mut h = Blake2s256::new();
+        h.update(b"octo-private-store-id-v1");
+        h.update(&self.ids[..]);
+        h.update(hash.as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn seal<W: Write>(&self, id: &str, w: W) -> io::Result<Encryptor<W>> {
+        Encryptor::new(&self.seal, &aad("content", id), w)
+    }
+
+    /// A read error of kind `InvalidData` means another key or id, or changed data.
+    pub fn open<R: Read>(&self, id: &str, r: R) -> io::Result<Decryptor<R>> {
+        Decryptor::new(&self.seal, &aad("content", id), r)
+    }
+
+    /// The records of `node`; bound to it and to `rev`, so that the storage device cannot pass
+    /// off old ones as new.
+    pub fn seal_records(&self, node: &str, rev: u64, r: &Records) -> Result<Vec<u8>, FilesError> {
+        let plain = Zeroizing::new(serde_json::to_vec(r).map_err(|_| FilesError::Serialize)?);
+        let ad = aad("records", &format!("{node}:{rev}"));
+        let mut e = Encryptor::new(&self.seal, &ad, vec![])?;
+        e.write_all(&plain)?;
+        Ok(e.finish()?)
+    }
+
+    pub fn open_records(&self, node: &str, rev: u64, b: &[u8]) -> Result<Records, FilesError> {
+        let ad = aad("records", &format!("{node}:{rev}"));
+        let mut plain = Zeroizing::new(vec![]);
+        Decryptor::new(&self.seal, &ad, b)
+            .and_then(|mut d| d.read_to_end(&mut plain))
+            .map_err(super::private::stream_err)?;
+        serde_json::from_slice(&plain).map_err(|_| FilesError::Corrupt)
+    }
+}
+
+/// What a storage device answers when asked what it has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Kept {
+    pub state: Storage,
+    /// Names the store: another one after it was deleted.
+    pub run: String,
+}
+
+pub struct SealedStore {
+    root: PathBuf,
+    me: String,
+    state: Mutex<Option<Kept>>,
+}
+
+pub fn is_id(s: &str) -> bool {
+    crate::shares::is_hash(s)
+}
+
+fn now_ms() -> u64 {
+    super::space::now_ms()
+}
+
+impl SealedStore {
+    /// `root` is made with the first thing stored.
+    pub fn new(root: &Path, me: &str) -> Self {
+        Self {
+            root: root.into(),
+            me: me.into(),
+            state: Mutex::new(None),
+        }
+    }
+
+    fn blob(&self, id: &str) -> PathBuf {
+        self.root.join("blobs").join(id)
+    }
+
+    fn records_at(&self, node: &str, rev: u64) -> PathBuf {
+        self.root.join("records").join(format!("{node}.{rev}"))
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Option<Kept>>, FilesError> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(self.load()?);
+        }
+        Ok(g)
+    }
+
+    fn load(&self) -> Result<Kept, FilesError> {
+        let mut k = match fs::read(self.root.join("state.json")) {
+            Ok(b) => serde_json::from_slice::<Kept>(&b).map_err(|e| {
+                eprintln!("octo: sealed Private: {e}");
+                FilesError::Corrupt
+            })?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Kept {
+                    state: Storage::new(&self.me),
+                    run: super::engine::new_id(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // devices send again what is gone
+        let contents = k.state.contents().iter();
+        let lost: Vec<String> = contents
+            .filter(|id| !self.blob(id).is_file())
+            .cloned()
+            .collect();
+        k.state.lost(&lost, now_ms());
+        self.sweep(&k)?;
+        Ok(k)
+    }
+
+    /// Removes what interrupted writes left, by a state that was read.
+    fn sweep(&self, k: &Kept) -> Result<(), FilesError> {
+        let list = |d: &str| match fs::read_dir(self.root.join(d)) {
+            Ok(rd) => Ok(rd.flatten().collect::<Vec<_>>()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e),
+        };
+        for e in list("blobs")? {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.ends_with(".part") || (is_id(&n) && !k.state.contents().contains(&n)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        for e in list("records")? {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let used = k.state.records().iter();
+            if !used.into_iter().any(|(d, r)| n == format!("{d}.{}", r.rev)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn save(&self, k: &Kept) -> Result<(), FilesError> {
+        let b = serde_json::to_vec(k).map_err(|_| FilesError::Serialize)?;
+        self.put(&self.root.join("state.json"), &mut &b[..], b.len() as u64)
+    }
+
+    /// Changes the state if it can be saved.
+    fn with<T, E: From<FilesError>>(
+        &self,
+        f: impl FnOnce(&mut Storage) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut g = self.lock()?;
+        let Some(k) = g.as_mut() else {
+            return Err(FilesError::Corrupt.into());
+        };
+        let mut next = k.clone();
+        let r = f(&mut next.state)?;
+        self.save(&next)?;
+        *k = next;
+        Ok(r)
+    }
+
+    /// Writes exactly `size` bytes to a temp file and renames it into place.
+    fn put(&self, at: &Path, src: &mut dyn Read, size: u64) -> Result<(), FilesError> {
+        let dir = at.parent().ok_or(FilesError::Invalid)?;
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("{}.part", uuid::Uuid::new_v4().simple()));
+        let mut write = || -> Result<(), FilesError> {
+            let mut f = crate::fsutil::create_new_private(&tmp)?;
+            let n = io::copy(&mut src.take(size.saturating_add(1)), &mut f)?;
+            if n != size {
+                return Err(FilesError::HashMismatch);
+            }
+            f.sync_all()?;
+            Ok(fs::rename(&tmp, at)?)
+        };
+        let r = write();
+        if r.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        r
+    }
+
+    pub fn kept(&self) -> Result<Kept, FilesError> {
+        self.lock()?.clone().ok_or(FilesError::Corrupt)
+    }
+
+    pub fn put_blob(&self, id: &str, src: &mut dyn Read, size: u64) -> Result<(), FilesError> {
+        if !is_id(id) {
+            return Err(FilesError::Invalid);
+        }
+        self.put(&self.blob(id), src, size)?;
+        self.with(|s| {
+            // purged by another device while it came
+            if !self.blob(id).is_file() {
+                return Err(FilesError::Busy);
+            }
+            s.stored(id, now_ms());
+            Ok(())
+        })
+    }
+
+    pub fn open_blob(&self, id: &str) -> Result<(u64, fs::File), FilesError> {
+        let g = self.lock()?;
+        if !is_id(id) || !g.as_ref().is_some_and(|k| k.state.contents().contains(id)) {
+            return Err(FilesError::NotFound);
+        }
+        let f = fs::File::open(self.blob(id)).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => FilesError::NotFound,
+            _ => e.into(),
+        })?;
+        Ok((f.metadata()?.len(), f))
+    }
+
+    /// Takes the records of `node`, which alone may write them. A newer revision that is here
+    /// is the answer.
+    pub fn put_records(
+        &self,
+        node: &str,
+        rev: u64,
+        src: &mut dyn Read,
+        size: u64,
+    ) -> Result<Result<(), u64>, FilesError> {
+        if !crate::shares::valid_node(node) {
+            return Err(FilesError::Invalid);
+        }
+        let have = |k: &Option<Kept>| {
+            let k = k.as_ref()?;
+            k.state.records().get(node).map(|r| r.rev)
+        };
+        let old = have(&*self.lock()?);
+        match old {
+            Some(r) if r > rev => return Ok(Err(r)),
+            Some(r) if r == rev => return Ok(Ok(())),
+            _ => {}
+        }
+        self.put(&self.records_at(node, rev), src, size)?;
+        let r = self.with(|s| Ok::<_, FilesError>(s.put_records(node, rev, vec![])))?;
+        // the one that is not mentioned any more
+        let gone = if r.is_ok() { old } else { Some(rev) };
+        if let Some(x) = gone {
+            let _ = fs::remove_file(self.records_at(node, x));
+        }
+        Ok(r)
+    }
+
+    /// The sealed records of `node` and their revision.
+    pub fn records(&self, node: &str) -> Result<(u64, Vec<u8>), FilesError> {
+        let g = self.lock()?;
+        let r = g.as_ref().and_then(|k| k.state.records().get(node));
+        let rev = r.ok_or(FilesError::NotFound)?.rev;
+        Ok((rev, fs::read(self.records_at(node, rev))?))
+    }
+
+    pub fn confirm(&self, id: &str, node: &str, rev: u64) -> Result<bool, FilesError> {
+        let on_disk = is_id(id) && self.blob(id).is_file();
+        let g = self.lock()?;
+        Ok(g.as_ref()
+            .is_some_and(|k| k.state.confirm(id, node, rev, on_disk)))
+    }
+
+    /// None: the records changed since `seen`, read them again.
+    pub fn purge(&self, what: &[Purge], seen: u64) -> Result<Option<()>, FilesError> {
+        let mut g = self.lock()?;
+        let k = g.as_mut().ok_or(FilesError::Corrupt)?;
+        let mut next = k.clone();
+        let Ok(gone) = next.state.purge(what, seen, now_ms()) else {
+            return Ok(None);
+        };
+        self.save(&next)?;
+        *k = next;
+        // under the lock: the same content may be coming again
+        for id in gone.iter().filter(|id| is_id(id)) {
+            let _ = fs::remove_file(self.blob(id));
+        }
+        Ok(Some(()))
+    }
+
+    pub fn forget_records(&self, node: &str, seen: u64) -> Result<Option<()>, FilesError> {
+        let rev = self.kept()?.state.records().get(node).map(|r| r.rev);
+        let r = self.with(|s| match s.forget_records(node, seen) {
+            Ok(()) => Ok(Some(())),
+            Err(Changed) => Ok::<_, FilesError>(None),
+        })?;
+        if let (Some(()), Some(rev)) = (r, rev) {
+            let _ = fs::remove_file(self.records_at(node, rev));
+        }
+        Ok(r)
+    }
+
+    /// Bytes it takes on the disk.
+    pub fn used(&self) -> Result<u64, FilesError> {
+        let k = self.kept()?;
+        let blobs = k.state.contents().iter().map(|id| self.blob(id));
+        let records = k.state.records().iter();
+        let records = records.map(|(n, r)| self.records_at(n, r.rev));
+        let len = |p: PathBuf| fs::metadata(p).map_or(0, |m| m.len());
+        Ok(blobs.chain(records).map(len).sum())
+    }
+
+    pub fn free(&self) -> Result<u64, FilesError> {
+        let there = self.root.ancestors().find(|d| d.is_dir());
+        Ok(fs4::available_space(there.unwrap_or(&self.root))?)
+    }
+
+    /// Deletes everything stored; the user asked for it.
+    pub fn clear(&self) -> Result<(), FilesError> {
+        let mut g = self.lock()?;
+        *g = None;
+        match fs::remove_dir_all(&self.root) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Revisions of the records here, by device.
+    pub fn revisions(&self) -> Result<BTreeMap<String, u64>, FilesError> {
+        let k = self.kept()?;
+        let r = k.state.records().iter();
+        Ok(r.map(|(n, r)| (n.clone(), r.rev)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(n: u8) -> SealKeys {
+        SealKeys::from_master(&MasterKey::from_hex(&format!("{n:02x}").repeat(32)).unwrap())
+    }
+
+    fn sealed(k: &SealKeys, id: &str, text: &str) -> Vec<u8> {
+        let mut e = k.seal(id, vec![]).unwrap();
+        e.write_all(text.as_bytes()).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn put(s: &SealedStore, k: &SealKeys, text: &str) -> String {
+        let id = k.id_of(&crate::files::private::content_hash(text.as_bytes()));
+        let b = sealed(k, &id, text);
+        s.put_blob(&id, &mut &b[..], b.len() as u64).unwrap();
+        id
+    }
+
+    #[test]
+    fn content_opens_only_with_its_key_and_id() {
+        let (a, b) = (keys(1), keys(2));
+        let x = sealed(&a, "x", "secret");
+        let read = |k: &SealKeys, id: &str| {
+            let mut out = String::new();
+            let r = k
+                .open(id, &x[..])
+                .and_then(|mut d| d.read_to_string(&mut out));
+            r.ok().map(|_| out)
+        };
+        assert_eq!(read(&a, "x").as_deref(), Some("secret"));
+        assert_eq!(read(&a, "y"), None);
+        assert_eq!(read(&b, "x"), None);
+        assert_ne!(a.id_of("h"), b.id_of("h"));
+        assert!(is_id(&a.id_of("h")));
+    }
+
+    #[test]
+    fn old_records_do_not_pass_for_new_ones() {
+        let k = keys(1);
+        let b = k.seal_records("aaaa", 1, &Records::default()).unwrap();
+        assert!(k.open_records("aaaa", 1, &b).is_ok());
+        assert!(k.open_records("aaaa", 2, &b).is_err());
+        assert!(k.open_records("bbbb", 1, &b).is_err());
+    }
+
+    #[test]
+    fn what_is_stored_survives_a_restart_and_leftovers_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store");
+        let s = SealedStore::new(&root, "cccc");
+        let k = keys(1);
+        let id = put(&s, &k, "one");
+        s.put_records("aaaa", 5, &mut &b"r5"[..], 2)
+            .unwrap()
+            .unwrap();
+        s.put_records("aaaa", 6, &mut &b"r6"[..], 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.put_records("aaaa", 4, &mut &b"r4"[..], 2).unwrap(),
+            Err(6)
+        );
+        fs::write(root.join("blobs/x.part"), "half").unwrap();
+        fs::write(root.join("blobs").join("f".repeat(64)), "nobody knows").unwrap();
+        let s = SealedStore::new(&root, "cccc");
+        assert_eq!(s.kept().unwrap().state.contents().len(), 1);
+        assert_eq!(s.records("aaaa").unwrap(), (6, b"r6".to_vec()));
+        assert_eq!(fs::read_dir(root.join("blobs")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 1);
+        assert!(s.confirm(&id, "aaaa", 6).unwrap());
+        assert!(!s.confirm(&id, "aaaa", 7).unwrap());
+        assert!(!s.confirm(&id, "bbbb", 1).unwrap());
+    }
+
+    #[test]
+    fn lost_content_is_not_claimed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        let id = put(&s, &keys(1), "one");
+        fs::remove_file(tmp.path().join("blobs").join(&id)).unwrap();
+        s.put_records("aaaa", 1, &mut &b"r"[..], 1)
+            .unwrap()
+            .unwrap();
+        assert!(!s.confirm(&id, "aaaa", 1).unwrap());
+        let s = SealedStore::new(tmp.path(), "cccc");
+        assert!(s.kept().unwrap().state.contents().is_empty());
+        assert!(matches!(s.open_blob(&id), Err(FilesError::NotFound)));
+    }
+
+    #[test]
+    fn a_purge_needs_the_records_as_they_are_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        let id = put(&s, &keys(1), "one");
+        let seen = s.kept().unwrap().state.rev();
+        s.put_records("aaaa", 1, &mut &b"r"[..], 1)
+            .unwrap()
+            .unwrap();
+        let what = [Purge {
+            id: id.clone(),
+            up_to: 9,
+        }];
+        assert_eq!(s.purge(&what, seen).unwrap(), None);
+        assert!(s.open_blob(&id).is_ok());
+        let seen = s.kept().unwrap().state.rev();
+        assert_eq!(s.purge(&what, seen).unwrap(), Some(()));
+        assert!(s.open_blob(&id).is_err());
+        assert_eq!(fs::read_dir(tmp.path().join("blobs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cut_or_too_long_uploads_and_bad_names_leave_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        let id = "a".repeat(64);
+        assert!(s.put_blob(&id, &mut &b"short"[..], 9).is_err());
+        assert!(s.put_blob(&id, &mut &b"too long"[..], 3).is_err());
+        assert!(s.put_blob("../../x", &mut &b"x"[..], 1).is_err());
+        assert!(s.put_records("../x", 1, &mut &b"x"[..], 1).is_err());
+        assert!(s.open_blob("../state.json").is_err());
+        assert!(s.kept().unwrap().state.contents().is_empty());
+        assert_eq!(fs::read_dir(tmp.path().join("blobs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cleared_it_is_another_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(&tmp.path().join("s"), "cccc");
+        put(&s, &keys(1), "one");
+        let run = s.kept().unwrap().run;
+        s.clear().unwrap();
+        assert!(!tmp.path().join("s").exists());
+        let k = s.kept().unwrap();
+        assert!(k.run != run && k.state.contents().is_empty());
+    }
+}

@@ -7,6 +7,7 @@ pub mod private;
 pub mod private_space;
 pub mod public;
 pub mod root;
+pub mod sealed;
 pub mod space;
 
 use crate::crypto::{CryptoError, Key};
