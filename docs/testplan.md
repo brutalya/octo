@@ -146,7 +146,7 @@ Spec: [files.md](files.md) "Private as built". A, B `full`; C and D without acce
 | H7 | Remove from this device on A with the only other copy on B, then on B | A: removed; B: refused (the last copy), unless C stores it |
 | H8 | Turn C's storage off; A off; B Gets a file only C and A have | Listed, and B gets it. `GET /api/storage/<C>/only` names what only C has; `DELETE /api/storage/<C>` empties it, 409 while storage is on |
 | H9 | Take access from B; then give it again | B: L empty of the others' files, its own stay; nothing new reaches it. With access again both lists are equal |
-| H10 | Give C access, then take it with storage on | C lists and opens everything; afterwards it lists nothing, and what it had is sealed in its store (H3 works) |
+| H10 | Give C access, then take it with storage on | C lists and opens everything; afterwards it keeps listing what it had then (rule 5: access changes delete nothing) and hears of nothing new, and what it had is sealed in its store (H3 works) |
 | H11 | Older data: start with v0.2.27 (`OCTO_BIN`), A and B `full`, Private files, a shared folder and a shared file, C with a vault; then this build on all | Every Private and shared file is in L of A and B with the same SHA, without a question; C's `<data>/vault` unchanged (file list and SHA), and H3 works with new uploads |
 | H12 | Kill A with `SIGKILL` at random moments of the first start of H11, five times | Nothing missing in the end, nothing twice |
 | H13 | Fill C's disk to the reserve (or `OCTO` data dir on a small loop device) | The card says no space left; it goes on once there is room |
