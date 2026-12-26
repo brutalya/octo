@@ -1,7 +1,10 @@
+mod changes;
 pub mod engine;
+mod move_in;
 pub mod net_settings;
 pub mod path;
 pub mod private;
+pub mod private_space;
 pub mod public;
 pub mod root;
 pub mod space;
@@ -98,6 +101,9 @@ pub enum FilesError {
     /// The content is not here yet, or another device relies on this copy.
     #[error("the file is in use, try again")]
     Busy,
+    /// In the list, but only other devices have the content.
+    #[error("the file is not on this device")]
+    NotHere,
     #[error("this device keeps every Public file")]
     KeepsAll,
 }

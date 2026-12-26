@@ -7,9 +7,10 @@
 //!
 //! State is one file, `<data>/files/public.json`, written before anything that relies on it is
 //! sent or deleted. After a crash the next scan finds what was under way.
+use super::changes::Journal;
 use super::engine::{
-    Ask, Content, Engine, EngineError, Fetch, Found, Holding, Item, NameRules, Net, Records, Ref,
-    Removal, Scan, fold_case, items, local_paths, new_id,
+    Ask, Content, Engine, EngineError, Fetch, Found, Item, NameRules, Net, Ref, Removal, Scan,
+    fold_case, items, local_paths, new_id,
 };
 use super::path::normalize;
 use super::private::Hasher;
@@ -25,6 +26,7 @@ use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
+pub use super::changes::{Changes, HoldingStep, Since};
 pub use super::root::KEPT_DIR;
 
 /// In [`KEPT_DIR`]: says that this is the folder the state is about, not an empty mount point
@@ -43,9 +45,6 @@ const HAND_OVER: Duration = Duration::from_secs(5);
 
 /// The time the engine counts is saved at least this often.
 const SAVE_EVERY: Duration = Duration::from_secs(3600);
-
-/// Bytes of entries in one [`Changes`].
-const CHANGES_BYTES: usize = 8 * 1024 * 1024;
 
 /// A file on the disk as last seen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,182 +161,6 @@ pub struct Old {
     pub deleted: Option<(String, u64)>,
 }
 
-/// What a device says it has, whole or as a step from the state `base`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HoldingStep {
-    pub node: String,
-    pub seq: u64,
-    pub base: Option<u64>,
-    pub add: BTreeSet<String>,
-    pub remove: BTreeSet<String>,
-    pub leaving: BTreeSet<String>,
-}
-
-/// What another device knows already.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Since {
-    /// [`Changes::run`] and [`Changes::upto`] of the last answer.
-    pub run: String,
-    pub upto: u64,
-    /// The `seq` of every holding it has.
-    pub holdings: BTreeMap<String, u64>,
-}
-
-/// Records that changed since then.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Changes {
-    pub run: String,
-    pub upto: u64,
-    /// There is more: ask again with this `upto`.
-    pub more: bool,
-    pub records: Records,
-    pub holdings: Vec<HoldingStep>,
-}
-
-/// Steps kept for each device to answer [`Since`] with.
-const STEPS: usize = 64;
-
-/// What changed since this process started, so that devices ask only for that. Lives in memory:
-/// after a restart they read everything once.
-struct Journal {
-    run: String,
-    next: u64,
-    /// The versions, and the number of deletions and of what those cover, by entry.
-    prints: HashMap<String, (u64, usize, usize)>,
-    changed: HashMap<String, u64>,
-    order: BTreeMap<u64, String>,
-    last: BTreeMap<String, Holding>,
-    steps: HashMap<String, Vec<HoldingStep>>,
-}
-
-impl Journal {
-    fn new() -> Self {
-        Self {
-            run: new_id(),
-            next: 1,
-            prints: HashMap::new(),
-            changed: HashMap::new(),
-            order: BTreeMap::new(),
-            last: BTreeMap::new(),
-            steps: HashMap::new(),
-        }
-    }
-
-    fn note(&mut self, r: &Records) {
-        for (id, e) in &r.entries {
-            let seen = e.deletions.iter().map(|d| d.seen.len()).sum();
-            // a version can be replaced by another one with its stamp
-            let mut h = std::hash::DefaultHasher::new();
-            e.versions.iter().for_each(|v| v.print(&mut h));
-            let print = (std::hash::Hasher::finish(&h), e.deletions.len(), seen);
-            if self.prints.get(id) == Some(&print) {
-                continue;
-            }
-            self.prints.insert(id.clone(), print);
-            if let Some(old) = self.changed.insert(id.clone(), self.next) {
-                self.order.remove(&old);
-            }
-            self.order.insert(self.next, id.clone());
-            self.next += 1;
-        }
-        for (node, h) in &r.holdings {
-            let step = match self.last.get(node) {
-                Some(x) if x == h => continue,
-                Some(x) if x.seq < h.seq => HoldingStep {
-                    base: Some(x.seq),
-                    add: h.files.difference(&x.files).cloned().collect(),
-                    remove: x.files.difference(&h.files).cloned().collect(),
-                    ..whole(h)
-                },
-                _ => {
-                    self.steps.remove(node);
-                    self.last.insert(node.clone(), h.clone());
-                    continue;
-                }
-            };
-            let l = self.steps.entry(node.clone()).or_default();
-            l.push(step);
-            if l.len() > STEPS {
-                l.remove(0);
-            }
-            self.last.insert(node.clone(), h.clone());
-        }
-    }
-
-    /// The way from `seq` to the present holding of `node`, if it is known.
-    fn way(&self, node: &str, seq: u64) -> Option<HoldingStep> {
-        let l = self.steps.get(node)?;
-        let i = l.iter().position(|s| s.base == Some(seq))?;
-        let (mut add, mut remove) = (BTreeSet::new(), BTreeSet::new());
-        for s in &l[i..] {
-            for h in &s.add {
-                remove.remove(h);
-                add.insert(h.clone());
-            }
-            for h in &s.remove {
-                add.remove(h);
-                remove.insert(h.clone());
-            }
-        }
-        let last = l.last()?;
-        Some(HoldingStep {
-            base: Some(seq),
-            add,
-            remove,
-            ..last.clone()
-        })
-    }
-
-    fn since(&self, s: &Since, r: &Records) -> Changes {
-        let from = if s.run == self.run { s.upto } else { 0 };
-        let mut out = Changes {
-            run: self.run.clone(),
-            upto: from,
-            ..Default::default()
-        };
-        let mut bytes = 0;
-        for (at, id) in self.order.range(from + 1..) {
-            if bytes > CHANGES_BYTES {
-                out.more = true;
-                return out;
-            }
-            let Some(e) = r.entries.get(id) else { continue };
-            // about what JSON takes
-            bytes += 120
-                + e.versions
-                    .iter()
-                    .map(|v| 350 + v.path.len() + 150 * v.parents.len())
-                    .sum::<usize>()
-                + e.deletions
-                    .iter()
-                    .map(|d| 150 + 100 * d.seen.len())
-                    .sum::<usize>();
-            out.records.entries.insert(id.clone(), e.clone());
-            out.upto = *at;
-        }
-        for (node, h) in &r.holdings {
-            let step = match s.holdings.get(node) {
-                Some(seq) if *seq >= h.seq => continue,
-                Some(seq) => self.way(node, *seq),
-                None => None,
-            };
-            out.holdings.push(step.unwrap_or_else(|| whole(h)));
-        }
-        out
-    }
-}
-
-fn whole(h: &Holding) -> HoldingStep {
-    HoldingStep {
-        node: h.node.clone(),
-        seq: h.seq,
-        base: None,
-        add: h.files.clone(),
-        remove: BTreeSet::new(),
-        leaving: h.leaving.clone(),
-    }
-}
-
 /// What a scan left for later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Scanned {
@@ -393,7 +216,7 @@ impl From<EngineError> for FilesError {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     u64::try_from(crate::fsutil::now_ms()).unwrap_or(0)
 }
 
@@ -436,15 +259,15 @@ fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
-fn parent(path: &str) -> Option<&str> {
+pub(super) fn parent(path: &str) -> Option<&str> {
     path.rfind('/').map(|i| &path[..i])
 }
 
-fn above(path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn above(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(parent(path), |p| parent(p))
 }
 
-fn below(path: &str, dir: &str) -> bool {
+pub(super) fn below(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
 }
 
@@ -821,30 +644,7 @@ impl Space {
                     });
                 }
             }
-            // folders exist by their files, too
-            let mut dirs: BTreeSet<String> = BTreeSet::new();
-            for l in &out {
-                dirs.extend(above(&l.path).map(String::from));
-            }
-            for path in dirs.into_iter().filter(|d| !there.contains(d)) {
-                let inside = |l: &&Line| below(&l.path, &path);
-                out.push(Line {
-                    kind: FileKind::Dir,
-                    size: 0,
-                    modified: out
-                        .iter()
-                        .filter(inside)
-                        .map(|l| l.modified)
-                        .max()
-                        .unwrap_or(0),
-                    shown: None,
-                    here: out.iter().filter(inside).any(|l| l.here),
-                    local: None,
-                    holders: vec![],
-                    path,
-                });
-            }
-            out.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+            with_folders(&mut out);
             out
         })
     }
@@ -855,38 +655,12 @@ impl Space {
     }
 
     pub fn deleted(&self, disk: &PublicFiles) -> Result<Vec<Old>, FilesError> {
-        self.read(disk, |st, net| {
-            let mut out: Vec<Old> = st
-                .engine
-                .recently_deleted(net)
-                .iter()
-                .filter_map(|r| old(&st.engine, r, net))
-                .collect();
-            out.sort_by_key(|o| std::cmp::Reverse(o.deleted.as_ref().map(|d| d.1)));
-            out
-        })
+        self.read(disk, |st, net| deleted(&st.engine, net))
     }
 
     /// The current version of the file at `path`, then the earlier ones someone still has.
     pub fn versions(&self, disk: &PublicFiles, path: &str) -> Result<Vec<Old>, FilesError> {
-        self.read(disk, |st, net| {
-            let Some(now) = head(&st.engine, path) else {
-                return Err(FilesError::NotFound);
-            };
-            let mut out: Vec<Old> = old(&st.engine, &now, net).into_iter().collect();
-            let mut last = out.first().map(|o| o.hash.clone()).unwrap_or_default();
-            for r in st.engine.history(path)? {
-                let Some(o) = old(&st.engine, &r, net) else {
-                    continue;
-                };
-                // a rename is a version with the same content: nothing to go back to
-                if o.hash != last && o.left != Some(0) && !o.holders.is_empty() {
-                    last = o.hash.clone();
-                    out.push(o);
-                }
-            }
-            Ok(out)
-        })?
+        self.read(disk, |st, net| versions(&st.engine, path, net))?
     }
 
     pub fn lost_with(&self, disk: &PublicFiles, period_ms: u64) -> Result<usize, FilesError> {
@@ -905,27 +679,7 @@ impl Space {
 
     /// How much of what `node` must keep as a storage device it has: bytes there and in all.
     pub fn progress(&self, disk: &PublicFiles, node: &str) -> Result<(u64, u64), FilesError> {
-        self.read(disk, |st, net| {
-            let r = st.engine.records();
-            let has = r.holdings.get(node).map(|h| &h.files);
-            let mut sizes: BTreeMap<&str, u64> = BTreeMap::new();
-            for (id, e) in &r.entries {
-                for v in e.versions.iter().filter(|v| !v.is_dir()) {
-                    let at = Ref {
-                        file_id: id.clone(),
-                        ver: v.ver.clone(),
-                    };
-                    if st.engine.left(&at, net).is_none_or(|l| l > 0) {
-                        sizes.insert(&v.hash, v.size);
-                    }
-                }
-            }
-            let someone = |h: &str| r.holdings.values().any(|x| x.files.contains(h));
-            sizes.retain(|h, _| someone(h));
-            let there = |h: &str| has.is_some_and(|s| s.contains(h));
-            let done = sizes.iter().filter(|(h, _)| there(h)).map(|(_, n)| n);
-            (done.sum(), sizes.values().sum())
-        })
+        self.read(disk, |st, net| progress(&st.engine, node, net))
     }
 
     // ------------------------------------------------------------ what the user does
@@ -1275,26 +1029,7 @@ impl Space {
             if !still() {
                 return Err(FilesError::Invalid);
             }
-            let mut r = c.records;
-            r.holdings.clear();
-            for s in c.holdings {
-                let mut h = Holding {
-                    node: s.node.clone(),
-                    seq: s.seq,
-                    files: s.add,
-                    leaving: s.leaving,
-                };
-                if let Some(base) = s.base {
-                    let now = w.st.engine.records().holdings.get(&s.node);
-                    // another device told a newer state meanwhile: the next round has it
-                    let Some(now) = now.filter(|x| x.seq == base) else {
-                        continue;
-                    };
-                    let stay = now.files.difference(&s.remove).cloned();
-                    h.files.extend(stay);
-                }
-                r.holdings.insert(s.node, h);
-            }
+            let r = c.onto(w.st.engine.records());
             if r.entries.is_empty() && r.holdings.is_empty() {
                 return Ok(());
             }
@@ -1414,20 +1149,107 @@ impl Space {
     }
 }
 
-fn kind(hash: &str) -> FileKind {
+/// Adds the folders that exist only by the files in them, and sorts.
+pub(super) fn with_folders(out: &mut Vec<Line>) {
+    let there: HashSet<&str> = out.iter().map(|l| l.path.as_str()).collect();
+    let mut dirs: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+    for l in out.iter() {
+        for d in above(&l.path).filter(|d| !there.contains(d)) {
+            let x = dirs.entry(d.into()).or_insert((l.modified, false));
+            *x = (x.0.max(l.modified), x.1 || l.here);
+        }
+    }
+    out.extend(dirs.into_iter().map(|(path, (modified, here))| Line {
+        path,
+        kind: FileKind::Dir,
+        size: 0,
+        modified,
+        shown: None,
+        here,
+        local: None,
+        holders: vec![],
+    }));
+    out.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+}
+
+pub(super) fn deleted(e: &Engine, net: &Net) -> Vec<Old> {
+    let l = e.recently_deleted(net);
+    let mut out: Vec<Old> = l.iter().filter_map(|r| old(e, r, net)).collect();
+    out.sort_by_key(|o| std::cmp::Reverse(o.deleted.as_ref().map(|d| d.1)));
+    out
+}
+
+pub(super) fn versions(e: &Engine, path: &str, net: &Net) -> Result<Vec<Old>, FilesError> {
+    let now = head(e, path).ok_or(FilesError::NotFound)?;
+    let mut out: Vec<Old> = old(e, &now, net).into_iter().collect();
+    let mut last = out.first().map(|o| o.hash.clone()).unwrap_or_default();
+    for r in e.history(path)? {
+        let Some(o) = old(e, &r, net) else { continue };
+        // a rename is a version with the same content: nothing to go back to
+        if o.hash != last && o.left != Some(0) && !o.holders.is_empty() {
+            last = o.hash.clone();
+            out.push(o);
+        }
+    }
+    Ok(out)
+}
+
+/// Bytes `node` has of what a storage device must keep, and those in all.
+pub(super) fn progress(e: &Engine, node: &str, net: &Net) -> (u64, u64) {
+    let r = e.records();
+    let has = r.holdings.get(node).map(|h| &h.files);
+    let mut sizes: BTreeMap<&str, u64> = BTreeMap::new();
+    for (id, x) in &r.entries {
+        for v in x.versions.iter().filter(|v| !v.is_dir()) {
+            let at = Ref {
+                file_id: id.clone(),
+                ver: v.ver.clone(),
+            };
+            if e.left(&at, net).is_none_or(|l| l > 0) {
+                sizes.insert(&v.hash, v.size);
+            }
+        }
+    }
+    sizes.retain(|h, _| r.holdings.values().any(|x| x.files.contains(*h)));
+    let there = |h: &str| has.is_some_and(|s| s.contains(h));
+    let done = sizes.iter().filter(|(h, _)| there(h)).map(|(_, n)| n);
+    (done.sum(), sizes.values().sum())
+}
+
+/// The version an action is about: the one the user saw, or for callers that do not say
+/// (older devices, agents) the current one.
+pub(super) fn current(
+    e: &Engine,
+    path: &str,
+    shown: Option<&Ref>,
+) -> Result<Option<Ref>, FilesError> {
+    match (shown, head(e, path)) {
+        (Some(s), Some(n)) if *s != n => {
+            let l = items(e.records());
+            match l.iter().any(|x| x.path == path && x.heads.contains(s)) {
+                true => Ok(Some(n)),
+                false => Err(FilesError::Changed),
+            }
+        }
+        (Some(_), None) => Err(FilesError::NotFound),
+        (_, n) => Ok(n),
+    }
+}
+
+pub(super) fn kind(hash: &str) -> FileKind {
     match hash.is_empty() {
         true => FileKind::Dir,
         false => FileKind::File,
     }
 }
 
-fn head(e: &Engine, path: &str) -> Option<Ref> {
+pub(super) fn head(e: &Engine, path: &str) -> Option<Ref> {
     let l = items(e.records());
     let x = l.into_iter().find(|x| x.path == path && !x.is_dir())?;
     x.heads.into_iter().next()
 }
 
-fn holders(e: &Engine, hash: &str, net: &Net) -> Vec<String> {
+pub(super) fn holders(e: &Engine, hash: &str, net: &Net) -> Vec<String> {
     let h = e.records().holdings.values();
     h.filter(|h| net.members.contains(&h.node) && h.files.contains(hash))
         .map(|h| h.node.clone())
@@ -1436,7 +1258,7 @@ fn holders(e: &Engine, hash: &str, net: &Net) -> Vec<String> {
 
 /// A device has the file, or an earlier version of it. A program can remove the last copy: such
 /// a file is not listed and its name is free.
-fn held(e: &Engine, x: &Item, net: &Net) -> bool {
+pub(super) fn held(e: &Engine, x: &Item, net: &Net) -> bool {
     let has = |hash: &str| !holders(e, hash, net).is_empty();
     let earlier = || e.records().ancestry(&x.heads).into_iter();
     has(&x.hash)
@@ -1446,7 +1268,7 @@ fn held(e: &Engine, x: &Item, net: &Net) -> bool {
         })
 }
 
-fn old(e: &Engine, r: &Ref, net: &Net) -> Option<Old> {
+pub(super) fn old(e: &Engine, r: &Ref, net: &Net) -> Option<Old> {
     let v = e.records().version(r)?;
     let deletions = e.records().entries.get(&r.file_id).map(|e| &e.deletions);
     let deleted = deletions
@@ -1652,22 +1474,8 @@ impl Work<'_> {
         self.st.files.iter().find(|(_, s)| s.at == path)
     }
 
-    /// The version an action is about: the one the user saw, or for callers that do not say
-    /// (older devices, agents) the current one.
     fn current(&self, path: &str, shown: Option<&Ref>) -> Result<Option<Ref>, FilesError> {
-        let now = head(&self.st.engine, path);
-        match (shown, now) {
-            (Some(s), Some(n)) if *s != n => {
-                let l = items(self.st.engine.records());
-                let same = l.iter().any(|x| x.path == path && x.heads.contains(s));
-                match same {
-                    true => Ok(Some(n)),
-                    false => Err(FilesError::Changed),
-                }
-            }
-            (Some(_), None) => Err(FilesError::NotFound),
-            (_, n) => Ok(n),
-        }
+        current(&self.st.engine, path, shown)
     }
 
     fn free_for(&mut self, path: &str, new: bool) -> Result<(), FilesError> {
