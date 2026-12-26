@@ -914,9 +914,10 @@ impl Engine {
         self.ask(&x.hash, x.heads, net, now).map(Removal::Ask)
     }
 
-    /// Content this device keeps for others only: removed files, and old versions a storage
-    /// device has as well. Questions to ask, as in [`Engine::remove`], when another holder
-    /// is online; a part at a time.
+    /// Content this device keeps for others only: removed files and old versions. Questions to
+    /// ask, as in [`Engine::remove`], when a storage device that has it is online; a part at a
+    /// time. Another holder is not enough: nobody asks for this removal now, and records of any
+    /// member can make content look removed here.
     pub fn release(&mut self, net: &Net, now: u64) -> Vec<Ask> {
         self.tick(now);
         if self.stopped || net.storage.contains(&self.me) {
@@ -954,7 +955,7 @@ impl Engine {
             .filter(|h| {
                 let old = !live.contains(h);
                 let mut others = others(h).into_iter();
-                others.any(|n| skipped.contains(h) || (old && net.storage.contains(&n)))
+                (old || skipped.contains(h)) && others.any(|n| net.storage.contains(&n))
             })
             .collect();
         // go on where the last call ended, so that refused ones do not hold up the rest
@@ -971,7 +972,7 @@ impl Engine {
         // each question changed the records; one upload serves them all
         for a in &mut asks {
             a.rev = self.rev;
-            a.storage_only = !live.contains(&a.hash);
+            a.storage_only = true;
         }
         asks
     }

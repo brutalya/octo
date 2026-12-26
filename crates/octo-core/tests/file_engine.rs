@@ -954,3 +954,23 @@ fn deleted_content_is_released_only_to_a_storage_device() {
     assert_eq!(asks.len(), 1);
     assert!(asks[0].storage_only);
 }
+
+/// The mark "removed here" goes from a version to those made from it, and any member can make
+/// one with any content.
+#[test]
+fn content_that_only_looks_removed_here_stays() {
+    let n = net(&["a", "b"], &[]);
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    write(&mut a, "r.txt", 1, T);
+    write(&mut a, "n.txt", 7, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1), h(7)], &n, T);
+    sync(&mut a, &mut b, T);
+    let ask = remove(&mut a, "r.txt", &n);
+    assert!(a.confirmed(&ask.hash, ask.seq, &n, T));
+    sync(&mut a, &mut b, T);
+    delete(&mut b, "n.txt", T + 1);
+    write(&mut b, "r.txt", 7, T + 1);
+    sync(&mut a, &mut b, T + 1);
+    assert!(a.release(&n, T + 1).is_empty());
+}
