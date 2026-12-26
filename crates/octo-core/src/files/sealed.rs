@@ -117,22 +117,28 @@ impl SealKeys {
         serde_json::from_str(&w.records).map_err(|_| FilesError::Corrupt)
     }
 
-    /// Copies sealed content from `r` to `w`; true if it is what `hash` says.
+    /// Copies sealed content from `r` to `w`; true if it is what `hash` says. Otherwise `w`
+    /// never gets the last byte: whoever counts cannot take it for complete.
     pub fn copy_checked(
         &self,
         hash: &str,
         r: &mut dyn Read,
         w: &mut dyn Write,
     ) -> io::Result<bool> {
-        struct Tee<'a>(&'a mut dyn Read, &'a mut dyn Write);
+        struct Tee<'a>(&'a mut dyn Read, &'a mut dyn Write, Option<u8>);
         impl Read for Tee<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 let n = self.0.read(buf)?;
-                self.1.write_all(&buf[..n])?;
+                if let Some((last, rest)) = buf[..n].split_last() {
+                    if let Some(b) = self.2.replace(*last) {
+                        self.1.write_all(&[b])?;
+                    }
+                    self.1.write_all(rest)?;
+                }
                 Ok(n)
             }
         }
-        let mut tee = Tee(r, w);
+        let mut tee = Tee(r, w, None);
         let mut plain = self.open(&self.id_of(hash), &mut tee)?;
         let mut h = Blake2s256::new();
         let mut buf = Zeroizing::new(vec![0; 64 * 1024]);
@@ -145,7 +151,11 @@ impl SealKeys {
         drop(plain);
         let rest = io::copy(&mut tee, &mut io::sink())?;
         let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        Ok(rest == 0 && got == hash)
+        let good = rest == 0 && got == hash;
+        if let (true, Some(b)) = (good, tee.2) {
+            tee.1.write_all(&[b])?;
+        }
+        Ok(good)
     }
 }
 
@@ -313,7 +323,9 @@ impl SealedStore {
             }
             s.stored(id, now_ms());
             Ok(())
-        })
+        })?;
+        let _ = fs::remove_file(self.aside(id));
+        Ok(())
     }
 
     /// Seals content of this device and keeps it.
@@ -352,9 +364,29 @@ impl SealedStore {
         }
     }
 
-    /// Content that a device with access could not open: devices send it again.
-    pub fn damaged(&self, id: &str) -> Result<(), FilesError> {
-        self.lose(&[id.to_string()])
+    /// Tells one copy of content from a later one under the same id.
+    pub fn stamp(&self, id: &str) -> Result<u64, FilesError> {
+        use std::hash::{Hash, Hasher};
+        let m = self.open_blob(id)?.1.metadata()?;
+        let mut h = std::hash::DefaultHasher::new();
+        (m.len(), m.modified()?).hash(&mut h);
+        Ok(h.finish())
+    }
+
+    /// A device with access could not open the copy with this stamp: devices send it again.
+    /// It is kept beside until then. False: another copy is here by now.
+    pub fn damaged(&self, id: &str, stamp: u64) -> Result<bool, FilesError> {
+        if self.stamp(id)? != stamp {
+            return Ok(false);
+        }
+        fs::rename(self.blob(id), self.aside(id))?;
+        // a new one that came right now is not listed here, and sent again
+        self.lose(&[id.to_string()])?;
+        Ok(true)
+    }
+
+    fn aside(&self, id: &str) -> PathBuf {
+        self.root.join("blobs").join(format!("{id}.damaged"))
     }
 
     /// The state no longer counts on `ids`.
@@ -561,10 +593,16 @@ mod tests {
         let mut bad = good.clone();
         bad[150_000] ^= 1;
         assert!(!copy(&bad).0);
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let (ok, out) = copy(&bad);
+        assert!(!ok && out.len() < good.len());
         assert!(!copy(&good[..good.len() - 1]).0);
         assert!(!copy(&[&good[..], b"more"].concat()).0);
         // sealed with the key under this id, but something else
-        assert!(!copy(&sealed(&k, &k.id_of(&hash(&text)), "other")).0);
+        let other = sealed(&k, &k.id_of(&hash(&text)), "other");
+        let (ok, out) = copy(&other);
+        assert!(!ok && out.len() < other.len());
     }
 
     #[test]
@@ -594,6 +632,25 @@ mod tests {
         assert!(s.confirm(&id, "aaaa", 6).unwrap());
         assert!(!s.confirm(&id, "aaaa", 7).unwrap());
         assert!(!s.confirm(&id, "bbbb", 1).unwrap());
+    }
+
+    #[test]
+    fn a_damaged_copy_is_kept_until_a_new_one_comes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = SealedStore::new(tmp.path(), "cccc");
+        let id = put(&s, &keys(1), "one");
+        let old = s.stamp(&id).unwrap();
+        assert!(s.damaged(&id, old).unwrap());
+        assert!(matches!(s.open_blob(&id), Err(FilesError::NotFound)));
+        let s = SealedStore::new(tmp.path(), "cccc");
+        assert!(s.kept().unwrap().state.contents().is_empty());
+        assert!(s.aside(&id).is_file());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&s, &keys(1), "one");
+        assert!(!s.aside(&id).exists());
+        // a late report is about the copy before
+        assert!(!s.damaged(&id, old).unwrap());
+        assert!(s.open_blob(&id).is_ok());
     }
 
     #[test]

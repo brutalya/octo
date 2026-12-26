@@ -62,7 +62,9 @@ impl SealedStore {
         for (node, r) in kept.records() {
             let (rev, b) = self.records(node)?;
             match keys.open_records(node, rev, &b, signed) {
-                Ok(records) if rev == r.rev => read.push((records, access(node))),
+                Ok(records) if rev == r.rev => {
+                    read.push((records, (!access(node)).then(|| node.clone())))
+                }
                 _ => all = false,
             }
         }
@@ -284,8 +286,13 @@ mod tests {
         let (rev, sealed) = s.records("bbbb").unwrap();
         let records = k.open_records("bbbb", rev, &sealed, &signed).unwrap();
         let a = space(tmp.path(), "aaaa");
-        a.merge_storage(&[(records, false)], &kept, &|h| k.id_of(h), &|| true)
-            .unwrap();
+        a.merge_storage(
+            &[(records, Some("bbbb".into()))],
+            &kept,
+            &|h| k.id_of(h),
+            &|| true,
+        )
+        .unwrap();
         let l = a.list().unwrap();
         assert_eq!((l[0].path.as_str(), l[0].here), ("only.txt", false));
         assert_eq!(l[0].holders, ["bbbb"]);
@@ -304,7 +311,7 @@ mod tests {
         // what the other device had before its access was taken, and what it did since
         let b = space(tmp.path(), "bbbb");
         let none = crate::files::engine::Storage::new("cccc");
-        let from_a = [(a.records().1, true)];
+        let from_a = [(a.records().1, None)];
         b.merge_storage(&from_a, &none, &|h| h.into(), &|| true)
             .unwrap();
         let of = |p: &str| b.list().unwrap().into_iter().find(|x| x.path == p).unwrap();
@@ -317,13 +324,13 @@ mod tests {
         for h in b.records().1.by_hash().into_keys() {
             state.stored(h, 1);
         }
-        let take = |r: Records, access: bool| {
-            a.merge_storage(&[(r, access)], &state, &|h| h.into(), &|| true)
+        let take = |r: Records| {
+            a.merge_storage(&[(r, Some("bbbb".into()))], &state, &|h| h.into(), &|| true)
                 .unwrap();
             let l = a.list().unwrap();
             l.into_iter().map(|x| x.path).collect::<Vec<_>>()
         };
-        assert_eq!(take(b.records().1, false), ["m.txt", "n.txt", "new.txt"]);
+        assert_eq!(take(b.records().1), ["m.txt", "n.txt", "new.txt"]);
         assert_eq!(text(&a, "m.txt").as_deref(), Some("two"));
         // a new file that says it was made from an existing one would replace that
         let mut r = b.records().1;
@@ -333,6 +340,50 @@ mod tests {
         e.versions[0].parents = vec![known];
         r.entries = [(crate::files::engine::new_id(), e)].into();
         r.holdings.clear();
-        assert_eq!(take(r, false).len(), 3);
+        assert_eq!(take(r).len(), 3);
+    }
+
+    /// The list of a device that knows nothing yet is no way around that.
+    #[test]
+    fn a_forged_edit_gets_nowhere_through_a_device_with_an_empty_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = space(tmp.path(), "aaaa");
+        a.write("n.txt", &mut &b"real"[..], false).unwrap();
+        let none = crate::files::engine::Storage::new("cccc");
+        let merge = |to: &PrivateSpace, r: Records, by: Option<&str>| {
+            to.merge_storage(&[(r, by.map(String::from))], &none, &|h| h.into(), &|| true)
+                .unwrap();
+        };
+        let b = space(tmp.path(), "bbbb");
+        merge(&b, a.records().1, None);
+        b.write("n.txt", &mut &b"forged"[..], false).unwrap();
+        b.write("own.txt", &mut &b"own"[..], false).unwrap();
+        let mut forged = b.records().1;
+        // also without what it was made from, or under the stamp of the real one
+        let (id, e) = forged
+            .entries
+            .iter()
+            .find(|(_, e)| e.versions.len() == 2)
+            .unwrap();
+        let (id, e) = (id.clone(), e.clone());
+        for keep in [0..2, 1..2, 0..1] {
+            let mut e = e.clone();
+            e.versions = e.versions[keep].to_vec();
+            e.versions[0].size += 1;
+            forged.entries.insert(id.clone(), e);
+            let n = space(&tmp.path().join(crate::files::engine::new_id()), "dddd");
+            merge(&n, forged.clone(), Some("bbbb"));
+            assert_eq!(n.records().1.entries.len(), 1, "only own.txt");
+            merge(&a, n.records().1, None);
+            assert_eq!(text(&a, "n.txt").as_deref(), Some("real"));
+        }
+        // the name of a file here is not for it either
+        let c = space(tmp.path(), "eeee");
+        for p in ["N.txt", "n.txt/below.txt", "free.txt"] {
+            c.write(p, &mut p.as_bytes(), false).unwrap();
+        }
+        let before = a.records().1.entries.len();
+        merge(&a, c.records().1, Some("eeee"));
+        assert_eq!(a.records().1.entries.len(), before + 1);
     }
 }

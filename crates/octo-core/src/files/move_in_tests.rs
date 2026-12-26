@@ -236,7 +236,7 @@ fn what_another_device_told_of_is_taken_too() {
     let mut r = theirs.records().1;
     r.holdings.clear();
     let none = crate::files::engine::Storage::new("cccc");
-    sp.merge_storage(&[(r, true)], &none, &|h| h.into(), &|| true)
+    sp.merge_storage(&[(r, None)], &none, &|h| h.into(), &|| true)
         .unwrap();
     move_in(&sp, tmp.path(), &key(), ME);
     assert_eq!(left(tmp.path()), BTreeSet::new());

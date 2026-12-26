@@ -137,12 +137,28 @@ impl Records {
         changed
     }
 
-    /// Of `other`, only files nobody here knows of: nothing in it replaces, deletes or claims
-    /// to have anything. For records of a device that has no access any more.
-    pub fn only_new(&self, other: &Records) -> Records {
+    /// Of `other`, written by `node`, only files nobody here knows of: nothing in it replaces,
+    /// deletes or claims to have anything. For records of a device that has no access any more.
+    /// These records reach other devices through this one, and those may know more: so every
+    /// version must be made by `node`, from versions in the same entry of `other`. A path that is
+    /// taken here is left out, as the older stamp, which `node` chooses, would take the name.
+    pub fn only_new(&self, node: &str, other: &Records) -> Records {
+        let live: Vec<String> = self
+            .live()
+            .iter()
+            .filter(|(_, v)| !v.is_dir())
+            .map(|(_, v)| v.path.to_lowercase())
+            .collect();
+        let under = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        let free = |v: &Version| {
+            let p = v.path.to_lowercase();
+            v.is_dir() || !live.iter().any(|q| *q == p || under(q, &p) || under(&p, q))
+        };
         let own = |id: &String, e: &Entry| {
-            let mut parents = e.versions.iter().flat_map(|v| &v.parents);
-            parents.all(|p| p.file_id == *id)
+            let there = |p: &Ref| p.file_id == *id && e.versions.iter().any(|v| v.ver == p.ver);
+            e.versions
+                .iter()
+                .all(|v| v.ver.by == node && v.parents.iter().all(there) && free(v))
         };
         let new = other.entries.iter().filter(|(id, e)| {
             !self.entries.contains_key(*id) && e.deletions.is_empty() && own(id, e)

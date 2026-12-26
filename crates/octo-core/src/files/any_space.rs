@@ -45,7 +45,7 @@ impl AnySpace<'_> {
     /// See [`PrivateSpace::merge_storage`]; only Private is kept sealed.
     pub fn merge_storage(
         &self,
-        others: &[(Records, bool)],
+        others: &[(Records, Option<String>)],
         s: &Storage,
         id_of: &dyn Fn(&str) -> String,
         still: &dyn Fn() -> bool,

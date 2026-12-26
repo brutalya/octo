@@ -249,6 +249,13 @@ struct Forget {
 #[derive(Serialize, Deserialize)]
 struct Damaged {
     id: String,
+    stamp: u64,
+}
+
+/// Which copy of a content is there.
+#[derive(Serialize, Deserialize)]
+struct Stamp {
+    stamp: u64,
 }
 
 /// Records of a newer revision are here.
@@ -321,6 +328,17 @@ pub(super) async fn serve(
                 Err(e) => refuse(&e),
             }
         }
+        ("GET", ["stamp", id]) => {
+            let id = id.to_string();
+            answer(
+                blocking(move || {
+                    Ok(Stamp {
+                        stamp: store.stamp(&id)?,
+                    })
+                })
+                .await,
+            )
+        }
         ("GET", ["blob", id]) => {
             use std::io::{Seek, SeekFrom};
             let (name, from) = (id.to_string(), range_from(head));
@@ -358,9 +376,9 @@ pub(super) async fn serve(
             let Ok(q) = serde_json::from_slice::<Damaged>(&bytes) else {
                 return bad();
             };
-            let r = blocking(move || store.damaged(&q.id)).await;
+            let r = blocking(move || store.damaged(&q.id, q.stamp)).await;
             sh.stores.changed.notify_one();
-            answer(r.map(|()| Yes { yes: true }))
+            answer(r.map(|yes| Yes { yes }))
         }
         ("POST", ["forget"]) => {
             let Ok(q) = serde_json::from_slice::<Forget>(&bytes) else {
@@ -596,8 +614,8 @@ pub(super) async fn pull(
     let Some(keys) = sh.seal_keys().filter(|_| sh.sealed_at(&peer)) else {
         return Err(PullError::Offline { moved: false });
     };
-    let sealed_id = keys.id_of(hash);
-    let uri = format!("{PREFIX}blob/{sealed_id}");
+    let keys2 = keys.clone();
+    let uri = format!("{PREFIX}blob/{}", keys.id_of(hash));
     let files = sh.hub.files().clone();
     let h = hash.to_string();
     let sink = move |total: Option<u64>, reader: crate::bridge::ChannelReader| {
@@ -613,21 +631,45 @@ pub(super) async fn pull(
     let r = super::pull::pull_resuming(sh, peer, &uri, progress, cancel, (wait, || false), sink);
     let r = r.await;
     if r.as_ref().is_err_and(PullError::is_bad_copy) {
-        tell_damaged(sh, peer, hash, sealed_id).await;
+        tell_damaged(sh, peer, &keys2, hash).await;
     }
     r
 }
 
-/// What `peer` keeps of `hash` does not open. If another device has it, `peer` is to take it
-/// again; the only copy is left as it is.
-async fn tell_damaged(sh: &Arc<Shared>, peer: NodeId, hash: &str, id: String) {
+/// What `peer` keeps of `hash` did not open. If another device has it, `peer` is to take it
+/// again; the only copy is left as it is. It is read once more first: a new copy may have come
+/// meanwhile, and only the one that was read here is reported.
+async fn tell_damaged(sh: &Arc<Shared>, peer: NodeId, keys: &Arc<SealKeys>, hash: &str) {
     eprintln!("octo: storage {peer}: damaged content");
     let (h, p) = (hash.to_string(), peer.to_string());
     let others = sh.on(Space::Private, false, move |s| s.holders(&h)).await;
     if !others.is_ok_and(|l| l.iter().any(|n| *n != p)) {
         return;
     }
-    if let Err(e) = ask::<Yes>(sh, peer, "POST", "damaged", &Damaged { id }).await {
+    let id = keys.id_of(hash);
+    let r = async {
+        let s: Stamp = ask(sh, peer, "GET", &format!("stamp/{id}"), &()).await?;
+        let (k, h) = (keys.clone(), hash.to_string());
+        let sink = move |_, mut r: crate::bridge::ChannelReader| match k.copy_checked(
+            &h,
+            &mut r,
+            &mut std::io::sink(),
+        ) {
+            Ok(good) => Ok(good),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(false),
+            Err(_) => Err(PullError::Cut),
+        };
+        let (_keep, cancel) = super::pull::no_cancel();
+        let uri = format!("{PREFIX}blob/{id}");
+        let progress = Progress::default();
+        let read = super::pull::pull_stream(sh, peer, &uri, &progress, cancel, sink).await;
+        if matches!(read, Ok(false)) {
+            let q = Damaged { id, stamp: s.stamp };
+            ask::<Yes>(sh, peer, "POST", "damaged", &q).await?;
+        }
+        Ok::<_, StoreError>(())
+    };
+    if let Err(e) = r.await {
         eprintln!("octo: storage {peer}: {e}");
     }
 }
@@ -1002,7 +1044,7 @@ async fn read_records(
         let opened = blocking(move || Ok(k.open_records(&n, rev, &b, &signed).ok())).await?;
         match opened {
             Some(x) => {
-                read.push((x, access));
+                read.push((x, (!access).then(|| node.clone())));
                 revs.push((node.clone(), now));
             }
             // Under another phrase, or replaced since the state was read. Its own ones are
@@ -1027,7 +1069,7 @@ async fn merge(
     sh: &Arc<Shared>,
     peer: NodeId,
     keys: &Arc<SealKeys>,
-    others: Vec<(Records, bool)>,
+    others: Vec<(Records, Option<String>)>,
     kept: &Kept,
 ) -> Result<(), StoreError> {
     let (sh2, k, state) = (sh.clone(), keys.clone(), kept.state.clone());
@@ -1195,7 +1237,7 @@ async fn pass_on(
     };
     let (got, put) = tokio::join!(get, put);
     if matches!(got, Ok(false)) {
-        tell_damaged(sh, from, hash, id).await;
+        tell_damaged(sh, from, keys, hash).await;
         return Err(StoreError::Content);
     }
     match put {
