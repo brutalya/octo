@@ -102,6 +102,9 @@ const fmtSize = (n: number) =>
 
 type Held = SharedEntry['on'][number];
 
+const syncState = (s: { on: boolean; noSpace?: boolean }) =>
+  !s.on ? 'Auto-sync off' : s.noSpace ? 'Auto-sync waits, no space left' : 'Auto-sync on';
+
 /**
  * One tree of the space across devices, seen from this device (`device`): files that are
  * only elsewhere are dimmed with the devices that have them.
@@ -134,7 +137,7 @@ export function FileTree({
   /** Offered in a file's menu when a chat can take it. */
   onAttach?: (e: SharedEntry) => void;
   /** This device's auto-sync of the space. */
-  autoSync?: { on: boolean; toggle: () => void };
+  autoSync?: { on: boolean; noSpace?: boolean; toggle: () => void };
   newRoot?: boolean;
   onNewRootDone?: () => void;
 }) {
@@ -644,7 +647,7 @@ export function FileTree({
           {rootOpen ? <ChevronDown size={14} className="shrink-0 text-slate-400" /> : <ChevronRight size={14} className="shrink-0 text-slate-400" />}
           {space === 'private' ? <Lock size={14} className="shrink-0 text-violet-400" /> : <HardDrive size={14} className="shrink-0 text-slate-500" />}
           <span className="font-semibold text-slate-800">{label}</span>
-          {autoSync && <span className="min-w-0 flex-1 truncate text-xs text-slate-400">{autoSync.on ? 'Auto-sync on' : 'Auto-sync off'}</span>}
+          {autoSync && <span className="min-w-0 flex-1 truncate text-xs text-slate-400">{syncState(autoSync)}</span>}
         </button>
         {actions(root, label)}
       </div>

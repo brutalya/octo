@@ -353,7 +353,7 @@ impl SealedStore {
     }
 
     /// See [`Storage::take_turn`].
-    pub fn take_turn(&self, last: u64) -> Result<(), FilesError> {
+    pub(super) fn take_turn(&self, last: u64) -> Result<(), FilesError> {
         let mut g = self.lock()?;
         let k = g.as_mut().ok_or(FilesError::Corrupt)?;
         k.state.take_turn(last, now_ms());

@@ -18,7 +18,7 @@ const realLoadOthers = useFilesStore.getState().loadOthers;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useFilesStore.setState({ entries: { private: [], public: [] }, older: [], preview: null, load, upload });
+  useFilesStore.setState({ entries: { private: [], public: [] }, older: [], noSpace: { private: false, public: false }, preview: null, load, upload });
   useThreadsStore.setState({ threads: [th('a', 'public'), th('b', 'private')], activeId: 'a' });
 });
 
@@ -136,7 +136,7 @@ describe('FilesPanel', () => {
       useNodesStore.setState({ selectedId: null });
       useTransfersStore.setState({ list: [], uploads: [], batch: [] });
       const fetchMock = vi.fn(async (url: string) => {
-        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
         if (url === '/api/files/fetch') return new Response(JSON.stringify({ id: 'tx1' }), { status: 202 });
         if (url === '/api/transfers') {
           return new Response(
@@ -191,7 +191,7 @@ describe('FilesPanel', () => {
         useNodesStore.setState({ selectedId: null });
         useTransfersStore.setState({ list: [], uploads: [], batch: [] });
         fetchMock = vi.fn(async (url: string) => {
-          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
           if (url === '/api/files/fetch') return new Response(JSON.stringify({ id: 'tx1' }), { status: 202 });
           return new Response('[]');
         });
@@ -225,7 +225,7 @@ describe('FilesPanel', () => {
       useNodesStore.setState({ selectedId: null });
       useTransfersStore.setState({ list: [], uploads: [], batch: [] });
       const fetchMock = vi.fn(async (url: string) => {
-        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
         if (url === '/api/files/fetch') {
           return new Response(JSON.stringify({ error: 'already exists' }), { status: 409 });
         }
@@ -251,7 +251,7 @@ describe('FilesPanel', () => {
       let release: () => void = () => {};
       const gate = new Promise<void>((r) => (release = r));
       const fetchMock = vi.fn(async (url: string) => {
-        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
         if (url === '/api/nodes/pc/files/public/fetch') {
           await gate;
           return new Response(null, { status: 204 });
@@ -290,7 +290,7 @@ describe('FilesPanel', () => {
 
     it('a device that has the content, perhaps under another name, is asked to put the file there', async () => {
       const fetchMock = vi.fn(async (url: string) =>
-        url === '/api/settings' ? new Response(JSON.stringify({ public_sync: false })) : url.endsWith('/fetch') ? new Response(null, { status: 204 }) : new Response('[]'),
+        url === '/api/settings' ? new Response(JSON.stringify({ public_sync: false, private_sync: false })) : url.endsWith('/fetch') ? new Response(null, { status: 204 }) : new Response('[]'),
       );
       vi.stubGlobal('fetch', fetchMock);
       useFilesStore.setState({
@@ -311,7 +311,7 @@ describe('FilesPanel', () => {
 
     it('when a picked file has an offline holder, shows reason line and still attaches the rest', async () => {
       const fetchMock = vi.fn(async (url: string) => {
-        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
         return new Response('[]');
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -359,7 +359,7 @@ describe('FilesPanel', () => {
     it('a Private file the chat device does not have is fetched there', async () => {
       const f1 = '/api/nodes/pc/files/private/fetch';
       const fetchMock = vi.fn(async (url: string) => {
-        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+        if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
         return url === f1 ? new Response(null, { status: 204 }) : new Response('[]');
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -398,6 +398,28 @@ describe('FilesPanel', () => {
     const patch = f.mock.calls.find((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method === 'PATCH') as unknown as [string, RequestInit];
     expect(patch[0]).toBe('/api/settings');
     expect(JSON.parse(patch[1].body as string)).toEqual({ public_sync: true });
+    vi.unstubAllGlobals();
+  });
+
+  it('Private has its own switch, and says when files wait for space', async () => {
+    useNodesStore.setState({ nodes: [{ node_id: 'me', name: 'phone', is_self: true, online: true, trust: null, agents: null }], selectedId: null });
+    let on = false;
+    const f = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== '/api/settings') return new Response('[]');
+      if (init?.method === 'PATCH') on = (JSON.parse(init.body as string) as { private_sync: boolean }).private_sync;
+      return new Response(JSON.stringify({ public_sync: true, private_sync: on }));
+    });
+    vi.stubGlobal('fetch', f);
+    render(<FilesPanel />);
+    await userEvent.click(await screen.findByText('Private', { selector: 'button, button *' }));
+    expect(await screen.findByText('Auto-sync off')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Private actions' }));
+    await userEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Auto-sync Private' }));
+    expect(await screen.findByText('Auto-sync on')).toBeInTheDocument();
+    const patch = f.mock.calls.find((c) => c[1]?.method === 'PATCH');
+    expect(JSON.parse(patch?.[1]?.body as string)).toEqual({ private_sync: true });
+    act(() => useFilesStore.setState({ noSpace: { private: true, public: false } }));
+    expect(screen.getByText('Auto-sync waits, no space left')).toBeInTheDocument();
     vi.unstubAllGlobals();
   });
 
@@ -449,7 +471,7 @@ describe('FilesPanel', () => {
       vi.stubGlobal(
         'fetch',
         vi.fn(async (url: string) => {
-          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
           if (url === '/api/nodes/beta/files/public') {
             return new Response(JSON.stringify([{ path: 'public-Beta.txt', kind: 'file', size: 9, modified: 1 }]));
           }
@@ -536,7 +558,7 @@ describe('FilesPanel', () => {
       vi.stubGlobal(
         'fetch',
         vi.fn(async (url: string) => {
-          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
+          if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false, private_sync: false }));
           if (url === '/api/nodes') return new Response(JSON.stringify(useNodesStore.getState().nodes));
           if (url === '/api/nodes/lin/files/public') {
             asked();

@@ -21,6 +21,7 @@ use octo_core::nodes::{
 use octo_core::storage::Space;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const SPACES: [Space; 2] = [Space::Public, Space::Private];
 
@@ -68,6 +69,8 @@ pub(super) struct State {
     peers: Mutex<HashMap<NodeId, Peer>>,
     /// Content that comes for the user now, and for how many: see [`Coming`].
     fetching: Mutex<HashMap<(Space, String), usize>>,
+    /// See [`State::no_space`]: Public, Private.
+    full: [AtomicBool; 2],
     /// Look at the folder and the network again.
     pub(super) wake: tokio::sync::Notify,
     pub(super) fetch: tokio::sync::Notify,
@@ -105,6 +108,7 @@ impl State {
             settings: Mutex::new(settings),
             peers: Mutex::new(peers),
             fetching: Mutex::new(HashMap::new()),
+            full: Default::default(),
             wake: tokio::sync::Notify::new(),
             fetch: tokio::sync::Notify::new(),
         })
@@ -132,6 +136,14 @@ impl State {
 
     fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, Peer>> {
         self.peers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Files of this space did not fit when they were fetched last.
+    fn no_space(&self, space: Space) -> &AtomicBool {
+        match space {
+            Space::Public => &self.full[0],
+            Space::Private => &self.full[1],
+        }
     }
 
     fn fetching(&self) -> std::sync::MutexGuard<'_, HashMap<(Space, String), usize>> {
@@ -790,6 +802,7 @@ async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
     todo.truncate(1000);
     let (_keep, cancel) = pull::no_cancel();
     let wait = sh.opts.resume_wait.min(FETCH_AGAIN);
+    let full = &AtomicBool::new(false);
     let jobs = todo.into_iter().map(|f| {
         let cancel = cancel.clone();
         async move {
@@ -801,9 +814,13 @@ async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
                 match pull_blob(sh, (peer, space), &f.hash, &p, cancel.clone(), wait).await {
                     Ok(()) => return Some(f.hash),
                     // no other holder changes that
-                    Err(PullError::Files(
-                        FilesError::NoSpace { .. } | FilesError::Moving | FilesError::Unavailable,
-                    )) => return None,
+                    Err(PullError::Files(FilesError::NoSpace { .. })) => {
+                        full.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    Err(PullError::Files(FilesError::Moving | FilesError::Unavailable)) => {
+                        return None;
+                    }
                     Err(PullError::Offline { .. } | PullError::Refused { .. }) => {}
                     Err(e) => eprintln!("octo: a file from {peer}: {e:?}"),
                 }
@@ -827,6 +844,8 @@ async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
             since = tokio::time::Instant::now();
         }
         if end {
+            let full = full.load(Ordering::Relaxed);
+            sh.files.no_space(space).store(full, Ordering::Relaxed);
             return any;
         }
     }
@@ -928,20 +947,24 @@ pub(super) async fn files_loop(sh: Arc<Shared>) {
     }
     let mut settings = sh.hub.watch_net();
     let mut watch = Watch::new();
-    let mut told: Option<(String, bool)> = None;
+    let mut told: Option<(String, bool, bool)> = None;
     let mut asking: HashMap<Space, AbortHandle> = HashMap::new();
     loop {
         let start = tokio::time::Instant::now();
-        let now = (sh.name(), sh.net().public_sync);
+        let net = sh.net();
+        let now = (sh.name(), net.public_sync, net.private_sync);
         if told.as_ref() != Some(&now) {
-            let (name, on) = now.clone();
+            let (name, on, on_private) = now.clone();
             let n = name.clone();
             let public = sh.on(Space::Public, true, move |s| {
                 s.set_device(&n)?;
                 s.set_autosync(on)
             });
             let public = public.await.is_ok();
-            let private = sh.on(Space::Private, true, move |s| s.set_device(&name));
+            let private = sh.on(Space::Private, true, move |s| {
+                s.set_device(&name)?;
+                s.set_autosync(on_private)
+            });
             if private.await.is_ok() && public {
                 told = Some(now);
                 sh.files.fetch.notify_one();
@@ -1055,6 +1078,7 @@ impl Node {
             .filter(|m| space == Space::Public && self.sh.is_old(&m.node_id));
         Ok(SpaceList {
             available,
+            no_space: self.sh.files.no_space(space).load(Ordering::Relaxed),
             older: older.map(|m| m.node_id.to_string()).collect(),
             entries: lines
                 .into_iter()

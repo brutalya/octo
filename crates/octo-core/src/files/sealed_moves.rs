@@ -114,6 +114,16 @@ impl SealedStore {
         Ok(all)
     }
 
+    /// This device lost access: `sp` forgets the others, and this store speaks for the device.
+    pub fn leave(&self, sp: &PrivateSpace) -> Result<(), FilesError> {
+        // before, in case of a crash
+        self.take_turn(sp.seq())?;
+        sp.leave_network()?;
+        // and after: a question that was let in while there was access may be answered only now,
+        // with a newer number, and the others would believe that answer for good
+        self.take_turn(sp.seq())
+    }
+
     /// `got` arrived in the space, `moved` is not needed here any more. Without auto-sync the
     /// files would otherwise be on the disk and not in the list as here.
     fn moved(
@@ -234,6 +244,28 @@ mod tests {
         assert!(b.list().unwrap().is_empty());
         assert!(s.give_to(&keys("07"), &b, 0, &signed, &|_| true).unwrap());
         assert_eq!(text(&b, "two.txt").as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn the_store_has_the_last_word_when_access_is_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (space(tmp.path(), "aaaa"), space(tmp.path(), "bbbb"));
+        b.write("f.txt", &mut &b"text"[..], false).unwrap();
+        let s = SealedStore::new(&tmp.path().join("store"), "bbbb");
+        // as in a running Octo: the store was looked at long before
+        s.kept().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.leave(&b).unwrap();
+        // the late answer
+        let kept = s.kept().unwrap().state;
+        let none = crate::files::engine::Storage::new("cccc");
+        let take = |r: Vec<(Records, Option<String>)>, s: &crate::files::engine::Storage| {
+            a.merge_storage(&r, s, &|h| h.into(), &|| true).unwrap();
+        };
+        take(vec![(b.records().1, None)], &none);
+        assert!(a.has_any("bbbb"));
+        take(vec![], &kept);
+        assert!(!a.has_any("bbbb"));
     }
 
     #[test]

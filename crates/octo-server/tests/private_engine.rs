@@ -1109,3 +1109,47 @@ async fn a_large_file_goes_through_storage() {
     assert_eq!(b.get("big.bin").await["state"], "done");
     assert!(b.text("big.bin").as_deref() == Some(&big));
 }
+
+#[tokio::test]
+async fn with_auto_sync_everything_comes_but_what_was_removed() {
+    let (_, a, b, c) = three().await;
+    let sync = |on: bool| Some(json!({"private_sync": on}));
+    a.write("before.txt", "before");
+    let v = b.ok("GET", "/api/settings", None).await;
+    assert_eq!(v["private_sync"], false, "off by default");
+    b.until("before.txt", "listed", |e| !e.is_null()).await;
+    println!("[Step 1/4] on: what is there and what is new comes by itself");
+    let v = b.ok("PATCH", "/api/settings", sync(true)).await;
+    assert_eq!(
+        (&v["private_sync"], &v["public_sync"]),
+        (&json!(true), &json!(false))
+    );
+    // a guest gets nothing from the same setting
+    c.ok("PATCH", "/api/settings", sync(true)).await;
+    b.until("before.txt", "here", |e| e["here"] == true).await;
+    a.write("after.txt", "after");
+    b.until("after.txt", "here", |e| e["here"] == true).await;
+    println!("[Step 2/4] what the user removes here does not come back");
+    let r = json!({"path": "after.txt"});
+    let r = b.ok("POST", &format!("{LIST}/remove"), Some(r)).await;
+    assert_eq!(r["kept"], 0);
+    a.write("third.txt", "third");
+    b.until("third.txt", "here", |e| e["here"] == true).await;
+    assert_eq!(b.entry("after.txt").await["here"], false);
+    // nor its next version
+    a.write("after.txt", "after, edited");
+    a.write("fourth.txt", "fourth");
+    b.until("fourth.txt", "here", |e| e["here"] == true).await;
+    assert_eq!(b.entry("after.txt").await["here"], false);
+    println!("[Step 3/4] off: new files stay where they are, the others stay here");
+    b.ok("PATCH", "/api/settings", sync(false)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.write("fifth.txt", "fifth");
+    b.until("fifth.txt", "listed", |e| !e.is_null()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.entry("fifth.txt").await["here"], false);
+    println!("[Step 4/4] c, without access, has nothing");
+    let l = c.ok("GET", LIST, None).await;
+    assert_eq!(l["entries"], json!([]));
+    assert_eq!(l["no_space"], false);
+}

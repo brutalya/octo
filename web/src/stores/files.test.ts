@@ -10,7 +10,7 @@ const entries: FileEntry[] = [
 const json = (v: unknown) =>
   new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
 /** What `/api/spaces/…` answers. */
-const listed = (entries: unknown[], older: string[] = []) => json({ available: true, entries, older });
+const listed = (entries: unknown[], older: string[] = []) => json({ available: true, no_space: false, entries, older });
 /** A server whose lists are `entries`, where a change is `change`. */
 const lists = (of: unknown[], change = () => new Response(null, { status: 200 })) =>
   vi.fn(async (url: string, init?: RequestInit) => {
@@ -326,6 +326,15 @@ describe('files store', () => {
           'POST /api/spaces/private/rename {"path":"d/r.pdf","version":"x:1:me","to":"d/s.pdf"}',
           'DELETE /api/spaces/private?path=d%2Fr.pdf&version=x%3A1%3Ame',
         ]);
+      });
+
+      it('files that wait for space here are told by space', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => json({ available: true, no_space: true, older: [], entries: [] })));
+        await useFilesStore.getState().load('private');
+        expect(useFilesStore.getState().noSpace).toEqual({ private: true, public: false });
+        vi.stubGlobal('fetch', lists([]));
+        await useFilesStore.getState().load('private');
+        expect(useFilesStore.getState().noSpace.private).toBe(false);
       });
 
       it('they are not asked for a list, and their old one goes', async () => {

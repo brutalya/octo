@@ -856,9 +856,7 @@ async fn out_of_private(sh: &Arc<Shared>, keys: Option<Arc<SealKeys>>) {
             // the files stay on this device in any case
             eprintln!("octo: sealing Private for the other devices: {e}");
         }
-        // the others believed what this device said itself until now
-        store.take_turn(sp.seq())?;
-        sp.leave_network()?;
+        store.leave(&sp)?;
         Ok(true)
     });
     match left.await {

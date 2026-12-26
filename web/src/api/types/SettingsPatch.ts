@@ -15,7 +15,7 @@ node_name?: string,
 /**
  * This device's label for its network (max 64 chars); `""` resets to the relay host.
  */
-network_name?: string, public_sync?: boolean, 
+network_name?: string, public_sync?: boolean, private_sync?: boolean, 
 /**
  * Let other apps of this device open Private files.
  */

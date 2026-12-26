@@ -42,6 +42,8 @@ interface FilesState {
   entries: Record<Space, Line[]>;
   /** Members with an older Octo: their Public files come from their own list (`others`). */
   older: string[];
+  /** Files that belong on this device wait for free space. */
+  noSpace: Record<Space, boolean>;
   preview: Preview | null;
   /** A failed action or load; a device that merely does not answer shows in `links`, never here. */
   error: string | null;
@@ -164,7 +166,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
   const load = async (space: Space) => {
     try {
       const list = await api.spaceList(space);
-      set((s) => ({ entries: { ...s.entries, [space]: list.entries }, older: space === 'public' ? list.older : s.older }));
+      set((s) => ({ entries: { ...s.entries, [space]: list.entries }, noSpace: { ...s.noSpace, [space]: list.no_space }, older: space === 'public' ? list.older : s.older }));
       if (!list.available) throw new Error('Public folder is not available');
       if (loadFailed) set({ error: null });
       loadFailed = false;
@@ -260,6 +262,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
   return {
     entries: { private: [], public: [] },
     older: [],
+    noSpace: { private: false, public: false },
     preview: null,
     error: null,
     links: {},
