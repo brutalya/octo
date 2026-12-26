@@ -1153,3 +1153,39 @@ async fn with_auto_sync_everything_comes_but_what_was_removed() {
     assert_eq!(l["entries"], json!([]));
     assert_eq!(l["no_space"], false);
 }
+
+/// The files on their way stop, and nothing that came is hidden.
+#[tokio::test]
+async fn auto_sync_turned_off_in_the_middle_stops() {
+    let (_, a, b, _c) = three().await;
+    let text = "x".repeat(400_000);
+    for i in 0..60 {
+        a.write(&format!("f{i:02}.txt"), &format!("{i:02}{text}"));
+    }
+    b.until("f59.txt", "listed", |e| !e.is_null()).await;
+    let sync = |on: bool| Some(json!({"private_sync": on}));
+    b.ok("PATCH", "/api/settings", sync(true)).await;
+    let blobs = b.dir.path().join("private/space/blobs");
+    let count = || {
+        let l = std::fs::read_dir(&blobs).into_iter().flatten().flatten();
+        l.filter(|e| e.path().extension().is_none()).count()
+    };
+    for _ in 0..600 {
+        if count() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    b.ok("PATCH", "/api/settings", sync(false)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let here = async || {
+        let v = b.ok("GET", LIST, None).await;
+        let l = v["entries"].as_array().unwrap().clone();
+        l.iter().filter(|e| e["here"] == true).count()
+    };
+    let n = here().await;
+    assert!((1..60).contains(&n), "{n}");
+    assert_eq!(count(), n, "everything on the disk is in the list");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(here().await, n);
+}

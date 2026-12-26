@@ -766,7 +766,7 @@ impl PrivateSpace {
     }
 
     /// See [`Engine::keep_here`].
-    pub(super) fn keep_here(&self, hashes: &[String]) -> Result<(), FilesError> {
+    pub fn keep_here(&self, hashes: &[String]) -> Result<(), FilesError> {
         self.with(|st, _| {
             st.engine.keep_here(hashes, now_ms());
             Ok(())

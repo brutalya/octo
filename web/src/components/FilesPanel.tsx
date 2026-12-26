@@ -121,14 +121,16 @@ export function FilesPanel({
   const toggleSync = () => {
     if (!syncs) return;
     const next = !syncs[space];
-    setSyncs({ ...syncs, [space]: next });
+    // only this one: the other may be on its way, too
+    const show = (on: boolean) => setSyncs((s) => s && { ...s, [space]: on });
+    show(next);
     api.patchSettings(space === 'public' ? { public_sync: next } : { private_sync: next }).then(
       (v) => {
-        setSyncs(syncsOf(v));
+        show(syncsOf(v)[space]);
         // The first files come right away: show them soon.
         if (syncsOf(v)[space]) setTimeout(() => void useFilesStore.getState().load(space), 3000);
       },
-      () => setSyncs(syncs),
+      () => show(!next),
     );
   };
 

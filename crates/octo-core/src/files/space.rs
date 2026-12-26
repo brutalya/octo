@@ -441,6 +441,14 @@ impl Space {
         })
     }
 
+    /// See [`super::engine::Engine::keep_here`].
+    pub fn keep_here(&self, disk: &PublicFiles, hashes: &[String]) -> Result<(), FilesError> {
+        self.with(disk, |w| {
+            w.st.engine.keep_here(hashes, now_ms());
+            w.settle()
+        })
+    }
+
     pub fn set_device(&self, disk: &PublicFiles, name: &str) -> Result<(), FilesError> {
         *self.device.write().unwrap_or_else(|e| e.into_inner()) = Some(name.into());
         self.with(disk, |w| {

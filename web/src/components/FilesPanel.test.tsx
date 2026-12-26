@@ -423,6 +423,32 @@ describe('FilesPanel', () => {
     vi.unstubAllGlobals();
   });
 
+  it('a switch that fails changes only its own space', async () => {
+    useNodesStore.setState({ nodes: [{ node_id: 'me', name: 'phone', is_self: true, online: true, trust: null, agents: null }], selectedId: null });
+    let refuse = () => {};
+    const f = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== '/api/settings') return new Response('[]');
+      const p = init?.method === 'PATCH' ? (JSON.parse(init.body as string) as Record<string, boolean>) : {};
+      if ('public_sync' in p) await new Promise<void>((_, no) => (refuse = () => no(new Error('gone'))));
+      return new Response(JSON.stringify({ public_sync: false, private_sync: p.private_sync ?? false }));
+    });
+    vi.stubGlobal('fetch', f);
+    render(<FilesPanel />);
+    const flip = async (name: string) => {
+      await userEvent.click(screen.getByText(name, { selector: 'button, button *' }));
+      await userEvent.click(await screen.findByRole('button', { name: `${name} actions` }));
+      await userEvent.click(screen.getByRole('menuitemcheckbox', { name: `Auto-sync ${name}` }));
+      expect(await screen.findByText('Auto-sync on')).toBeInTheDocument();
+    };
+    await screen.findByText('Auto-sync off');
+    await userEvent.click(screen.getByRole('button', { name: 'Public actions' }));
+    await userEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Auto-sync Public' }));
+    await flip('Private');
+    await act(async () => refuse());
+    expect(screen.getByText('Auto-sync on')).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
   describe('Public is one space', () => {
     const f = (path: string): FileEntry => ({ path, kind: 'file', size: 1, modified: 1 });
     const nodes = [

@@ -21,7 +21,7 @@ use octo_core::nodes::{
 use octo_core::storage::Space;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(super) const SPACES: [Space; 2] = [Space::Public, Space::Private];
 
@@ -71,6 +71,8 @@ pub(super) struct State {
     fetching: Mutex<HashMap<(Space, String), usize>>,
     /// See [`State::no_space`]: Public, Private.
     full: [AtomicBool; 2],
+    /// Damaged copies on other devices, which are not fetched again and again.
+    bad: [Mutex<storage::Bad>; 2],
     /// Look at the folder and the network again.
     pub(super) wake: tokio::sync::Notify,
     pub(super) fetch: tokio::sync::Notify,
@@ -109,6 +111,7 @@ impl State {
             peers: Mutex::new(peers),
             fetching: Mutex::new(HashMap::new()),
             full: Default::default(),
+            bad: Default::default(),
             wake: tokio::sync::Notify::new(),
             fetch: tokio::sync::Notify::new(),
         })
@@ -138,7 +141,15 @@ impl State {
         self.peers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Files of this space did not fit when they were fetched last.
+    fn bad(&self, space: Space) -> std::sync::MutexGuard<'_, storage::Bad> {
+        let of = match space {
+            Space::Public => &self.bad[0],
+            Space::Private => &self.bad[1],
+        };
+        of.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A file that belongs here does not fit on the disk.
     fn no_space(&self, space: Space) -> &AtomicBool {
         match space {
             Space::Public => &self.full[0],
@@ -790,65 +801,142 @@ async fn fetch_loop(sh: Arc<Shared>) {
     }
 }
 
+fn autosync(net: &octo_core::settings::NetSettings, space: Space) -> bool {
+    match space {
+        Space::Public => net.public_sync,
+        Space::Private => net.private_sync,
+    }
+}
+
+fn disk_full(e: &FilesError) -> bool {
+    use std::io::ErrorKind;
+    match e {
+        FilesError::NoSpace { .. } => true,
+        FilesError::Io(e) => {
+            matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `size` more bytes do not fit into the space now.
+async fn no_room(sh: &Arc<Shared>, space: Space, size: u64) -> bool {
+    let files = sh.hub.files().clone();
+    let r = tokio::task::spawn_blocking(move || files.ensure_space(space, size)).await;
+    matches!(r, Ok(Err(FilesError::NoSpace { .. })))
+}
+
+/// Brings content that belongs here. Ends early when auto-sync is turned off meanwhile.
 async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
     use futures_util::StreamExt as _;
+    let mut settings = sh.hub.watch_net();
+    let auto = autosync(&settings.borrow_and_update(), space);
     let Ok(mut todo) = sh.on(space, false, |s| s.fetches()).await else {
         return false;
     };
+    // also of files whose holders are off now
+    let largest = todo.iter().map(|f| f.size).max();
+    let full = match largest {
+        Some(size) => no_room(sh, space, size).await,
+        None => false,
+    };
+    sh.files.no_space(space).store(full, Ordering::Relaxed);
+    sh.files
+        .bad(space)
+        .retain(&todo.iter().map(|f| f.hash.as_str()).collect());
     {
         let busy = sh.files.fetching();
         todo.retain(|f| !f.from.is_empty() && !busy.contains_key(&(space, f.hash.clone())));
     }
     todo.truncate(1000);
-    let (_keep, cancel) = pull::no_cancel();
+    let (stop, cancel) = pull::no_cancel();
     let wait = sh.opts.resume_wait.min(FETCH_AGAIN);
-    let full = &AtomicBool::new(false);
+    // bytes on their way: the disk does not know of them yet
+    let coming = &AtomicU64::new(0);
     let jobs = todo.into_iter().map(|f| {
         let cancel = cancel.clone();
         async move {
-            if sh.files.fetching().contains_key(&(space, f.hash.clone())) {
-                return None; // the user asked for it meanwhile
+            // stopped, or the user asked for it meanwhile
+            if *cancel.borrow() || sh.files.fetching().contains_key(&(space, f.hash.clone())) {
+                return None;
             }
-            for peer in online_first(sh, &f.from) {
-                let p = Progress::default();
-                match pull_blob(sh, (peer, space), &f.hash, &p, cancel.clone(), wait).await {
-                    Ok(()) => return Some(f.hash),
-                    // no other holder changes that
-                    Err(PullError::Files(FilesError::NoSpace { .. })) => {
-                        full.store(true, Ordering::Relaxed);
-                        return None;
-                    }
-                    Err(PullError::Files(FilesError::Moving | FilesError::Unavailable)) => {
-                        return None;
-                    }
-                    Err(PullError::Offline { .. } | PullError::Refused { .. }) => {}
-                    Err(e) => eprintln!("octo: a file from {peer}: {e:?}"),
-                }
-            }
-            None
+            let all = coming.fetch_add(f.size, Ordering::Relaxed) + f.size;
+            let got = match no_room(sh, space, all).await {
+                true => None, // the next round, when those before it are here
+                false => fetch_one(sh, space, &f, &cancel, wait).await,
+            };
+            coming.fetch_sub(f.size, Ordering::Relaxed);
+            got
         }
     });
     let mut stream = futures_util::stream::iter(jobs).buffer_unordered(FETCH_AT_ONCE);
     let (mut got, mut any) = (vec![], false);
     let mut since = tokio::time::Instant::now();
     loop {
-        let next = futures_util::StreamExt::next(&mut stream).await;
+        let next = tokio::select! {
+            next = futures_util::StreamExt::next(&mut stream) => next,
+            r = settings.changed(), if !*stop.borrow() => {
+                if r.is_err() || (auto && !autosync(&settings.borrow_and_update(), space)) {
+                    let _ = stop.send(true);
+                }
+                continue;
+            }
+        };
         let end = next.is_none();
         if let Some(Some(hash)) = next {
             got.push(hash);
         }
         if !got.is_empty() && (end || got.len() >= TAKE_FILES || since.elapsed() > TAKE_EVERY) {
-            any |= take_stored(sh, space, std::mem::take(&mut got))
-                .await
-                .is_ok();
+            let hashes = std::mem::take(&mut got);
+            let taken = sh.on(space, true, move |s| {
+                if auto {
+                    // it may be turned off by now: here for the user to see, not only on the disk
+                    s.keep_here(&hashes)?;
+                }
+                s.stored(&hashes)
+            });
+            any |= taken.await.is_ok();
             since = tokio::time::Instant::now();
         }
         if end {
-            let full = full.load(Ordering::Relaxed);
-            sh.files.no_space(space).store(full, Ordering::Relaxed);
             return any;
         }
     }
+}
+
+/// Brings one content from the first device that can give it.
+async fn fetch_one(
+    sh: &Arc<Shared>,
+    space: Space,
+    f: &octo_core::files::engine::Fetch,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+    wait: Duration,
+) -> Option<String> {
+    for peer in online_first(sh, &f.from) {
+        if sh.files.bad(space).rests(peer, &f.hash) {
+            continue;
+        }
+        let p = Progress::default();
+        match pull_blob(sh, (peer, space), &f.hash, &p, cancel.clone(), wait).await {
+            Ok(()) => return Some(f.hash.clone()),
+            // no other holder changes that
+            Err(PullError::Files(e)) if disk_full(&e) => {
+                sh.files.no_space(space).store(true, Ordering::Relaxed);
+                return None;
+            }
+            Err(PullError::Files(FilesError::Moving | FilesError::Unavailable)) => return None,
+            Err(PullError::Cancelled) => return None,
+            Err(PullError::Offline { .. } | PullError::Refused { .. }) => {}
+            Err(e) => {
+                eprintln!("octo: a file from {peer}: {e:?}");
+                if e.is_bad_copy() {
+                    let mut bad = sh.files.bad(space);
+                    bad.failed(peer, f.hash.clone(), FETCH_AGAIN);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Asks holders to confirm that they keep the content; how many copies must stay here.

@@ -121,7 +121,11 @@ impl SealedStore {
         sp.leave_network()?;
         // and after: a question that was let in while there was access may be answered only now,
         // with a newer number, and the others would believe that answer for good
-        self.take_turn(sp.seq())
+        // in memory it counts in any case
+        if let Err(e) = self.take_turn(sp.seq()) {
+            eprintln!("octo: sealed Private: {e}");
+        }
+        Ok(())
     }
 
     /// `got` arrived in the space, `moved` is not needed here any more. Without auto-sync the
