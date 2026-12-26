@@ -7,7 +7,7 @@ Goal: the phone is a full Octo node (own identity, pairing, relay link, private 
 - Providers on Android: none of the CLIs (detection already returns not-installed; `which` finds nothing). Ollama/OpenRouter stay available if configured. Nothing special-cased by `cfg(target_os)` except what the build needs.
 - Data dir: Tauri app data dir (`app.path().app_data_dir()`), passed explicitly to core (no `directories` lookup on Android).
 - Single-instance and updater plugins: desktop only (`#[cfg(desktop)]`).
-- Lifecycle: app in background may be killed — the node reconnects on resume; nothing else.
+- Lifecycle: app in background may be killed — the node reconnects on resume. The exception is incoming file transfers (see Transfers in the background).
 - Remote is the main mode: when members exist, the last opened device (remembered in localStorage) is opened again.
 
 ## Web: phone layout (< 768 px)
