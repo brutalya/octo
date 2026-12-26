@@ -1,7 +1,7 @@
 //! What devices tell each other about files. Merging is commutative and repeatable: the same
 //! records in any order give the same state. Nothing here depends on a clock.
 use crate::files::path::normalize;
-use crate::shares::{is_hash, valid_id, valid_node};
+use crate::ids::{is_hash, valid_id, valid_node};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

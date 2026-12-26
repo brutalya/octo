@@ -8,7 +8,8 @@
 //! removed at the next start.
 use super::changes::Journal;
 use super::engine::{
-    Ask, Content, Engine, Fetch, Found, Item, Net, Ref, Removal, Scan, items, new_id,
+    Ask, Content, Engine, Fetch, Found, Item, Net, Purge, Records, Ref, Removal, Scan, Storage,
+    items, new_id,
 };
 use super::path::normalize;
 use super::private::{BlobReader, copy_hashed, stream_err};
@@ -239,9 +240,31 @@ impl PrivateSpace {
 
     /// Size and plain content of `hash`.
     pub fn content(&self, hash: &str) -> Result<(u64, BlobReader), FilesError> {
+        self.content_from(hash, &|_| 0)
+    }
+
+    /// As [`PrivateSpace::content`], from the byte `start` picks by the size.
+    pub(super) fn content_from(
+        &self,
+        hash: &str,
+        start: &dyn Fn(u64) -> u64,
+    ) -> Result<(u64, BlobReader), FilesError> {
         let g = self.lock(); // held while it is opened, so that it is not deleted meanwhile
         let b = g.blobs.get(hash).ok_or(FilesError::NotFound)?;
-        Ok((b.size, self.open_blob(b, 0)?))
+        Ok((b.size, self.open_blob(b, start(b.size))?))
+    }
+
+    /// Private is in Octo's own folder, always there.
+    pub fn available(&self) -> Result<bool, FilesError> {
+        Ok(true)
+    }
+
+    /// Auto-sync of Private comes with step 6 of `docs/files.md`; the engine has it already.
+    pub fn set_autosync(&self, on: bool) -> Result<(), FilesError> {
+        self.with(|st, _| {
+            st.engine.set_autosync(on);
+            Ok(())
+        })
     }
 
     /// The file at `path`, read from the byte `start` picks. While an update is on its way it
@@ -405,7 +428,7 @@ impl PrivateSpace {
 
     /// Renames or moves a file or a folder. `shown`: the version the user saw, for a file.
     pub fn rename(&self, from: &str, shown: Option<&Ref>, to: &str) -> Result<(), FilesError> {
-        let (from, to) = (normalize(from)?, file_path(to)?);
+        let (from, to) = (file_path(from)?, file_path(to)?);
         if to == from || below(&to, &from) {
             return Err(FilesError::Invalid);
         }
@@ -419,13 +442,26 @@ impl PrivateSpace {
 
     /// Delete everywhere.
     pub fn delete(&self, path: &str, shown: Option<&Ref>) -> Result<(), FilesError> {
-        let path = normalize(path)?;
+        let path = file_path(path)?;
         self.with(|st, _| {
             let shown = current(&st.engine, &path, shown)?;
             st.engine.delete(&path, shown.as_ref(), now_ms())?;
             keep_parent(&mut st.engine, &path);
             Ok(())
         })
+    }
+
+    /// Deletes a folder only if nothing is in it.
+    pub fn delete_empty(&self, path: &str) -> Result<(), FilesError> {
+        let path = file_path(path)?;
+        let full = self.read(|st, _| {
+            let l = items(st.engine.records());
+            l.iter().any(|x| below(&x.path, &path))
+        });
+        match full {
+            true => Err(FilesError::NotEmpty),
+            false => self.delete(&path, None),
+        }
     }
 
     /// Remove from this device: a file, or everything in a folder. The answers of the holders
@@ -585,7 +621,7 @@ impl PrivateSpace {
     /// Streams fetched content in; it must hash to `hash`. [`PrivateSpace::stored`] then takes
     /// it.
     pub fn arrived(&self, hash: &str, src: &mut dyn Read) -> Result<(), FilesError> {
-        if !crate::shares::is_hash(hash) {
+        if !crate::ids::is_hash(hash) {
             return Err(FilesError::Invalid);
         }
         let (got, blob) = self.store(src)?;
@@ -621,6 +657,66 @@ impl PrivateSpace {
         });
         ids.iter().for_each(|id| self.drop_unused(id));
         r
+    }
+
+    // ------------------------------------------------------------ sealed storage devices
+
+    /// The records of this device and their revision, for a storage device that cannot read
+    /// them.
+    pub fn records(&self) -> (u64, Records) {
+        self.read(|st, _| (st.engine.rev(), st.engine.records().clone()))
+    }
+
+    /// Takes what a storage device keeps: the records of `others` and what it has. False: this
+    /// device may not write here any more (`still`, as in [`PrivateSpace::merge`]).
+    pub fn merge_storage(
+        &self,
+        others: &[Records],
+        s: &Storage,
+        id_of: &dyn Fn(&str) -> String,
+        still: &dyn Fn() -> bool,
+    ) -> Result<bool, FilesError> {
+        let mut g = self.lock();
+        if !still() {
+            return Ok(false);
+        }
+        let mut next = g.clone();
+        for r in others {
+            next.engine.merge(r, now_ms());
+        }
+        next.engine.merge_storage(s, id_of, now_ms());
+        if next.engine.rev() != g.engine.rev() {
+            self.save(&next)?;
+            *g = next;
+            self.journal().note(g.engine.records());
+            drop(g);
+            self.changed.send_modify(|n| *n += 1);
+        }
+        Ok(true)
+    }
+
+    /// The storage device has records of this device at `rev`, which is above or cannot be
+    /// read: go on above.
+    pub fn rev_above(&self, rev: u64) -> Result<(), FilesError> {
+        self.with(|st, _| {
+            st.engine.rev_above(rev);
+            Ok(())
+        })
+    }
+
+    /// Content the storage device lacks, and what it can purge, see [`Engine::to_store`] and
+    /// [`Engine::purgeable`].
+    pub fn storage_work(
+        &self,
+        s: &Storage,
+        id_of: &dyn Fn(&str) -> String,
+    ) -> (Vec<Fetch>, Vec<Purge>) {
+        self.read(|st, net| {
+            (
+                st.engine.to_store(s, id_of, net),
+                st.engine.purgeable(s, id_of, net),
+            )
+        })
     }
 
     // ------------------------------------------------------------ what was here before

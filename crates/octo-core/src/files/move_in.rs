@@ -136,7 +136,7 @@ pub(super) fn move_in(sp: &PrivateSpace, old: &Path, key: &Key, me: &str) {
     let mut names = vec![OWN.to_string()];
     if let Ok(rd) = fs::read_dir(old.join("shares")) {
         let l = rd.flatten().map(|e| e.file_name().to_string_lossy().into());
-        names.extend(l.filter(|n: &String| crate::shares::valid_id(n)));
+        names.extend(l.filter(|n: &String| crate::ids::valid_id(n)));
     }
     for name in names {
         let r = match name == OWN {
@@ -347,7 +347,7 @@ fn shared(dir: &Path, id: &str, key: &Key, me: &str) -> Result<Option<Source>, F
         };
         let path = at(&v.path);
         // names come from other devices
-        if normalize(&path).is_err() || !(v.hash.is_empty() || crate::shares::is_hash(&v.hash)) {
+        if normalize(&path).is_err() || !(v.hash.is_empty() || crate::ids::is_hash(&v.hash)) {
             broken = true;
             continue;
         }
@@ -357,7 +357,7 @@ fn shared(dir: &Path, id: &str, key: &Key, me: &str) -> Result<Option<Source>, F
         });
     }
     for k in &i.keep {
-        if normalize(&k.path).is_err() || !crate::shares::is_hash(&k.hash) {
+        if normalize(&k.path).is_err() || !crate::ids::is_hash(&k.hash) {
             broken = true;
             continue;
         }

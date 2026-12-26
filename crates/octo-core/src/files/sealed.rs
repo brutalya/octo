@@ -94,7 +94,7 @@ pub struct SealedStore {
 }
 
 pub fn is_id(s: &str) -> bool {
-    crate::shares::is_hash(s)
+    crate::ids::is_hash(s)
 }
 
 fn now_ms() -> u64 {
@@ -257,7 +257,7 @@ impl SealedStore {
         src: &mut dyn Read,
         size: u64,
     ) -> Result<Result<(), u64>, FilesError> {
-        if !crate::shares::valid_node(node) {
+        if !crate::ids::valid_node(node) {
             return Err(FilesError::Invalid);
         }
         let have = |k: &Option<Kept>| {

@@ -83,7 +83,7 @@ impl NetSettings {
     /// Takes the newer decisions of another device; whether there were any. The caller checked
     /// that it may decide.
     pub fn merge(&mut self, other: &Self) -> bool {
-        let fits = |ts: u64, by: &str| ts < MAX_TS && crate::shares::valid_node(by);
+        let fits = |ts: u64, by: &str| ts < MAX_TS && crate::ids::valid_node(by);
         let mut changed = false;
         if let Some(p) = &other.period
             && PERIODS.contains(&p.value)
@@ -95,7 +95,7 @@ impl NetSettings {
         }
         for (node, d) in &other.public {
             let room = self.public.len() < MAX_DEVICES || self.public.contains_key(node);
-            if crate::shares::valid_node(node)
+            if crate::ids::valid_node(node)
                 && fits(d.ts, &d.by)
                 && d.newer(self.public.get(node))
                 && room

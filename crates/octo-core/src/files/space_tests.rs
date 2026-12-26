@@ -79,7 +79,7 @@ impl Dev {
         let rd = fs::read_dir(self.at(KEPT_DIR)).unwrap();
         rd.filter(|e| {
             let n = e.as_ref().unwrap().file_name();
-            crate::shares::is_hash(n.to_str().unwrap())
+            crate::ids::is_hash(n.to_str().unwrap())
         })
         .count()
     }

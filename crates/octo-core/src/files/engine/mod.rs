@@ -501,7 +501,7 @@ impl Engine {
             return Err(EngineError::Stopped);
         }
         let hash = &content.hash;
-        if !crate::shares::is_hash(hash) || !crate::shares::valid_id(id) {
+        if !crate::ids::is_hash(hash) || !crate::ids::valid_id(id) {
             return Err(EngineError::Invalid);
         }
         let path = path_of(path)?;
@@ -609,8 +609,8 @@ impl Engine {
         for f in files {
             let hash = &f.content.hash;
             // no hash: a folder
-            let known = hash.is_empty() || crate::shares::is_hash(hash);
-            if !known || !crate::shares::valid_id(&f.id) {
+            let known = hash.is_empty() || crate::ids::is_hash(hash);
+            if !known || !crate::ids::valid_id(&f.id) {
                 return Err(EngineError::Invalid);
             }
             let path = path_of(&f.path)?;
@@ -723,7 +723,7 @@ impl Engine {
     /// Makes a folder as a new entry `id`.
     pub fn mkdir(&mut self, path: &str, id: &str, now: u64) -> Res<Ref> {
         self.tick(now);
-        if !crate::shares::valid_id(id) {
+        if !crate::ids::valid_id(id) {
             return Err(EngineError::Invalid);
         }
         let path = path_of(path)?;
@@ -1423,7 +1423,7 @@ impl Engine {
 
 /// A fresh id for a new entry: 16 random bytes, base32.
 pub fn new_id() -> String {
-    crate::shares::new_id()
+    crate::ids::new_id()
 }
 
 fn path_of(path: &str) -> Res<String> {

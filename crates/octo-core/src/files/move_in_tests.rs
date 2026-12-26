@@ -174,17 +174,50 @@ fn a_name_from_another_device_cannot_leave_the_list() {
 
 #[test]
 fn what_an_older_octo_adds_afterwards_is_taken_too() {
-    use super::super::private::PrivateFiles;
     let tmp = old();
     let sp = start(tmp.path());
     sp.delete("notes.txt", None).unwrap();
     drop(sp);
-    let old = PrivateFiles::open(tmp.path(), key()).unwrap();
-    old.write("later.txt", b"written by the older one").unwrap();
-    old.write("notes.txt", b"my notes").unwrap(); // the content deleted here
-    drop(old);
+    write_old(
+        tmp.path(),
+        &[
+            ("later.txt", "written by the older one"),
+            ("notes.txt", "my notes"),
+        ],
+    );
     let l = all(&start(tmp.path()));
     assert!(l.contains(&("later.txt".into(), "written by the older one".into())));
     assert!(!l.iter().any(|(p, _)| p == "notes.txt"));
     assert_eq!(left(tmp.path()), BTreeSet::new());
+}
+
+/// Own files as the first version wrote them: in one piece, without hashes, with the mark of a
+/// file deleted by the sync of that time.
+fn write_old(at: &Path, files: &[(&str, &str)]) {
+    let seal = |b: &[u8], aad: &[u8]| crate::crypto::encrypt(&key(), b, aad).unwrap();
+    let mut l = vec![
+        r#"{"id":"","path":"gone.txt","kind":"file","size":0,"created_at":1,"modified":1,"deleted":true}"#
+            .to_string(),
+    ];
+    for (i, (path, text)) in files.iter().enumerate() {
+        let (id, n) = (format!("{i:032x}"), text.len());
+        fs::write(at.join(&id), seal(text.as_bytes(), id.as_bytes())).unwrap();
+        l.push(format!(
+            r#"{{"id":"{id}","path":"{path}","kind":"file","size":{n},"created_at":1,"modified":1}}"#
+        ));
+    }
+    let index = format!(r#"{{"entries":[{}]}}"#, l.join(","));
+    fs::write(at.join("index.bin"), seal(index.as_bytes(), INDEX_AAD)).unwrap();
+}
+
+#[test]
+fn files_of_the_first_version_are_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_old(tmp.path(), &[("a/old.txt", "old content")]);
+    let sp = start(tmp.path());
+    let want = [("a", ""), ("a/old.txt", "old content")];
+    assert_eq!(all(&sp), want.map(|(a, b)| (a.into(), b.into())));
+    assert_eq!(left(tmp.path()), BTreeSet::new());
+    drop(sp);
+    assert_eq!(all(&start(tmp.path())).len(), 2);
 }

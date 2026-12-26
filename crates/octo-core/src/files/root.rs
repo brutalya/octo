@@ -405,7 +405,7 @@ fn move_kept(from: &Path, to: &Path, copy: bool) -> Result<(), RootError> {
     fs::create_dir_all(to)?;
     for e in entries {
         let name = e.file_name();
-        let content = name.to_str().is_some_and(crate::shares::is_hash);
+        let content = name.to_str().is_some_and(crate::ids::is_hash);
         if !content || !e.file_type()?.is_file() {
             continue;
         }

@@ -7,6 +7,7 @@ pub mod error;
 pub mod files;
 pub mod fsutil;
 pub mod hub;
+mod ids;
 pub mod import;
 pub mod nodes;
 pub mod policy;
@@ -16,9 +17,7 @@ pub mod recovery;
 pub mod registry;
 pub mod run;
 pub mod settings;
-pub mod shares;
 pub mod storage;
-pub mod vault;
 pub mod windows;
 
 pub use config::Config;

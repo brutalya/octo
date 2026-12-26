@@ -1091,7 +1091,7 @@ impl Space {
         hash: &str,
         src: &mut dyn Read,
     ) -> Result<(), FilesError> {
-        if !crate::shares::is_hash(hash) {
+        if !crate::ids::is_hash(hash) {
             return Err(FilesError::Invalid);
         }
         let (tmp, got, _) = self.receive(disk, src)?;
@@ -1872,7 +1872,7 @@ impl Work<'_> {
         let mut out = BTreeSet::new();
         for e in rd {
             if let Ok(name) = e?.file_name().into_string()
-                && crate::shares::is_hash(&name)
+                && crate::ids::is_hash(&name)
             {
                 out.insert(name);
             }
@@ -1900,7 +1900,7 @@ impl Work<'_> {
         });
         file.or_else(|| {
             let p = self.root.join(KEPT_DIR).join(hash);
-            (crate::shares::is_hash(hash) && Stat::at(&p).is_some()).then_some(p)
+            (crate::ids::is_hash(hash) && Stat::at(&p).is_some()).then_some(p)
         })
     }
 

@@ -25,6 +25,22 @@ pub fn check_attachment(thread_space: Space, attachment_space: Space) -> Result<
     Ok(())
 }
 
+/// Who reads a file for a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelReader<'a> {
+    /// Space of the chat.
+    pub space: Space,
+    pub provider: ProviderKind,
+    pub ollama_url: &'a str,
+}
+
+/// May this model read files of `space`? Every read of Private for a model asks here; finer
+/// rules belong here too.
+pub fn check_model_read(reader: &ModelReader, space: Space) -> Result<(), PolicyError> {
+    check_attachment(reader.space, space)?;
+    check_thread(space, reader.provider, reader.ollama_url)
+}
+
 /// True if `url` points at this device or the local network: `localhost`, a loopback
 /// address, or a private/link-local IP literal. Any other host name or address may be a
 /// remote service, so it does not count as local.
