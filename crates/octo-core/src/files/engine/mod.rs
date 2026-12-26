@@ -260,7 +260,8 @@ impl Engine {
     /// A storage device has records of this device at `rev`, from before it was restored from
     /// a copy: merge them, then go on above.
     pub fn rev_above(&mut self, rev: u64) {
-        if self.rev <= rev {
+        // nobody gets there by the clock: a number made up
+        if self.rev <= rev && rev <= MAX_NOW {
             self.rev = rev + 1;
         }
     }

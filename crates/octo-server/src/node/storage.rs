@@ -522,6 +522,21 @@ async fn ask<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&got).map_err(|_| NodeError::Internal)?)
 }
 
+/// What `peer` has. It may speak only for itself: said of another device, that one's files
+/// would seem gone or safe.
+async fn state_of(sh: &Arc<Shared>, peer: NodeId) -> Result<Kept, StoreError> {
+    let kept: Kept = ask(sh, peer, "GET", "state", &()).await?;
+    match kept.state.node() == peer.to_string() {
+        true => Ok(kept),
+        false => Err(StoreError::Content),
+    }
+}
+
+/// Whether device `node` wrote the records with this proof.
+fn signed(node: &str, msg: &[u8], proof: &[u8]) -> bool {
+    NodeId::parse(node).is_ok_and(|n| n.signed(msg, proof))
+}
+
 fn sealed_uri(keys: &SealKeys, hash: &str) -> String {
     format!("{PREFIX}blob/{}", keys.id_of(hash))
 }
@@ -578,11 +593,11 @@ async fn put_records(
     peer: NodeId,
     keys: &Arc<SealKeys>,
 ) -> Result<(), StoreError> {
-    let (files, keys) = (sh.hub.files().clone(), keys.clone());
+    let (files, keys, key) = (sh.hub.files().clone(), keys.clone(), sh.key.clone());
     let me = sh.key.node_id().to_string();
     let sealed = blocking(move || {
         let (rev, r) = files.private()?.records();
-        Ok((rev, keys.seal_records(&me, rev, &r)?))
+        Ok((rev, keys.seal_records(&me, rev, &r, &|m| key.sign(m))?))
     });
     let (rev, b) = sealed.await?;
     if !sh.stores_at(&peer) {
@@ -597,8 +612,10 @@ async fn put_records(
 struct Seen {
     /// The store, the key and the time in Private this is about.
     of: (String, String, u64),
-    /// Revisions of the records merged here.
-    revs: HashMap<String, u64>,
+    /// Revisions of the records merged here, and whether their device had access.
+    revs: HashMap<String, (u64, bool)>,
+    /// Content that another storage device has only spoiled.
+    bad: std::collections::HashSet<(NodeId, String)>,
 }
 
 /// Keeps one task per storage device, and moves what is stored here when the access of this
@@ -686,13 +703,14 @@ async fn out_of_private(sh: &Arc<Shared>, keys: Option<Arc<SealKeys>>) {
     let files = sh.hub.files().clone();
     let (store, reserve) = (sh.stores.here.clone(), sh.opts.storage_reserve);
     let keys = keys.filter(|_| sh.seals_here());
+    let key = sh.key.clone();
     let left = blocking(move || {
         let sp = files.private()?;
         if !sp.known().keys().any(|n| *n != me) && keys.is_none() {
             return Ok(false);
         }
         if let Some(k) = keys
-            && let Err(e) = store.take_from(&k, &sp, reserve)
+            && let Err(e) = store.take_from(&k, &sp, reserve, &|m| key.sign(m))
         {
             // the files stay on this device in any case
             eprintln!("octo: sealing Private for the other devices: {e}");
@@ -716,12 +734,15 @@ async fn out_of_private(sh: &Arc<Shared>, keys: Option<Arc<SealKeys>>) {
 async fn into_private(sh: &Arc<Shared>, keys: &Arc<SealKeys>) {
     let (files, keys) = (sh.hub.files().clone(), keys.clone());
     let (store, reserve) = (sh.stores.here.clone(), sh.opts.storage_reserve);
+    let sh2 = sh.clone();
     let moved = blocking(move || {
         let kept = store.kept()?.state;
         if kept.contents().is_empty() && kept.records().is_empty() {
             return Ok(true);
         }
-        store.give_to(&keys, &*files.private()?, reserve)
+        let access =
+            |n: &str| NodeId::parse(n).is_ok_and(|n| n == sh2.key.node_id() || sh2.in_private(&n));
+        store.give_to(&keys, &*files.private()?, reserve, &signed, &access)
     });
     match moved.await {
         Ok(true) => {}
@@ -777,10 +798,7 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
         return std::future::pending().await;
     };
     let left = sh.stores.left.load(std::sync::atomic::Ordering::Relaxed);
-    let kept: Kept = ask(sh, peer, "GET", "state", &()).await?;
-    if kept.state.node() != peer.to_string() {
-        return Err(StoreError::Content);
-    }
+    let kept = state_of(sh, peer).await?;
     let of = (kept.run.clone(), keys.key_id.clone(), left);
     if seen.of != of {
         *seen = Seen {
@@ -810,9 +828,9 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
             r => r?,
         }
     }
-    let changed = fill(sh, peer, &keys, todo, blind.is_empty()).await?;
+    let changed = fill(sh, peer, &keys, todo, blind.is_empty(), seen).await?;
     // read again: records and content were added
-    let kept: Kept = ask(sh, peer, "GET", "state", &()).await?;
+    let kept = state_of(sh, peer).await?;
     merge(sh, peer, &keys, vec![], &kept).await?;
     for node in &blind {
         // Records of a device that left, under a phrase replaced since, would stop purging
@@ -829,7 +847,7 @@ async fn round(sh: &Arc<Shared>, peer: NodeId, seen: &mut Seen) -> Result<bool, 
     let same = kept.state.records().iter();
     let same = same
         .filter(|(n, _)| **n != me)
-        .all(|(n, r)| seen.revs.get(n) == Some(&r.rev));
+        .all(|(n, r)| seen.revs.get(n).is_some_and(|x| x.0 == r.rev));
     if !blind.is_empty() || !same {
         return Ok(!same || changed);
     }
@@ -857,23 +875,27 @@ async fn read_records(
     let me = sh.key.node_id().to_string();
     let (mut read, mut blind, mut revs) = (vec![], vec![], vec![]);
     for (node, r) in kept.state.records() {
-        if seen.revs.get(node) == Some(&r.rev) || (*node == me && seen.revs.contains_key(&me)) {
+        // Whoever had access once can still seal: records of a device without it, or that left,
+        // only add files.
+        let access = *node == me || NodeId::parse(node).is_ok_and(|n| sh.in_private(&n));
+        let now = (r.rev, access);
+        if seen.revs.get(node) == Some(&now) || (*node == me && seen.revs.contains_key(&me)) {
             continue;
         }
         let b = call(sh, peer, "GET", &format!("records/{node}"), Body::empty()).await?;
         let (k, n, rev) = (keys.clone(), node.clone(), r.rev);
-        let opened = blocking(move || Ok(k.open_records(&n, rev, &b).ok())).await?;
+        let opened = blocking(move || Ok(k.open_records(&n, rev, &b, &signed).ok())).await?;
         match opened {
             Some(x) => {
-                read.push(x);
-                revs.push((node.clone(), r.rev));
+                read.push((x, access));
+                revs.push((node.clone(), now));
             }
             // Under another phrase, or replaced since the state was read. Its own ones are
             // put again under a revision above.
             None if *node == me => {
                 sh.on(Space::Private, true, move |s| s.rev_above(rev))
                     .await?;
-                revs.push((node.clone(), r.rev));
+                revs.push((node.clone(), now));
             }
             None => blind.push(node.clone()),
         }
@@ -887,7 +909,7 @@ async fn merge(
     sh: &Arc<Shared>,
     peer: NodeId,
     keys: &Arc<SealKeys>,
-    others: Vec<Records>,
+    others: Vec<(Records, bool)>,
     kept: &Kept,
 ) -> Result<(), StoreError> {
     let (sh2, k, state) = (sh.clone(), keys.clone(), kept.state.clone());
@@ -917,6 +939,7 @@ async fn fill(
     keys: &Arc<SealKeys>,
     todo: Vec<octo_core::files::engine::Fetch>,
     all_read: bool,
+    seen: &mut Seen,
 ) -> Result<bool, StoreError> {
     let me = sh.key.node_id().to_string();
     let jobs = todo.into_iter().filter_map(|f| {
@@ -929,7 +952,9 @@ async fn fill(
         // a device with access that has it sends it itself
         let others = ids.iter().any(|p| sh.in_private(p));
         // what is over by records that do not open here would only be sent in vain
-        let from = ids.into_iter().find(|p| *p != peer && sh.sealed_at(p));
+        let spoiled = |p: &NodeId| seen.bad.contains(&(*p, f.hash.clone()));
+        let mut from = ids.into_iter();
+        let from = from.find(|p| *p != peer && sh.sealed_at(p) && !spoiled(p));
         match own {
             true => Some((f.hash, None)),
             false if !others && all_read => from.map(|p| (f.hash, Some(p))),
@@ -943,8 +968,12 @@ async fn fill(
         let part = std::mem::replace(&mut jobs, rest);
         let sends = part.into_iter().map(|(hash, from)| async move {
             match from {
-                None => send(sh, peer, keys, &hash).await,
-                Some(p) => pass_on(sh, p, peer, &keys.id_of(&hash)).await,
+                None => send(sh, peer, keys, &hash).await.map(|()| None),
+                Some(p) => match pass_on(sh, p, peer, keys, &hash).await {
+                    Ok(true) => Ok(None),
+                    Ok(false) => Ok(Some((p, hash))),
+                    Err(e) => Err(e),
+                },
             }
         });
         let sends = futures_util::stream::iter(sends);
@@ -952,7 +981,7 @@ async fn fill(
         let mut failed = None;
         while let Some(r) = futures_util::StreamExt::next(&mut sends).await {
             match r {
-                Ok(()) => {}
+                Ok(bad) => seen.bad.extend(bad),
                 // removed or purged since it was listed, or its holder went away
                 Err(StoreError::Content | StoreError::Node(NodeError::Files(_))) => {}
                 Err(e) => failed = Some(e),
@@ -963,7 +992,7 @@ async fn fill(
             return Err(e);
         }
         if !jobs.is_empty() {
-            let kept: Kept = ask(sh, peer, "GET", "state", &()).await?;
+            let kept = state_of(sh, peer).await?;
             merge(sh, peer, keys, vec![], &kept).await?;
         }
     }
@@ -1013,18 +1042,35 @@ async fn send(
 }
 
 /// Passes sealed content on from one storage device to another.
-async fn pass_on(sh: &Arc<Shared>, from: NodeId, to: NodeId, id: &str) -> Result<(), StoreError> {
+/// False: what `from` has is not that content.
+async fn pass_on(
+    sh: &Arc<Shared>,
+    from: NodeId,
+    to: NodeId,
+    keys: &Arc<SealKeys>,
+    hash: &str,
+) -> Result<bool, StoreError> {
     let (_keep, cancel) = super::pull::no_cancel();
     let (tx, rx) = oneshot::channel();
     let (mut w, body) = crate::bridge::writer_body();
+    let id = keys.id_of(hash);
     let uri = format!("{PREFIX}blob/{id}");
+    let (k, h) = (keys.clone(), hash.to_string());
     let progress = Progress::default();
     let sink = move |total: Option<u64>, mut r: crate::bridge::ChannelReader| {
         let size = total.ok_or(PullError::Internal)?;
         let _ = tx.send(size);
-        std::io::copy(&mut r, &mut w).map_err(|_| PullError::Cut)?;
-        w.close();
-        Ok(())
+        // `to` cannot check it, and would keep it for good: it gets the end only of the right
+        // content.
+        match k.copy_checked(&h, &mut r, &mut w) {
+            Ok(true) => {
+                w.close();
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(false),
+            Err(_) => Err(PullError::Cut),
+        }
     };
     let get = super::pull::pull_stream(sh, from, &uri, &progress, cancel, sink);
     let put = async {
@@ -1033,9 +1079,13 @@ async fn pass_on(sh: &Arc<Shared>, from: NodeId, to: NodeId, id: &str) -> Result
         };
         call(sh, to, "PUT", &format!("blob/{id}?size={size}"), body).await
     };
-    let (_, put) = tokio::join!(get, put);
+    let (got, put) = tokio::join!(get, put);
+    if matches!(got, Ok(false)) {
+        eprintln!("octo: storage {from}: spoiled content is not passed on");
+        return Ok(false);
+    }
     match put {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(StoreError::Refused(400)) => Err(StoreError::Content), // cut off
         Err(e) => Err(e),
     }
@@ -1097,7 +1147,7 @@ impl Node {
             Ok(_) => {
                 // Gone already: the list shows it at once if it can, else with the next round.
                 if let Some(keys) = self.sh.seal_keys()
-                    && let Ok(kept) = ask::<Kept>(&self.sh, peer, "GET", "state", &()).await
+                    && let Ok(kept) = state_of(&self.sh, peer).await
                 {
                     let _ = merge(&self.sh, peer, &keys, vec![], &kept).await;
                 }

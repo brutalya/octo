@@ -137,6 +137,22 @@ impl Records {
         changed
     }
 
+    /// Of `other`, only files nobody here knows of: nothing in it replaces, deletes or claims
+    /// to have anything. For records of a device that has no access any more.
+    pub fn only_new(&self, other: &Records) -> Records {
+        let own = |id: &String, e: &Entry| {
+            let mut parents = e.versions.iter().flat_map(|v| &v.parents);
+            parents.all(|p| p.file_id == *id)
+        };
+        let new = other.entries.iter().filter(|(id, e)| {
+            !self.entries.contains_key(*id) && e.deletions.is_empty() && own(id, e)
+        });
+        Records {
+            entries: new.map(|(id, e)| (id.clone(), e.clone())).collect(),
+            holdings: BTreeMap::new(),
+        }
+    }
+
     pub(super) fn add_version(&mut self, id: &str, v: &Version) -> bool {
         let list = &mut self.entries.entry(id.to_string()).or_default().versions;
         match list.binary_search_by(|x| x.ver.cmp(&v.ver)) {

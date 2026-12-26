@@ -450,6 +450,94 @@ async fn what_only_one_storage_device_has_is_passed_on_to_the_other() {
     drop((d, dir_a));
 }
 
+/// Two storage devices; one that is spoiled must not spoil the other.
+#[tokio::test]
+async fn spoiled_content_is_not_passed_on() {
+    let (url, a, b, c) = three().await;
+    let d = start_with(&url, "delta", opts()).await;
+    pair(&a, &d, false).await;
+    let (id_a, id_c, id_d) = (a.id().await, c.id().await, d.id().await);
+    let k = a.phrase().await;
+    a.stores(&id_c, true).await;
+    a.stores(&id_d, true).await;
+    b.storage(&id_d, "on", |v| v["on"] == true).await;
+    b.has_key_of(&a).await;
+    let dir_d = stop(d);
+    a.write("bad.txt", "spoiled");
+    a.write("good.txt", "good");
+    a.full(&id_c, 11).await;
+    for p in ["bad.txt", "good.txt"] {
+        b.until(p, "stored", |e| e["on"].to_string().contains(&id_c))
+            .await;
+    }
+    let dir_a = stop(a);
+    online(&b, &id_a, false).await;
+    let bad = c.sealed().join("blobs").join(id_of(&k, "spoiled"));
+    let mut bytes = std::fs::read(&bad).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&bad, bytes).unwrap();
+    let d = start_in(&url, "delta", opts(), dir_d).await;
+    b.storage(&id_d, "the good one there", |v| v["done"] == 4)
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!d.kept().state.contents().contains(&id_of(&k, "spoiled")));
+    println!("[Extra] its maker is back: d gets it from there");
+    let _a = start_in(&url, "alpha", opts(), dir_a).await;
+    b.full(&id_d, 11).await;
+}
+
+/// `c` had access once, so it can still seal; it is a storage device without access now.
+#[tokio::test]
+async fn a_device_that_lost_access_deletes_nothing() {
+    let (url, a, b, c) = three().await;
+    let (id_a, id_c) = (a.id().await, c.id().await);
+    let k = a.phrase().await;
+    a.write("n.txt", "note");
+    a.stores(&id_c, true).await;
+    a.access(&id_c, "full").await;
+    c.until("n.txt", "listed", |e| !e.is_null()).await;
+    a.access(&id_c, "public").await;
+    c.is_guest(true).await;
+    b.has_key_of(&a).await;
+    a.full(&id_c, 4).await;
+    println!("[Step 1/2] its store gets records that delete everything, as if by a and by c");
+    let dir = stop(c);
+    let s = SealedStore::new(&dir.path().join("private-store"), &id_c);
+    let mut r = a.hub.files().private().unwrap().records().1;
+    for e in r.entries.values_mut() {
+        let last = e.versions.last().unwrap().ver.clone();
+        let at = octo_core::files::engine::Ver {
+            ts: last.ts + 1,
+            by: id_c.clone(),
+        };
+        e.deletions.push(octo_core::files::engine::Deletion {
+            at,
+            seen: [last].into(),
+        });
+    }
+    let key =
+        octo_net::identity::NodeKey::load_or_create(&dir.path().join("keys/node.key")).unwrap();
+    for (node, up) in [(&id_a, 1_000_000), (&id_c, 1_000_000)] {
+        let rev = s.revisions().unwrap().get(node).copied().unwrap_or(0) + up;
+        let b = k.seal_records(node, rev, &r, &|m| key.sign(m)).unwrap();
+        s.put_records(node, rev, &mut &b[..], b.len() as u64)
+            .unwrap()
+            .unwrap();
+    }
+    drop(s);
+    println!("[Step 2/2] nobody takes them");
+    let _c = start_in(&url, "gamma", opts(), dir).await;
+    online(&b, &id_c, true).await;
+    a.write("later.txt", "later");
+    a.full(&id_c, 9).await;
+    b.until("later.txt", "listed", |e| !e.is_null()).await;
+    for n in [&a, &b] {
+        assert!(!n.entry("n.txt").await.is_null());
+        let gone = n.ok("GET", &format!("{LIST}/deleted"), None).await;
+        assert_eq!(gone, json!([]));
+    }
+}
+
 #[tokio::test]
 async fn a_storage_device_with_access_keeps_everything_itself() {
     let (_, a, b, _c) = three().await;
@@ -693,7 +781,10 @@ async fn under_a_new_phrase_everything_is_sealed_again() {
     std::io::Read::read_to_string(&mut r, &mut plain).unwrap();
     assert_eq!(plain, "note");
     let (rev, sealed) = s.records(&a.id().await).unwrap();
-    assert!(old.open_records(&a.id().await, rev, &sealed).is_err());
+    assert!(
+        old.open_records(&a.id().await, rev, &sealed, &|_, _, _| true)
+            .is_err()
+    );
     println!("[Extra] and the other device reads what comes after");
     b.write("b.txt", "b");
     a.full(&id_c, 5).await;

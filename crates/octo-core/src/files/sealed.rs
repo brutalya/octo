@@ -28,6 +28,19 @@ pub struct SealKeys {
     pub key_id: String,
 }
 
+/// Signs a message as this device; the proof says who it is.
+pub type Sign<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+/// Whether the device of the first argument signed the message (second) with this proof.
+pub type Signed<'a> = &'a dyn Fn(&str, &[u8], &[u8]) -> bool;
+
+/// What a device keeps of its records on a storage device. Everyone who ever had the master key
+/// can seal; the proof says who wrote them.
+#[derive(Serialize, Deserialize)]
+struct Written {
+    proof: Vec<u8>,
+    records: String,
+}
+
 fn aad(what: &str, id: &str) -> Vec<u8> {
     format!("octo-private-{what}-v1:{id}").into_bytes()
 }
@@ -61,21 +74,78 @@ impl SealKeys {
 
     /// The records of `node`; bound to it and to `rev`, so that the storage device cannot pass
     /// off old ones as new.
-    pub fn seal_records(&self, node: &str, rev: u64, r: &Records) -> Result<Vec<u8>, FilesError> {
-        let plain = Zeroizing::new(serde_json::to_vec(r).map_err(|_| FilesError::Serialize)?);
+    pub fn seal_records(
+        &self,
+        node: &str,
+        rev: u64,
+        r: &Records,
+        sign: Sign<'_>,
+    ) -> Result<Vec<u8>, FilesError> {
+        let records = serde_json::to_string(r).map_err(|_| FilesError::Serialize)?;
+        let proof = sign(&self.to_sign(node, rev, &records));
+        let w = Written { proof, records };
+        let plain = Zeroizing::new(serde_json::to_vec(&w).map_err(|_| FilesError::Serialize)?);
         let ad = aad("records", &format!("{node}:{rev}"));
         let mut e = Encryptor::new(&self.seal, &ad, vec![])?;
         e.write_all(&plain)?;
         Ok(e.finish()?)
     }
 
-    pub fn open_records(&self, node: &str, rev: u64, b: &[u8]) -> Result<Records, FilesError> {
+    fn to_sign(&self, node: &str, rev: u64, records: &str) -> Vec<u8> {
+        let hash = Blake2s256::digest(records.as_bytes());
+        let mut m = format!("private-records:{}:{node}:{rev}:", self.key_id).into_bytes();
+        m.extend(hash);
+        m
+    }
+
+    pub fn open_records(
+        &self,
+        node: &str,
+        rev: u64,
+        b: &[u8],
+        signed: Signed<'_>,
+    ) -> Result<Records, FilesError> {
         let ad = aad("records", &format!("{node}:{rev}"));
         let mut plain = Zeroizing::new(vec![]);
         Decryptor::new(&self.seal, &ad, b)
             .and_then(|mut d| d.read_to_end(&mut plain))
             .map_err(super::private::stream_err)?;
-        serde_json::from_slice(&plain).map_err(|_| FilesError::Corrupt)
+        let w: Written = serde_json::from_slice(&plain).map_err(|_| FilesError::Corrupt)?;
+        if !signed(node, &self.to_sign(node, rev, &w.records), &w.proof) {
+            return Err(FilesError::Corrupt);
+        }
+        serde_json::from_str(&w.records).map_err(|_| FilesError::Corrupt)
+    }
+
+    /// Copies sealed content from `r` to `w`; true if it is what `hash` says.
+    pub fn copy_checked(
+        &self,
+        hash: &str,
+        r: &mut dyn Read,
+        w: &mut dyn Write,
+    ) -> io::Result<bool> {
+        struct Tee<'a>(&'a mut dyn Read, &'a mut dyn Write);
+        impl Read for Tee<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.write_all(&buf[..n])?;
+                Ok(n)
+            }
+        }
+        let mut tee = Tee(r, w);
+        let mut plain = self.open(&self.id_of(hash), &mut tee)?;
+        let mut h = Blake2s256::new();
+        let mut buf = Zeroizing::new(vec![0; 64 * 1024]);
+        loop {
+            match plain.read(&mut buf)? {
+                0 => break,
+                n => h.update(&buf[..n]),
+            }
+        }
+        drop(plain);
+        let rest = io::copy(&mut tee, &mut io::sink())?;
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(rest == 0 && got == hash)
     }
 }
 
@@ -435,10 +505,43 @@ mod tests {
     #[test]
     fn old_records_do_not_pass_for_new_ones() {
         let k = keys(1);
-        let b = k.seal_records("aaaa", 1, &Records::default()).unwrap();
-        assert!(k.open_records("aaaa", 1, &b).is_ok());
-        assert!(k.open_records("aaaa", 2, &b).is_err());
-        assert!(k.open_records("bbbb", 1, &b).is_err());
+        let sign = |m: &[u8]| [b"aaaa", m].concat();
+        let signed = |n: &str, m: &[u8], p: &[u8]| p == [n.as_bytes(), m].concat();
+        let b = k
+            .seal_records("aaaa", 1, &Records::default(), &sign)
+            .unwrap();
+        assert!(k.open_records("aaaa", 1, &b, &signed).is_ok());
+        assert!(k.open_records("aaaa", 2, &b, &signed).is_err());
+        assert!(k.open_records("bbbb", 1, &b, &signed).is_err());
+        // sealed with the key, but not by the device it names
+        let b = k
+            .seal_records("bbbb", 1, &Records::default(), &sign)
+            .unwrap();
+        assert!(k.open_records("bbbb", 1, &b, &signed).is_err());
+    }
+
+    #[test]
+    fn only_the_right_content_is_passed_on() {
+        let k = keys(7);
+        let text = "x".repeat(200_000);
+        let hash = |t: &str| -> String {
+            let h = Blake2s256::digest(t.as_bytes());
+            h.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let good = sealed(&k, &k.id_of(&hash(&text)), &text);
+        let copy = |b: &[u8]| {
+            let mut out = vec![];
+            let ok = k.copy_checked(&hash(&text), &mut &b[..], &mut out);
+            (ok.unwrap_or(false), out)
+        };
+        assert_eq!(copy(&good), (true, good.clone()));
+        let mut bad = good.clone();
+        bad[150_000] ^= 1;
+        assert!(!copy(&bad).0);
+        assert!(!copy(&good[..good.len() - 1]).0);
+        assert!(!copy(&[&good[..], b"more"].concat()).0);
+        // sealed with the key under this id, but something else
+        assert!(!copy(&sealed(&k, &k.id_of(&hash(&text)), "other")).0);
     }
 
     #[test]

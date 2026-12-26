@@ -2,7 +2,7 @@
 //! store and its own Private, or the only copy of a file could be left where no device looks.
 use super::FilesError;
 use super::private_space::PrivateSpace;
-use super::sealed::{SealKeys, SealedStore};
+use super::sealed::{SealKeys, SealedStore, Sign, Signed};
 use crate::crypto::stream::encrypted_len;
 use std::io::ErrorKind;
 
@@ -25,6 +25,7 @@ impl SealedStore {
         keys: &SealKeys,
         sp: &PrivateSpace,
         reserve: u64,
+        sign: Sign<'_>,
     ) -> Result<(), FilesError> {
         let (rev, records) = sp.records();
         let kept = self.kept()?.state;
@@ -38,27 +39,30 @@ impl SealedStore {
             self.seal_blob(keys, &id, &mut r)?;
         }
         let me = kept.node().to_string();
-        let b = keys.seal_records(&me, rev, &records)?;
+        let b = keys.seal_records(&me, rev, &records, sign)?;
         // newer ones are from a time this device forgot: they are kept
         let _ = self.put_records(&me, rev, &mut &b[..], b.len() as u64)?;
         Ok(())
     }
 
     /// This device got access to Private: what it stored becomes its own copy. True once
-    /// nothing is left here; what does not open with these keys stays.
+    /// nothing is left here; what does not open with these keys stays. `access`: whether a
+    /// device has access to Private.
     pub fn give_to(
         &self,
         keys: &SealKeys,
         sp: &PrivateSpace,
         reserve: u64,
+        signed: Signed<'_>,
+        access: &dyn Fn(&str) -> bool,
     ) -> Result<bool, FilesError> {
         let kept = self.kept()?.state;
         let mut all = true;
         let mut read = vec![];
         for (node, r) in kept.records() {
             let (rev, b) = self.records(node)?;
-            match keys.open_records(node, rev, &b) {
-                Ok(records) if rev == r.rev => read.push(records),
+            match keys.open_records(node, rev, &b, signed) {
+                Ok(records) if rev == r.rev => read.push((records, access(node))),
                 _ => all = false,
             }
         }
@@ -116,13 +120,21 @@ impl SealedStore {
 mod tests {
     use super::*;
     use crate::crypto::Key;
-    use crate::files::engine::Net;
+    use crate::files::engine::{Net, Records};
     use crate::recovery::MasterKey;
     use std::io::Read;
     use std::path::Path;
 
     fn keys(n: &str) -> SealKeys {
         SealKeys::from_master(&MasterKey::from_hex(&n.repeat(32)).unwrap())
+    }
+
+    fn sign(node: &'static str) -> impl Fn(&[u8]) -> Vec<u8> {
+        move |m| [node.as_bytes(), m].concat()
+    }
+
+    fn signed(node: &str, m: &[u8], proof: &[u8]) -> bool {
+        proof == [node.as_bytes(), m].concat()
     }
 
     fn space(dir: &Path, me: &str) -> PrivateSpace {
@@ -153,7 +165,9 @@ mod tests {
             s.seal_blob(k, &k.id_of(h), &mut a.content(h).unwrap().1)
                 .unwrap();
         }
-        let b = k.seal_records("aaaa", rev, &records).unwrap();
+        let b = k
+            .seal_records("aaaa", rev, &records, &sign("aaaa"))
+            .unwrap();
         s.put_records("aaaa", rev, &mut &b[..], b.len() as u64)
             .unwrap()
             .unwrap();
@@ -167,7 +181,7 @@ mod tests {
         let (_, s) = filled(tmp.path(), &k);
         let b = space(tmp.path(), "bbbb");
         b.write("own.txt", &mut &b"mine"[..], false).unwrap();
-        assert!(s.give_to(&k, &b, 0).unwrap());
+        assert!(s.give_to(&k, &b, 0, &signed, &|_| true).unwrap());
         assert_eq!(text(&b, "notes/one.txt").as_deref(), Some("one"));
         assert_eq!(text(&b, "two.txt").as_deref(), Some("two"));
         assert_eq!(text(&b, "own.txt").as_deref(), Some("mine"));
@@ -183,10 +197,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (_, s) = filled(tmp.path(), &keys("07"));
         let b = space(tmp.path(), "bbbb");
-        assert!(!s.give_to(&keys("08"), &b, 0).unwrap());
+        assert!(!s.give_to(&keys("08"), &b, 0, &signed, &|_| true).unwrap());
         assert_eq!(s.kept().unwrap().state.contents().len(), 2);
         assert!(b.list().unwrap().is_empty());
-        assert!(s.give_to(&keys("07"), &b, 0).unwrap());
+        assert!(s.give_to(&keys("07"), &b, 0, &signed, &|_| true).unwrap());
         assert_eq!(text(&b, "two.txt").as_deref(), Some("two"));
     }
 
@@ -196,7 +210,7 @@ mod tests {
         let k = keys("07");
         let (_, s) = filled(tmp.path(), &k);
         let b = space(tmp.path(), "bbbb");
-        let r = s.give_to(&k, &b, u64::MAX);
+        let r = s.give_to(&k, &b, u64::MAX, &signed, &|_| true);
         assert!(matches!(r, Err(FilesError::NoSpace { .. })));
         assert_eq!(s.kept().unwrap().state.contents().len(), 2);
     }
@@ -208,16 +222,16 @@ mod tests {
         let b = space(tmp.path(), "bbbb");
         b.write("only.txt", &mut &b"only here"[..], false).unwrap();
         let s = SealedStore::new(&tmp.path().join("store"), "bbbb");
-        s.take_from(&k, &b, 0).unwrap();
-        s.take_from(&k, &b, 0).unwrap();
+        s.take_from(&k, &b, 0, &sign("bbbb")).unwrap();
+        s.take_from(&k, &b, 0, &sign("bbbb")).unwrap();
         b.leave_network().unwrap();
         assert_eq!(text(&b, "only.txt").as_deref(), Some("only here"));
         // another device with access reads it there
         let kept = s.kept().unwrap().state;
         let (rev, sealed) = s.records("bbbb").unwrap();
-        let records = k.open_records("bbbb", rev, &sealed).unwrap();
+        let records = k.open_records("bbbb", rev, &sealed, &signed).unwrap();
         let a = space(tmp.path(), "aaaa");
-        a.merge_storage(&[records], &kept, &|h| k.id_of(h), &|| true)
+        a.merge_storage(&[(records, false)], &kept, &|h| k.id_of(h), &|| true)
             .unwrap();
         let l = a.list().unwrap();
         assert_eq!((l[0].path.as_str(), l[0].here), ("only.txt", false));
@@ -226,5 +240,43 @@ mod tests {
             let b = std::fs::read(e.unwrap().path()).unwrap();
             assert!(!String::from_utf8_lossy(&b).contains("only here"));
         }
+    }
+
+    #[test]
+    fn records_of_a_device_without_access_only_add_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = space(tmp.path(), "aaaa");
+        a.write("n.txt", &mut &b"one"[..], false).unwrap();
+        a.write("m.txt", &mut &b"two"[..], false).unwrap();
+        // what the other device had before its access was taken, and what it did since
+        let b = space(tmp.path(), "bbbb");
+        let none = crate::files::engine::Storage::new("cccc");
+        let from_a = [(a.records().1, true)];
+        b.merge_storage(&from_a, &none, &|h| h.into(), &|| true)
+            .unwrap();
+        let of = |p: &str| b.list().unwrap().into_iter().find(|x| x.path == p).unwrap();
+        b.delete("n.txt", of("n.txt").shown.as_ref()).unwrap();
+        b.write("m.txt", &mut &b"forged"[..], false).unwrap();
+        b.write("new.txt", &mut &b"new"[..], false).unwrap();
+        b.write("gone.txt", &mut &b"gone"[..], false).unwrap();
+        b.delete("gone.txt", of("gone.txt").shown.as_ref()).unwrap();
+        let state = crate::files::engine::Storage::new("cccc");
+        let take = |r: Records, access: bool| {
+            a.merge_storage(&[(r, access)], &state, &|h| h.into(), &|| true)
+                .unwrap();
+            let l = a.list().unwrap();
+            l.into_iter().map(|x| x.path).collect::<Vec<_>>()
+        };
+        assert_eq!(take(b.records().1, false), ["m.txt", "new.txt", "n.txt"]);
+        assert_eq!(text(&a, "m.txt").as_deref(), Some("two"));
+        // a new file that says it was made from an existing one would replace that
+        let mut r = b.records().1;
+        let known = a.records().1.all_refs()[0].clone();
+        let (_, mut e) = r.entries.pop_first().unwrap();
+        e.deletions.clear();
+        e.versions[0].parents = vec![known];
+        r.entries = [(crate::files::engine::new_id(), e)].into();
+        r.holdings.clear();
+        assert_eq!(take(r, false).len(), 3);
     }
 }

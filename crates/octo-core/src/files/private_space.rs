@@ -680,11 +680,12 @@ impl PrivateSpace {
         self.read(|st, _| (st.engine.rev(), st.engine.records().clone()))
     }
 
-    /// Takes what a storage device keeps: the records of `others` and what it has. False: this
+    /// Takes what a storage device keeps: the records of `others` and what it has. Those of a
+    /// device without access (not `true`) only add files. False: this
     /// device may not write here any more (`still`, as in [`PrivateSpace::merge`]).
     pub fn merge_storage(
         &self,
-        others: &[Records],
+        others: &[(Records, bool)],
         s: &Storage,
         id_of: &dyn Fn(&str) -> String,
         still: &dyn Fn() -> bool,
@@ -694,8 +695,12 @@ impl PrivateSpace {
             return Ok(false);
         }
         let mut next = g.clone();
-        for r in others {
+        for (r, _) in others.iter().filter(|x| x.1) {
             next.engine.merge(r, now_ms());
+        }
+        for (r, _) in others.iter().filter(|x| !x.1) {
+            let new = next.engine.records().only_new(r);
+            next.engine.merge(&new, now_ms());
         }
         next.engine.merge_storage(s, id_of, now_ms());
         if next.engine.rev() != g.engine.rev() {
