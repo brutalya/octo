@@ -1,26 +1,36 @@
-//! Public between devices (`docs/files.md`): what each knows and has goes through the file
-//! engine in core; here it is told to the others, asked from them and fetched.
+//! Public and Private between devices (`docs/files.md`): what each knows and has goes through
+//! the file engine in core; here it is told to the others, asked from them and fetched. Private
+//! only between devices with access to it; a storage device without access keeps it sealed, see
+//! `storage`.
 //!
 //! A device tells the others that something changed (`files_hint`); they ask for the records
 //! that changed since they asked last (`POST changes`) and fetch what they lack by content
 //! (`GET blob/<hash>`). Before a copy is removed another holder confirms its own
-//! (`POST confirm`). A device that refuses these questions runs an older Octo: it is read as a
-//! plain holder through `GET /api/files/public`, and nothing there is changed by itself.
+//! (`POST confirm`). A device that refuses these questions about Public runs an older Octo: it is
+//! read as a plain holder through `GET /api/files/public`, and nothing there is changed by itself.
 use super::pull::{Progress, PullError};
 use super::*;
+use octo_core::files::any_space::AnySpace;
 use octo_core::files::engine::{Ask, Net, Ref, Ver};
 use octo_core::files::net_settings::NetSettings as FileSettings;
-use octo_core::files::public::PublicFiles;
-use octo_core::files::space::{Changes, Old, Removed, Since, Space as PublicSpace};
+use octo_core::files::space::{Changes, Old, Removed, Since};
 use octo_core::files::{FileKind, space::deleted_together};
 use octo_core::nodes::{
-    DeletedFile, FileVersion, PublicEntry, PublicList, PublicStorageView, RemovedCopies,
+    DeletedFile, FileVersion, PublicStorageView, RemovedCopies, SpaceEntry, SpaceList,
 };
 use octo_core::storage::Space;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const PREFIX: &str = "/api/public-sync/";
+pub(super) const SPACES: [Space; 2] = [Space::Public, Space::Private];
+
+fn prefix(space: Space) -> &'static str {
+    match space {
+        Space::Public => "/api/public-sync/",
+        Space::Private => "/api/private-sync/",
+    }
+}
+
 /// Largest answer to `changes`.
 const MAX_CHANGES: usize = 64 << 20;
 /// The folder is looked at this often, also without a word from the watcher.
@@ -38,26 +48,29 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a device may take to tell what it has before a file is asked for by its path.
 const ASK_FIRST: Duration = Duration::from_secs(5);
-const HINT: &[u8] = br#"{"t":"files_hint"}"#;
 
-pub(super) fn hint() -> &'static [u8] {
-    HINT
+pub(super) fn hint(space: Space) -> &'static [u8] {
+    match space {
+        Space::Public => br#"{"t":"files_hint"}"#,
+        Space::Private => br#"{"t":"private_hint"}"#,
+    }
 }
 
-pub(super) fn is_route(uri: &str) -> bool {
-    uri.starts_with(PREFIX)
+/// The space a request of another device is about.
+pub(super) fn route(uri: &str) -> Option<Space> {
+    SPACES.into_iter().find(|s| uri.starts_with(prefix(*s)))
 }
 
-/// What this device keeps about Public and the others.
+/// What this device keeps about the spaces and the others.
 pub(super) struct State {
     file: octo_core::files::net_settings::NetSettingsFile,
     settings: Mutex<FileSettings>,
     peers: Mutex<HashMap<NodeId, Peer>>,
     /// Content that comes for the user now, and for how many: see [`Coming`].
-    fetching: Mutex<HashMap<String, usize>>,
+    fetching: Mutex<HashMap<(Space, String), usize>>,
     /// Look at the folder and the network again.
     pub(super) wake: tokio::sync::Notify,
-    fetch: tokio::sync::Notify,
+    pub(super) fetch: tokio::sync::Notify,
     /// The devices with an older Octo, also known while they are away after a restart.
     older: std::path::PathBuf,
 }
@@ -65,6 +78,8 @@ pub(super) struct State {
 #[derive(Default, Clone)]
 struct Peer {
     since: Since,
+    /// The same for Private.
+    private: Since,
     /// Whether it runs an older Octo; unknown until it answered.
     old: Option<bool>,
 }
@@ -95,7 +110,7 @@ impl State {
         })
     }
 
-    fn settings(&self) -> FileSettings {
+    pub(super) fn settings(&self) -> FileSettings {
         let g = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         g.clone()
     }
@@ -119,7 +134,7 @@ impl State {
         self.peers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn fetching(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+    fn fetching(&self) -> std::sync::MutexGuard<'_, HashMap<(Space, String), usize>> {
         self.fetching.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -150,6 +165,22 @@ impl State {
         }
     }
 
+    fn since(&self, space: Space, peer: &NodeId) -> Since {
+        let g = self.peers();
+        let p = g.get(peer).cloned().unwrap_or_default();
+        match space {
+            Space::Public => p.since,
+            Space::Private => p.private,
+        }
+    }
+
+    /// What this device heard about Private is void: it was taken out, or let in again.
+    pub(super) fn forget_private(&self) {
+        for p in self.peers().values_mut() {
+            p.private = Since::default();
+        }
+    }
+
     pub(super) fn leave(&self) {
         {
             let mut g = self.peers();
@@ -170,15 +201,16 @@ impl State {
 /// hears that the file belongs here, or both would bring it.
 pub(super) struct Coming {
     sh: Arc<Shared>,
-    hash: String,
+    what: (Space, String),
 }
 
 impl Coming {
-    pub(super) fn new(sh: &Arc<Shared>, hash: &str) -> Self {
-        *sh.files.fetching().entry(hash.into()).or_default() += 1;
+    pub(super) fn new(sh: &Arc<Shared>, space: Space, hash: &str) -> Self {
+        let what = (space, hash.to_string());
+        *sh.files.fetching().entry(what.clone()).or_default() += 1;
         Self {
             sh: sh.clone(),
-            hash: hash.into(),
+            what,
         }
     }
 }
@@ -186,18 +218,19 @@ impl Coming {
 impl Drop for Coming {
     fn drop(&mut self) {
         let mut g = self.sh.files.fetching();
-        if let Some(n) = g.get_mut(&self.hash) {
+        if let Some(n) = g.get_mut(&self.what) {
             *n -= 1;
             if *n == 0 {
-                g.remove(&self.hash);
+                g.remove(&self.what);
             }
         }
     }
 }
 
 impl Shared {
-    /// The network as the file engine needs it.
-    fn files_net(&self) -> Net {
+    /// The network as the file engine needs it. Of Private: the devices with access, and those
+    /// that keep it sealed.
+    pub(super) fn files_net(&self, space: Space) -> Net {
         let s = self.files.settings();
         let me = self.key.node_id();
         let mut net = Net {
@@ -207,36 +240,77 @@ impl Shared {
             period_ms: u64::from(s.period_days()) * octo_core::files::engine::DAY_MS,
         };
         let up = self.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for m in self.membership().members() {
-            net.members.insert(m.node_id.to_string());
+        let all = self.membership();
+        // without a phrase nothing is sealed: a device that lost access has nothing to give
+        let sealed = space == Space::Private && self.seal_keys().is_some();
+        for m in all.members() {
+            let id = m.node_id.to_string();
+            if space == Space::Private {
+                let stores = self.stores_private(&all, &m.node_id);
+                // turned off, a storage device still has what it kept
+                let kept = sealed && (stores || self.still_has(&id));
+                if all.is_guest() || !(m.in_private() || kept) {
+                    continue;
+                }
+                if stores {
+                    net.storage.insert(id.clone());
+                }
+            }
+            net.members.insert(id);
             if up.get(&m.node_id).is_some_and(|p| p.0) {
                 net.online.insert(m.node_id.to_string());
             }
         }
-        net.storage = net.members.iter().cloned().collect();
-        net.storage.retain(|n| s.stores_public(n));
+        match space {
+            Space::Public => {
+                net.storage = net.members.clone();
+                net.storage.retain(|n| s.stores_public(n));
+            }
+            Space::Private if !all.is_guest() && all.stores_here() => {
+                net.storage.insert(me.to_string());
+            }
+            Space::Private => {}
+        }
         net
     }
 
-    /// Runs `f` on Public with the network as it is now. `change`: refused while the folder
-    /// moves.
-    pub(super) async fn public<T: Send + 'static>(
+    /// Runs `f` on a space with the network as it is now. `change`: refused while the Public
+    /// folder moves.
+    pub(super) async fn on<T: Send + 'static>(
         self: &Arc<Self>,
+        space: Space,
         change: bool,
-        f: impl Fn(&PublicSpace, &PublicFiles) -> Result<T, FilesError> + Send + 'static,
+        f: impl Fn(&AnySpace) -> Result<T, FilesError> + Send + 'static,
     ) -> Result<T, NodeError> {
-        let files = self.hub.files().clone();
-        files.public_space().set_net(self.files_net());
-        tokio::task::spawn_blocking(move || match change {
-            true => files.public_at(f),
-            false => files.public_read(f),
+        let sh = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let files = sh.hub.files();
+            sh.set_files_net(space)?;
+            files.on(space, change, f)
         })
         .await
         .map_err(|_| NodeError::Internal)?
         .map_err(NodeError::Files)
     }
 
-    fn is_old(&self, peer: &NodeId) -> bool {
+    fn set_files_net(&self, space: Space) -> Result<(), FilesError> {
+        let files = self.hub.files();
+        match space {
+            Space::Public => files.public_space().set_net(self.files_net(space)),
+            Space::Private => files.private()?.set_net(self.files_net(space)),
+        }
+        Ok(())
+    }
+
+    /// Whether this device exchanges `space` with `peer`: what it knows and what it has.
+    pub(super) fn exchanges(&self, space: Space, peer: &NodeId) -> bool {
+        match space {
+            Space::Public => self.is_member(peer),
+            Space::Private => self.in_private(peer),
+        }
+    }
+
+    pub(super) fn is_old(&self, peer: &NodeId) -> bool {
         self.files.peers().get(peer).and_then(|p| p.old) == Some(true)
     }
 
@@ -276,7 +350,7 @@ struct Room {
     free: u64,
 }
 
-fn json_reply<T: Serialize>(v: &T) -> Response<Body> {
+pub(super) fn json_reply<T: Serialize>(v: &T) -> Response<Body> {
     match serde_json::to_vec(v) {
         Ok(b) => Response::builder()
             .header("content-type", "application/json")
@@ -286,24 +360,34 @@ fn json_reply<T: Serialize>(v: &T) -> Response<Body> {
     }
 }
 
-fn refuse(e: &NodeError) -> Response<Body> {
+pub(super) fn refuse(e: &NodeError) -> Response<Body> {
     let (status, msg) = crate::node_error_parts(e);
     reply(status, &msg)
 }
 
-/// Answers a member (tunnel only). Every member reads and changes Public.
+/// The actions that asking about `space` takes.
+fn actions(space: Space) -> [Action; 2] {
+    match space {
+        Space::Public => [Action::ReadPublic, Action::ChangePublic],
+        Space::Private => [Action::ReadPrivate, Action::ChangePrivate],
+    }
+}
+
+/// Answers a member (tunnel only). Every member reads and changes Public; Private takes access
+/// to it, on both sides.
 pub(super) async fn serve(
     sh: &Arc<Shared>,
     peer: NodeId,
+    space: Space,
     head: &ReqHead,
     body: Body,
 ) -> Response<Body> {
-    if !sh.may(&peer, Action::ReadPublic) || !sh.may(&peer, Action::ChangePublic) {
+    if !actions(space).into_iter().all(|a| sh.may(&peer, a)) {
         return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
     }
     sh.is_there(peer);
     let path = head.uri.split('?').next().unwrap_or_default();
-    let rest = path.strip_prefix(PREFIX).unwrap_or_default();
+    let rest = path.strip_prefix(prefix(space)).unwrap_or_default();
     let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
         Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
@@ -315,7 +399,7 @@ pub(super) async fn serve(
                 return bad();
             };
             take_settings(sh, &peer, &q.settings);
-            match sh.public(false, move |s, d| s.since(d, &q.since)).await {
+            match sh.on(space, false, move |s| s.since(&q.since)).await {
                 Ok(changes) => json_reply(&Told {
                     changes,
                     settings: sh.files.settings(),
@@ -328,21 +412,21 @@ pub(super) async fn serve(
             let Some(ask) = ask.ok().filter(|a| a.node == peer.to_string()) else {
                 return bad();
             };
-            match confirm(sh, peer, ask).await {
+            match confirm(sh, peer, space, ask).await {
                 Ok(yes) => json_reply(&Confirmed { yes }),
                 Err(e) => refuse(&e),
             }
         }
         ("GET", "room") => {
             let files = sh.hub.files().clone();
-            let free = tokio::task::spawn_blocking(move || files.free_space(Space::Public)).await;
+            let free = tokio::task::spawn_blocking(move || files.free_space(space)).await;
             match free {
                 Ok(Ok(free)) => json_reply(&Room { free }),
-                _ => reply(StatusCode::CONFLICT, "Public folder is not available"),
+                _ => reply(StatusCode::CONFLICT, "the folder is not available"),
             }
         }
         ("GET", blob) => match blob.strip_prefix("blob/") {
-            Some(hash) => serve_blob(sh, hash, head).await,
+            Some(hash) => serve_blob(sh, space, hash, head).await,
             None => reply(StatusCode::NOT_FOUND, "not found"),
         },
         _ => reply(StatusCode::NOT_FOUND, "not found"),
@@ -350,54 +434,64 @@ pub(super) async fn serve(
 }
 
 /// Another device wants to remove its copy.
-async fn confirm(sh: &Arc<Shared>, peer: NodeId, ask: Ask) -> Result<bool, NodeError> {
+async fn confirm(
+    sh: &Arc<Shared>,
+    peer: NodeId,
+    space: Space,
+    ask: Ask,
+) -> Result<bool, NodeError> {
     let a = ask.clone();
-    if sh.public(true, move |s, d| s.confirm(d, &a)).await? {
+    if sh.on(space, true, move |s| s.confirm(&a)).await? {
         return Ok(true);
     }
     // perhaps it knows a version that did not reach this device yet
-    let news = tokio::time::timeout(ASK_TIMEOUT / 2, pull_changes(sh, peer)).await;
+    let news = tokio::time::timeout(ASK_TIMEOUT / 2, pull_changes(sh, peer, space)).await;
     if !matches!(news, Ok(Ok(()))) {
         return Ok(false);
     }
-    sh.public(true, move |s, d| s.confirm(d, &ask)).await
+    sh.on(space, true, move |s| s.confirm(&ask)).await
 }
 
-async fn serve_blob(sh: &Arc<Shared>, hash: &str, head: &ReqHead) -> Response<Body> {
-    use std::io::Seek;
+/// Where a cut transfer goes on (`Range: bytes=N-`); content never changes under its name.
+pub(super) fn range_from(head: &ReqHead) -> u64 {
     let header = |name: &str| {
         let h = head.headers.iter();
         let mut h = h.filter(|(k, _)| k.eq_ignore_ascii_case(name));
         h.next().map(|(_, v)| v.clone())
     };
-    // content never changes under its hash: a cut transfer just goes on
-    let from = header("range")
+    header("range")
         .and_then(|r| {
             r.strip_prefix("bytes=")?
                 .strip_suffix('-')?
                 .parse::<u64>()
                 .ok()
         })
-        .unwrap_or(0);
-    let h = hash.to_string();
-    let open = sh.public(false, move |s, d| {
-        let mut f = std::fs::File::open(s.content(d, &h)?)?;
-        let size = f.metadata()?.len();
-        let start = if from < size { from } else { 0 };
-        f.seek(std::io::SeekFrom::Start(start))?;
-        Ok((f, size, start))
-    });
-    match open.await {
-        Ok((f, size, start)) => Response::builder()
-            .status(match start {
-                0 => StatusCode::OK,
-                _ => StatusCode::PARTIAL_CONTENT,
-            })
-            .header("content-type", "application/octet-stream")
-            .header("content-length", size - start)
-            .header("etag", format!("\"{hash}\""))
-            .body(crate::bridge::reader_body(f))
-            .unwrap_or_else(|_| Response::new(Body::empty())),
+        .unwrap_or(0)
+}
+
+/// Content of `size` bytes named `name`, read from byte `start` on.
+pub(super) fn blob_reply(
+    name: &str,
+    size: u64,
+    start: u64,
+    r: impl std::io::Read + Send + 'static,
+) -> Response<Body> {
+    Response::builder()
+        .status(match start {
+            0 => StatusCode::OK,
+            _ => StatusCode::PARTIAL_CONTENT,
+        })
+        .header("content-type", "application/octet-stream")
+        .header("content-length", size - start)
+        .header("etag", format!("\"{name}\""))
+        .body(crate::bridge::reader_body(r))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+async fn serve_blob(sh: &Arc<Shared>, space: Space, hash: &str, head: &ReqHead) -> Response<Body> {
+    let (h, from) = (hash.to_string(), range_from(head));
+    match sh.on(space, false, move |s| s.content(&h, from)).await {
+        Ok((size, start, r)) => blob_reply(hash, size, start, r),
         Err(e) => refuse(&e),
     }
 }
@@ -429,14 +523,14 @@ enum CallError {
 
 async fn call<T: serde::de::DeserializeOwned>(
     sh: &Arc<Shared>,
-    peer: NodeId,
+    (peer, space): (NodeId, Space),
     method: &str,
     rest: &str,
     body: &impl Serialize,
 ) -> Result<T, CallError> {
     let head = ReqHead {
         method: method.into(),
-        uri: format!("{PREFIX}{rest}"),
+        uri: format!("{}{rest}", prefix(space)),
         headers: vec![],
     };
     let body = serde_json::to_vec(body).map_err(|_| CallError::Failed)?;
@@ -472,19 +566,19 @@ async fn call<T: serde::de::DeserializeOwned>(
 }
 
 /// Takes what changed on `peer` since it was asked last.
-async fn pull_changes(sh: &Arc<Shared>, peer: NodeId) -> Result<(), CallError> {
+async fn pull_changes(sh: &Arc<Shared>, peer: NodeId, space: Space) -> Result<(), CallError> {
     loop {
-        let known = sh.public(false, |s, d| s.known(d)).await;
-        let mut since = {
-            let g = sh.files.peers();
-            g.get(&peer).map(|p| p.since.clone()).unwrap_or_default()
-        };
+        if !sh.exchanges(space, &peer) {
+            return Err(CallError::Failed);
+        }
+        let known = sh.on(space, false, |s| s.known()).await;
+        let mut since = sh.files.since(space, &peer);
         since.holdings = known.map_err(|_| CallError::Failed)?;
         let q = AskChanges {
             since,
             settings: sh.files.settings(),
         };
-        let told: Told = call(sh, peer, "POST", "changes", &q).await?;
+        let told: Told = call(sh, (peer, space), "POST", "changes", &q).await?;
         take_settings(sh, &peer, &told.settings);
         let (run, upto, more) = (
             told.changes.run.clone(),
@@ -493,14 +587,14 @@ async fn pull_changes(sh: &Arc<Shared>, peer: NodeId) -> Result<(), CallError> {
         );
         let changes = Mutex::new(Some(told.changes));
         let sh2 = sh.clone();
-        sh.public(true, move |s, d| {
+        sh.on(space, true, move |s| {
             let c = changes.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let still = || sh2.is_member(&peer);
-            c.map_or(Ok(()), |c| s.merge(d, c, &still))
+            let still = || sh2.exchanges(space, &peer);
+            c.map_or(Ok(()), |c| s.merge(c, &still))
         })
         .await
         .map_err(|_| CallError::Failed)?;
-        if !sh.is_member(&peer) {
+        if !sh.exchanges(space, &peer) {
             return Err(CallError::Failed);
         }
         sh.is_there(peer);
@@ -509,18 +603,31 @@ async fn pull_changes(sh: &Arc<Shared>, peer: NodeId) -> Result<(), CallError> {
             upto,
             ..Default::default()
         };
-        sh.files.set_old(peer, false, Some(since));
+        match space {
+            Space::Public => sh.files.set_old(peer, false, Some(since)),
+            Space::Private => sh.files.peers().entry(peer).or_default().private = since,
+        }
         if !more {
             return Ok(());
         }
     }
 }
 
+/// Asks every device with access what changed in Private, if this one has access.
+pub(super) fn ask_private(sh: &Arc<Shared>) {
+    for p in full_members(&sh.membership()) {
+        trigger(sh, p, Space::Private);
+    }
+}
+
 /// Asks `peer` for changes, unless that is running: then once more after it.
-pub(super) fn trigger(sh: &Arc<Shared>, peer: NodeId) {
+pub(super) fn trigger(sh: &Arc<Shared>, peer: NodeId, space: Space) {
+    if !sh.exchanges(space, &peer) {
+        return;
+    }
     {
-        let mut g = sh.public_pulls.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = g.entry(peer).or_default();
+        let mut g = sh.file_pulls.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = g.entry((peer, space)).or_default();
         if slot.running {
             slot.dirty = true;
             return;
@@ -530,16 +637,16 @@ pub(super) fn trigger(sh: &Arc<Shared>, peer: NodeId) {
     let sh2 = sh.clone();
     sh.spawn(async move {
         loop {
-            match pull_changes(&sh2, peer).await {
+            match pull_changes(&sh2, peer, space).await {
                 Ok(()) => sh2.files.fetch.notify_one(),
-                Err(CallError::Old) => {
+                Err(CallError::Old) if space == Space::Public => {
                     sh2.files.set_old(peer, true, None);
                     sync::pull_from_older(&sh2, peer).await;
                 }
-                Err(CallError::Failed) => {}
+                Err(_) => {}
             }
-            let mut g = sh2.public_pulls.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = g.entry(peer).or_default();
+            let mut g = sh2.file_pulls.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = g.entry((peer, space)).or_default();
             if !slot.dirty {
                 *slot = SyncSlot::default();
                 return;
@@ -561,10 +668,11 @@ pub(super) fn online_first(sh: &Shared, holders: &[String]) -> Vec<NodeId> {
 /// The version of the file at `path`, asking the `from` devices when it is not in the list yet.
 pub(super) async fn find(
     sh: &Arc<Shared>,
+    space: Space,
     path: &str,
     from: &[NodeId],
 ) -> Result<Option<Ref>, NodeError> {
-    if let Some(v) = shown(sh, path).await? {
+    if let Some(v) = shown(sh, space, path).await? {
         return Ok(Some(v));
     }
     let up = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -572,73 +680,94 @@ pub(super) async fn find(
     let ask = from
         .iter()
         .filter(|p| **p != me && up.get(p).is_some_and(|p| p.0) && !sh.is_old(p))
-        .filter(|p| sh.may(p, Action::ChangePublic))
-        .map(|p| tokio::time::timeout(ASK_FIRST, pull_changes(sh, *p)));
+        .filter(|p| sh.exchanges(space, p))
+        .map(|p| tokio::time::timeout(ASK_FIRST, pull_changes(sh, *p, space)));
     futures_util::future::join_all(ask).await;
-    shown(sh, path).await
+    shown(sh, space, path).await
 }
 
 /// The version the list shows at `path`, if any device in it has the content.
-async fn shown(sh: &Arc<Shared>, path: &str) -> Result<Option<Ref>, NodeError> {
+async fn shown(sh: &Arc<Shared>, space: Space, path: &str) -> Result<Option<Ref>, NodeError> {
     let p = path.to_string();
-    sh.public(false, move |s, d| {
-        let Some(v) = s.shown(d, &p)? else {
+    sh.on(space, false, move |s| {
+        let Some(v) = s.shown(&p)? else {
             return Ok(None);
         };
-        let Some((hash, _)) = s.version(d, &v)? else {
+        let Some((hash, _)) = s.version(&v)? else {
             return Ok(None);
         };
-        Ok((!s.holders(d, &hash)?.is_empty()).then_some(v))
+        Ok((!s.holders(&hash)?.is_empty()).then_some(v))
     })
     .await
 }
 
-/// Fetches content from `peer` to this device; [`PublicSpace::stored`] then takes it.
+/// Fetches content from `peer` to this device; [`AnySpace::stored`] then takes it.
 pub(super) async fn pull_blob(
     sh: &Arc<Shared>,
-    peer: NodeId,
+    (peer, space): (NodeId, Space),
     hash: &str,
     progress: &Progress,
     cancel: watch::Receiver<bool>,
     wait: Duration,
 ) -> Result<(), PullError> {
+    if space == Space::Private && !sh.in_private(&peer) {
+        return storage::pull(sh, peer, hash, progress, cancel, wait).await;
+    }
     let files = sh.hub.files().clone();
-    let (store, h) = (files.clone(), hash.to_string());
-    let frozen = move || store.public_moving();
+    let (sh2, h) = (sh.clone(), hash.to_string());
+    let frozen = move || space == Space::Public && sh2.hub.files().public_moving();
     let sink = move |total: Option<u64>, mut reader: crate::bridge::ChannelReader| {
         if let Some(t) = total {
-            let r = files.ensure_space(Space::Public, t);
-            r.map_err(PullError::Files)?;
+            files.ensure_space(space, t).map_err(PullError::Files)?;
         }
-        files
-            .public_do(|s, d| s.arrived(d, &h, &mut reader))
-            .map_err(PullError::Files)
+        arrived(&files, space, &h, &mut reader)
     };
-    let uri = blob_uri(hash);
+    let uri = blob_uri(space, hash);
     pull::pull_resuming(sh, peer, &uri, progress, cancel, (wait, frozen), sink).await
 }
 
-pub(super) fn blob_uri(hash: &str) -> String {
-    format!("{PREFIX}blob/{hash}")
+pub(super) fn blob_uri(space: Space, hash: &str) -> String {
+    format!("{}blob/{hash}", prefix(space))
 }
 
-pub(super) async fn take_stored(sh: &Arc<Shared>, hashes: Vec<String>) -> Result<(), NodeError> {
-    sh.public(true, move |s, d| s.stored(d, &hashes)).await
+/// Puts content into a space, once: a reader is not read twice.
+pub(super) fn arrived(
+    files: &octo_core::files::Files,
+    space: Space,
+    hash: &str,
+    r: &mut dyn std::io::Read,
+) -> Result<(), PullError> {
+    match space {
+        Space::Public => files.public_do(|s, d| s.arrived(d, hash, r)),
+        Space::Private => files.private().and_then(|p| p.arrived(hash, r)),
+    }
+    .map_err(PullError::Files)
+}
+
+pub(super) async fn take_stored(
+    sh: &Arc<Shared>,
+    space: Space,
+    hashes: Vec<String>,
+) -> Result<(), NodeError> {
+    sh.on(space, true, move |s| s.stored(&hashes)).await
 }
 
 /// The user cancelled a Get: the file does not come by itself later.
-pub(super) async fn no_longer_wanted(sh: &Arc<Shared>, path: &str) {
+pub(super) async fn no_longer_wanted(sh: &Arc<Shared>, space: Space, path: &str) {
     let p = path.to_string();
-    let r = sh.public(true, move |s, d| s.unwant(d, &p)).await;
+    let r = sh.on(space, true, move |s| s.unwant(&p)).await;
     if let Err(e) = r {
-        eprintln!("octo: cancelling a Public file: {e}");
+        eprintln!("octo: cancelling a file: {e}");
     }
 }
 
 /// Brings here what belongs here.
 async fn fetch_loop(sh: Arc<Shared>) {
     loop {
-        let got = fetch_round(&sh).await;
+        let mut got = false;
+        for space in SPACES {
+            got |= fetch_round(&sh, space).await;
+        }
         // with something fetched there may be more; else until something changes
         if !got {
             tokio::select! {
@@ -649,14 +778,14 @@ async fn fetch_loop(sh: Arc<Shared>) {
     }
 }
 
-async fn fetch_round(sh: &Arc<Shared>) -> bool {
+async fn fetch_round(sh: &Arc<Shared>, space: Space) -> bool {
     use futures_util::StreamExt as _;
-    let Ok(mut todo) = sh.public(false, |s, d| s.fetches(d)).await else {
+    let Ok(mut todo) = sh.on(space, false, |s| s.fetches()).await else {
         return false;
     };
     {
         let busy = sh.files.fetching();
-        todo.retain(|f| !f.from.is_empty() && !busy.contains_key(&f.hash));
+        todo.retain(|f| !f.from.is_empty() && !busy.contains_key(&(space, f.hash.clone())));
     }
     todo.truncate(1000);
     let (_keep, cancel) = pull::no_cancel();
@@ -664,19 +793,19 @@ async fn fetch_round(sh: &Arc<Shared>) -> bool {
     let jobs = todo.into_iter().map(|f| {
         let cancel = cancel.clone();
         async move {
-            if sh.files.fetching().contains_key(&f.hash) {
+            if sh.files.fetching().contains_key(&(space, f.hash.clone())) {
                 return None; // the user asked for it meanwhile
             }
             for peer in online_first(sh, &f.from) {
                 let p = Progress::default();
-                match pull_blob(sh, peer, &f.hash, &p, cancel.clone(), wait).await {
+                match pull_blob(sh, (peer, space), &f.hash, &p, cancel.clone(), wait).await {
                     Ok(()) => return Some(f.hash),
                     // no other holder changes that
                     Err(PullError::Files(
                         FilesError::NoSpace { .. } | FilesError::Moving | FilesError::Unavailable,
                     )) => return None,
                     Err(PullError::Offline { .. } | PullError::Refused { .. }) => {}
-                    Err(e) => eprintln!("octo: a Public file from {peer}: {e:?}"),
+                    Err(e) => eprintln!("octo: a file from {peer}: {e:?}"),
                 }
             }
             None
@@ -692,7 +821,9 @@ async fn fetch_round(sh: &Arc<Shared>) -> bool {
             got.push(hash);
         }
         if !got.is_empty() && (end || got.len() >= TAKE_FILES || since.elapsed() > TAKE_EVERY) {
-            any |= take_stored(sh, std::mem::take(&mut got)).await.is_ok();
+            any |= take_stored(sh, space, std::mem::take(&mut got))
+                .await
+                .is_ok();
             since = tokio::time::Instant::now();
         }
         if end {
@@ -702,14 +833,14 @@ async fn fetch_round(sh: &Arc<Shared>) -> bool {
 }
 
 /// Asks holders to confirm that they keep the content; how many copies must stay here.
-async fn ask_holders(sh: &Arc<Shared>, asks: Vec<Ask>) -> Result<usize, NodeError> {
+async fn ask_holders(sh: &Arc<Shared>, space: Space, asks: Vec<Ask>) -> Result<usize, NodeError> {
     use futures_util::StreamExt as _;
-    let net = sh.files_net();
+    let net = sh.files_net(space);
     let jobs = asks.into_iter().map(|a| {
         let net = &net;
         async move {
             let hash = a.hash.clone();
-            let holders = sh.public(false, move |s, d| s.holders(d, &hash)).await;
+            let holders = sh.on(space, false, move |s| s.holders(&hash)).await;
             let mut holders = holders.unwrap_or_default();
             holders
                 .retain(|h| net.online.contains(h) && (!a.storage_only || net.storage.contains(h)));
@@ -720,9 +851,14 @@ async fn ask_holders(sh: &Arc<Shared>, asks: Vec<Ask>) -> Result<usize, NodeErro
                 let Some(peer) = NodeId::parse(&h).ok().filter(|p| *p != sh.key.node_id()) else {
                     continue;
                 };
-                let r = call::<Confirmed>(sh, peer, "POST", "confirm", &a);
-                if let Ok(Ok(Confirmed { yes: true })) = tokio::time::timeout(ASK_TIMEOUT, r).await
-                {
+                let r = async {
+                    if space == Space::Private && !sh.in_private(&peer) {
+                        return storage::confirms(sh, peer, &a).await;
+                    }
+                    let r = call::<Confirmed>(sh, (peer, space), "POST", "confirm", &a).await;
+                    r.is_ok_and(|c| c.yes)
+                };
+                if tokio::time::timeout(ASK_TIMEOUT, r).await == Ok(true) {
                     yes = true;
                     break;
                 }
@@ -735,7 +871,7 @@ async fn ask_holders(sh: &Arc<Shared>, asks: Vec<Ask>) -> Result<usize, NodeErro
     while let Some(a) = futures_util::StreamExt::next(&mut answers).await {
         all.push(a);
     }
-    sh.public(true, move |s, d| s.answered(d, &all)).await
+    sh.on(space, true, move |s| s.answered(&all)).await
 }
 
 // ---------------------------------------------------------------- the folder
@@ -787,27 +923,34 @@ impl Watch {
 /// Keeps the folder and the engine in step: looks at the folder, lets go of what is over.
 pub(super) async fn files_loop(sh: Arc<Shared>) {
     sh.spawn(fetch_loop(sh.clone()));
-    sh.spawn(tell_loop(sh.clone()));
+    for space in SPACES {
+        sh.spawn(tell_loop(sh.clone(), space));
+    }
     let mut settings = sh.hub.watch_net();
     let mut watch = Watch::new();
     let mut told: Option<(String, bool)> = None;
-    let mut asking: Option<AbortHandle> = None;
+    let mut asking: HashMap<Space, AbortHandle> = HashMap::new();
     loop {
         let start = tokio::time::Instant::now();
         let now = (sh.name(), sh.net().public_sync);
         if told.as_ref() != Some(&now) {
             let (name, on) = now.clone();
-            let set = move |s: &PublicSpace, d: &PublicFiles| {
-                s.set_device(d, &name)?;
-                s.set_autosync(d, on)
-            };
-            if sh.public(true, set).await.is_ok() {
+            let n = name.clone();
+            let public = sh.on(Space::Public, true, move |s| {
+                s.set_device(&n)?;
+                s.set_autosync(on)
+            });
+            let public = public.await.is_ok();
+            let private = sh.on(Space::Private, true, move |s| s.set_device(&name));
+            if private.await.is_ok() && public {
                 told = Some(now);
                 sh.files.fetch.notify_one();
             }
         }
         let hub = sh.hub.clone();
-        hub.files().public_space().set_net(sh.files_net());
+        hub.files()
+            .public_space()
+            .set_net(sh.files_net(Space::Public));
         let dir = hub.files().public_dir();
         watch.follow(&dir);
         let scan = tokio::task::spawn_blocking(move || {
@@ -821,14 +964,17 @@ pub(super) async fn files_loop(sh: Arc<Shared>) {
             Ok(Err(e)) => eprintln!("octo: looking at the Public folder: {e}"),
             Err(_) => {}
         }
-        if asking.as_ref().is_none_or(AbortHandle::is_finished)
-            && let Ok(asks) = sh.public(true, |s, d| s.upkeep(d)).await
-            && !asks.is_empty()
-        {
-            let sh2 = sh.clone();
-            asking = Some(sh.spawn(async move {
-                let _ = ask_holders(&sh2, asks).await;
-            }));
+        for space in SPACES {
+            if asking.get(&space).is_none_or(AbortHandle::is_finished)
+                && let Ok(asks) = sh.on(space, true, |s| s.upkeep()).await
+                && !asks.is_empty()
+            {
+                let sh2 = sh.clone();
+                let task = sh.spawn(async move {
+                    let _ = ask_holders(&sh2, space, asks).await;
+                });
+                asking.insert(space, task);
+            }
         }
         // at most a tenth of the time goes into looking, unless one look takes long
         let rest = (start.elapsed() * 9).clamp(DEBOUNCE, SCAN_EVERY);
@@ -843,13 +989,28 @@ pub(super) async fn files_loop(sh: Arc<Shared>) {
 }
 
 /// Tells the others about changes.
-async fn tell_loop(sh: Arc<Shared>) {
-    let mut changes = sh.hub.files().public_space().changes();
+async fn tell_loop(sh: Arc<Shared>, space: Space) {
+    let mut changes = match space {
+        Space::Public => sh.hub.files().public_space().changes(),
+        Space::Private => loop {
+            // opening it takes over what an older Octo left, which can take long
+            let files = sh.hub.files().clone();
+            match tokio::task::spawn_blocking(move || files.private()).await {
+                Ok(Ok(p)) => break p.changes(),
+                Ok(Err(e)) => eprintln!("octo: Private: {e}"),
+                Err(e) => eprintln!("octo: Private: {e}"),
+            }
+            tokio::time::sleep(SCAN_EVERY).await;
+        },
+    };
     while changes.changed().await.is_ok() {
         tokio::time::sleep(DEBOUNCE).await;
         changes.mark_unchanged();
         sh.files.fetch.notify_one();
-        let _ = sh.cmd.send(Cmd::FilesHint).await;
+        if space == Space::Private {
+            sh.stores.wake.notify_one();
+        }
+        let _ = sh.cmd.send(Cmd::FilesHint(space)).await;
     }
 }
 
@@ -880,31 +1041,24 @@ fn parse_shown(s: Option<&str>) -> Result<Option<Ref>, NodeError> {
 }
 
 impl Node {
-    async fn public<T: Send + 'static>(
-        &self,
-        change: bool,
-        f: impl Fn(&PublicSpace, &PublicFiles) -> Result<T, FilesError> + Send + 'static,
-    ) -> Result<T, NodeError> {
-        self.sh.public(change, f).await
-    }
-
-    /// Public as every device sees it, and which members run an older Octo (their files come
-    /// from their own list).
-    pub async fn public_list(&self) -> Result<PublicList, NodeError> {
+    /// A space as every device in it sees it, and which members run an older Octo (their Public
+    /// files come from their own list).
+    pub async fn files_list(&self, space: Space) -> Result<SpaceList, NodeError> {
         let (lines, available) = self
-            .public(false, |s, d| Ok((s.list(d)?, s.available(d)?)))
+            .sh
+            .on(space, false, |s| Ok((s.list()?, s.available()?)))
             .await?;
         let older = self.sh.membership();
         let older = older
             .members()
             .iter()
-            .filter(|m| self.sh.is_old(&m.node_id));
-        Ok(PublicList {
+            .filter(|m| space == Space::Public && self.sh.is_old(&m.node_id));
+        Ok(SpaceList {
             available,
             older: older.map(|m| m.node_id.to_string()).collect(),
             entries: lines
                 .into_iter()
-                .map(|l| PublicEntry {
+                .map(|l| SpaceEntry {
                     path: l.path,
                     kind: l.kind,
                     size: l.size,
@@ -917,37 +1071,47 @@ impl Node {
         })
     }
 
-    pub async fn public_rename(
+    pub async fn files_rename(
         &self,
+        space: Space,
         path: &str,
         version: Option<&str>,
         to: &str,
     ) -> Result<(), NodeError> {
         let (path, to, shown) = (path.to_string(), to.to_string(), parse_shown(version)?);
-        self.public(true, move |s, d| s.rename(d, &path, shown.as_ref(), &to))
+        self.sh
+            .on(space, true, move |s| s.rename(&path, shown.as_ref(), &to))
             .await
     }
 
     /// Delete everywhere.
-    pub async fn public_delete(&self, path: &str, version: Option<&str>) -> Result<(), NodeError> {
+    pub async fn files_delete(
+        &self,
+        space: Space,
+        path: &str,
+        version: Option<&str>,
+    ) -> Result<(), NodeError> {
         let (path, shown) = (path.to_string(), parse_shown(version)?);
-        self.public(true, move |s, d| s.delete(d, &path, shown.as_ref()))
+        self.sh
+            .on(space, true, move |s| s.delete(&path, shown.as_ref()))
             .await
     }
 
     /// Remove from this device; copies nobody else has stay.
-    pub async fn public_remove(
+    pub async fn files_remove(
         &self,
+        space: Space,
         path: &str,
         version: Option<&str>,
     ) -> Result<RemovedCopies, NodeError> {
         let (path, shown) = (path.to_string(), parse_shown(version)?);
         let r = self
-            .public(true, move |s, d| s.remove(d, &path, shown.as_ref()))
+            .sh
+            .on(space, true, move |s| s.remove(&path, shown.as_ref()))
             .await?;
         let kept = match r {
             Removed::Done => 0,
-            Removed::Ask(asks) => ask_holders(&self.sh, asks).await?,
+            Removed::Ask(asks) => ask_holders(&self.sh, space, asks).await?,
         };
         Ok(RemovedCopies {
             kept: u32::try_from(kept).unwrap_or(u32::MAX),
@@ -963,9 +1127,9 @@ impl Node {
         (false, names.collect())
     }
 
-    pub async fn public_deleted(&self) -> Result<Vec<DeletedFile>, NodeError> {
-        let all = self.public(false, |s, d| s.deleted(d)).await?;
-        let net = self.sh.files_net();
+    pub async fn files_deleted(&self, space: Space) -> Result<Vec<DeletedFile>, NodeError> {
+        let all = self.sh.on(space, false, |s| s.deleted()).await?;
+        let net = self.sh.files_net(space);
         let row = |(path, g): (String, Vec<Old>)| {
             let is_file = |o: &&Old| o.kind == FileKind::File;
             let mut only_on: BTreeSet<String> = BTreeSet::new();
@@ -1004,10 +1168,14 @@ impl Node {
         Ok(groups.map(row).collect())
     }
 
-    pub async fn public_versions(&self, path: &str) -> Result<Vec<FileVersion>, NodeError> {
+    pub async fn files_versions(
+        &self,
+        space: Space,
+        path: &str,
+    ) -> Result<Vec<FileVersion>, NodeError> {
         let path = path.to_string();
-        let all = self.public(false, move |s, d| s.versions(d, &path)).await?;
-        let net = self.sh.files_net();
+        let all = self.sh.on(space, false, move |s| s.versions(&path)).await?;
+        let net = self.sh.files_net(space);
         let row = |o: Old| {
             let (available, only_on) = self.reach(&o.holders, &net);
             FileVersion {
@@ -1025,8 +1193,9 @@ impl Node {
 
     /// Brings back deleted files, or an earlier version of the file at `onto` (path and the
     /// version shown there). The content comes here first.
-    pub async fn public_restore(
+    pub async fn files_restore(
         &self,
+        space: Space,
         versions: &[String],
         onto: Option<(&str, &str)>,
     ) -> Result<(), NodeError> {
@@ -1040,11 +1209,12 @@ impl Node {
         };
         let r = refs.clone();
         let missing = self
-            .public(false, move |s, d| {
+            .sh
+            .on(space, false, move |s| {
                 let mut out = BTreeSet::new();
                 for r in &r {
-                    let (hash, _) = s.version(d, r)?.ok_or(FilesError::NotFound)?;
-                    if !hash.is_empty() && !s.has(d, &hash)? {
+                    let (hash, _) = s.version(r)?.ok_or(FilesError::NotFound)?;
+                    if !hash.is_empty() && !s.has(&hash)? {
                         out.insert(hash);
                     }
                 }
@@ -1053,56 +1223,77 @@ impl Node {
             .await?;
         let mut got = vec![];
         for hash in missing {
-            self.bring(&hash).await?;
+            self.bring(space, &hash).await?;
             got.push(hash);
         }
         if !got.is_empty() {
-            take_stored(&self.sh, got).await?;
+            take_stored(&self.sh, space, got).await?;
         }
-        self.public(true, move |s, d| {
-            let onto = onto.as_ref().map(|(p, r)| (p.as_str(), r));
-            s.restore(d, &refs, onto)
-        })
-        .await
+        self.sh
+            .on(space, true, move |s| {
+                let onto = onto.as_ref().map(|(p, r)| (p.as_str(), r));
+                s.restore(&refs, onto)
+            })
+            .await
     }
 
     /// Get of the file the list shows at `path`, waiting for it; false if there is none.
-    pub(super) async fn get_shown(&self, path: &str, from: &[String]) -> Result<bool, NodeError> {
-        let from = transfers::holders(&self.sh, Space::Public, from).unwrap_or_default();
-        let Some(v) = find(&self.sh, path, &from).await? else {
+    pub(super) async fn get_shown(
+        &self,
+        space: Space,
+        path: &str,
+        from: &[String],
+    ) -> Result<bool, NodeError> {
+        let from = transfers::holders(&self.sh, space, from).unwrap_or_default();
+        let Some(v) = find(&self.sh, space, path, &from).await? else {
             return Ok(false);
         };
         let p = path.to_string();
         let sh = self.sh.clone();
         let hash = self
-            .public(true, move |s, d| {
-                let (hash, _) = s.version(d, &v)?.ok_or(FilesError::NotFound)?;
-                let coming = Coming::new(&sh, &hash);
-                s.get(d, &p, Some(&v))?;
-                Ok((!s.has(d, &hash)?).then_some((hash, coming)))
+            .sh
+            .on(space, true, move |s| {
+                let (hash, _) = s.version(&v)?.ok_or(FilesError::NotFound)?;
+                let coming = Coming::new(&sh, space, &hash);
+                s.get(&p, Some(&v))?;
+                Ok((!s.has(&hash)?).then_some((hash, coming)))
             })
             .await?;
         if let Some((hash, _coming)) = hash {
-            self.bring(&hash).await?;
-            take_stored(&self.sh, vec![hash]).await?;
+            self.bring(space, &hash).await?;
+            take_stored(&self.sh, space, vec![hash]).await?;
         }
         Ok(true)
     }
 
     /// Fetches content from any holder.
-    async fn bring(&self, hash: &str) -> Result<(), NodeError> {
+    async fn bring(&self, space: Space, hash: &str) -> Result<(), NodeError> {
         let h = hash.to_string();
-        let holders = self.public(false, move |s, d| s.holders(d, &h)).await?;
+        let holders = self.sh.on(space, false, move |s| s.holders(&h)).await?;
         let (_keep, cancel) = pull::no_cancel();
+        let mut bad = Ok(());
         for peer in online_first(&self.sh, &holders) {
             let p = Progress::default();
-            match pull_blob(&self.sh, peer, hash, &p, cancel.clone(), Duration::ZERO).await {
+            match pull_blob(
+                &self.sh,
+                (peer, space),
+                hash,
+                &p,
+                cancel.clone(),
+                Duration::ZERO,
+            )
+            .await
+            {
                 Ok(()) => return Ok(()),
+                Err(e) if e.is_bad_copy() => bad = Err(e),
                 Err(PullError::Files(e)) => return Err(NodeError::Files(e)),
                 Err(_) => {}
             }
         }
-        Err(NodeError::Share(ShareError::Offline))
+        match bad {
+            Err(PullError::Files(e)) => Err(NodeError::Files(e)),
+            _ => Err(NodeError::NobodyOn),
+        }
     }
 
     // ------------------------------------------------------------ settings
@@ -1114,7 +1305,11 @@ impl Node {
     /// Deleted files and old versions that a shorter period takes now.
     pub async fn public_period_loses(&self, days: u32) -> Result<usize, NodeError> {
         let ms = u64::from(days) * octo_core::files::engine::DAY_MS;
-        self.public(false, move |s, d| s.lost_with(d, ms)).await
+        let mut n = 0;
+        for space in SPACES {
+            n += self.sh.on(space, false, move |s| s.lost_with(ms)).await?;
+        }
+        Ok(n)
     }
 
     fn may_decide(&self) -> Result<(), NodeError> {
@@ -1161,7 +1356,9 @@ impl Node {
     async fn settings_changed(&self) {
         self.sh.files.wake.notify_one();
         self.sh.files.fetch.notify_one();
-        let _ = self.sh.cmd.send(Cmd::FilesHint).await;
+        for space in SPACES {
+            let _ = self.sh.cmd.send(Cmd::FilesHint(space)).await;
+        }
     }
 
     pub async fn public_storage(&self, id: &str) -> Result<PublicStorageView, NodeError> {
@@ -1171,7 +1368,10 @@ impl Node {
             return Err(NodeError::UnknownNode);
         }
         let node = id.to_string();
-        let (done, total) = self.public(false, move |s, d| s.progress(d, &node)).await?;
+        let (done, total) = self
+            .sh
+            .on(Space::Public, false, move |s| s.progress(&node))
+            .await?;
         let old_version = !here && self.sh.is_old(&peer);
         let free = if here {
             let files = self.sh.hub.files().clone();
@@ -1180,7 +1380,7 @@ impl Node {
         } else if old_version {
             None
         } else {
-            let r = call::<Room>(&self.sh, peer, "GET", "room", &());
+            let r = call::<Room>(&self.sh, (peer, Space::Public), "GET", "room", &());
             let r = tokio::time::timeout(ASK_TIMEOUT / 4, r).await;
             r.ok().and_then(Result::ok).map(|r| r.free)
         };

@@ -1,5 +1,6 @@
 //! The node actor: relay link, IK sessions, control messages and per-peer muxes.
 use super::*;
+use octo_core::storage::Space;
 
 // ---------------------------------------------------------------- actor
 
@@ -62,14 +63,6 @@ impl CtlQueue {
 
     fn clear(&mut self, peer: &NodeId) {
         self.q.remove(peer);
-    }
-
-    /// Drops queued share messages for `peer` (it left Private: nothing about units may reach
-    /// it any more, except the notices sent after this).
-    fn clear_shares(&mut self, peer: &NodeId) {
-        if let Some(list) = self.q.get_mut(peer) {
-            list.retain(|(k, _)| !k.starts_with("share_"));
-        }
     }
 
     fn peers(&self) -> impl Iterator<Item = &NodeId> {
@@ -137,8 +130,7 @@ pub(super) async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::R
             _ = periodic.tick() => {
                 let online: Vec<NodeId> = a.peers.keys().copied().collect();
                 for p in online {
-                    trigger_sync(&a.sh, p);
-                    files::trigger(&a.sh, p);
+                    a.ask_files(p);
                 }
                 a.remind_guests().await;
             }
@@ -150,7 +142,7 @@ pub(super) async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::R
                     a.check_own_name().await;
                     // Auto-sync may have just been turned on: pull from who is online now.
                     for p in a.peers.keys().copied() {
-                        files::trigger(&a.sh, p);
+                        a.ask_files(p);
                     }
                 }
             }
@@ -220,9 +212,7 @@ impl Actor {
     }
 
     async fn on_connected(&mut self) {
-        for p in full_members(&self.sh.membership()) {
-            trigger_sync(&self.sh, p);
-        }
+        files::ask_private(&self.sh);
         let want: Vec<NodeId> = self
             .waiters
             .keys()
@@ -274,31 +264,24 @@ impl Actor {
                 w.push(reply);
                 self.maybe_connect(peer).await;
             }
-            Cmd::Hint => {
-                let units: Vec<String> = self
-                    .sh
-                    .hint_units
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain()
-                    .collect();
-                // Members offline now pull when their session opens.
-                for (p, msg) in shares::hint_targets(&self.sh, &units) {
-                    if self.sessions.is_established(&p) {
-                        self.send_ctl(p, &msg).await;
-                    }
-                }
-            }
-            Cmd::FilesHint => {
+            Cmd::FilesHint(space) => {
                 // Members offline now ask when their session opens.
                 let all = self.sh.membership();
                 for m in all.members() {
-                    if self.sessions.is_established(&m.node_id) {
-                        self.send_ctl(m.node_id, files::hint()).await;
+                    let tell = self.sh.exchanges(space, &m.node_id);
+                    if tell && self.sessions.is_established(&m.node_id) {
+                        self.send_ctl(m.node_id, files::hint(space)).await;
                     }
                 }
             }
-            Cmd::Downgraded(peer) => self.ctl.clear_shares(&peer),
+            Cmd::StoreHint => {
+                let all = self.sh.membership();
+                for m in all.members().iter().filter(|m| m.in_private()) {
+                    if self.sessions.is_established(&m.node_id) {
+                        self.send_ctl(m.node_id, storage::hint()).await;
+                    }
+                }
+            }
             Cmd::Removed(peer) => {
                 self.ctl.clear(&peer);
                 if self.sessions.is_established(&peer) {
@@ -448,19 +431,9 @@ impl Actor {
             return; // not a control message
         };
         match msg.get("t").and_then(|t| t.as_str()) {
-            Some("share_hint") => {
-                if self.sh.may(&from, Action::ChangePrivate) {
-                    trigger_sync(&self.sh, from);
-                }
-            }
-            Some("files_hint") => {
-                if self.sh.may(&from, Action::ChangePublic) {
-                    files::trigger(&self.sh, from);
-                }
-            }
-            Some("share_log" | "share_key") => {
-                let _ = self.sh.share_tx.send(ShareMsg::Ctl(from, bytes.to_vec()));
-            }
+            Some("files_hint") => files::trigger(&self.sh, from, Space::Public),
+            Some("private_hint") => files::trigger(&self.sh, from, Space::Private),
+            Some("store_hint") => self.sh.stores.wake.notify_one(),
             Some("master_key") => self.sh.on_master_message(&from, bytes),
             Some("recovery_key") => self.sh.on_recovery_message(&from, bytes),
             Some("member_cert") => self.sh.on_cert_message(&from, bytes),
@@ -479,7 +452,11 @@ impl Actor {
                 if applied.own_changed {
                     // Taken out of Private: the master key goes now (`master` forgets it).
                     let _ = self.sh.master();
-                    self.sh.vault_wake.notify_one();
+                    self.sh.files.wake.notify_one();
+                    self.sh.stores.wake.notify_one();
+                    // Let into Private: it asks the others, and they ask for what it has.
+                    files::ask_private(&self.sh);
+                    let _ = self.sh.cmd.try_send(Cmd::FilesHint(Space::Private));
                 }
                 self.on_changes(&applied.changed);
             }
@@ -542,14 +519,12 @@ impl Actor {
 
     /// Member decisions received from another device take effect here. Every request checks
     /// trust when it arrives and open responses stop once the caller is no longer full
-    /// (`serve_stream`); a device out of Private is also taken out of the share units.
+    /// (`serve_stream`).
     fn on_changes(&mut self, changed: &[(NodeId, MemberState)]) {
         let mut removed = false;
         for (id, state) in changed {
             match state {
                 MemberState::Public => {
-                    self.ctl.clear_shares(id);
-                    let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                     // The certificate of a storage device.
                     let _ = self.sh.cmd.try_send(Cmd::Master(*id));
                 }
@@ -557,17 +532,17 @@ impl Actor {
                     self.ctl.clear(id);
                     self.drop_peer(id);
                     removed = true;
-                    let _ = self.sh.share_tx.send(ShareMsg::TrustLost(*id));
                 }
                 MemberState::Full => {
-                    trigger_sync(&self.sh, *id);
+                    files::trigger(&self.sh, *id, Space::Private);
                     // Whoever decided may not hold the key; every holder hands it over.
                     let _ = self.sh.cmd.try_send(Cmd::Master(*id));
                 }
             }
         }
         if !changed.is_empty() {
-            self.sh.vault_wake.notify_one();
+            self.sh.files.wake.notify_one();
+            self.sh.stores.wake.notify_one();
         }
         if removed {
             self.reconfigure();
@@ -675,9 +650,7 @@ impl Actor {
         for c in self.ctl.take(&peer) {
             self.send_ctl(peer, &c).await;
         }
-        if self.sh.membership().get(&peer).is_some_and(|m| m.stores) {
-            self.sh.vault_wake.notify_one();
-        }
+        self.sh.stores.connected(&peer);
         // After the decision log, so the peer knows it is in Private when the key comes.
         // Devices let in with the phrase here, for a peer that has not heard of them.
         for m in self.sh.admission_messages() {
@@ -692,13 +665,12 @@ impl Actor {
         if let Some(m) = self.sh.recovery_message() {
             self.send_ctl(peer, &m).await;
         }
-        // Share units: logs the peer has a record in, then the keys it should hold.
-        for m in shares::catch_up(&self.sh, &peer) {
-            self.send_ctl(peer, &m).await;
-        }
-        files::trigger(&self.sh, peer);
-        if self.sh.in_private(&peer) {
-            trigger_sync(&self.sh, peer);
+        self.ask_files(peer);
+    }
+
+    fn ask_files(&self, peer: NodeId) {
+        for space in files::SPACES {
+            files::trigger(&self.sh, peer, space);
         }
     }
 }
@@ -764,21 +736,5 @@ mod tests {
         // Removal clears the peer's queue.
         q.clear(&b);
         assert!(q.take(&b).is_empty());
-    }
-
-    #[test]
-    fn a_downgrade_drops_only_the_queued_share_messages() {
-        let a = id();
-        let mut q = CtlQueue::default();
-        q.push(a, msg("share_log", r#","unit":"u1""#));
-        q.push(a, msg("share_key", r#","unit":"u1""#));
-        q.push(a, msg("share_log", r#","unit":"u2""#));
-        q.push(a, msg("member_name", r#","name":"x""#));
-        q.clear_shares(&a);
-        assert_eq!(q.take(&a), vec![msg("member_name", r#","name":"x""#)]);
-        // queued per unit: two units are two messages
-        q.push(a, msg("share_log", r#","unit":"u1""#));
-        q.push(a, msg("share_log", r#","unit":"u2""#));
-        assert_eq!(q.take(&a).len(), 2);
     }
 }

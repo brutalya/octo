@@ -94,3 +94,34 @@ fn ollama_is_local_only_for_loopback_or_private_hosts() {
         assert!(check_thread(Space::Public, ProviderKind::Ollama, u).is_ok());
     }
 }
+
+#[test]
+fn a_model_reads_private_only_as_a_local_one_in_a_private_chat() {
+    use octo_core::policy::{ModelReader, check_model_read};
+    let ask = |space, provider, ollama_url| {
+        let r = ModelReader {
+            space,
+            provider,
+            ollama_url,
+        };
+        check_model_read(&r, Space::Private).is_ok()
+    };
+    let here = "http://127.0.0.1:11434";
+    assert!(ask(Space::Private, ProviderKind::Ollama, here));
+    assert!(!ask(
+        Space::Private,
+        ProviderKind::Ollama,
+        "https://models.example.com"
+    ));
+    assert!(!ask(Space::Public, ProviderKind::Ollama, here));
+    for p in [
+        ProviderKind::OpenRouter,
+        ProviderKind::Claude,
+        ProviderKind::Antigravity,
+    ] {
+        assert!(
+            !ask(Space::Private, p, here) && !ask(Space::Public, p, here),
+            "{p:?}"
+        );
+    }
+}

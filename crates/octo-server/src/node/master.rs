@@ -145,7 +145,7 @@ impl Shared {
         if self.sync_recovery() {
             self.announce_recovery();
         }
-        self.vault_wake.notify_one();
+        self.stores.wake.notify_one();
     }
 
     /// Records the recovery key of the master key this device holds: that key decides, over
@@ -288,7 +288,7 @@ impl Node {
     /// the key's id. A network that has a key keeps it, unless `replace`: then the new master
     /// key is dated after the one held, so every member takes it over the old one, and with it
     /// a new recovery key; the old words open nothing made from then on (a removed device that
-    /// held the old key cannot recover with it) and vaults are sealed again under the new key.
+    /// held the old key cannot recover with it) and Private is sealed again under the new key for storage devices.
     /// Words whose key is already held answer its id again (an answer that was lost).
     pub async fn save_phrase(&self, words: &str, replace: bool) -> Result<String, NodeError> {
         self.not_guest()?;
@@ -377,8 +377,8 @@ impl Node {
         if self.sh.sync_recovery() {
             self.sh.announce_recovery();
         }
-        // Stores get the vault sealed under this key now, not a round later.
-        self.sh.vault_wake.notify_one();
+        // Storage devices get Private sealed under this key now, not a round later.
+        self.sh.stores.wake.notify_one();
         // Devices in Private take the key, stores their certificate under it.
         let to: Vec<NodeId> = self
             .sh

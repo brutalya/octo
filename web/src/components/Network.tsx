@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, KeyRound, LogIn, Monitor, MoreHorizontal, Network as NetworkIcon, Plus, X } from 'lucide-react';
-import { api, ApiError } from '../api/client';
+import { api } from '../api/client';
 import { useNodesStore } from '../stores/nodes';
 import { NameForm } from './DeviceName';
 import { AccessFlags, DeviceControls } from './DeviceControls';
@@ -35,11 +35,8 @@ export function Network() {
   const [sent] = useState(() => useViewStore.getState().relayCode);
   useEffect(() => useViewStore.setState({ relayCode: null }), []);
   const [view, setView] = useState<View>(sent === null ? 'choose' : 'create');
-  // Just got back in with the recovery phrase: offer the stores to restore from.
+  // Just got back in with the recovery phrase.
   const [backIn, setBackIn] = useState(false);
-  // The device it came in through, once it is seen to hold copies: a store whose level no
-  // full device has told this one yet (it may be the only one online).
-  const [keeper, setKeeper] = useState<string | null>(null);
   const [address, setAddress] = useState('');
   const [relayKey, setRelayKey] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -146,27 +143,6 @@ export function Network() {
     }
   };
 
-  // Its copies list fails (502) while the session to the way in still comes up: keep asking
-  // for as long as the server may need; any other answer is final.
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-  const findCopies = async (via: string) => {
-    for (let i = 0; i < 45 && alive.current; i++) {
-      try {
-        if ((await api.vaultOwners(via)).length > 0 && alive.current) setKeeper(via);
-        return;
-      } catch (e) {
-        if (e instanceof ApiError && e.status !== 502) return;
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-    }
-  };
-
   const create = async () => {
     const url = relayFromCode(relayCode);
     setCreating(true);
@@ -226,7 +202,7 @@ export function Network() {
   const self = nodes.find((n) => n.is_self);
   const selfName = settings?.node_name || self?.name || 'this device';
   const members = nodes.filter((n) => !n.is_self);
-  const stores = members.filter((n) => n.private === 'stores' || n.stores || n.node_id === keeper);
+  const stores = members.filter((n) => n.private === 'stores' || n.stores);
   const named = settings?.node_name != null;
   const deviceCard = settings && (
     <div className={`${card} flex items-center gap-3 p-3`}>
@@ -295,10 +271,9 @@ export function Network() {
           </h2>
           <Recover
             relay={settings?.relay_url ?? ''}
-            onJoined={(via) => {
+            onJoined={() => {
               setView('choose');
               setBackIn(true);
-              void findCopies(via);
               setError(null);
               void loadNet();
               void loadSettings();
@@ -613,20 +588,8 @@ export function Network() {
             ))}
             <div className="flex flex-wrap justify-end gap-2">
               <button onClick={() => setBackIn(false)} className={btn}>
-                Later
+                OK
               </button>
-              {stores.map((n) => (
-                <button
-                  key={n.node_id}
-                  onClick={() => {
-                    setBackIn(false);
-                    useViewStore.getState().openDevice(n.node_id, 'overview', n.node_id === keeper);
-                  }}
-                  className={primary}
-                >
-                  Restore from {n.name}
-                </button>
-              ))}
             </div>
           </div>
         )}

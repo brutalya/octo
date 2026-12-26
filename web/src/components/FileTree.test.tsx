@@ -457,7 +457,7 @@ describe('FileTree', () => {
       show({ on: ['me'] });
       menu('n.md');
       await userEvent.click(screen.getByRole('menuitem', { name: 'Remove from laptop' }));
-      expect(removeHere).toHaveBeenCalledWith(expect.objectContaining({ path: 'n.md' }));
+      expect(removeHere).toHaveBeenCalledWith('public', expect.objectContaining({ path: 'n.md' }));
       expect(await screen.findByRole('status')).toHaveTextContent('n.md stays: no other device that is on has it');
     });
 
@@ -487,8 +487,8 @@ describe('FileTree', () => {
     });
 
     it('its menu opens the deleted files, a file its versions', async () => {
-      answers['/api/public/deleted'] = [];
-      answers['/api/public/versions?path=n.md'] = [{ version: 'f:1:me', size: 3, made_at: 1, device: 'laptop', left: null, available: true, only_on: [] }];
+      answers['/api/spaces/public/deleted'] = [];
+      answers['/api/spaces/public/versions?path=n.md'] = [{ version: 'f:1:me', size: 3, made_at: 1, device: 'laptop', left: null, available: true, only_on: [] }];
       show({});
       await userEvent.click(screen.getByRole('button', { name: 'Public actions' }));
       await userEvent.click(screen.getByRole('menuitem', { name: 'Recently deleted' }));
@@ -497,6 +497,42 @@ describe('FileTree', () => {
       menu('n.md');
       await userEvent.click(screen.getByRole('menuitem', { name: 'Previous versions' }));
       expect(await screen.findByRole('dialog', { name: 'Versions of n.md' })).toHaveTextContent('Current');
+    });
+
+    it('Private has the same menus, without Move to Private', async () => {
+      answers['/api/spaces/private/deleted'] = [];
+      answers['/api/spaces/private/versions?path=n.md'] = [{ version: 'f:1:me', size: 3, made_at: 1, device: 'laptop', left: null, available: true, only_on: [] }];
+      useFilesStore.setState({ entries: { public: [], private: [line({}), line({ path: 'far.md', here: false, on: ['home'] })] }, removeHere });
+      render(<FileTree space="private" device="laptop" />);
+      menu('far.md');
+      expect(items()).toEqual(['Get on laptop', 'Rename', 'Move to folder', 'Previous versions', 'Delete everywhere...']);
+      menu('n.md');
+      expect(items()).toEqual(['Rename', 'Move to folder', 'Previous versions', 'Remove from laptop', 'Delete everywhere...']);
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Remove from laptop' }));
+      expect(removeHere).toHaveBeenCalledWith('private', expect.objectContaining({ path: 'n.md' }));
+      menu('n.md');
+      await deleteEverywhere();
+      expect(removeEverywhere).toHaveBeenCalledWith('private', expect.objectContaining({ path: 'n.md', version: 'f:1:me' }));
+      menu('n.md');
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Previous versions' }));
+      expect(await screen.findByRole('dialog', { name: 'Versions of n.md' })).toHaveTextContent('Current');
+      await userEvent.click(screen.getByRole('button', { name: 'Close' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Private actions' }));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Recently deleted' }));
+      expect(await screen.findByText('Nothing deleted')).toBeInTheDocument();
+    });
+
+    it('a Private file goes to a chat only on a device with Private access', () => {
+      useNodesStore.setState({ nodes: [node('me', 'laptop', { is_self: true }), node('home', 'home-server', { private: 'full' }), node('vps', 'vps', { private: 'stores' })] });
+      useFilesStore.setState({ entries: { public: [], private: [line({})] } });
+      const tree = (chatNode: string | null) => <FileTree space="private" threadSpace="private" device="laptop" chatNode={chatNode} selected={new Set()} onSelect={() => {}} onAttach={() => {}} />;
+      const { rerender } = render(tree('home'));
+      const box = () => screen.getByRole('checkbox', { name: 'Select n.md' });
+      expect(box()).not.toHaveAttribute('aria-disabled', 'true');
+      rerender(tree('vps'));
+      expect(box()).toHaveAttribute('aria-disabled', 'true');
+      menu('n.md');
+      expect(items()).not.toContain('Attach to chat');
     });
   });
 

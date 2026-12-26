@@ -68,7 +68,7 @@ The relay listener (`--relay-addr`) only forwards end-to-end encrypted frames be
 
 The relay takes at most `--relay-max-rate` MiB per second from one device (default 32) and slows a faster sender down; nothing is dropped. All transfers, chats and terminals of that device share it. Every byte passes the relay's host twice, in and out: lower it when the host's link or traffic is limited, raise it when the links of the devices and the host are faster.
 
-Files have no size cap: uploads, downloads and transfers between devices stream through a temp file next to the target (fsync, then an atomic rename), so memory stays bounded. A file is refused with `507 {code: "insufficient_space", needed, free}` when the disk would keep less than 256 MiB free. Files in a Private share stream the same way, sealed in segments between devices. Other request bodies (JSON) are capped at 16 MB. A reverse proxy in front of the node must allow large bodies (Nginx / NPM: `client_max_body_size 0;` and `proxy_request_buffering off;` in the Advanced tab).
+Files have no size cap: uploads, downloads and transfers between devices stream through a temp file next to the target (fsync, then an atomic rename), so memory stays bounded. A file is refused with `507 {code: "insufficient_space", needed, free}` when the disk would keep less than 256 MiB free. Private files stream the same way, sealed in segments on storage devices. Other request bodies (JSON) are capped at 16 MB. A reverse proxy in front of the node must allow large bodies (Nginx / NPM: `client_max_body_size 0;` and `proxy_request_buffering off;` in the Advanced tab).
 
 ## Troubleshooting
 

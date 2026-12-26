@@ -23,7 +23,7 @@ beforeEach(() => {
   view = { public_dir: '/data/public', can_pick: false, can_open: false, status: idle };
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/settings/files') return json(view);
-    if (url === '/api/public') return json({ available: true, older: [], entries: [] });
+    if (url === '/api/spaces/public') return json({ available: true, older: [], entries: [] });
     if (url === '/api/settings/files/pick') return json({ path: '/home/u/Sync' });
     if (url === '/api/settings/files/check') return json(check);
     if (url === '/api/settings') {
@@ -122,7 +122,7 @@ describe('Files settings', () => {
   });
 
   describe('the Public file list follows the new folder', () => {
-    const listed = () => f.mock.calls.filter((x) => x[0] === '/api/public').length;
+    const listed = () => f.mock.calls.filter((x) => x[0] === '/api/spaces/public').length;
 
     it('right after Leave files', async () => {
       view.can_pick = true;

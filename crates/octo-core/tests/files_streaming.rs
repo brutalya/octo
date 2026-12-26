@@ -2,12 +2,14 @@
 //! never show up, cleanup after failures, free-space checks.
 use octo_core::crypto::Key;
 use octo_core::crypto::stream::{SEGMENT, encrypted_len, is_stream};
-use octo_core::files::private::{PrivateFiles, content_hash};
 use octo_core::files::public::PublicFiles;
 use octo_core::files::{Files, FilesError};
 use octo_core::storage::Space;
+use private_store::PrivateFiles;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+mod private_store;
 
 fn key() -> Key {
     Key::from_bytes([9u8; 32])
@@ -51,7 +53,7 @@ fn all_files(root: &Path) -> Vec<PathBuf> {
 fn blob_files(root: &Path) -> Vec<PathBuf> {
     all_files(root)
         .into_iter()
-        .filter(|p| p.file_name().unwrap() != "index.bin")
+        .filter(|p| p.file_name().unwrap() != "state.bin")
         .collect()
 }
 
@@ -94,56 +96,6 @@ fn private_streamed_writes_round_trip_at_chunk_boundaries() {
 }
 
 #[test]
-fn private_streamed_writes_keep_the_content_hash() {
-    let d = tempfile::tempdir().unwrap();
-    let files = Files::open(d.path(), "node").unwrap();
-    let data = sample(SEGMENT * 2 + 1);
-    files
-        .write_from(Space::Private, "a/b.bin", &mut &data[..])
-        .unwrap();
-    // a share made from it carries the plaintext hash computed while streaming
-    let shares = files.shares().unwrap();
-    let peers = octo_core::shares::Peers {
-        me: "node".into(),
-        ..Default::default()
-    };
-    let unit = shares.share_path("a", &peers).unwrap();
-    let listed = shares.files(&unit.id, &peers).unwrap();
-    let f = listed.iter().find(|l| l.path == "b.bin").unwrap();
-    let details = shares.details(&unit.id, &f.file_id, &peers).unwrap();
-    assert_eq!(details.versions[0].hash, content_hash(&data));
-}
-
-#[test]
-fn v1_private_blobs_stay_readable() {
-    use octo_core::crypto::encrypt;
-    let d = tempfile::tempdir().unwrap();
-    let id = "0123456789abcdef0123456789abcdef";
-    let v1 = encrypt(&key(), b"old content", id.as_bytes()).unwrap();
-    std::fs::write(d.path().join(id), &v1).unwrap();
-    let index = format!(
-        r#"{{"entries":[{{"id":"{id}","path":"old.txt","kind":"file","size":11,"created_at":1,"modified":1}}]}}"#
-    );
-    std::fs::write(
-        d.path().join("index.bin"),
-        encrypt(&key(), index.as_bytes(), b"octo-private-index-v1").unwrap(),
-    )
-    .unwrap();
-    let s = PrivateFiles::open(d.path(), key()).unwrap();
-    assert_eq!(s.read("old.txt").unwrap(), b"old content");
-    let (size, r) = s.open_read("old.txt").unwrap();
-    assert_eq!(size, 11);
-    assert_eq!(read_all(r), b"old content");
-    // no migration: the v1 blob is left as it is
-    assert_eq!(std::fs::read(d.path().join(id)).unwrap(), v1);
-    // a new version of the file is written chunked
-    s.write("old.txt", b"new content").unwrap();
-    let blob = blob_files(d.path()).remove(0);
-    assert!(is_stream(&std::fs::read(blob).unwrap()));
-    assert_eq!(s.read("old.txt").unwrap(), b"new content");
-}
-
-#[test]
 fn a_failed_private_write_leaves_nothing_behind() {
     let d = tempfile::tempdir().unwrap();
     let s = PrivateFiles::open(d.path(), key()).unwrap();
@@ -158,16 +110,6 @@ fn a_failed_private_write_leaves_nothing_behind() {
     assert!(s.write_from("new.txt", &mut Broken { ok: 10 }).is_err());
     assert!(matches!(s.size("new.txt"), Err(FilesError::NotFound)));
     assert_eq!(blob_files(d.path()), before);
-}
-
-#[test]
-fn leftover_partial_private_blobs_are_removed_on_open() {
-    let d = tempfile::tempdir().unwrap();
-    PrivateFiles::open(d.path(), key()).unwrap();
-    let part = d.path().join("0123456789abcdef0123456789abcdef.part");
-    std::fs::write(&part, b"half a blob").unwrap();
-    PrivateFiles::open(d.path(), key()).unwrap();
-    assert!(!part.exists());
 }
 
 #[test]
@@ -332,28 +274,4 @@ fn private_create_only_leaves_no_orphan_blob() {
     let r = files.write_new_from(Space::Private, "x.bin", &mut &b"two"[..]);
     assert!(matches!(r, Err(FilesError::Exists)), "{r:?}");
     assert_eq!(blob_files(&dir.path().join("private")), before);
-}
-
-#[test]
-fn private_checked_write_keeps_nothing_on_a_wrong_hash() {
-    let dir = tempfile::tempdir().unwrap();
-    let files = Files::open(dir.path(), "n1").unwrap();
-    files.write(Space::Private, "keep.bin", b"one").unwrap();
-    let before = blob_files(&dir.path().join("private"));
-    let wrong = content_hash(b"other");
-    let r = files.write_private_checked("x.bin", &mut &b"two"[..], &wrong);
-    assert!(matches!(r, Err(FilesError::HashMismatch)), "{r:?}");
-    assert!(matches!(
-        files.size(Space::Private, "x.bin"),
-        Err(FilesError::NotFound)
-    ));
-    assert_eq!(blob_files(&dir.path().join("private")), before);
-    // The right hash lands, create-only.
-    let right = content_hash(b"two");
-    let e = files
-        .write_private_checked("x.bin", &mut &b"two"[..], &right)
-        .unwrap();
-    assert_eq!(e.size, 3);
-    let r = files.write_private_checked("x.bin", &mut &b"two"[..], &right);
-    assert!(matches!(r, Err(FilesError::Exists)), "{r:?}");
 }

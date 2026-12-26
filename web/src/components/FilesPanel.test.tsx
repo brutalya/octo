@@ -6,7 +6,6 @@ import { useFilesStore } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { TRY_MS, useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
-import { useSharesStore } from '../stores/shares';
 import { useTransfersStore } from '../stores/transfers';
 import type { FileEntry, Thread } from '../api/types';
 
@@ -342,7 +341,7 @@ describe('FilesPanel', () => {
       const cb = screen.getByRole('checkbox', { name: 'Select s.md' });
       expect(cb).toHaveAttribute('aria-disabled', 'true');
       await userEvent.click(cb);
-      expect(screen.getByRole('status')).toHaveTextContent('s.md is not shared with pc');
+      expect(screen.getByRole('status')).toHaveTextContent('pc has no access to Private');
       expect(screen.queryByRole('button', { name: 'Attach to chat' })).toBeNull();
     });
 
@@ -357,29 +356,22 @@ describe('FilesPanel', () => {
       expect(screen.queryByRole('button', { name: 'Attach to chat' })).toBeNull();
     });
 
-    it('attachPicked includes shared entries and fetches missing shared file on chat node', async () => {
+    it('a Private file the chat device does not have is fetched there', async () => {
+      const f1 = '/api/nodes/pc/files/private/fetch';
       const fetchMock = vi.fn(async (url: string) => {
         if (url === '/api/settings') return new Response(JSON.stringify({ public_sync: false }));
-        if (url === '/api/nodes/pc/shares/U1/files/F1/fetch') return new Response(null, { status: 204 });
-        return new Response('[]');
+        return url === f1 ? new Response(null, { status: 204 }) : new Response('[]');
       });
       vi.stubGlobal('fetch', fetchMock);
       useThreadsStore.setState({ activeId: 'b' });
-      useFilesStore.setState({ loadOthers, entries: { private: [], public: [] } });
-      useSharesStore.setState({
-        load: vi.fn(async () => {}),
-        units: [{ id: 'U1', kind: 'folder', name: 'Plans', creator: 'me', members: ['me', 'pc'], autosync: false, mount: 'Plans' }],
-        files: {
-          U1: [{ file_id: 'F1', path: 'spec.txt', kind: 'file', size: 10, modified: 1, holders: ['me'], here: true, online: true, outdated: null }],
-        },
-      });
+      useNodesStore.setState((s) => ({ nodes: s.nodes.map((n) => (n.node_id === 'pc' ? { ...n, private: 'full' as const } : n)) }));
+      const line = { ...f('Plans/spec.txt'), version: 'f:1:me', here: true, on: ['me'] };
+      useFilesStore.setState({ loadOthers, entries: { private: [f('Plans'), line].map((e, i) => (i ? e : { ...e, kind: 'dir' as const })), public: [] }, others: { private: [], public: [] } });
       render(<FilesPanel />);
       await userEvent.click(screen.getByRole('checkbox', { name: 'Select Plans' }));
       await userEvent.click(screen.getByRole('button', { name: 'Attach to chat' }));
-      expect(fetchMock).toHaveBeenCalledWith('/api/nodes/pc/shares/U1/files/F1/fetch', expect.objectContaining({ method: 'POST' }));
-      expect(useAttachStore.getState().fromFiles).toEqual([
-        { space: 'private', path: 'Plans/spec.txt', unit: 'U1', file_id: 'F1' },
-      ]);
+      expect(fetchMock).toHaveBeenCalledWith(f1, expect.objectContaining({ method: 'POST', body: JSON.stringify({ path: 'Plans/spec.txt', from: ['me'] }) }));
+      expect(useAttachStore.getState().fromFiles).toEqual([{ space: 'private', path: 'Plans/spec.txt' }]);
       vi.unstubAllGlobals();
     });
   });
@@ -530,7 +522,7 @@ describe('FilesPanel', () => {
 
   describe('Reconnect with the real file requests', () => {
     const me = { node_id: 'me', name: 'phone', is_self: true, online: true, trust: null, agents: null };
-    const lin = { node_id: 'lin', name: 'linux', is_self: false, online: true, trust: 'full' as const, agents: true };
+    const lin = { node_id: 'lin', name: 'linux', is_self: false, online: true, trust: 'full' as const, agents: true, private: 'full' as const };
     const realReconnect = useNodesStore.getInitialState().reconnect;
     /** Answers of the device's file list: null = 502, otherwise a list; a promise keeps it waiting. */
     let files: () => Promise<FileEntry[] | null>;
@@ -724,24 +716,4 @@ describe('FilesPanel', () => {
       expect(screen.getByText('linux is offline')).toBeInTheDocument();
     });
   });
-
-  describe('shared Private folders', () => {
-    it('the Private tab loads the shares of this device; Public does not', async () => {
-      const loadShares = vi.fn(async () => {});
-      useSharesStore.setState({ load: loadShares, units: [], files: {}, error: null });
-      render(<FilesPanel />);
-      await act(async () => {});
-      expect(loadShares).not.toHaveBeenCalled();
-      await userEvent.click(screen.getByRole('tab', { name: 'Private' }));
-      expect(loadShares).toHaveBeenCalled();
-    });
-
-    it('a refused share action shows on the Private tab', async () => {
-      useSharesStore.setState({ load: vi.fn(async () => {}), units: [], files: {}, error: 'get the whole folder first' });
-      useThreadsStore.setState({ activeId: 'b' });
-      render(<FilesPanel />);
-      expect(screen.getByText('get the whole folder first')).toBeInTheDocument();
-    });
-  });
 });
-

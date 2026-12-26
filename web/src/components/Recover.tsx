@@ -15,7 +15,7 @@ const card = 'rounded-xl border border-slate-200 bg-white';
 type Problem = { title: string; detail: string };
 
 /** Joins this device to its network with the 12 recovery words, through the relay given. */
-export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (via: string) => void }) {
+export function Recover({ relay: known, onJoined }: { relay: string; onJoined: () => void }) {
   const [words, setWords] = useState<string[]>(() => Array<string>(COUNT).fill(''));
   const [relay, setRelay] = useState(known);
   const [looking, setLooking] = useState(false);
@@ -42,7 +42,8 @@ export function Recover({ relay: known, onJoined }: { relay: string; onJoined: (
     setLooking(true);
     setFailed(null);
     try {
-      onJoined(await api.recoveryJoin(relayFromCode(relay), words.join(' ')));
+      await api.recoveryJoin(relayFromCode(relay), words.join(' '));
+      onJoined();
     } catch (e) {
       setFailed(
         e instanceof ApiError && e.status === 404

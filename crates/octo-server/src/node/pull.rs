@@ -5,7 +5,6 @@ use super::{CHUNK_TIMEOUT, Cmd, HEAD_TIMEOUT, Link, Shared};
 use crate::bridge;
 use crate::tunnel::{Framed, ReqHead, RespHead};
 use octo_core::files::{FileEntry, FilesError};
-use octo_core::shares::ShareError;
 use octo_core::storage::Space;
 use octo_net::identity::NodeId;
 use std::sync::Arc;
@@ -47,12 +46,18 @@ pub(crate) enum PullError {
     Changed,
     Cancelled,
     Files(FilesError),
-    /// A share blob that did not unseal or verify, or could not be stored.
-    Share(ShareError),
     Internal,
 }
 
 impl PullError {
+    /// What the holder has is damaged: another one may have a good copy.
+    pub(super) fn is_bad_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::Files(FilesError::Crypto(_) | FilesError::HashMismatch)
+        )
+    }
+
     /// What the UI shows, naming the holder.
     pub fn reason(&self, name: &str) -> String {
         match self {
@@ -70,7 +75,6 @@ impl PullError {
             }
             Self::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
             Self::Files(e) => format!("saving failed: {e}"),
-            Self::Share(e) => format!("the file from {name} was refused: {e}"),
             Self::Internal => "internal error".into(),
         }
     }
@@ -331,8 +335,8 @@ pub(super) async fn pull_resuming<T: Send + 'static>(
 /// A file on this device to copy.
 pub(crate) enum Local {
     File(Space, String),
-    /// Content of Public, by hash.
-    Content(String),
+    /// Content of a space, by hash.
+    Content(Space, String),
 }
 
 /// Copies a file this device holds into `to_space`/`to_path` (Move to Private of a file
@@ -351,11 +355,10 @@ pub(crate) async fn copy_local(
         let open = || -> Result<(u64, octo_core::files::private::BlobReader), FilesError> {
             match &from {
                 Local::File(space, path) => files.open_read(*space, path),
-                Local::Content(hash) => {
-                    let f =
-                        files.public_read(|s, d| Ok(std::fs::File::open(s.content(d, hash)?)?))?;
-                    Ok((f.metadata()?.len(), Box::new(f)))
-                }
+                Local::Content(space, hash) => files.on(*space, false, |s| {
+                    let (size, _, r) = s.content(hash, 0)?;
+                    Ok((size, r))
+                }),
             }
         };
         let (size, inner) = open().map_err(|e| match e {

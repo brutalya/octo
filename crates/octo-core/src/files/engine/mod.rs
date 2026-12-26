@@ -136,6 +136,14 @@ pub struct Place {
     pub show: Option<Ref>,
 }
 
+/// Files and earlier or deleted versions whose content only one device has.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OnlyOn {
+    pub files: usize,
+    pub bytes: u64,
+    pub old: usize,
+}
+
 /// Missing content this device should have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetch {
@@ -252,7 +260,8 @@ impl Engine {
     /// A storage device has records of this device at `rev`, from before it was restored from
     /// a copy: merge them, then go on above.
     pub fn rev_above(&mut self, rev: u64) {
-        if self.rev <= rev {
+        // nobody gets there by the clock: a number made up
+        if self.rev <= rev && rev <= MAX_NOW {
             self.rev = rev + 1;
         }
     }
@@ -435,6 +444,30 @@ impl Engine {
         });
     }
 
+    /// Content this device has belongs here, unless the user removed it from this device.
+    pub fn keep_here(&mut self, hashes: &[String], now: u64) {
+        let marks = self.marks_of_all();
+        for x in items(&self.records) {
+            if hashes.contains(&x.hash) && self.mark(&x, &marks).is_none() {
+                self.marks.insert(x.heads[0].clone(), Mark::Want);
+            }
+        }
+        self.changed(now);
+    }
+
+    /// Whether the list has this content at `path`, and whether the user removed it from this
+    /// device.
+    pub fn listed(&self, path: &str, hash: &str) -> Option<bool> {
+        let x = items(&self.records);
+        let x = x.iter().find(|x| x.path == path && x.hash == hash)?;
+        Some(self.mark(x, &self.marks_of_all()) == Some(Mark::Skip))
+    }
+
+    /// Number of what this device last said it has.
+    pub fn seq(&self) -> u64 {
+        self.mine().map_or(0, |h| h.seq)
+    }
+
     // ------------------------------------------------------------ what the user does
 
     fn find(&self, path: &str) -> Res<Item> {
@@ -501,7 +534,7 @@ impl Engine {
             return Err(EngineError::Stopped);
         }
         let hash = &content.hash;
-        if !crate::shares::is_hash(hash) || !crate::shares::valid_id(id) {
+        if !crate::ids::is_hash(hash) || !crate::ids::valid_id(id) {
             return Err(EngineError::Invalid);
         }
         let path = path_of(path)?;
@@ -609,8 +642,8 @@ impl Engine {
         for f in files {
             let hash = &f.content.hash;
             // no hash: a folder
-            let known = hash.is_empty() || crate::shares::is_hash(hash);
-            if !known || !crate::shares::valid_id(&f.id) {
+            let known = hash.is_empty() || crate::ids::is_hash(hash);
+            if !known || !crate::ids::valid_id(&f.id) {
                 return Err(EngineError::Invalid);
             }
             let path = path_of(&f.path)?;
@@ -723,7 +756,7 @@ impl Engine {
     /// Makes a folder as a new entry `id`.
     pub fn mkdir(&mut self, path: &str, id: &str, now: u64) -> Res<Ref> {
         self.tick(now);
-        if !crate::shares::valid_id(id) {
+        if !crate::ids::valid_id(id) {
             return Err(EngineError::Invalid);
         }
         let path = path_of(path)?;
@@ -1284,6 +1317,32 @@ impl Engine {
             .count()
     }
 
+    /// What no member but `node` has.
+    pub fn only_on(&self, node: &str, net: &Net) -> OnlyOn {
+        let mut others = net.clone();
+        others.members.remove(node);
+        let (held, mine) = (
+            self.held_by_members(&others),
+            self.records.holdings.get(node),
+        );
+        let only = |h: &String| !held.contains(h) && mine.is_some_and(|m| m.files.contains(h));
+        let mut out = OnlyOn::default();
+        for x in items(&self.records) {
+            if !x.is_dir() && only(&x.hash) {
+                out.files += 1;
+                out.bytes += x.size;
+            }
+        }
+        let old = self.records.versions().filter(|(r, v)| {
+            self.retired.contains_key(r)
+                && !v.is_dir()
+                && only(&v.hash)
+                && !self.expired(r, net.period_ms)
+        });
+        out.old = old.count();
+        out
+    }
+
     fn held_by_members(&self, net: &Net) -> HashSet<&String> {
         self.records
             .holdings
@@ -1423,7 +1482,7 @@ impl Engine {
 
 /// A fresh id for a new entry: 16 random bytes, base32.
 pub fn new_id() -> String {
-    crate::shares::new_id()
+    crate::ids::new_id()
 }
 
 fn path_of(path: &str) -> Res<String> {

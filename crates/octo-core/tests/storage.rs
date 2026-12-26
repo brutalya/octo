@@ -229,8 +229,6 @@ fn message_attachments_roundtrip() {
     let refs = vec![AttachmentRef {
         space: Space::Private,
         path: "a/b.txt".into(),
-        unit: None,
-        file_id: None,
     }];
     s.add_message_with(&t.id, Role::User, "see", &refs).unwrap();
     s.add_message(&t.id, Role::Assistant, "ok").unwrap();
@@ -438,8 +436,6 @@ fn attachments_roundtrip_in_one_transaction() {
     let a = AttachmentRef {
         space: Space::Public,
         path: "a.txt".into(),
-        unit: None,
-        file_id: None,
     };
     s.add_message_with(&t.id, Role::User, "hi", std::slice::from_ref(&a))
         .unwrap();
@@ -456,8 +452,6 @@ fn attachment_ref_backward_compatible_json_and_sqlite() {
         AttachmentRef {
             space: Space::Private,
             path: "docs/a.txt".into(),
-            unit: None,
-            file_id: None,
         }
     );
     assert_eq!(
@@ -465,33 +459,12 @@ fn attachment_ref_backward_compatible_json_and_sqlite() {
         serde_json::json!({"space": "private", "path": "docs/a.txt"})
     );
 
-    let shared = AttachmentRef {
-        space: Space::Private,
-        path: "Plans/notes.md".into(),
-        unit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
-        file_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-    };
-    let s = db();
-    let t = s
-        .create_thread_in(
-            ProviderKind::Ollama,
-            Space::Private,
-            Approval::Confirm,
-            Some("m"),
-            None,
-        )
-        .unwrap();
-    s.add_message_with(
-        &t.id,
-        Role::User,
-        "shared",
-        &[legacy.clone(), shared.clone()],
+    // written by a version with shared folders
+    let shared: AttachmentRef = serde_json::from_str(
+        r#"{"space":"private","path":"Plans/notes.md","unit":"a","file_id":"b"}"#,
     )
     .unwrap();
-    assert_eq!(
-        s.list_messages(&t.id).unwrap()[0].attachments,
-        vec![legacy, shared]
-    );
+    assert_eq!(shared.path, "Plans/notes.md");
 }
 
 #[test]

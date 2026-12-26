@@ -4,7 +4,7 @@ import type { PublicStorageView } from '../api/types';
 import { btn } from '../lib/cardStyles';
 import { errMsg } from '../lib/format';
 import { Row } from './Card';
-import { Bar } from './StoreCopies';
+import { Bar } from './Bar';
 import { fmtBytes } from './Transfers';
 
 /** Whether a device keeps every Public file. Turned off, its files stay as ordinary ones. */

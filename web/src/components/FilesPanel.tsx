@@ -4,12 +4,11 @@ import { useFilesStore, type DeviceLink } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
 import { useAttachStore } from '../stores/attach';
-import { useSharesStore } from '../stores/shares';
 import { FileTree } from './FileTree';
 import { TransferStrip } from './Transfers';
 import { useTransfersStore } from '../stores/transfers';
 import type { Reach, SharedEntry } from '../lib/shared';
-import { attachDisableReason, baseName, mergedSpaceEntries, nodeName } from '../lib/shareTree';
+import { attachDisableReason, baseName, chatDevice, mergedSpaceEntries } from '../lib/spaceTree';
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
 import type { AttachmentRef, Space } from '../api/types';
@@ -31,19 +30,13 @@ function attachLimit(sizes: number[]): string | null {
 const REFRESH_MS = 20_000;
 const RETRY_MS = 3_000;
 
-/**
- * Loads this device's files and, for Public, the other devices'; for Private, this device's shared
- * folders and files.
- */
+/** Loads a space. This device's own list has the files of the others; only a member with an older
+ * Octo is asked for its Public files. */
 async function pull(space: Space) {
   const st = useFilesStore.getState();
   const all = useNodesStore.getState().nodes;
-  if (space === 'private') {
-    await Promise.all([st.load(space), useSharesStore.getState().load()]);
-    return;
-  }
-  // This device's own list has the files of the others; only a member with an older Octo is asked.
   await st.load(space);
+  if (space === 'private') return;
   // An empty node list means it is not loaded yet: nothing may be dropped from the cache for that.
   if (all.length === 0) return;
   const { older } = useFilesStore.getState();
@@ -63,9 +56,8 @@ export function FilesPanel({
 }: { sheet?: boolean; onClose?: () => void; onNavigate?: () => void } = {}) {
   const threadSpace = useThreadsStore((s) => s.threads.find((t) => t.id === s.activeId)?.space ?? null);
   const preview = useFilesStore((s) => s.preview);
-  const filesError = useFilesStore((s) => s.error);
-  const sharesError = useSharesStore((s) => s.error);
-  const links = useFilesStore((s) => s.links);
+  const error = useFilesStore((s) => s.error);
+  const asked = useFilesStore((s) => s.links);
   const [collapsed, setCollapsed] = useState(false);
   const [choice, setChoice] = useState<{ forThread: Space | null; space: Space } | null>(null);
   const [newRoot, setNewRoot] = useState(false);
@@ -79,8 +71,6 @@ export function FilesPanel({
   const selectedId = useNodesStore((s) => s.selectedId);
   const entries = useFilesStore((s) => s.entries);
   const others = useFilesStore((s) => s.others);
-  const units = useSharesStore((s) => s.units);
-  const unitFiles = useSharesStore((s) => s.files);
 
   // An explicit tab pick is kept until the active thread's space changes.
   const space: Space = choice && choice.forThread === threadSpace ? choice.space : (threadSpace ?? 'public');
@@ -92,8 +82,9 @@ export function FilesPanel({
   // Files are this device's, whichever device is open for chats; "here" is this device.
   const me = nodes.find((n) => n.is_self)?.node_id ?? null;
   const device = nodes.find((n) => n.is_self)?.name ?? 'this device';
-  const chatDeviceName = selectedId ? nodeName(selectedId, nodes) : device;
-  // The other devices whose public files join the tree (Private ones come in shared folders).
+  const chat = chatDevice(selectedId, device, nodes);
+  const chatDeviceName = chat.name;
+  // The other devices whose files are in the list.
   // Every member counts, online or not: one that drops out for a moment keeps its files on
   // screen (it is just not asked), so the tree does not flicker with the online status. A change
   // of that status pulls again at once: a device that just came online (a new pairing, a
@@ -159,18 +150,23 @@ export function FilesPanel({
     };
   }, [space, shown, othersKey, round]);
 
-  const error = filesError ?? (space === 'private' ? sharesError : null);
   const trying = useNodesStore((s) => s.trying);
   const nodeOnline = (id: string) => nodes.find((n) => n.node_id === id)?.online === true;
-  // Only Public asks the other devices for files; on Private a device is as reachable as its node.
+  // Only Public asks the other devices for files; on Private one is as reachable as its node.
+  const links: Record<string, DeviceLink> =
+    space === 'public'
+      ? (asked ?? {})
+      : Object.fromEntries(
+          nodes
+            .filter((n) => !n.is_self && (n.private === 'full' || n.stores === true))
+            .map((n) => [n.node_id, { name: n.name, state: n.online ? 'online' : 'offline' }]),
+        );
   const state = (id: string, l: DeviceLink): 'tried' | 'offline' | null => {
-    const n = nodes.find((x) => x.node_id === id);
-    if (space === 'private') return !n || n.online ? null : trying.includes(id) ? 'tried' : 'offline';
     if (l.state !== 'online' && trying.includes(id)) return 'tried';
     if (l.state === 'offline') return 'offline';
     return l.state === 'connecting' && l.retried ? 'tried' : null;
   };
-  const inState = (want: 'tried' | 'offline') => Object.entries(links ?? {}).filter(([id, l]) => state(id, l) === want);
+  const inState = (want: 'tried' | 'offline') => Object.entries(links).filter(([id, l]) => state(id, l) === want);
   const offline = inState('offline');
   const tried = inState('tried');
   const names = (of: typeof offline) => of.map(([, l]) => l.name).join(', ');
@@ -194,8 +190,8 @@ export function FilesPanel({
     });
   };
 
-  const canAttach = threadSpace === space && (space === 'public' || !selectedId || units.some((u) => u.members.includes(selectedId)));
-  const allMerged = mergedSpaceEntries(space, device, entries[space], others[space], units, unitFiles, me, nodes);
+  const canAttach = threadSpace === space && (space === 'public' || chat.access);
+  const allMerged = mergedSpaceEntries(device, entries[space], others[space], me, nodes);
   const byPath = new Map(allMerged.map((e) => [e.path, e]));
   const limit = attachLimit([...selected].map((p) => byPath.get(p)?.size ?? 0));
 
@@ -224,16 +220,13 @@ export function FilesPanel({
     }
 
     for (const e of items) {
-      const why = attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName);
+      const why = attachDisableReason(e, space, threadSpace, chat);
       if (why) {
         failures.push(why);
         continue;
       }
-      const heldOnChat = e.share?.file
-        ? chatNode === null
-          ? e.here
-          : e.share.file.holders.includes(chatNode)
-        : chatNode === null
+      const heldOnChat =
+        chatNode === null
           ? e.here
           : // one that keeps in step may have the content under another name only: it says itself
             e.on.some((h) => h.id === chatNode && !h.synced);
@@ -241,34 +234,20 @@ export function FilesPanel({
         ready.push(e);
         continue;
       }
-      if (e.share?.file) {
-        const otherHolders = e.share.file.holders.filter((h) => h !== chatNodeId);
-        const onlineHolders = e.share.file.online
-          ? otherHolders.filter((h) => h === me || nodes.find((n) => n.node_id === h)?.online !== false)
-          : [];
-        if (onlineHolders.length === 0) {
-          const names = otherHolders.map((h) => (h === me ? device : nodeName(h, nodes)));
-          failures.push(unreachable(e, otherHolders, names));
-        } else {
-          const label = onlineHolders.map((h) => (h === me ? device : nodeName(h, nodes))).join(', ');
-          toFetch.push({ entry: e, fromIds: onlineHolders, label });
-        }
+      const candidates: { id: string; name: string; stale?: Reach }[] = [];
+      if (e.here && me && me !== chatNodeId) candidates.push({ id: me, name: device });
+      for (const h of e.on) {
+        if (h.id && (h.id !== chatNodeId || h.synced)) candidates.push({ id: h.id, name: h.name, stale: h.stale });
+      }
+      const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
+      if (onlineHolders.length === 0) {
+        failures.push(unreachable(e, candidates.map((c) => c.id), candidates.map((c) => c.name)));
       } else {
-        const candidates: { id: string; name: string; stale?: Reach }[] = [];
-        if (e.here && me && me !== chatNodeId) candidates.push({ id: me, name: device });
-        for (const h of e.on) {
-          if (h.id && (h.id !== chatNodeId || h.synced)) candidates.push({ id: h.id, name: h.name, stale: h.stale });
-        }
-        const onlineHolders = candidates.filter((c) => c.stale !== 'offline');
-        if (onlineHolders.length === 0) {
-          failures.push(unreachable(e, candidates.map((c) => c.id), candidates.map((c) => c.name)));
-        } else {
-          toFetch.push({
-            entry: e,
-            fromIds: onlineHolders.map((c) => c.id),
-            label: onlineHolders.map((c) => c.name).join(', '),
-          });
-        }
+        toFetch.push({
+          entry: e,
+          fromIds: onlineHolders.map((c) => c.id),
+          label: onlineHolders.map((c) => c.name).join(', '),
+        });
       }
     }
 
@@ -278,20 +257,18 @@ export function FilesPanel({
       try {
         for (const item of toFetch) {
           try {
-            if (item.entry.share?.file) {
-              await api.shareFetchOn(chatNode, item.entry.share.unit.id, item.entry.share.file.file_id);
-            } else if (chatNode === null) {
+            if (chatNode === null) {
               // Pulled here node-side, with its progress in the row and the strip. 409: it
               // landed here meanwhile, which is all attaching needs.
               await useTransfersStore
                 .getState()
-                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds, version: item.entry.version ?? undefined }, item.entry.size ?? 0)
+                .fetchNow({ space, path: item.entry.path, from: item.fromIds, version: item.entry.version ?? undefined }, item.entry.size ?? 0)
                 .catch((err: unknown) => {
                   if (!(err instanceof ApiError && err.status === 409)) throw err;
                 });
             } else {
               // The chat's device pulls it from a holder itself; the browser relays nothing.
-              await api.publicFetchOn(chatNode, item.entry.path, item.fromIds);
+              await api.fetchOn(chatNode, space, item.entry.path, item.fromIds);
             }
             ready.push(item.entry);
           } catch (err) {
@@ -302,21 +279,14 @@ export function FilesPanel({
             failures.push(`${baseName(item.entry.path)}: ${msg}`);
           }
         }
-        if (chatNode === null) {
-          if (space === 'public') void useFilesStore.getState().load('public');
-          else void useSharesStore.getState().load();
-        }
+        if (chatNode === null) void useFilesStore.getState().load(space);
       } finally {
         setBusy(false);
         setFetchCount(0);
       }
     }
 
-    const refs: AttachmentRef[] = ready.map((e) =>
-      e.share?.file
-        ? { space: 'private', path: e.path, unit: e.share.unit.id, file_id: e.share.file.file_id }
-        : { space, path: e.path },
-    );
+    const refs: AttachmentRef[] = ready.map((e) => ({ space, path: e.path }));
     if (refs.length > 0) useAttachStore.getState().add(refs);
     setPicked({ ctx, paths: new Set() });
     if (failures.length > 0) {
@@ -329,15 +299,9 @@ export function FilesPanel({
 
   const attachPicked = () => {
     const st = useFilesStore.getState();
-    const sh = useSharesStore.getState();
     const ns = useNodesStore.getState().nodes;
     const selfId = ns.find((n) => n.is_self)?.node_id ?? null;
-    const all = new Map(
-      mergedSpaceEntries(space, device, st.entries[space], st.others[space], sh.units, sh.files, selfId, ns).map((e) => [
-        e.path,
-        e,
-      ]),
-    );
+    const all = new Map(mergedSpaceEntries(device, st.entries[space], st.others[space], selfId, ns).map((e) => [e.path, e]));
     void attach([...selected].map((p) => all.get(p)).filter((e): e is SharedEntry => !!e));
   };
 

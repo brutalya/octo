@@ -118,11 +118,7 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
     try {
       const a = JSON.parse(raw) as AttachmentRef;
       if (space && a.space === space && typeof a.path === 'string') {
-        add(
-          typeof a.unit === 'string' && typeof a.file_id === 'string'
-            ? { space: a.space, path: a.path, unit: a.unit, file_id: a.file_id }
-            : { space: a.space, path: a.path },
-        );
+        add({ space: a.space, path: a.path });
       }
     } catch {
       // not ours
