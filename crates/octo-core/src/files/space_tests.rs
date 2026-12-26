@@ -378,6 +378,42 @@ fn a_folder_emptied_on_purpose_is_no_unplugged_drive() {
     assert!(a.at(KEPT_DIR).join(MARK).exists());
 }
 
+/// The folder in Octo's data directory is on no drive: without it, its files are gone from
+/// this device only, and they are found again when it is put back.
+#[test]
+fn the_default_folder_moved_away_and_back() {
+    let (mut a, mut b) = pair();
+    let root = b.tmp.path().join("own");
+    b.disk = PublicFiles::open(&root).unwrap();
+    b.sp = Space::new(&b.tmp.path().join("own-data"), &b.id);
+    b.sp.set_device(&b.disk, "dev b").unwrap();
+    b.since.clear();
+    a.since.clear();
+    net_of(&[&mut a, &mut b], &[], 30);
+    a.write("n.txt", "one");
+    b.write("own.txt", "only on b");
+    a.sp.set_autosync(&a.disk, false).unwrap();
+    b.sp.set_autosync(&b.disk, true).unwrap();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.names(), ["n.txt", "(own.txt)"]);
+    let away = b.tmp.path().join("away");
+    fs::rename(&root, &away).unwrap();
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert!(b.sp.available(&b.disk).unwrap());
+    // n.txt counts as removed from b; own.txt is on no device now, so it is not listed
+    assert_eq!(b.names(), ["(n.txt)"]);
+    assert_eq!(a.names(), ["n.txt"]);
+    assert_eq!(a.text("n.txt").unwrap(), "one");
+    fs::remove_dir_all(&root).unwrap();
+    fs::rename(&away, &root).unwrap();
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.names(), ["n.txt", "own.txt"]);
+    assert_eq!(b.text("own.txt").unwrap(), "only on b");
+    assert_eq!(a.names(), ["n.txt", "(own.txt)"]);
+}
+
 #[test]
 fn first_start_with_files_on_both() {
     let (mut a, mut b) = pair();

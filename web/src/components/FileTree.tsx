@@ -431,7 +431,10 @@ export function FileTree({
     );
   };
 
-  const item = 'flex w-full items-center gap-2 px-3 py-1.5 max-md:py-3 text-left text-sm text-slate-700 hover:bg-slate-100';
+  const menuRow = 'flex w-full items-center gap-2 px-3 py-1.5 max-md:py-3 text-left text-sm hover:bg-slate-100';
+  const item = `${menuRow} text-slate-700`;
+  // never both colours: the order in the stylesheet decides, not the one here
+  const danger = `${menuRow} text-red-500`;
   const act = (f: () => void) => () => {
     f();
     setMenu(null);
@@ -505,7 +508,7 @@ export function FileTree({
           Remove from {device}
         </button>
       )}
-      <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), () => void askDelete(e, name)())}>
+      <button role="menuitem" className={danger} onClick={unless(silent(e), () => void askDelete(e, name)())}>
         Delete everywhere...
       </button>
     </>
@@ -514,7 +517,7 @@ export function FileTree({
   const confirmBody = (c: Confirm) => (
     <>
       <p className="px-3 pb-1.5 pt-1 text-sm text-slate-600">{c.text}</p>
-      <button role="menuitem" className={`${item} font-medium text-red-500`} onClick={act(c.run)}>
+      <button role="menuitem" className={`${danger} font-medium`} onClick={act(c.run)}>
         {c.label}
       </button>
       <button role="menuitem" className={item} onClick={() => setConfirm(null)}>
@@ -698,7 +701,7 @@ export function FileTree({
         {file && e.here && (
           <button
             role="menuitem"
-            className={`${item} text-red-500`}
+            className={danger}
             onClick={() =>
               setConfirm({
                 text: e.on.length ? 'Removes the copy on this device' : `No other device has this ${what}`,
@@ -713,7 +716,7 @@ export function FileTree({
         {isUnit && (
           <button
             role="menuitem"
-            className={`${item} text-red-500`}
+            className={danger}
             onClick={() => setConfirm({ text: 'Files not on this device will no longer be listed', label: 'Leave', run: () => void sh.leave(unit.id) })}
           >
             Leave
@@ -820,7 +823,7 @@ export function FileTree({
               {space === 'public' ? (
                 publicEnd(e, name, fileEntriesUnder(e.path).some((f) => f.here))
               ) : (
-                <button role="menuitem" className={`${item} text-red-500`} onClick={act(() => void deleteEverywhere(e))}>
+                <button role="menuitem" className={danger} onClick={act(() => void deleteEverywhere(e))}>
                   Delete
                 </button>
               )}
@@ -870,7 +873,7 @@ export function FileTree({
         {space === 'public' ? (
           publicEnd(e, name, e.here)
         ) : (
-          <button role="menuitem" className={`${item} text-red-500`} onClick={act(() => void deleteEverywhere(e))}>
+          <button role="menuitem" className={danger} onClick={act(() => void deleteEverywhere(e))}>
             Delete
           </button>
         )}
