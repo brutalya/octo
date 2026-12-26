@@ -518,32 +518,37 @@ async fn a_cut_transfer_goes_on_where_it_stopped() {
 
 #[tokio::test]
 async fn a_cut_transfer_never_joins_two_versions_of_a_file() {
-    let (a, b, id_b, w) = two_wired(false, Duration::from_secs(60)).await;
-    b.upload_to("/api/files/public", "big.bin", &sample(BIG))
+    for space in ["private", "public"] {
+        let (a, b, id_b, w) = two_wired(true, Duration::from_secs(60)).await;
+        let uri = format!("/api/files/{space}");
+        let old = sample(BIG);
+        b.upload_to(&uri, "big.bin", &old).await;
+        let id = fetch(
+            &a,
+            json!({"space": space, "path": "big.bin", "from": [id_b]}),
+        )
         .await;
-    let id = fetch(
-        &a,
-        json!({"space": "public", "path": "big.bin", "from": [id_b]}),
-    )
-    .await;
-    a.moving(&id).await;
-    w.up.send_replace(false);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let r = b
-        .call("DELETE", "/api/files/public?path=big.bin", None)
-        .await;
-    assert!(r.status().is_success());
-    let s = b
-        .upload_to("/api/files/public", "big.bin", &vec![7; BIG])
-        .await;
-    assert!(s.is_success());
-    w.up.send_replace(true);
-    let last = a.settle(&id).await.pop().unwrap();
-    assert_eq!(last["state"], "failed", "{last}");
-    assert_eq!(last["reason"], "the file changed on beta", "{last}");
-    let (s, _) = a.raw("/api/files/public/content?path=big.bin").await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    assert!(leftovers(a.dir.path()).is_empty());
+        a.moving(&id).await;
+        w.up.send_replace(false);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let r = b.call("DELETE", &format!("{uri}?path=big.bin"), None).await;
+        assert!(r.status().is_success());
+        let new = vec![7; BIG];
+        assert!(b.upload_to(&uri, "big.bin", &new).await.is_success());
+        w.up.send_replace(true);
+        let last = a.settle(&id).await.pop().unwrap();
+        let (s, got) = a.raw(&format!("{uri}/content?path=big.bin")).await;
+        if space == "private" {
+            assert_eq!(last["state"], "failed", "{last}");
+            assert_eq!(last["reason"], "the file changed on beta", "{last}");
+            assert_eq!(s, StatusCode::NOT_FOUND);
+        } else {
+            // the version asked for is still kept on beta, so it comes whole
+            assert_eq!(last["state"], "done", "{last}");
+            assert!(s == StatusCode::NOT_FOUND || got == old || got == new);
+        }
+        assert!(leftovers(a.dir.path()).is_empty());
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-import { mergeDevices, type Holder, type SharedEntry } from './shared';
+import { mergeDevices, type Held, type Holder, type Line, type SharedEntry } from './shared';
 import type { ShareFile, ShareUnit } from '../api/shares';
 import type { FileEntry, Space } from '../api/types';
 
@@ -76,7 +76,13 @@ export function mergedSpaceEntries(
   me: string | null,
   nodes: NodeRef[],
 ): SharedEntry[] {
-  const own = mergeDevices({ id: null, name: device, entries }, others);
+  const held = (id: string): Held => {
+    const online = nodes.find((n) => n.node_id === id)?.online === true;
+    return { id, name: nodeName(id, nodes), stale: online ? undefined : 'offline', synced: true };
+  };
+  // The list names this device, too, by its id.
+  const lines = entries.map((e: Line) => (e.on ? { ...e, on: e.on.filter((id) => id !== me) } : e));
+  const own = mergeDevices({ id: null, name: device, entries: lines }, others, held);
   return space === 'private' ? withShares(own, units, files, me, nodes) : own;
 }
 

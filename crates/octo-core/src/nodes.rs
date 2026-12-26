@@ -179,6 +179,8 @@ pub struct DeletedFile {
     /// Unix milliseconds.
     #[ts(type = "number")]
     pub deleted_at: u64,
+    /// Name of the device it was deleted on.
+    pub device: String,
     /// Milliseconds until it is gone.
     #[ts(type = "number")]
     pub left: u64,

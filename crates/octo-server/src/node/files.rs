@@ -36,6 +36,8 @@ const TAKE_EVERY: Duration = Duration::from_secs(2);
 const FETCH_AGAIN: Duration = Duration::from_secs(20);
 const ASK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a device may take to tell what it has before a file is asked for by its path.
+const ASK_FIRST: Duration = Duration::from_secs(5);
 const HINT: &[u8] = br#"{"t":"files_hint"}"#;
 
 pub(super) fn hint() -> &'static [u8] {
@@ -225,6 +227,7 @@ pub(super) async fn serve(
     if !sh.may(&peer, Action::ReadPublic) || !sh.may(&peer, Action::ChangePublic) {
         return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");
     }
+    sh.is_there(peer);
     let path = head.uri.split('?').next().unwrap_or_default();
     let rest = path.strip_prefix(PREFIX).unwrap_or_default();
     let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
@@ -424,6 +427,7 @@ async fn pull_changes(sh: &Arc<Shared>, peer: NodeId) -> Result<(), CallError> {
         })
         .await
         .map_err(|_| CallError::Failed)?;
+        sh.is_there(peer);
         let mut g = sh.files.peers();
         let p = g.entry(peer).or_default();
         p.old = Some(false);
@@ -478,6 +482,41 @@ pub(super) fn online_first(sh: &Shared, holders: &[String]) -> Vec<NodeId> {
     let mut ids: Vec<NodeId> = ids.filter(|p| *p != me && sh.is_member(p)).collect();
     ids.sort_by_key(|p| !up.get(p).is_some_and(|p| p.0));
     ids
+}
+
+/// The version of the file at `path`, asking the `from` devices when it is not in the list yet.
+pub(super) async fn find(
+    sh: &Arc<Shared>,
+    path: &str,
+    from: &[NodeId],
+) -> Result<Option<Ref>, NodeError> {
+    if let Some(v) = shown(sh, path).await? {
+        return Ok(Some(v));
+    }
+    let up = sh.pings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let me = sh.key.node_id();
+    let ask = from
+        .iter()
+        .filter(|p| **p != me && up.get(p).is_some_and(|p| p.0) && !sh.is_old(p))
+        .filter(|p| sh.may(p, Action::ChangePublic))
+        .map(|p| tokio::time::timeout(ASK_FIRST, pull_changes(sh, *p)));
+    futures_util::future::join_all(ask).await;
+    shown(sh, path).await
+}
+
+/// The version the list shows at `path`, if any device in it has the content.
+async fn shown(sh: &Arc<Shared>, path: &str) -> Result<Option<Ref>, NodeError> {
+    let p = path.to_string();
+    sh.public(false, move |s, d| {
+        let Some(v) = s.shown(d, &p)? else {
+            return Ok(None);
+        };
+        let Some((hash, _)) = s.version(d, &v)? else {
+            return Ok(None);
+        };
+        Ok((!s.holders(d, &hash)?.is_empty()).then_some(v))
+    })
+    .await
 }
 
 /// Fetches content from `peer` to this device; [`PublicSpace::stored`] then takes it.
@@ -871,6 +910,10 @@ impl Node {
                     .filter_map(|o| Some(o.deleted.as_ref()?.1))
                     .min()
                     .unwrap_or(0),
+                device: g
+                    .iter()
+                    .find_map(|o| self.sh.device_name(&o.deleted.as_ref()?.0))
+                    .unwrap_or_else(|| "a removed device".into()),
                 left: g.iter().filter_map(|o| o.left).min().unwrap_or(0),
                 available,
                 only_on: only_on.into_iter().collect(),
@@ -943,6 +986,27 @@ impl Node {
             s.restore(d, &refs, onto)
         })
         .await
+    }
+
+    /// Get of the file the list shows at `path`, waiting for it; false if there is none.
+    pub(super) async fn get_shown(&self, path: &str, from: &[String]) -> Result<bool, NodeError> {
+        let from = transfers::holders(&self.sh, Space::Public, from).unwrap_or_default();
+        let Some(v) = find(&self.sh, path, &from).await? else {
+            return Ok(false);
+        };
+        let p = path.to_string();
+        let hash = self
+            .public(true, move |s, d| {
+                s.get(d, &p, Some(&v))?;
+                let (hash, _) = s.version(d, &v)?.ok_or(FilesError::NotFound)?;
+                Ok((!s.has(d, &hash)?).then_some(hash))
+            })
+            .await?;
+        if let Some(hash) = hash {
+            self.bring(&hash).await?;
+            take_stored(&self.sh, vec![hash]).await?;
+        }
+        Ok(true)
     }
 
     /// Fetches content from any holder.

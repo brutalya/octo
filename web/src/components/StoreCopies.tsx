@@ -74,7 +74,7 @@ function standing({ up, copy }: Copy, on: boolean): string {
   return at ? `${size}, ${ago(at)}` : `${size}, not complete`;
 }
 
-function Bar({ label, done, total }: { label: string; done: number; total: number }) {
+export function Bar({ label, done, total, color = 'bg-violet-400' }: { label: string; done: number; total: number; color?: string }) {
   const part = total ? Math.min(100, (done / total) * 100) : 0;
   return (
     <div
@@ -85,7 +85,7 @@ function Bar({ label, done, total }: { label: string; done: number; total: numbe
       aria-valuenow={Math.round(part)}
       className="h-1.5 overflow-hidden rounded-full bg-slate-200"
     >
-      <div className="h-full bg-violet-400" style={{ width: `${part}%` }} />
+      <div className={`h-full ${color}`} style={{ width: `${part}%` }} />
     </div>
   );
 }

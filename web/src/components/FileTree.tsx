@@ -7,6 +7,7 @@ import { useTransfersStore } from '../stores/transfers';
 import { GB, GetConfirm, TransferStatus } from './Transfers';
 import { api } from '../api/client';
 import { ShareDialog, type ShareTarget } from './ShareDialog';
+import { RecentlyDeleted, Versions } from './PublicDialogs';
 import { attachDisableReason, folderDisableReason, mergedSpaceEntries, nodeName, otherMembers } from '../lib/shareTree';
 import type { ShareDetails, ShareUnit } from '../api/shares';
 import { useClickOutside } from '../lib/useClickOutside';
@@ -152,6 +153,8 @@ export function FileTree({
   const [getting, setGetting] = useState<SharedEntry[] | null>(null);
   const [versions, setVersions] = useState<ShareDetails | null>(null);
   const [dialog, setDialog] = useState<ShareTarget | null>(null);
+  /** Public: the deleted files, or the versions of a file. */
+  const [past, setPast] = useState<{ versions: string | null } | null>(null);
   const setMenu = (m: Menu | null) => {
     setMenuRaw(m);
     setMoving(null);
@@ -260,8 +263,8 @@ export function FileTree({
 
   /** Only holders that have not answered this session: their entries are last known, not confirmed. */
   const cachedOnly = (e: SharedEntry) => !e.here && e.on.every((h) => h.stale);
-  /** Holders that do not answer: a change must reach every device that has the entry. */
-  const silent = (e: SharedEntry) => e.on.filter((h) => h.stale);
+  /** Holders that do not answer and must be told of a change; the others learn it by themselves. */
+  const silent = (e: SharedEntry) => e.on.filter((h) => h.stale && !h.synced);
   /** A copy can be fetched from a device that answered. */
   const fetchable = (e: SharedEntry) => e.on.some((h) => !h.stale);
   /** Does not answer and is not being tried either. */
@@ -473,6 +476,38 @@ export function FileTree({
     void useFilesStore.getState().getHere(space, items);
     setMenu(null);
   };
+
+  /** Public: asks before a delete that reaches every device. */
+  const askDelete = (e: SharedEntry, name: string) => async () => {
+    // What only devices with an older Octo have is not kept.
+    const kept = e.here || e.on.some((h) => h.synced);
+    const days = kept ? await api.publicPeriod().catch(() => null) : 0;
+    const after = days === 0 ? 'It cannot be restored.' : days === null ? '' : `You can restore it for ${days} days.`;
+    setConfirm({
+      text: `Deletes ${name} on every device. ${after}`.trim(),
+      label: 'Delete everywhere',
+      run: () => void deleteEverywhere(e),
+    });
+  };
+  const removeHere = async (e: SharedEntry, name: string) => {
+    const kept = await useFilesStore.getState().removeHere(e);
+    if (!kept) return;
+    if (e.kind === 'file') setNotice(`${name} stays: no other device that is on has it`);
+    else setNotice(`${kept} ${kept === 1 ? 'file stays: no other device that is on has it' : 'files stay: no other device that is on has them'}`);
+  };
+  /** The end of the menu of a Public file or folder. */
+  const publicEnd = (e: SharedEntry, name: string, hereToo: boolean) => (
+    <>
+      {hereToo && (
+        <button role="menuitem" className={item} onClick={act(() => void removeHere(e, name))}>
+          Remove from {device}
+        </button>
+      )}
+      <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), () => void askDelete(e, name)())}>
+        Delete everywhere...
+      </button>
+    </>
+  );
 
   const confirmBody = (c: Confirm) => (
     <>
@@ -768,6 +803,11 @@ export function FileTree({
               </span>
             </button>
           )}
+          {isRoot && space === 'public' && (
+            <button role="menuitem" className={item} onClick={act(() => setPast({ versions: null }))}>
+              Recently deleted
+            </button>
+          )}
           {shareItem}
           {!isRoot && (
             <>
@@ -775,9 +815,13 @@ export function FileTree({
                 Rename
               </button>
               {moveItem}
-              <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void deleteEverywhere(e)))}>
-                {e.on.length ? 'Delete on all devices' : 'Delete'}
-              </button>
+              {space === 'public' ? (
+                publicEnd(e, name, fileEntriesUnder(e.path).some((f) => f.here))
+              ) : (
+                <button role="menuitem" className={`${item} text-red-500`} onClick={act(() => void deleteEverywhere(e))}>
+                  Delete
+                </button>
+              )}
             </>
           )}
         </>
@@ -815,9 +859,18 @@ export function FileTree({
             Move to Private
           </button>
         )}
-        <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void deleteEverywhere(e)))}>
-          {e.on.length ? 'Delete on all devices' : 'Delete'}
-        </button>
+        {space === 'public' && e.version && (
+          <button role="menuitem" className={item} onClick={act(() => setPast({ versions: e.path }))}>
+            Previous versions
+          </button>
+        )}
+        {space === 'public' ? (
+          publicEnd(e, name, e.here)
+        ) : (
+          <button role="menuitem" className={`${item} text-red-500`} onClick={act(() => void deleteEverywhere(e))}>
+            Delete
+          </button>
+        )}
       </>
     );
   };
@@ -894,6 +947,7 @@ export function FileTree({
         </ul>
       )}
       {dialog && <ShareDialog target={dialog} onClose={() => setDialog(null)} />}
+      {past && (past.versions === null ? <RecentlyDeleted onClose={() => setPast(null)} /> : <Versions path={past.versions} onClose={() => setPast(null)} />)}
       {menu && (
         <div
           ref={menuRef}

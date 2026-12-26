@@ -38,13 +38,17 @@ const RETRY_MS = 3_000;
 async function pull(space: Space) {
   const st = useFilesStore.getState();
   const all = useNodesStore.getState().nodes;
-  const others = all.filter((n) => !n.is_self).map((n) => ({ id: n.node_id, name: n.name, online: n.online }));
+  if (space === 'private') {
+    await Promise.all([st.load(space), useSharesStore.getState().load()]);
+    return;
+  }
+  // This device's own list has the files of the others; only a member with an older Octo is asked.
+  await st.load(space);
   // An empty node list means it is not loaded yet: nothing may be dropped from the cache for that.
-  await Promise.all([
-    st.load(space),
-    space === 'public' && all.length > 0 ? st.loadOthers('public', others) : undefined,
-    space === 'private' ? useSharesStore.getState().load() : undefined,
-  ]);
+  if (all.length === 0) return;
+  const { older } = useFilesStore.getState();
+  const others = all.filter((n) => !n.is_self);
+  await st.loadOthers('public', others.map((n) => ({ id: n.node_id, name: n.name, online: n.online, listed: !older.includes(n.node_id) })));
 }
 
 const TABS: { space: Space; label: string }[] = [
@@ -280,7 +284,7 @@ export function FilesPanel({
               // landed here meanwhile, which is all attaching needs.
               await useTransfersStore
                 .getState()
-                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds }, item.entry.size ?? 0)
+                .fetchNow({ space: 'public', path: item.entry.path, from: item.fromIds, version: item.entry.version ?? undefined }, item.entry.size ?? 0)
                 .catch((err: unknown) => {
                   if (!(err instanceof ApiError && err.status === 409)) throw err;
                 });

@@ -6,6 +6,7 @@
 use super::pull::{self, Progress, PullError};
 use super::{NodeError, Shared, files};
 use octo_core::files::FilesError;
+use octo_core::files::engine::Ref;
 use octo_core::storage::Space;
 use octo_net::identity::NodeId;
 use serde::{Deserialize, Serialize};
@@ -186,7 +187,11 @@ impl Registry {
 
 /// Holders for a file of `space`: the given members (this device too, for a local copy) or
 /// all other members, online ones first; Private data is only taken from devices in Private.
-fn holders(sh: &Shared, space: Space, from: &[String]) -> Result<Vec<NodeId>, NodeError> {
+pub(super) fn holders(
+    sh: &Shared,
+    space: Space,
+    from: &[String],
+) -> Result<Vec<NodeId>, NodeError> {
     let me = sh.key.node_id();
     let mut out: Vec<NodeId> = Vec::new();
     if from.is_empty() {
@@ -258,11 +263,18 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
     if req.space == Space::Private && to_space == Space::Public {
         return Err(NodeError::NotInPrivate);
     }
-    let (what, peers) = match &req.version {
-        Some(v) if req.space == Space::Public => {
-            content_of(sh, &path, v, to_space == Space::Public).await?
+    // a path of the list means what the list shows there
+    let version = match (&req.version, req.space) {
+        (Some(v), Space::Public) => Some(files::parse_version(v)?),
+        (None, Space::Public) => {
+            let from = holders(sh, req.space, &req.from)?;
+            files::find(sh, &path, &from).await?
         }
-        _ => (What::Path(path.clone()), holders(sh, req.space, &req.from)?),
+        _ => None,
+    };
+    let (what, peers) = match version {
+        Some(v) => content_of(sh, &path, v, to_space == Space::Public).await?,
+        None => (What::Path(path.clone()), holders(sh, req.space, &req.from)?),
     };
     let files = sh.hub.files().clone();
     if to_space == Space::Public && files.public_moving() {
@@ -333,10 +345,9 @@ pub(super) async fn start(sh: &Arc<Shared>, req: FetchRequest) -> Result<String,
 async fn content_of(
     sh: &Arc<Shared>,
     path: &str,
-    version: &str,
+    v: Ref,
     get: bool,
 ) -> Result<(What, Vec<NodeId>), NodeError> {
-    let v = files::parse_version(version)?;
     let p = path.to_string();
     let (hash, holders) = sh
         .public(get, move |s, d| {

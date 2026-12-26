@@ -23,6 +23,7 @@ beforeEach(() => {
   view = { public_dir: '/data/public', can_pick: false, can_open: false, status: idle };
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/settings/files') return json(view);
+    if (url === '/api/public') return json({ available: true, older: [], entries: [] });
     if (url === '/api/settings/files/pick') return json({ path: '/home/u/Sync' });
     if (url === '/api/settings/files/check') return json(check);
     if (url === '/api/settings') {
@@ -121,7 +122,7 @@ describe('Files settings', () => {
   });
 
   describe('the Public file list follows the new folder', () => {
-    const listed = () => f.mock.calls.filter((x) => x[0] === '/api/files/public').length;
+    const listed = () => f.mock.calls.filter((x) => x[0] === '/api/public').length;
 
     it('right after Leave files', async () => {
       view.can_pick = true;
@@ -170,7 +171,8 @@ describe('Files settings', () => {
 
   it('a cancelled pick does nothing', async () => {
     view.can_pick = true;
-    f.mockImplementationOnce(async () => json(view)).mockImplementationOnce(async () => json({ path: null }));
+    const answer = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (u: string, i?: RequestInit) => (u === '/api/settings/files/pick' ? json({ path: null }) : answer(u, i)));
     render(<Files />);
     await userEvent.click(await screen.findByRole('button', { name: 'Change' }));
     expect(posted('/api/settings/files/pick')).toBeNull();

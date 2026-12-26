@@ -1975,9 +1975,14 @@ async fn public_autosync_brings_missing_files_and_keeps_local_ones() {
         read_public(&b, "docs/new.txt").await.as_deref(),
         Some(&b"from alpha"[..])
     );
+    // Two files that happened to have one name: both stay.
     assert_eq!(
-        read_public(&b, "same.txt").await.as_deref(),
+        read_public(&b, "same%20(beta).txt").await.as_deref(),
         Some(&b"beta version"[..])
+    );
+    assert_eq!(
+        read_public(&a, "same.txt").await.as_deref(),
+        Some(&b"alpha version"[..])
     );
     // Alpha did not ask for it: nothing of beta's comes to alpha.
     put(&b, "public", "only-beta.txt", b"b").await;

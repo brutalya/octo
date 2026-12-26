@@ -523,6 +523,7 @@ fn quiet_rounds_write_nothing() {
     let a = Dev::new("a");
     a.put("d/n.txt", "one");
     a.scan();
+    std::thread::sleep(QUIET);
     a.scan(); // reads a fresh file once more
     let time = || fs::metadata(a.sp.file()).unwrap().modified().unwrap();
     let before = time();
@@ -809,4 +810,93 @@ fn time_with_20000_files() {
     time("list", &|| drop(a.list()));
     time("write", &|| a.write("new.txt", "new"));
     time("upkeep", &|| drop(a.sp.upkeep(&a.disk).unwrap()));
+}
+
+/// Still being saved when the folder was read, then deleted in Octo before the next look.
+#[test]
+fn a_file_deleted_before_it_was_read_is_not_listed() {
+    let d = Dev::new("a");
+    d.put("d/n.txt", "x");
+    d.sp.scan(&d.disk, false, &|| false).unwrap();
+    let l = d.list();
+    let n = l.iter().find(|l| l.path == "d/n.txt").unwrap();
+    assert!(n.here && n.shown.is_none(), "{n:?}");
+    d.sp.delete(&d.disk, "d/n.txt", None).unwrap();
+    assert_eq!(d.names(), ["d"]);
+}
+
+#[test]
+fn a_folder_a_program_renames_leaves_nothing_behind() {
+    let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
+    net_of(&[&mut a, &mut b], &[], 30);
+    for d in [&a, &b] {
+        d.sp.set_autosync(&d.disk, true).unwrap();
+    }
+    // seen before the file is in it
+    fs::create_dir(a.at("docs")).unwrap();
+    a.scan();
+    a.put("docs/n.txt", "one");
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    b.put("docs/n.txt", "two!");
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    fs::rename(b.at("docs"), b.at("papers")).unwrap();
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    for d in [&a, &b] {
+        assert_eq!(d.on_disk(), ["papers", "papers/n.txt"], "{}", d.id);
+        assert_eq!(d.names(), ["papers", "papers/n.txt"], "{}", d.id);
+    }
+}
+
+/// The user renames a folder while the disk is being looked at.
+#[test]
+fn a_look_that_started_before_a_rename_does_not_bring_the_folder_back() {
+    let a = Dev::new("a");
+    a.put("docs/n.txt", "one");
+    a.scan();
+    a.put("z.txt", "z");
+    let once = std::cell::Cell::new(true);
+    let during = || {
+        if once.replace(false) {
+            a.sp.rename(&a.disk, "docs", None, "papers").unwrap();
+        }
+        false
+    };
+    a.sp.scan(&a.disk, true, &during).unwrap();
+    assert!(!once.get());
+    assert_eq!(a.names(), ["papers", "papers/n.txt", "z.txt"]);
+    assert_eq!(a.on_disk(), ["papers", "papers/n.txt", "z.txt"]);
+}
+
+#[test]
+fn a_folder_with_a_file_still_being_saved_is_not_an_empty_one() {
+    let a = Dev::new("a");
+    a.put("docs/n.txt", "one");
+    a.sp.scan(&a.disk, false, &|| false).unwrap();
+    fs::rename(a.at("docs"), a.at("papers")).unwrap();
+    a.scan();
+    assert_eq!(a.names(), ["papers", "papers/n.txt"]);
+}
+
+/// Something of another device comes in before Octo looks at the disk again.
+#[test]
+fn a_folder_a_program_renamed_is_not_made_again() {
+    let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
+    net_of(&[&mut a, &mut b], &[], 30);
+    fs::create_dir(a.at("empty")).unwrap();
+    fs::create_dir(a.at("docs")).unwrap();
+    a.scan();
+    a.put("docs/n.txt", "one");
+    a.scan();
+    fs::rename(a.at("docs"), a.at("papers")).unwrap();
+    fs::remove_dir(a.at("empty")).unwrap();
+    b.write("z.txt", "z");
+    sync(&mut [&mut a, &mut b]);
+    assert!(!a.at("docs").exists() && !a.at("empty").exists());
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.on_disk(), ["papers", "papers/n.txt"]);
+    assert_eq!(b.names(), ["empty", "papers", "(papers/n.txt)", "z.txt"]);
 }

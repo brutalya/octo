@@ -139,9 +139,7 @@ function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: Ssh
         </Row>
         {!n.is_self && <SshAccess n={n} />}
       </section>
-      {!n.is_self && guest === false && (
-        <StorageCard n={n} selfId={self?.node_id ?? ''} selfName={selfName} keeper={keeper} />
-      )}
+      {guest === false && <StorageCard n={n} selfId={self?.node_id ?? ''} selfName={selfName} keeper={keeper} />}
       {way && <WebPorts key={`${way.key} ${formatAddress(way.host)}`} d={way} />}
     </>
   );

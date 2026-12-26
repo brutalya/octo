@@ -775,7 +775,9 @@ impl Space {
                 .collect();
             let there: HashSet<String> = out.iter().map(|l| l.path.clone()).collect();
             for (local, stat) in waiting {
-                if !st.files.contains_key(&local) && !there.contains(&local) {
+                // read since then, and gone again: deleted or renamed
+                let on_disk = || Stat::at(&disk.root().join(&local)).is_some();
+                if !st.files.contains_key(&local) && !there.contains(&local) && on_disk() {
                     out.push(Line {
                         path: local.clone(),
                         kind: FileKind::File,
@@ -1777,7 +1779,11 @@ impl Work<'_> {
             placed.push((f.local, f.stat, f.hash));
         }
         if let Some(dirs) = dirs {
-            self.take_dirs(dirs, &list, &to_list, &dirs_moved, &mut news);
+            // Octo may have made or removed some since the disk was looked at
+            let is_dir = |d: &&String| self.root.join(d).is_dir();
+            let now = dirs.union(&self.st.dirs).filter(is_dir).cloned().collect();
+            let holds: BTreeSet<&str> = disk.keys().flat_map(|l| above(l)).collect();
+            self.take_dirs(&now, &holds, &list, &to_list, &dirs_moved, &mut news);
         }
         if !news.is_empty() {
             let made = self.st.engine.found(&news, now_ms())?;
@@ -1847,10 +1853,12 @@ impl Work<'_> {
         f.map(|(l, s)| (s.at.clone(), l.clone())).collect()
     }
 
-    /// Folders programs made, moved or removed.
+    /// Folders programs made, moved or removed. `holds`: those with a file in them, perhaps
+    /// one still being written.
     fn take_dirs(
         &mut self,
         dirs: &BTreeSet<String>,
+        holds: &BTreeSet<&str>,
         list: &[Item],
         to_list: &HashMap<String, String>,
         moved: &BTreeMap<String, String>,
@@ -1895,6 +1903,7 @@ impl Work<'_> {
         for d in dirs {
             full.extend(above(d).map(path_of));
         }
+        full.extend(holds.iter().map(|d| path_of(d)));
         for l in self.st.files.keys() {
             full.extend(above(l).map(path_of));
         }
@@ -2146,7 +2155,8 @@ impl Work<'_> {
             stay.extend(above(local).map(String::from));
             if x.is_dir() {
                 stay.insert(local.clone());
-                if !self.st.hidden.contains(&x.path) {
+                // one that was there and is not any more: a program did that, for the next scan
+                if !self.st.hidden.contains(&x.path) && !self.st.dirs.contains(local) {
                     match self.disk.make_dirs(&self.root.join(local)) {
                         Err(FilesError::NotDir) => self.stale = true,
                         r => r?,
@@ -2161,7 +2171,7 @@ impl Work<'_> {
         }
         self.st.dirs = stay
             .into_iter()
-            .filter(|d| self.root.join(d).is_dir())
+            .filter(|d| self.st.dirs.contains(d) || self.root.join(d).is_dir())
             .collect();
         let there: HashSet<&str> = list.iter().map(|x| x.path.as_str()).collect();
         self.st.hidden.retain(|d| there.contains(d.as_str()));

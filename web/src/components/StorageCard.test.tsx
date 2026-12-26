@@ -3,7 +3,7 @@ import { render, screen, within, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { StorageCard } from './StorageCard';
 import { useNodesStore } from '../stores/nodes';
-import type { NodeInfo, StorageOwner, StorageView } from '../api/types';
+import type { NodeInfo, PublicStorageView, StorageOwner, StorageView } from '../api/types';
 
 const GB = 1024 ** 3;
 const DAY = 86_400_000;
@@ -22,6 +22,7 @@ const words = Array.from({ length: 12 }, (_, i) => `word${i + 1}`);
 
 let nodes: NodeInfo[];
 let view: StorageView;
+let open: PublicStorageView | null;
 let copies: Record<string, unknown[]>;
 let removed: Record<string, { path: string; blob: string }[]>;
 let phrase: unknown;
@@ -37,6 +38,7 @@ beforeEach(() => {
   nodes = [me, box, pc];
   view = { on: false, reachable: true, old_version: false, used: 0, free: 91 * GB, owners: [] };
   copies = {};
+  open = null;
   removed = {};
   phrase = { key: { id: 'k', by: 'me', ts: 1 }, made: null };
   fail = {};
@@ -55,6 +57,11 @@ beforeEach(() => {
     if (r) return json({ files: removed[`${r[1]}/${r[2]}`] ?? [] });
     const v = /^\/api\/vault\/(\w+)$/.exec(url);
     if (v) return json({ owners: copies[v[1]] ?? [] });
+    if (url === '/api/public/storage/box' && open) return json(open);
+    if (url === '/api/nodes/box/storage' && 'public' in (JSON.parse(init?.body as string) as object)) {
+      open = { ...(open as PublicStorageView), on: (JSON.parse(init?.body as string) as { public: boolean }).public };
+      return new Response(null, { status: 204 });
+    }
     if (url === '/api/nodes/box/storage') {
       view = { ...view, on: (JSON.parse(init?.body as string) as { private: boolean }).private };
       return new Response(null, { status: 204 });
@@ -84,7 +91,8 @@ const keeps = () => {
 describe('StorageCard', () => {
   it('off and empty: how much it needs and has free; Turn on turns it on', async () => {
     await show();
-    expect(await screen.findByText('6.0 GB, 91.0 GB free')).toBeInTheDocument();
+    expect(await screen.findByText('6.0 GB')).toBeInTheDocument();
+    expect(screen.getByText('91.0 GB')).toBeInTheDocument();
     expect(screen.getByText(/^Box can keep your Private files encrypted.*It cannot open them\.$/)).toBeInTheDocument();
     await userEvent.click(await button('Turn on'));
     expect(changes()).toEqual(['PATCH /api/nodes/box/storage {"private":true}']);
@@ -94,14 +102,14 @@ describe('StorageCard', () => {
   it('a device with access can open them, and one that is offline makes the size a lower bound', async () => {
     nodes = [me, { ...pc, online: false }, box];
     await show({ ...box, private: 'full' });
-    expect(await screen.findByText('at least 2.0 GB, 91.0 GB free')).toBeInTheDocument();
+    expect(await screen.findByText('at least 2.0 GB')).toBeInTheDocument();
     expect(screen.queryByText(/cannot open them/)).toBeNull();
   });
 
   it('its own Private is not among what it would store', async () => {
     nodes = [me, { ...pc, node_id: 'box', name: 'Box' }];
     await show({ ...box, private: 'full' });
-    expect(await screen.findByText('2.0 GB, 91.0 GB free')).toBeInTheDocument();
+    expect(await screen.findByText('2.0 GB')).toBeInTheDocument();
   });
 
   it('off and out of reach: not shown as if it stored nothing', async () => {
@@ -175,7 +183,7 @@ describe('StorageCard', () => {
     keeps();
     view.on = true;
     await show();
-    expect(screen.getByText('6.0 GB, 91.0 GB free')).toBeInTheDocument();
+    expect(screen.getByText('6.0 GB')).toBeInTheDocument();
     expect(await button('Restore Pc here')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete stored files...' })).toBeNull();
     await userEvent.click(await button('Turn off'));
@@ -270,6 +278,52 @@ describe('StorageCard', () => {
     await userEvent.click(await button('Turn on'));
     expect(await screen.findByRole('alert')).toHaveTextContent('refused');
     expect(await button('Turn on')).toBeEnabled();
+  });
+
+  describe('Public', () => {
+    const part = async () => within(await screen.findByRole('region', { name: 'Public storage' }));
+    beforeEach(() => {
+      open = { on: false, old_version: false, free: 85 * GB, done: 0, total: 3 * GB };
+    });
+
+    it('off: what it would do and needs; turned on, it shows what it still gets', async () => {
+      await show();
+      let p = await part();
+      expect(p.getByText('Box will keep every Public file, so your devices get them when the others are off.')).toBeInTheDocument();
+      expect(p.getByText('3.0 GB')).toBeInTheDocument();
+      expect(screen.getByText('85.0 GB')).toBeInTheDocument();
+      open = { ...(open as PublicStorageView), done: GB };
+      await userEvent.click(p.getByRole('button', { name: 'Turn on' }));
+      expect(changes()).toEqual(['PATCH /api/nodes/box/storage {"public":true}']);
+      p = await part();
+      expect(p.getByText('1.0 GB of 3.0 GB')).toBeInTheDocument();
+      expect(p.getByRole('progressbar', { name: 'Getting files' })).toHaveAttribute('aria-valuenow', '33');
+    });
+
+    it('with everything there is no bar; turned off, nothing is offered to delete', async () => {
+      open = { on: true, old_version: false, free: null, done: 3 * GB, total: 3 * GB };
+      await show();
+      const p = await part();
+      expect(p.queryByRole('progressbar')).toBeNull();
+      await userEvent.click(p.getByRole('button', { name: 'Turn off' }));
+      expect(await p.findByRole('button', { name: 'Turn on' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Delete/ })).toBeNull();
+    });
+
+    it('a refusal says why', async () => {
+      fail['PATCH /api/nodes/box/storage'] = 409;
+      await show();
+      const p = await part();
+      await userEvent.click(p.getByRole('button', { name: 'Turn on' }));
+      expect(await p.findByRole('alert')).toHaveTextContent('refused');
+    });
+
+    it('this device has only the Public part', async () => {
+      await show({ ...box, is_self: true });
+      await part();
+      expect(screen.queryByRole('region', { name: 'Private storage' })).toBeNull();
+      expect(f.mock.calls.some((c) => String(c[0]).includes('/vault/'))).toBe(false);
+    });
   });
 
   it('just back in through it: nothing is offered until it answers', async () => {

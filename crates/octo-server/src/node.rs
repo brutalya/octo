@@ -750,6 +750,9 @@ impl Node {
             Err(FilesError::NotFound) => {}
             Err(e) => return Err(NodeError::Files(e)),
         }
+        if self.get_shown(&norm, from).await? {
+            return Ok(());
+        }
         let me = self.node_id();
         let mut candidates: Vec<NodeId> = Vec::new();
         if !from.is_empty() {

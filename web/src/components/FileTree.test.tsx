@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { FileTree } from './FileTree';
@@ -30,6 +30,13 @@ beforeEach(() => {
   });
   useTransfersStore.setState({ list: [], uploads: [], batch: [], free: { public: null, private: null } });
 });
+
+/** Through the question the open menu asks. */
+const deleteEverywhere = async () => {
+  await userEvent.click(screen.getByRole('menuitem', { name: 'Delete everywhere...' }));
+  expect(removeEverywhere).not.toHaveBeenCalled();
+  await userEvent.click(await screen.findByRole('menuitem', { name: 'Delete everywhere' }));
+};
 
 describe('FileTree', () => {
   it('folders start collapsed and toggle on click', async () => {
@@ -66,7 +73,7 @@ describe('FileTree', () => {
   it('context menu deletes', async () => {
     render(<FileTree space="public" />);
     fireEvent.contextMenu(screen.getByText('top.txt'));
-    await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+    await deleteEverywhere();
     expect(removeEverywhere).toHaveBeenCalledWith('public', expect.objectContaining({ path: 'top.txt', here: true, on: [] }));
   });
 
@@ -166,7 +173,7 @@ describe('FileTree', () => {
       render(<FileTree space="public" device="pc" />);
       await userEvent.click(screen.getByText('docs'));
       fireEvent.contextMenu(screen.getByText('a.md'));
-      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete on all devices' }));
+      await deleteEverywhere();
       expect(removeEverywhere).toHaveBeenCalledWith('public', expect.objectContaining({ path: 'docs/a.md', here: true, on: [{ id: 'lin', name: 'linux' }] }));
     });
 
@@ -394,6 +401,87 @@ describe('FileTree', () => {
     });
   });
 
+  describe('Public across the devices', () => {
+    const node = (node_id: string, name: string, o: object = {}) => ({ node_id, name, is_self: false, online: true, trust: 'full' as const, agents: true, ...o });
+    const line = (o: object) => ({ path: 'n.md', kind: 'file' as const, size: 3, modified: 1, version: 'f:1:me', here: true, on: ['me', 'home'], ...o });
+    const removeHere = vi.fn(async (): Promise<number | null> => 0);
+    const answers: Record<string, unknown> = {};
+    const show = (...lines: object[]) => {
+      useFilesStore.setState({ entries: { private: [], public: lines.map(line) }, removeHere });
+      render(<FileTree space="public" device="laptop" />);
+    };
+    const menu = (name: string) => fireEvent.contextMenu(screen.getByText(name));
+    const items = () => screen.getAllByRole('menuitem').map((i) => i.textContent);
+    beforeEach(() => {
+      useNodesStore.setState({ nodes: [node('me', 'laptop', { is_self: true }), node('home', 'home-server'), node('phone', 'phone', { online: false })], trying: [] });
+      answers['/api/public/period'] = { days: 30 };
+      vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(answers[u] ?? {}), { status: u in answers ? 200 : 404 })));
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      useNodesStore.setState({ nodes: [], trying: [] });
+    });
+
+    it('a file that is here, and one that is elsewhere', () => {
+      show({}, { path: 'far.md', here: false, on: ['home'] }, { path: 'away.md', here: false, on: ['phone'] });
+      menu('n.md');
+      expect(screen.getByRole('menu')).toHaveTextContent('on laptop and home-server');
+      expect(items()).toEqual(['Rename', 'Move to folder', 'Move to Private', 'Previous versions', 'Remove from laptop', 'Delete everywhere...']);
+      menu('far.md');
+      expect(items()).toEqual(['Get on laptop', 'Rename', 'Move to folder', 'Move to Private', 'Previous versions', 'Delete everywhere...']);
+      expect(screen.getByRole('button', { name: /away\.md/ })).toHaveTextContent('phone');
+      expect(screen.getByRole('img', { name: 'Offline' })).toBeInTheDocument();
+    });
+
+    it('an offline holder does not stand in the way of a delete: it follows once it is back', async () => {
+      show({ on: ['me', 'phone'] });
+      menu('n.md');
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete everywhere...' }));
+      expect(await screen.findByText('Deletes n.md on every device. You can restore it for 30 days.')).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Cancel' }));
+      expect(items()).toContain('Rename');
+      await deleteEverywhere();
+      expect(removeEverywhere).toHaveBeenCalledWith('public', expect.objectContaining({ path: 'n.md', version: 'f:1:me' }));
+    });
+
+    it('says so when it cannot be restored', async () => {
+      answers['/api/public/period'] = { days: 0 };
+      show({});
+      menu('n.md');
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete everywhere...' }));
+      expect(await screen.findByText('Deletes n.md on every device. It cannot be restored.')).toBeInTheDocument();
+    });
+
+    it('the last copy that can be reached stays, and it says why', async () => {
+      removeHere.mockResolvedValueOnce(1);
+      show({ on: ['me'] });
+      menu('n.md');
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Remove from laptop' }));
+      expect(removeHere).toHaveBeenCalledWith(expect.objectContaining({ path: 'n.md' }));
+      expect(await screen.findByRole('status')).toHaveTextContent('n.md stays: no other device that is on has it');
+    });
+
+    it('a folder is removed here only if something of it is here', () => {
+      show({ path: 'd', kind: 'dir', version: null, on: [] }, { path: 'd/x', here: false, on: ['home'] });
+      menu('d');
+      expect(items()).not.toContain('Remove from laptop');
+      expect(items()).toContain('Delete everywhere...');
+    });
+
+    it('its menu opens the deleted files, a file its versions', async () => {
+      answers['/api/public/deleted'] = [];
+      answers['/api/public/versions?path=n.md'] = [{ version: 'f:1:me', size: 3, made_at: 1, device: 'laptop', left: null, available: true, only_on: [] }];
+      show({});
+      await userEvent.click(screen.getByRole('button', { name: 'Public actions' }));
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Recently deleted' }));
+      expect(await screen.findByText('Nothing deleted')).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Close' }));
+      menu('n.md');
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Previous versions' }));
+      expect(await screen.findByRole('dialog', { name: 'Versions of n.md' })).toHaveTextContent('Current');
+    });
+  });
+
   describe('transfers', () => {
     const MB = 1024 * 1024;
     const GB = 1024 * MB;
@@ -439,7 +527,7 @@ describe('FileTree', () => {
       });
       render(<FileTree space="public" device="pc" />);
       fireEvent.contextMenu(screen.getByText('top.txt'));
-      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      await deleteEverywhere();
       expect(removeEverywhere).toHaveBeenCalled();
       await vi.waitFor(() => expect(forget).toHaveBeenCalledWith('public', 'top.txt'));
     });
@@ -454,7 +542,7 @@ describe('FileTree', () => {
       });
       render(<FileTree space="public" device="pc" />);
       fireEvent.contextMenu(screen.getByText('top.txt'));
-      await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+      await deleteEverywhere();
       await vi.waitFor(() => expect(removeEverywhere).toHaveBeenCalled());
       await new Promise((r) => setTimeout(r, 20));
       expect(forget).not.toHaveBeenCalled();
