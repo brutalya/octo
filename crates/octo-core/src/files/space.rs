@@ -70,6 +70,10 @@ struct State {
     dirs: BTreeSet<String>,
     /// Folders of the list that a program removed here; not made again until needed.
     hidden: BTreeSet<String>,
+    /// Files that are in the list but were removed here, by their path: a new file there is
+    /// a change of that one, as a program that saves by removing first makes.
+    #[serde(default)]
+    removed: BTreeMap<String, Ref>,
     /// Content in [`KEPT_DIR`].
     kept: BTreeSet<String>,
     /// What [`MARK`] says; empty until a folder was taken into use.
@@ -498,6 +502,7 @@ impl Space {
             files: BTreeMap::new(),
             dirs: BTreeSet::new(),
             hidden: BTreeSet::new(),
+            removed: BTreeMap::new(),
             kept: BTreeSet::new(),
             root: String::new(),
         };
@@ -619,6 +624,21 @@ impl Space {
         })
     }
 
+    /// This device left its network, see [`Engine::leave_network`].
+    pub fn leave_network(&self, disk: &PublicFiles) -> Result<(), FilesError> {
+        self.with(disk, |w| {
+            w.st.engine.leave_network(now_ms());
+            // entries that went are not told as changes
+            *self.journal() = Journal::new();
+            w.settle()
+        })
+    }
+
+    /// Where the file at `path` of the list is on the disk, if it has another name there.
+    pub fn local(&self, disk: &PublicFiles, path: &str) -> Result<Option<String>, FilesError> {
+        self.with(disk, |w| Ok(w.seen_at(path).map(|(l, _)| l.clone())))
+    }
+
     // ------------------------------------------------------------ looking at the disk
 
     /// Looks for what programs changed. `all`: also files that are perhaps still being
@@ -724,6 +744,11 @@ impl Space {
                 .engine
                 .list(net)
                 .into_iter()
+                // no device has it any more: a program removed the last copy
+                .filter(|l| {
+                    let path = l.item.path.as_str();
+                    l.item.is_dir() || !l.holders.is_empty() || local.contains_key(path)
+                })
                 .map(|l| {
                     let dir = l.item.is_dir();
                     Line {
@@ -960,6 +985,7 @@ impl Space {
         self.with(disk, |w| {
             w.need_disk()?;
             w.look(&path)?;
+            w.drop_ghost(&path)?;
             w.st.hidden
                 .retain(|d| *d != path && !below(&path, d) && !below(d, &path));
             let list = items(w.st.engine.records());
@@ -995,6 +1021,7 @@ impl Space {
             w.need_disk()?;
             w.look(&from)?;
             w.look(&to)?;
+            w.drop_ghost(&to)?;
             let shown = w.current(&from, shown)?;
             w.st.engine.rename(&from, shown.as_ref(), &to, now_ms())?;
             w.keep_parent(&from);
@@ -1055,6 +1082,10 @@ impl Space {
             }
             let mut asks = vec![];
             for (p, r) in files {
+                if let Some((_, s)) = w.seen_at(&p) {
+                    let was = s.item.clone();
+                    w.st.removed.insert(p.clone(), was);
+                }
                 if let Removal::Ask(a) = w.st.engine.remove(&p, &r, &w.net, now_ms())? {
                     asks.push(a);
                 }
@@ -1503,9 +1534,21 @@ impl Work<'_> {
             return Err(FilesError::IsDir);
         }
         let there = fs::symlink_metadata(self.root.join(path)).is_ok();
-        // an own older copy is no reason to refuse the file that arrives
-        if new && (at.is_some() || there) {
+        let held = |x: &Item| !holders(&self.st.engine, &x.hash, &self.net).is_empty();
+        if new && (at.is_some_and(held) || there) {
             return Err(FilesError::Exists);
+        }
+        Ok(())
+    }
+
+    /// Frees `path` of a file no device has any more, which the list does not show.
+    fn drop_ghost(&mut self, path: &str) -> Result<(), FilesError> {
+        let l = items(self.st.engine.records());
+        if let Some(x) = l.iter().find(|x| x.path == path && !x.is_dir())
+            && holders(&self.st.engine, &x.hash, &self.net).is_empty()
+            && self.seen_at(path).is_none()
+        {
+            self.st.engine.delete(path, Some(&x.heads[0]), now_ms())?;
         }
         Ok(())
     }
@@ -1644,7 +1687,12 @@ impl Work<'_> {
                         note_moved_dirs(&s.at, &path, &mut dirs_moved);
                         (path, Some(s.item))
                     } else {
-                        (path, None)
+                        let was = self.st.removed.remove(&path).filter(|r| {
+                            let same = |x: &&Item| x.path == path && !x.is_dir();
+                            let x = list.iter().find(same);
+                            x.is_some_and(|x| x.heads[0].file_id == r.file_id)
+                        });
+                        (path, was)
                     }
                 }
             };
@@ -1688,6 +1736,7 @@ impl Work<'_> {
                 })
                 .collect();
             if !gone.is_empty() {
+                self.st.removed.extend(gone.iter().cloned());
                 self.st.engine.gone(&gone, now_ms());
             }
             self.st.kept = kept;
@@ -2036,6 +2085,10 @@ impl Work<'_> {
             .collect();
         let there: HashSet<&str> = list.iter().map(|x| x.path.as_str()).collect();
         self.st.hidden.retain(|d| there.contains(d.as_str()));
+        let shown: HashSet<&str> = self.st.files.values().map(|s| s.at.as_str()).collect();
+        self.st
+            .removed
+            .retain(|p, _| there.contains(p.as_str()) && !shown.contains(p.as_str()));
         Ok(())
     }
 }

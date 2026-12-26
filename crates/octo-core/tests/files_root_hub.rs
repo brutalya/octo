@@ -463,9 +463,13 @@ fn streamed_public_writes_respect_a_move() {
         .expect("the move waited for a running upload");
     moving(writer.join().unwrap());
     drop(chunks);
+    // nothing of the upload, in Octo's own folder neither
+    let kept = files.public_dir().join(".octo-versions");
     let left: Vec<_> = fs::read_dir(files.public_dir())
         .unwrap()
+        .chain(fs::read_dir(kept).unwrap())
         .map(|e| e.unwrap().file_name())
+        .filter(|n| n != ".octo-versions" && n != "id")
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }

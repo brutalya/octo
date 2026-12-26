@@ -550,6 +550,31 @@ impl Engine {
         });
     }
 
+    /// This device left the network: what it has stays, what it only knew of goes, so that
+    /// the names of files there do not reach another network.
+    pub fn leave_network(&mut self, now: u64) {
+        self.tick(now);
+        let mine = self.mine().cloned().unwrap_or_default();
+        let live: HashSet<String> = self
+            .records
+            .live()
+            .into_iter()
+            .filter(|(_, v)| v.is_dir())
+            .map(|(r, _)| r.file_id)
+            .collect();
+        self.records.entries.retain(|id, e| {
+            live.contains(id) || e.versions.iter().any(|v| mine.files.contains(&v.hash))
+        });
+        let me = self.me.clone();
+        self.records.holdings.retain(|n, _| *n == me);
+        let known: HashSet<Ref> = self.records.all_refs().into_iter().collect();
+        self.marks.retain(|r, _| known.contains(r));
+        self.retired.retain(|r, _| known.contains(r));
+        self.promises.clear();
+        self.pending.clear();
+        self.hold(now, |h| h.leaving.clear());
+    }
+
     /// Whether this device says it has the content.
     pub fn has(&self, hash: &str) -> bool {
         self.holds(hash)

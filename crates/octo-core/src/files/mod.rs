@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod net_settings;
 pub mod path;
 pub mod private;
 pub mod public;
@@ -397,7 +398,15 @@ impl Files {
 
     /// Where the Public file `path` is on disk.
     pub fn public_path(&self, path: &str) -> Result<PathBuf, FilesError> {
-        self.public().file_path(path)
+        self.public().file_path(&self.local(path))
+    }
+
+    /// The path on the disk of the Public file at `path` of the list: the same unless this
+    /// system does not take that name.
+    fn local(&self, path: &str) -> String {
+        let norm = path::normalize(path).unwrap_or_default();
+        let known = self.space.local(&self.public(), &norm);
+        known.ok().flatten().unwrap_or_else(|| path.into())
     }
 
     /// The size and a reader of `path`; private files are decrypted as they are read.
@@ -416,7 +425,7 @@ impl Files {
     ) -> Result<OpenFile, FilesError> {
         let (size, version, start, reader): (_, _, _, BlobReader) = match space {
             Space::Public => {
-                let (size, version, mut f) = self.public().open_version(path)?;
+                let (size, version, mut f) = self.public().open_version(&self.local(path))?;
                 let start = start(size, &version).min(size);
                 f.seek(SeekFrom::Start(start))?;
                 let r = Box::new(std::io::BufReader::with_capacity(128 * 1024, f));
@@ -465,7 +474,7 @@ impl Files {
     /// File size (plaintext for private files) without reading the content.
     pub fn size(&self, space: Space, path: &str) -> Result<u64, FilesError> {
         match space {
-            Space::Public => self.public().size(path),
+            Space::Public => self.public().size(&self.local(path)),
             Space::Private => self.private()?.size(path),
         }
     }
@@ -473,7 +482,7 @@ impl Files {
     /// Private files are decrypted in memory only.
     pub fn read(&self, space: Space, path: &str) -> Result<Vec<u8>, FilesError> {
         match space {
-            Space::Public => self.public().read(path),
+            Space::Public => self.public().read(&self.local(path)),
             Space::Private => self.private()?.read(path),
         }
     }

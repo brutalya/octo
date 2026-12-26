@@ -227,6 +227,55 @@ fn a_file_a_program_removes_stays_on_other_devices() {
 }
 
 #[test]
+fn a_program_that_removes_and_makes_a_file_changes_it() {
+    let (mut a, mut b) = pair();
+    a.put("n.txt", "one");
+    a.scan();
+    fs::remove_file(a.at("n.txt")).unwrap();
+    a.scan();
+    // the last copy went: nothing to show
+    assert!(a.names().is_empty());
+    a.put("n.txt", "two!");
+    a.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(b.names(), ["n.txt"]);
+    assert_eq!(b.on_disk(), ["n.txt"]);
+    // also after it was removed from this device
+    fs::remove_file(b.at("n.txt")).unwrap();
+    b.scan();
+    b.put("n.txt", "three");
+    b.scan();
+    sync(&mut [&mut a, &mut b]);
+    assert_eq!(a.names(), ["n.txt"]);
+    assert_eq!(a.text("n.txt").unwrap(), "three");
+    // the name of a file nobody has is free
+    for d in [&a, &b] {
+        fs::remove_file(d.at("n.txt")).unwrap();
+        d.scan();
+    }
+    sync(&mut [&mut a, &mut b]);
+    a.write("m.txt", "m");
+    a.sp.rename(&a.disk, "m.txt", None, "n.txt").unwrap();
+    assert_eq!(a.names(), ["n.txt"]);
+}
+
+#[test]
+fn after_leaving_a_network_only_what_is_here_is_known() {
+    let (mut a, mut b) = pair();
+    b.sp.set_autosync(&b.disk, false).unwrap();
+    a.write("theirs.txt", "a");
+    b.write("mine.txt", "b");
+    sync(&mut [&mut a, &mut b]);
+    b.sp.leave_network(&b.disk).unwrap();
+    assert_eq!(b.names(), ["mine.txt"]);
+    let c = b.sp.since(&b.disk, &Since::default()).unwrap();
+    let all = serde_json::to_string(&c).unwrap();
+    assert!(!all.contains("theirs") && !all.contains("\"a\""));
+    b.scan();
+    assert_eq!(b.on_disk(), ["mine.txt"]);
+}
+
+#[test]
 fn delete_everywhere_and_restore() {
     let (mut a, mut b) = pair();
     a.write("d/x.txt", "x");
