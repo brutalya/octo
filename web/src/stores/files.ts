@@ -5,7 +5,7 @@ import { HEAD_BYTES, isBinary } from '../lib/binary';
 import { uniqueName } from '../lib/files';
 import { putCache, pruneCache, readCache } from '../lib/filesCache';
 import { TRY_MS } from '../lib/deviceLink';
-import type { Holder, Reach, SharedEntry } from '../lib/shared';
+import type { Holder, Line, Reach, SharedEntry } from '../lib/shared';
 import { useTransfersStore } from './transfers';
 import type { FileEntry, Space } from '../api/types';
 
@@ -36,14 +36,14 @@ export interface DeviceLink {
   retried?: boolean;
 }
 
-interface ShareFileRef {
-  id: string;
-  fid: string;
-}
-
 interface FilesState {
-  /** This device's own files (always asked here, whichever device is open for chats). */
-  entries: Record<Space, FileEntry[]>;
+  /** Every file of a space on all devices, as this device knows it. Always asked here, whichever
+   * device is open for chats. */
+  entries: Record<Space, Line[]>;
+  /** Members with an older Octo: their Public files come from their own list (`others`). */
+  older: string[];
+  /** Files that belong on this device wait for free space. */
+  noSpace: Record<Space, boolean>;
   preview: Preview | null;
   /** A failed action or load; a device that merely does not answer shows in `links`, never here. */
   error: string | null;
@@ -54,21 +54,18 @@ interface FilesState {
   /** Returns the entries the server stored (fewer than `files` if some failed). `nodeId` = another device (a chat's attachments). */
   upload: (space: Space, dir: string, files: File[], nodeId?: string | null) => Promise<FileEntry[]>;
   mkdir: (space: Space, path: string) => Promise<void>;
-  rename: (space: Space, path: string, newPath: string) => Promise<void>;
-  remove: (space: Space, path: string) => Promise<void>;
   open: (space: Space, path: string) => Promise<void>;
-  /** Opens a file of a shared folder, or a shared file, under the path it is shown at. */
-  openShared: (share: ShareFileRef, path: string) => Promise<void>;
   /** Files of these spaces can be opened in other apps of this device. */
   otherApps: Record<Space, boolean>;
   loadOtherApps: () => Promise<void>;
   /** Asks for an app and opens the file in it. */
-  openInApp: (space: Space, path: string, share?: ShareFileRef) => Promise<void>;
+  openInApp: (space: Space, path: string) => Promise<void>;
   closePreview: () => void;
   /** The same space on the other devices (this device is `entries`). */
   others: Record<Space, Holder[]>;
-  /** `online: false` = not asked now (its last list is kept). */
-  loadOthers: (space: Space, devices: { id: string; name: string; online?: boolean }[]) => Promise<void>;
+  /** `online: false` = not asked now (its last list is kept). `listed`: its files are in this
+   * device's own list already, only whether it is there matters. */
+  loadOthers: (space: Space, devices: { id: string; name: string; online?: boolean; listed?: boolean }[]) => Promise<void>;
   /** Forgets that these devices did not answer: they are connecting again until the next load settles. */
   retry: (ids: string[]) => void;
   /** Has this device pull files that are only on other devices into the same folders; returns how many started. */
@@ -76,6 +73,8 @@ interface FilesState {
   /** False when any device could not delete it; the failure is in `error`. */
   removeEverywhere: (space: Space, e: SharedEntry) => Promise<boolean>;
   renameEverywhere: (space: Space, e: SharedEntry, newPath: string) => Promise<void>;
+  /** Removes the copies of a file or folder here; returns how many had to stay (null = failed). */
+  removeHere: (space: Space, e: SharedEntry) => Promise<number | null>;
   /** Has this device copy a Public file into Private (same folder); once it landed, removes every Public copy. */
   moveToPrivate: (e: SharedEntry) => Promise<void>;
   /** Follows a Public folder move on the server and reloads Public once it ended (whether Settings is open or not). */
@@ -94,6 +93,12 @@ const live = (e: SharedEntry) =>
     .filter((h) => !h.stale)
     .map((h) => h.id)
     .filter((id): id is string => id !== null);
+
+/** Holders that have to be told of every change. */
+const told = (e: SharedEntry) => e.on.filter((h) => !h.synced);
+/** This device's own list has it, so a change goes to every device through it. Only that list
+ *  gives a version, also to a file that is on no device now. */
+const listed = (e: SharedEntry) => e.here || !!e.version || e.on.some((h) => h.synced);
 
 async function selfId(): Promise<string> {
   const me = (await api.nodes()).find((n) => n.is_self);
@@ -160,8 +165,9 @@ export const useFilesStore = create<FilesState>((set, get) => {
 
   const load = async (space: Space) => {
     try {
-      const list = await api.filesOn(null, space);
-      set((s) => ({ entries: { ...s.entries, [space]: list } }));
+      const list = await api.spaceList(space);
+      set((s) => ({ entries: { ...s.entries, [space]: list.entries }, noSpace: { ...s.noSpace, [space]: list.no_space }, older: space === 'public' ? list.older : s.older }));
+      if (!list.available) throw new Error('Public folder is not available');
       if (loadFailed) set({ error: null });
       loadFailed = false;
     } catch (e) {
@@ -191,24 +197,23 @@ export const useFilesStore = create<FilesState>((set, get) => {
 
   /** Paths on their way to another app (a large Private file takes a while): a second tap waits. */
   const opening = new Set<string>();
-  const inApp = async (space: Space, path: string, share: ShareFileRef | undefined, choose: boolean) => {
+  const inApp = async (space: Space, path: string, choose: boolean) => {
     const key = `${space}/${path}`;
     if (opening.has(key)) return;
     opening.add(key);
     try {
-      await api.openWith({ space, path, share }, choose);
+      await api.openWith({ space, path }, choose);
     } finally {
       opening.delete(key);
     }
   };
 
   /** Shows a file of this device here, or in another app if Octo has no preview for it. */
-  const show = async (space: Space, path: string, share?: ShareFileRef) => {
+  const show = async (space: Space, path: string) => {
     if (get().otherApps[space] && !IMAGE_RE.test(path)) {
-      const start = share ? api.shareHead(share.id, share.fid, HEAD_BYTES) : api.fileHead(space, path, HEAD_BYTES);
-      if (isBinary(path, await start)) return inApp(space, path, share, false);
+      if (isBinary(path, await api.fileHead(space, path, HEAD_BYTES))) return inApp(space, path, false);
     }
-    await showBlob(space, path, () => (share ? api.shareContent(share.id, share.fid) : api.fileBlobOn(null, space, path)));
+    await showBlob(space, path, () => api.fileBlobOn(null, space, path));
   };
 
   const under = (p: string, path: string) => p === path || p.startsWith(path + '/');
@@ -226,6 +231,11 @@ export const useFilesStore = create<FilesState>((set, get) => {
   const dropOthers = (space: Space, path: string) => editOthers(space, (e) => (under(e.path, path) ? null : e));
   const renameOthers = (space: Space, from: string, to: string) =>
     editOthers(space, (e) => (under(e.path, from) ? { ...e, path: to + e.path.slice(from.length) } : e));
+
+  const deleteOn = async (space: Space, e: SharedEntry) => {
+    if (listed(e)) await api.spaceDelete(space, e.path, e.version ?? null);
+    for (const h of told(e)) await api.deleteFileOn(h.id, space, e.path);
+  };
 
   let watching = false;
   const watchMove = async () => {
@@ -251,6 +261,8 @@ export const useFilesStore = create<FilesState>((set, get) => {
 
   return {
     entries: { private: [], public: [] },
+    older: [],
+    noSpace: { private: false, public: false },
     preview: null,
     error: null,
     links: {},
@@ -287,20 +299,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
       await run(() => api.mkdirOn(null, space, path));
       await load(space);
     },
-    rename: async (space, path, newPath) => {
-      await run(() => api.renameFileOn(null, space, path, newPath));
-      await load(space);
-    },
-    remove: async (space, path) => {
-      await run(async () => {
-        await api.deleteFileOn(null, space, path);
-        const p = get().preview;
-        if (p && p.space === space && (p.path === path || p.path.startsWith(path + '/'))) setPreview(null);
-      });
-      await load(space);
-    },
     open: (space, path) => run(() => show(space, path)),
-    openShared: (share, path) => run(() => show('private', path, share)),
     otherApps: { private: false, public: false },
     loadOtherApps: async () => {
       try {
@@ -311,7 +310,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
         // not answered: keep what is known
       }
     },
-    openInApp: (space, path, share) => run(() => inApp(space, path, share, true)),
+    openInApp: (space, path) => run(() => inApp(space, path, true)),
     closePreview: () => setPreview(null),
     others: { private: [], public: [] },
     retry: (ids) => {
@@ -336,6 +335,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
           .map((d): Holder | null => {
             const kept = before.get(d.id);
             const cached = cache[d.id];
+            if (d.listed) return null;
             if (kept?.stale === 'offline' && back(d)) return { ...kept, stale: 'connecting' };
             return kept ?? (cached ? { id: d.id, name: d.name, entries: cached, stale: 'connecting' } : null);
           })
@@ -343,7 +343,8 @@ export const useFilesStore = create<FilesState>((set, get) => {
         const links: Record<string, DeviceLink> = {};
         for (const d of devices) {
           const link = s.links[d.id];
-          if (link?.state === 'offline' && back(d)) {
+          if (d.listed) links[d.id] = { name: d.name, state: d.online === false ? 'offline' : 'online' };
+          else if (link?.state === 'offline' && back(d)) {
             links[d.id] = { name: d.name, state: 'connecting', retried: true };
             again.push(d.id);
           } else links[d.id] = link ?? { name: d.name, state: d.online === false ? 'offline' : 'connecting' };
@@ -352,7 +353,8 @@ export const useFilesStore = create<FilesState>((set, get) => {
       });
       again.forEach(limitRetry);
       for (const k of [...misses.keys()]) if (!devices.some((d) => d.id === k)) misses.delete(k);
-      if (space === 'public') pruneCache(devices.map((d) => d.id));
+      const ask = devices.filter((d) => !d.listed);
+      if (space === 'public') pruneCache(ask.map((d) => d.id));
 
       const call = ++calls;
       for (const d of devices) latest.set(`${space}/${d.id}`, call);
@@ -394,7 +396,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
       };
 
       await Promise.all(
-        devices.map(async (d) => {
+        ask.map(async (d) => {
           if (d.online === false) return settle(d, undefined); // not asked
           let entries: FileEntry[] | null;
           pending.set(d.id, (pending.get(d.id) ?? 0) + 1);
@@ -414,7 +416,8 @@ export const useFilesStore = create<FilesState>((set, get) => {
         for (const e of items) {
           const from = live(e);
           if (e.here || e.kind !== 'file' || !from.length) continue;
-          await useTransfersStore.getState().start({ space, path: e.path, from }, e.size);
+          const version = e.version ?? undefined;
+          await useTransfersStore.getState().start({ space, path: e.path, from, version }, e.size);
           started++;
         }
       });
@@ -422,8 +425,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
     },
     removeEverywhere: async (space, e) => {
       const ok = await attempt(async () => {
-        if (e.here) await api.deleteFileOn(null, space, e.path);
-        for (const h of e.on) await api.deleteFileOn(h.id, space, e.path);
+        await deleteOn(space, e);
         const p = get().preview;
         if (p && p.space === space && (p.path === e.path || p.path.startsWith(e.path + '/'))) setPreview(null);
       });
@@ -433,11 +435,23 @@ export const useFilesStore = create<FilesState>((set, get) => {
     },
     renameEverywhere: async (space, e, newPath) => {
       await run(async () => {
-        if (e.here) await api.renameFileOn(null, space, e.path, newPath);
-        for (const h of e.on) await api.renameFileOn(h.id, space, e.path, newPath);
+        if (listed(e)) await api.spaceRename(space, e.path, e.version ?? null, newPath);
+        for (const h of told(e)) await api.renameFileOn(h.id, space, e.path, newPath);
       });
       renameOthers(space, e.path, newPath);
       await load(space);
+    },
+    removeHere: async (space, e) => {
+      let kept: number | null = null;
+      await run(async () => {
+        kept = await api.spaceRemove(space, e.path, e.version ?? null);
+      });
+      await load(space);
+      const p = get().preview;
+      if (p?.space === space && under(p.path, e.path) && !get().entries[space].some((x) => x.path === p.path && x.here !== false)) {
+        setPreview(null);
+      }
+      return kept;
     },
     moveToPrivate: async (e) => {
       const holders = live(e);
@@ -446,16 +460,16 @@ export const useFilesStore = create<FilesState>((set, get) => {
         // A file that is here is copied within this device.
         const from = e.here ? [await selfId()] : holders;
         const dir = parentOf(e.path);
-        const inDir = (await api.filesOn(null, 'private'))
+        const inDir = (await api.spaceList('private')).entries
           .filter((x) => parentOf(x.path) === dir)
           .map((x) => nameOf(x.path));
         const to = join(dir, uniqueName(nameOf(e.path), inDir));
-        const req = { space: 'public' as const, path: e.path, from, to_space: 'private' as const, to_path: to };
+        const version = e.version ?? undefined;
+        const req = { space: 'public' as const, path: e.path, from, version, to_space: 'private' as const, to_path: to };
         await useTransfersStore.getState().start(req, e.size, async () => {
           // Only once the private copy is stored.
           await run(async () => {
-            if (e.here) await api.deleteFileOn(null, 'public', e.path);
-            for (const h of e.on) await api.deleteFileOn(h.id, 'public', e.path);
+            await deleteOn('public', e);
             dropOthers('public', e.path);
           });
           await load('public');

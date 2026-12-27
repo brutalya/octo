@@ -1,31 +1,16 @@
 import { readAgentEvents, readTerminalEvents, type TerminalEvent } from './sse';
 import type {
-  ContextBreakdown, FilesRootCheck, FilesView, MoveStatus, PickedFolder,
+  ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
-  SessionSummary, SettingsView, SettingsPatch, Space, StorageView, Thread,
+  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
-import type { ShareDetails, ShareFile, ShareUnit, Ver } from './shares';
 import type { FetchRequest, TransferView } from './transfers';
 
-/** One vault a store keeps, as its index says (`ts` in ms). */
 export type RecoveryKey = { id: string; by: string; ts: number };
 export type PhraseMade = { by: string; ts: number };
-export type RestoreStatus = {
-  keeper: string;
-  owner: string;
-  state: 'running' | 'done' | 'cancelled' | 'failed';
-  files: number;
-  bytes: number;
-  files_done: number;
-  bytes_done: number;
-  restored: number;
-  skipped: number;
-  failed: number;
-  error: string | null;
-  status: number | null;
-};
-export type VaultSummary = { owner: string; name: string | null; ts: number; files: number; bytes: number; digest: string };
+/** Content no other device has: files, and earlier or deleted versions. */
+export type OnlyThere = { files: number; bytes: number; old: number };
 
 /** Names this window among the readers of a terminal. */
 const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -212,7 +197,7 @@ export const api = {
   pickFolder: async (): Promise<PickedFolder> =>
     (await request('/settings/files/pick', { method: 'POST' }, true)).json(),
   /** Opens a file of this device in another app; `choose` asks which one every time. */
-  openWith: async (file: { space: Space; path: string; share?: { id: string; fid: string } }, choose: boolean): Promise<void> => {
+  openWith: async (file: { space: Space; path: string }, choose: boolean): Promise<void> => {
     await request('/settings/files/open-with', jsonInit('POST', { ...file, choose }), true);
   },
   openPublicFolder: async (): Promise<void> => {
@@ -347,34 +332,57 @@ export const api = {
   setNodeStorage: async (id: string, on: boolean): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}/storage`, jsonInit('PATCH', { private: on }), true);
   },
-  storage: async (keeper: string): Promise<StorageView> =>
-    (await request(`/vault/${encodeURIComponent(keeper)}/storage`, undefined, true)).json(),
-  /** Files `owner` deleted or replaced that `keeper` still has. */
-  vaultRemoved: async (keeper: string, owner: string): Promise<{ path: string; blob: string }[]> => {
-    const v = (await (
-      await request(`/vault/${encodeURIComponent(keeper)}/removed?owner=${encodeURIComponent(owner)}`, undefined, true)
-    ).json()) as { files: { path: string; blob: string }[] };
-    return v.files;
+  /** Turns the Public storage of a device on or off; its files stay. */
+  setPublicStorage: async (id: string, on: boolean): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/storage`, jsonInit('PATCH', { public: on }), true);
   },
-  /** Deletes everything `keeper` stored; refused while its storage is on. */
-  deleteStored: async (keeper: string): Promise<void> => {
-    await request(`/vault/${encodeURIComponent(keeper)}/stored`, { method: 'DELETE' }, true);
+  publicStorage: async (id: string): Promise<PublicStorageView> =>
+    (await request(`/public/storage/${encodeURIComponent(id)}`, undefined, true)).json(),
+  // A space across the devices; `version` is the one shown (null for a folder): another one now is refused.
+  spaceList: async (space: Space): Promise<SpaceList> => (await request(`/spaces/${space}`, undefined, true)).json(),
+  spaceRename: async (space: Space, path: string, version: string | null, to: string): Promise<void> => {
+    await request(`/spaces/${space}/rename`, jsonInit('POST', { path, version, to }), true);
   },
-  /** The vaults store `keeper` holds that open with this network's key. */
-  vaultOwners: async (keeper: string): Promise<VaultSummary[]> => {
-    const v = (await (await request(`/vault/${encodeURIComponent(keeper)}`, undefined, true)).json()) as {
-      owners?: VaultSummary[];
-    };
-    return v.owners ?? [];
+  /** Deletes on every device; it can be restored for the period. */
+  spaceDelete: async (space: Space, path: string, version: string | null): Promise<void> => {
+    const v = version === null ? '' : `&version=${encodeURIComponent(version)}`;
+    await request(`/spaces/${space}?path=${encodeURIComponent(path)}${v}`, { method: 'DELETE' }, true);
+  },
+  /** Removes the copies here; returns how many stay, as no other device that is on has them. */
+  spaceRemove: async (space: Space, path: string, version: string | null): Promise<number> =>
+    ((await (await request(`/spaces/${space}/remove`, jsonInit('POST', { path, version }), true)).json()) as RemovedCopies).kept,
+  spaceDeleted: async (space: Space): Promise<DeletedFile[]> =>
+    (await request(`/spaces/${space}/deleted`, undefined, true)).json(),
+  spaceVersions: async (space: Space, path: string): Promise<FileVersion[]> =>
+    (await request(`/spaces/${space}/versions?path=${encodeURIComponent(path)}`, undefined, true)).json(),
+  /** Brings back deleted files, or an earlier version of the file at `onto`. */
+  spaceRestore: async (space: Space, versions: string[], onto?: { path: string; version: string }): Promise<void> => {
+    await request(`/spaces/${space}/restore`, jsonInit('POST', { versions, onto }), true);
+  },
+  /** Days deleted files and old versions are kept, on every device. */
+  publicPeriod: async (): Promise<number> =>
+    ((await (await request('/public/period', undefined, true)).json()) as { days: number }).days,
+  setPublicPeriod: async (days: number): Promise<void> => {
+    await request('/public/period', jsonInit('PUT', { days }), true);
+  },
+  /** How many deleted files and old versions a period of `days` takes at once. */
+  publicPeriodLoses: async (days: number): Promise<number> =>
+    ((await (await request(`/public/period/loses?days=${days}`, undefined, true)).json()) as { files: number }).files,
+  /** The Private storage of a device. */
+  storage: async (id: string): Promise<StorageView> => (await request(`/storage/${encodeURIComponent(id)}`, undefined, true)).json(),
+  /** What would be lost with everything a device stored. */
+  storedOnly: async (id: string): Promise<OnlyThere> =>
+    (await request(`/storage/${encodeURIComponent(id)}/only`, undefined, true)).json(),
+  /** Deletes everything a device stored; refused while its storage is on. */
+  deleteStored: async (id: string): Promise<void> => {
+    await request(`/storage/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);
   },
   /** `key`: the master key this device holds; `made`: who made the network's phrase and when,
    * known to every member, also before the key reaches this device. */
   recovery: async (): Promise<{ key: RecoveryKey | null; made: PhraseMade | null }> => (await request('/recovery', undefined, true)).json(),
   /** Joins this device to the network the recovery words belong to, through that relay. */
-  /** Returns the member it came in through. */
-  recoveryJoin: async (relayUrl: string, words: string): Promise<string> => {
-    const r = (await (await request('/recovery/join', jsonInit('POST', { relay_url: relayUrl, words }), true)).json()) as { via: string };
-    return r.via;
+  recoveryJoin: async (relayUrl: string, words: string): Promise<void> => {
+    await request('/recovery/join', jsonInit('POST', { relay_url: relayUrl, words }), true);
   },
   /** New words for the recovery phrase; nothing is saved until they come back to savePhrase. */
   draftPhrase: async (): Promise<string[]> => {
@@ -383,14 +391,6 @@ export const api = {
   },
   savePhrase: async (words: string, replace: boolean): Promise<void> => {
     await request(replace ? '/recovery/phrase/replace' : '/recovery/phrase', jsonInit('POST', { words }), true);
-  },
-  /** Copies `owner`'s vault on store `keeper` into Private here; runs in the background. */
-  restoreVault: async (keeper: string, owner: string): Promise<RestoreStatus> =>
-    (await request(`/vault/${encodeURIComponent(keeper)}/restore`, jsonInit('POST', { owner }), true)).json(),
-  /** The restore running here, or the last one; null before the first. */
-  restoreStatus: async (): Promise<RestoreStatus | null> => (await request('/vault/restore', undefined, true)).json(),
-  cancelRestore: async (): Promise<void> => {
-    await request('/vault/restore', { method: 'DELETE' }, true);
   },
   removeNode: async (id: string): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }, true);
@@ -445,72 +445,10 @@ export const api = {
   deleteFileOn: async (nodeId: string | null, space: Space, path: string): Promise<void> => {
     await requestAt(baseOf(nodeId), `/files/${space}?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
   },
-  /** Copies a Public file directly onto `nodeId` (null = this node) from a holder. */
-  publicFetchOn: async (nodeId: string | null, path: string, from: string[] = []): Promise<void> => {
-    await requestAt(baseOf(nodeId), '/files/public/fetch', jsonInit('POST', { path, from }));
+  /** Has `nodeId` (null = this node) fetch a file itself, from a holder. */
+  fetchOn: async (nodeId: string | null, space: Space, path: string, from: string[] = []): Promise<void> => {
+    await requestAt(baseOf(nodeId), `/files/${space}/fetch`, jsonInit('POST', { path, from }));
   },
-  // Shared Private folders and files: this device's own units, never routed to another device (except fetch on a chat node).
-  shares: async (): Promise<ShareUnit[]> => (await request('/shares', undefined, true)).json(),
-  /** Shares an existing Private folder or file in place (`from_path`). */
-  shareCreate: async (body: { from_path: string }): Promise<ShareUnit> =>
-    (await request('/shares', jsonInit('POST', body), true)).json(),
-  sharePatch: async (id: string, patch: { name?: string; autosync?: boolean; mount?: string }): Promise<ShareUnit> =>
-    (await request(`/shares/${id}`, jsonInit('PATCH', patch), true)).json(),
-  shareAddMember: async (id: string, nodeId: string): Promise<void> => {
-    await request(`/shares/${id}/members`, jsonInit('POST', { node_id: nodeId }), true);
-  },
-  shareRemoveMember: async (id: string, nodeId: string): Promise<void> => {
-    await request(`/shares/${id}/members/${encodeURIComponent(nodeId)}`, { method: 'DELETE' }, true);
-  },
-  shareLeave: async (id: string): Promise<void> => {
-    await request(`/shares/${id}/leave`, { method: 'POST' }, true);
-  },
-  shareFiles: async (id: string): Promise<ShareFile[]> => (await request(`/shares/${id}/files`, undefined, true)).json(),
-  shareDetails: async (id: string, fid: string): Promise<ShareDetails> =>
-    (await request(`/shares/${id}/files/${fid}`, undefined, true)).json(),
-  /** A new file in `dir`, or a new version when that path is a listed file. */
-  shareUpload: async (id: string, dir: string, file: File): Promise<void> => {
-    const form = new FormData();
-    form.append('file', file, file.name);
-    await request(`/shares/${id}/files?path=${encodeURIComponent(dir)}`, { method: 'POST', body: form }, true);
-  },
-  shareMkdir: async (id: string, path: string): Promise<void> => {
-    await request(`/shares/${id}/dir?path=${encodeURIComponent(path)}`, { method: 'POST' }, true);
-  },
-  shareRename: async (id: string, fid: string, path: string): Promise<void> => {
-    await request(`/shares/${id}/files/${fid}`, jsonInit('PATCH', { path }), true);
-  },
-  /** Deletes this device's copy only. */
-  shareDelete: async (id: string, fid: string): Promise<void> => {
-    await request(`/shares/${id}/files/${fid}`, { method: 'DELETE' }, true);
-  },
-  shareFetch: async (id: string, fid: string): Promise<void> => {
-    await request(`/shares/${id}/files/${fid}/fetch`, { method: 'POST' }, true);
-  },
-  /** Fetches a shared unit file onto `nodeId` (null = this node) directly from a holder. */
-  shareFetchOn: async (nodeId: string | null, id: string, fid: string): Promise<void> => {
-    await requestAt(baseOf(nodeId), `/shares/${id}/files/${fid}/fetch`, { method: 'POST' });
-  },
-  /** Brings every file under `path` that is not here; returns how many. */
-  shareFetchDir: async (id: string, path: string): Promise<number> => {
-    const r = await request(`/shares/${id}/fetch?path=${encodeURIComponent(path)}`, { method: 'POST' }, true);
-    return ((await r.json()) as { fetched: number }).fetched;
-  },
-  shareUpdate: async (id: string, fid: string, ver: Ver): Promise<void> => {
-    await request(`/shares/${id}/files/${fid}/update`, jsonInit('POST', { ver }), true);
-  },
-  shareKeep: async (id: string, fid: string, ver: Ver): Promise<void> => {
-    await request(`/shares/${id}/files/${fid}/keep`, jsonInit('POST', { ver }), true);
-  },
-  /** Save as copy; returns where the copy went. */
-  shareCopy: async (id: string, fid: string, ver: Ver): Promise<string> => {
-    const r = await request(`/shares/${id}/files/${fid}/copy`, jsonInit('POST', { ver }), true);
-    return ((await r.json()) as { path: string }).path;
-  },
-  shareHead: async (id: string, fid: string, n: number): Promise<Uint8Array> =>
-    head(await request(`/shares/${id}/files/${fid}/content`, undefined, true), n),
-  shareContent: async (id: string, fid: string): Promise<Blob> =>
-    (await request(`/shares/${id}/files/${fid}/content`, undefined, true)).blob(),
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { approval }))).json(),
   /** null model: the CLI's own default. */

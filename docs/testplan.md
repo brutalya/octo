@@ -1,6 +1,6 @@
 # Multi-device test plan
 
-Release acceptance for everything that involves more than one device: pairing, presence, access (Private, agents), Public files, Private shares, and how the web UI behaves on reload and when a device is offline. Run on one machine with `scripts/sandbox.sh` (a private relay plus N nodes on loopback, each with its own data dir, HOME and the fake agent CLI). Never point it at a real node or relay.
+Release acceptance for everything that involves more than one device: pairing, presence, access (Private, agents), Public and Private files, and how the web UI behaves on reload and when a device is offline. Run on one machine with `scripts/sandbox.sh` (a private relay plus N nodes on loopback, each with its own data dir, HOME and the fake agent CLI). Never point it at a real node or relay.
 
 ```sh
 scripts/sandbox.sh up /tmp/octo-sbx 3 7900   # relay :7900, nodes A :7901, B :7902, C :7903
@@ -26,8 +26,8 @@ API calls need `Authorization: Bearer $TOKEN_i`; a call to another device goes t
 | UI after reload: own chats and files visible | < 1 s |
 | UI after reload: cached remote sections visible | < 1 s, no empty state in between |
 | Public file added on A visible in B's Files | < 10 s after B's next refresh |
-| Share change on A (members, version, rename) in B's `/api/shares` | < 5 s while both online; < 10 s after B comes back |
-| Autosync brings a new shared file to B | < 5 s after the upload |
+| Private change on A (new file, version, rename) in B's `/api/spaces/private` | < 5 s while both online; < 10 s after B comes back |
+| Private file added on A complete on a storage device | < 5 s after a small upload |
 
 ## 1. First pairing (A hosts, B joins)
 
@@ -114,45 +114,48 @@ Continues from S1. On B create a Private and a Public thread, and a Private and 
 | F2 | Same path on A and B | Listed once, with both markers |
 | F3 | Get a file only on A to B | Arrives on B, same SHA-256; then listed on both |
 | F4 | 10 MB binary from A to B | Same SHA-256; transfer completes |
-| F5 | Delete on A | Gone from B's list after the next refresh, also from the browser cache |
+| F5 | Delete everywhere on A | Gone from B's list and folder within 10 s, also from the browser cache; listed in Recently deleted on both |
 | F6 | Stop A | A's files stay listed with the offline marker; opening one says "A is offline" |
 | F7 | Make a folder on A, refresh B | Folder listed |
 | F8 | Private files of B with A `public` | Never listed on A, not even in the cache |
-| F10 | Unshared Private files of B with A `full`, wait 70 s | Not copied to A (no whole-space Private sync); A's Private tab shows only A's own files and shares |
+| F10 | Private files of B with A `full`, wait 70 s | Listed on A as on B, content not copied to A until it Gets them |
 | F9 | Attach a file to a chat that runs on B | The agent on B can read it |
+| F11 | Get `n.txt` on B; a program changes it in B's folder | A's file has the new text < 15 s after the file is 2 s old; Previous versions on A offers the earlier one, Restore brings it to both |
+| F12 | A program renames a file, then a folder, in A's folder | Renamed on B, nothing left under the old name |
+| F13 | B offline; Delete everywhere on A; start B | The file leaves B's folder. The same, but B edits the file while offline: it comes back on A with B's text |
+| F14 | A and B both offline to each other edit one file | Both texts stay, one under the name with the device's name in it |
+| F15 | Remove from this device on B, file also on A; then on A | B: gone from the folder, listed as on A. A: refused with the reason (the last copy) |
+| F16 | Turn on Public storage on C | C gets all Public files, earlier versions and deleted files from now on; A off, B still Gets from C |
+| F17 | Move B's files folder away (an unplugged drive), wait 90 s, put it back | Nothing is deleted anywhere; B goes on |
+| F18 | Period to 7 days on A | Same value on B and C; a guest cannot change it |
+| F19 | C runs an older version | Its files are listed; nothing is deleted or renamed on it unless the user does that while it is online; after the update the same content at one path is one file, different content is kept twice |
+| F20 | `DELETE /api/files/public?path=link/x` where a program made `link` a link out of the folder; the same with `.octo-versions/<hash>` | 4xx, nothing outside the folder and no kept version is touched |
 
-## 7. Private shares
+## 7. Private files (one list) and storage
 
-Spec: `docs/private-folders.md`. Continues from S1 (A, B, C all `full`) unless stated. On A create Private `docs/a.txt`, `docs/sub/b.txt` (1 MB random) and `notes/n.txt`. `S` = `/api/shares/<U>`; `fid(x)` = `file_id` of `x` in `GET S/files`; `sha(n, x)` = SHA-256 of `GET S/files/<fid(x)>/content` on node n. Edit = upload to an existing path. Every expectation holds on all listed devices (pass rule).
+Spec: [files.md](files.md) "Private as built". A, B `full`; C and D without access, Private storage on for C (a phrase exists). `L(n)` = `GET /api/spaces/private` on n, `Get` = `POST /api/files/fetch`, `content` = `GET /api/files/private/content?path=`. Compare content by SHA-256.
 
 | ID | Steps | Expected |
 |---|---|---|
-| H1 | A: `POST /api/shares {from_path:"docs"}` -> U; `POST S/members {node_id:B}` | A: unit `folder`, mount `docs`, members [A, B]; `docs` no longer in `/api/files/private` but shown in place in the Private tree; B: same id, name, members, mount `docs` < 5 s. Adding an unknown or `public` node id: 4xx, nothing stored on either |
-| H2 | B: `GET S/files`; `GET .../content` of a.txt | All entries listed, `here: false`, holders [A], `online: true`; content 409; B's `<data>/private/shares/<U>/` holds `index.bin` only, no `blobs/` |
-| H3 | B: `POST S/files/<fid(a.txt)>/fetch`; then `POST S/fetch?path=sub` | `sha(B, a.txt)` = SHA-256 of the original; holders [A, B] on both; `{fetched: 1}` for `sub` |
-| H4 | B: `PATCH S {autosync:true}`; A uploads `docs/new.txt`, then edits a.txt | B fetches `new.txt` < 5 s; b.txt state unchanged; `sha(B, a.txt)` unchanged and file mtime unchanged (never replaced) |
-| H5 | Continues H3. A edits a.txt | `sha(B, a.txt)` unchanged; on B a.txt has `outdated {by: A, renamed: false}`; on A not outdated; `GET S/files/<fid>` lists both versions with their holders on both |
-| H6 | Continues H5. B: `POST .../update {ver}` | `sha(B)` = `sha(A)`; `outdated` cleared; holders of the new version [A, B] on both |
-| H7 | Continues H5 (fresh). B: `POST .../keep {ver}`; then A edits again | After keep: no marker, `sha(B)` unchanged; after the second edit the marker is back, for the newest version only |
-| H8 | Continues H5 (fresh). B: `POST .../copy {ver}` twice | Returns `docs/a (<A>).txt`, then `... (2)`; each is a new entry held by B with A's new SHA; B's a.txt unchanged; A lists both, not here |
-| H9 | Continues H3. A: `PATCH S/files/<fid(a.txt)> {path:"a2.txt"}`; B Apply (`update`), fresh run B Keep | B's file stays `a.txt` with `outdated {renamed: true, path: "a2.txt"}`; Apply renames it, SHA unchanged; Keep removes the marker until a later version. A renaming `sub` while not holding all of it: 409 |
-| H10 | Continues H4. B: `DELETE S/files/<fid(a.txt)>`; wait 70 s; then B Get | A's copy untouched; a.txt still listed on both, holders [A]; autosync does not fetch it back (skip); explicit Get brings it back and clears skip. A deletes a file only A holds: unlisted on A and B. A deletes a file B also holds: still listed, holders [B] |
-| H11 | File held only by A; stop A; B lists and Gets; start A | Listed on B with `online: false` (dimmed, A marked offline); Get 502 with a readable error; `online: true` < 10 s after A is back |
-| H12 | Continues H1. B: `POST S/members {node_id:C}`; stop B; C Gets `sub/b.txt` | Members [A, B, C] on all three < 5 s (A learns C from B); C lists all of A's files; the Get succeeds with B stopped (direct from A), same SHA; holders [A, C] on A, C, and on B after it starts |
-| H13 | Continues H12. Stop B; A edits a.txt, renames b.txt, uploads `x.txt`; start B | B shows the new versions, the rename and x.txt < 10 s after it is online, its own copies untouched |
-| H14 | Continues H12. A: `DELETE S/members/<C>`; A uploads `y.txt`; B Gets it | Members [A, B] on A and B; C: unit gone from `/api/shares`, files it held are in `/api/files/private` under `docs/` with the same SHA, others not; C: `GET /api/nodes/<A>/sync/shares/<U>/manifest` and `/blob/<hash>` 403; B gets y.txt (rotated key reached B). Rotation itself: `octo-server` test `removal_reaches_every_device_rotates_and_the_removed_keeps_its_files`. With C offline at removal: same result on C's next session |
-| H15 | Continues H12. C fetches x.txt only it holds; C: `POST S/leave` | 204; members [A, B] on A and B; C keeps its held files as Private; x.txt no longer listed on A and B |
-| H16 | Continues H12. A: B's trust to `public`; then A uploads `z.txt` and renames U | B removed from U on A and C < 5 s without a unit record from the user; B: `/api/shares` empty, held files kept as Private; B never receives z.txt, the new unit name or member list (B's API and `grep -r` of its data dir and log). Trust back to `full`: B is in no unit |
-| H17 | A: `POST /api/shares {from_path:"notes/n.txt"}`, add B; A edits n.txt; B Save as copy | Unit `file`, mount `notes` on A, top level on B; upload of another path or mkdir into it 4xx; the edit is a new version; the copy is an ordinary unshared Private file on B, not in `S/files` |
-| H18 | Continues H12. From B: `GET`/`POST /api/nodes/<A>/shares`, `.../shares/<U>/files`, `.../shares/<U>/members`; a full non-member: `GET /api/nodes/<A>/sync/shares/<U>/manifest` | All 403; nothing changes on A. Unknown unit id on the sync route: 404 |
-| H19 | Fresh sandbox: A, B `full`, C joins as `public`. A shares `docs` with B; A tries to add C; use all three UIs | Adding C 4xx; C: `/api/shares` empty, no `private/shares/<U>` dir, no unit or file name in its data dir, log, UI or browser `localStorage`. A's and B's `localStorage` hold no unit or file names either |
-| H20 | After H7, H10, H14: restart A, B, C and the relay | Same `/api/shares` (members, autosync, mount) and `S/files` (here, holders, outdated) as before; kept versions show no marker, skipped files are not fetched; C still out; a new change still propagates |
-| H21 | Names: `POST /api/shares {name}` and `PATCH S {name}` with `""`, `.`, `..`, `a/b`, `a\b`, a control char; `from_path` `../x` or absolute; upload `?path=../`; rename to `../x`; share a folder that contains or lies in a unit | All 4xx; nothing on disk, nothing sent. A received unsafe name (id used instead): `octo-core` test `unsafe_unit_names_never_become_paths` |
-| H22 | `OCTO_BIN=<v0.2.17 build> sandbox up`, pair A and B `full`, Private files on both (old sync); restart both with the current build | `/api/files/private` on each identical to before (paths, SHA-256); no units; `GET /api/sync/private/manifest` 404 locally and through `/api/nodes/<id>/`; a new Private file on A is not on B after 70 s; "Mine" matches `full`. Only A upgraded: B's old pulls get 404, no crash, nothing deleted on either |
-| H23 | UI on A: Share on `docs`, check B; on B open the Private tab | Dialog offers only Mine devices; share icon with members on hover on both; unchecking B asks "Remove B from this folder" |
-| H24 | UI on B: unit menu and rows | Files not here dimmed with holders (offline marked); Get / Get all / Upload here / Auto-sync work as in H3, H4; shared files not offered as chat attachments |
-| H25 | UI on B after H5 and H9 | "newer on A" with Update / Keep mine / Save as copy; "renamed on A" with Apply / Keep; Versions lists holders per version; Delete confirms "Removes the copy on this device" (or "No other device has this file"); Leave confirms first |
-| H26 | Mobile width (390 px) for H23-H25 | Usable, no overflow |
+| H1 | A uploads Private `docs/a.txt` and a 10 MB file | L(B) lists both < 5 s, on A, not here; content 409 or 404 on B until it Gets them, then the same SHA; L shows both holders on A and B |
+| H2 | The same for D (no access, no storage) and C (storage) | L(C), L(D) list only their own; `GET /api/nodes/<A>/files/private`, `.../spaces/private`, `.../sync/private-store/state` and Get from D are refused; no file name or text of A in C's or D's data dir, log, UI or `localStorage` (`grep -r`) |
+| H3 | A adds a file and goes off as soon as `GET /api/storage/<C>` on A says `done == total`; B Gets it | B gets it from C, same SHA |
+| H4 | Storage on C and D; C off; A adds a file, A off, C on; B Gets with D off | C gets the file through a device with access or, once B has done a round, from D; B gets it |
+| H5 | A edits `docs/a.txt` twice; B opens Previous versions and restores the first | Both devices show the first text; the others stay in Previous versions |
+| H6 | B off; A Deletes everywhere; B on | Gone on B, in Recently deleted on both; Restore on B brings it back on both. The same, but B edited it while off: it comes back with B's text |
+| H7 | Remove from this device on A with the only other copy on B, then on B | A: removed; B: refused (the last copy), unless C stores it |
+| H8 | Turn C's storage off; A off; B Gets a file only C and A have | Listed, and B gets it. `GET /api/storage/<C>/only` names what only C has; `DELETE /api/storage/<C>` empties it, 409 while storage is on |
+| H9 | Take access from B; then give it again | B: L empty of the others' files, its own stay; nothing new reaches it. With access again both lists are equal |
+| H10 | Give C access, then take it with storage on | C lists and opens everything; afterwards it keeps listing what it had then (rule 5: access changes delete nothing) and hears of nothing new, and what it had is sealed in its store (H3 works) |
+| H11 | Older data: start with v0.2.27 (`OCTO_BIN`), A and B `full`, Private files, a shared folder and a shared file, C with a vault; then this build on all | Every Private and shared file is in L of A and B with the same SHA, without a question; C's `<data>/vault` unchanged (file list and SHA), and H3 works with new uploads |
+| H12 | Kill A with `SIGKILL` at random moments of the first start of H11, five times | Nothing missing in the end, nothing twice |
+| H13 | Fill C's disk to the reserve (or `OCTO` data dir on a small loop device) | The card says no space left; it goes on once there is room |
+| H14 | A new device joins with the recovery phrase through C, A and B off | Lists everything and Gets it from C |
+| H15 | Restart all nodes and the relay after H5 to H10 | Same lists, versions and storage state |
+| H16 | Turn on Auto-sync Private on B; add, edit and delete files on A; the same with A off and only C on | Everything comes to B by itself < 30 s, also from C; Public auto-sync of B is unchanged; C and D (switch on or off) get no names |
+| H17 | Remove a file from B while auto-sync is on; edit it on A; restart B | It does not come back to B, also not its new version; a Get brings it |
+| H18 | Turn it off on B; add a file on A | What was there stays, the new file is only listed |
+| H19 | B's data dir on a small tmpfs, auto-sync on, a file on A that does not fit and one that does | The small one comes; the header says "No space left"; with room again the other comes and the text goes back |
 
 ## 8. Web UI (Playwright, desktop and mobile viewports)
 
@@ -163,7 +166,7 @@ Spec: `docs/private-folders.md`. Continues from S1 (A, B, C all `full`) unless s
 | U3 | Reload while the remembered device is offline | The center shows something useful (not an empty "Start a thread" while chats exist) |
 | U4 | Pair A and B entirely through the UI (Add device, Join a network, SAS card on both) | Same result as P1; both UIs show the other device without a reload |
 | U5 | UI pairing where one side fails | The failing side shows an error; the other side does not show a new device |
-| U6 | Settings, Network: open a device row (it opens in place), change Private access (on and off both ask) and the run agents switch, reload. Device page, Private storage: turn on (needed and free space shown), watch the uploads, restore, turn off, delete the stored files | Values persist and match the API; turning off keeps what is stored; the delete question names what only that device has |
+| U6 | Settings, Network: open a device row (it opens in place), change Private access (on and off both ask) and the run agents switch, reload. Device page, Private storage: turn on (needed and free space shown), watch the upload, turn off, delete the stored files | Values persist and match the API; turning off keeps what is stored; the delete question names what only that device has |
 | U7 | Files panel with A, B, C and one of them offline | One Public list, markers per device, "… is offline · Reconnect" line; "Connecting to …" while it is tried |
 | U8 | Mobile width (390 px) for U1, U2, U7 | Usable, no overflow |
 

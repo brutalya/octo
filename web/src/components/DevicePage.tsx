@@ -36,7 +36,7 @@ export function tabsOf(n: NodeInfo, allowed: boolean): ('overview' | 'chats')[] 
 
 /** One device: how it is reached, and a tab per thing it offers. */
 /** `seq` changes when the page is opened again, so what it shows is fetched afresh. */
-export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: DeviceTab; keeper?: boolean; seq?: number }) {
+export function DevicePage({ n, tab, seq = 0 }: { n: NodeInfo; tab: DeviceTab; seq?: number }) {
   const { allowed } = useDeviceChats();
   // What this device may do there can change on the other side: ask on open and while open.
   useEffect(() => {
@@ -53,12 +53,12 @@ export function DevicePage({ n, tab, keeper, seq = 0 }: { n: NodeInfo; tab: Devi
 
   return (
     <DeviceTabs name={n.name} how={how} tabs={tabs} tab={tab} ways={ways}>
-      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} keeper={keeper} way={bestWay(ways)} /> : <Chats n={n} />)}
+      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} way={bestWay(ways)} /> : <Chats n={n} />)}
     </DeviceTabs>
   );
 }
 
-function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: SshDevice }) {
+function Overview({ n, way }: { n: NodeInfo; way?: SshDevice }) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [relay, setRelay] = useState<RelayStatus | null>(null);
   const [guest, setGuest] = useState<boolean | null>(null);
@@ -139,9 +139,7 @@ function Overview({ n, keeper, way }: { n: NodeInfo; keeper?: boolean; way?: Ssh
         </Row>
         {!n.is_self && <SshAccess n={n} />}
       </section>
-      {!n.is_self && guest === false && (
-        <StorageCard n={n} selfId={self?.node_id ?? ''} selfName={selfName} keeper={keeper} />
-      )}
+      {guest === false && <StorageCard n={n} selfName={selfName} />}
       {way && <WebPorts key={`${way.key} ${formatAddress(way.host)}`} d={way} />}
     </>
   );

@@ -1,21 +1,30 @@
+pub mod any_space;
+mod changes;
 pub mod engine;
+mod move_in;
+pub mod net_settings;
 pub mod path;
 pub mod private;
+pub mod private_space;
 pub mod public;
 pub mod root;
+pub mod sealed;
+mod sealed_moves;
+pub mod space;
 
 use crate::crypto::{CryptoError, Key};
-use crate::shares::{ShareError, Shares};
 use crate::storage::Space;
+use any_space::AnySpace;
 use path::PathError;
-use private::{BlobReader, PrivateFiles};
+use private::BlobReader;
+use private_space::PrivateSpace;
 use public::PublicFiles;
 use serde::Serialize;
-use std::io::{Seek, SeekFrom};
+use space::Space as PublicSpace;
+use std::io::{Read as _, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
-use tokio::sync::watch;
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, TS)]
@@ -46,13 +55,6 @@ pub struct OpenFile {
     /// The byte that `reader` begins at.
     pub start: u64,
     pub reader: BlobReader,
-}
-
-/// A Private entry with the BLAKE2s-256 hex of its plaintext (empty for a directory).
-#[derive(Debug, Clone)]
-pub struct HashedEntry {
-    pub entry: FileEntry,
-    pub hash: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +91,17 @@ pub enum FilesError {
     /// The chosen files folder is missing (an unplugged drive): nothing is created instead.
     #[error("Public folder is not available")]
     Unavailable,
+    /// Not the version the user saw.
+    #[error("the file changed meanwhile")]
+    Changed,
+    /// The content is not here yet, or another device relies on this copy.
+    #[error("the file is in use, try again")]
+    Busy,
+    /// In the list, but only other devices have the content.
+    #[error("the file is not on this device")]
+    NotHere,
+    #[error("this device keeps every Public file")]
+    KeepsAll,
 }
 
 /// Kept free on the target disk besides what a file needs (`Files::ensure_space`).
@@ -148,10 +161,9 @@ pub struct Files {
     private_root: PathBuf,
     key_path: PathBuf,
     /// Opened (and the key created) on first use.
-    private: Mutex<Option<Arc<PrivateFiles>>>,
-    private_changed: watch::Sender<()>,
-    shares: Mutex<Option<Arc<Shares>>>,
+    private: Mutex<Option<Arc<PrivateSpace>>>,
     node_id: String,
+    space: PublicSpace,
 }
 
 impl Files {
@@ -173,9 +185,8 @@ impl Files {
             private_root: data_dir.join("private"),
             key_path: data_dir.join("keys").join("private.key"),
             private: Mutex::new(None),
-            private_changed: watch::Sender::new(()),
-            shares: Mutex::new(None),
             node_id: node_id.into(),
+            space: PublicSpace::new(data_dir, node_id),
         }
     }
 
@@ -214,9 +225,76 @@ impl Files {
         self.public().root().to_path_buf()
     }
 
-    /// Points the Public space at `next` from the next operation on.
-    pub fn set_public(&self, next: PublicFiles) {
-        *self.public.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    /// Points the Public space at `next`, chosen by the user, from the next operation on.
+    /// `moved`: the files went along, some under other names; else the old folder keeps them
+    /// and `next` starts with what is in it.
+    pub fn set_public(
+        &self,
+        next: PublicFiles,
+        moved: Option<&root::Renamed>,
+    ) -> Result<(), FilesError> {
+        let was = self.public_moving.swap(true, Ordering::SeqCst); // stops a scan
+        let gate = self.public_gate.write().unwrap_or_else(|e| e.into_inner());
+        let stood_in = self.public().is_stand_in();
+        let next = Arc::new(next);
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        // what is known is about the chosen folder, not about the one that stood in for it
+        let r = self.space.adopt(&next, moved.filter(|_| !stood_in));
+        self.public_moving.store(was, Ordering::SeqCst);
+        drop(gate);
+        r
+    }
+
+    /// The chosen folder is back in place of the stand-in.
+    pub fn public_is_back(&self, back: PublicFiles) {
+        let _gate = self.public_gate.write().unwrap_or_else(|e| e.into_inner());
+        *self.public.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(back);
+    }
+
+    /// Whether Octo's own folder stands in for the chosen one.
+    pub fn public_stands_in(&self) -> bool {
+        self.public().is_stand_in()
+    }
+
+    /// What the file engine knows about Public, to read.
+    pub fn public_read<T>(
+        &self,
+        f: impl FnOnce(&PublicSpace, &PublicFiles) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        f(&self.space, &self.public())
+    }
+
+    /// A change of Public through the file engine; refused while a move runs.
+    pub fn public_do<T>(
+        &self,
+        f: impl FnOnce(&PublicSpace, &PublicFiles) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        let (_gate, public) = self.public_change()?;
+        f(&self.space, &public)
+    }
+
+    /// As [`Self::public_do`], for something at a path: what a program put there a moment ago
+    /// is looked for first if Octo does not know it.
+    pub fn public_at<T>(
+        &self,
+        f: impl Fn(&PublicSpace, &PublicFiles) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        self.public_do(|s, d| match f(s, d) {
+            Err(FilesError::NotFound) => {
+                s.scan(d, true, &|| self.public_moving())?;
+                f(s, d)
+            }
+            r => r,
+        })
+    }
+
+    /// Looks for what programs changed in Public (see [`PublicSpace::scan`]).
+    pub fn public_scan(&self) -> Result<space::Scanned, FilesError> {
+        self.public_do(|s, d| s.scan(d, false, &|| self.public_moving()))
+    }
+
+    pub fn public_space(&self) -> &PublicSpace {
+        &self.space
     }
 
     /// The node id given at open (stamps share records; must be the network node id).
@@ -224,42 +302,66 @@ impl Files {
         &self.node_id
     }
 
-    fn private(&self) -> Result<Arc<PrivateFiles>, FilesError> {
+    /// The Private list of this device's network, as the file engine knows it. What was here
+    /// before it is taken over on the first use.
+    pub fn private(&self) -> Result<Arc<PrivateSpace>, FilesError> {
         let mut slot = self.private.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = slot.as_ref() {
             return Ok(p.clone());
         }
-        let key = Key::load_or_create(&self.key_path)?;
-        let told = self.private_changed.clone();
-        let p = Arc::new(PrivateFiles::open_telling(&self.private_root, key, told)?);
+        let key = || Key::load_or_create(&self.key_path);
+        let p = PrivateSpace::open(&self.private_root.join("space"), key()?, &self.node_id)?;
+        move_in::move_in(&p, &self.private_root, &key()?, &self.node_id);
+        let p = Arc::new(p);
         *slot = Some(p.clone());
         Ok(p)
     }
 
-    /// Changes after every change of Private, whoever makes it.
-    pub fn private_changes(&self) -> watch::Receiver<()> {
-        self.private_changed.subscribe()
+    /// Runs `f` on a space. `change`: refused while the Public folder moves, and what a program
+    /// put there a moment ago is looked for (as [`Self::public_at`]).
+    pub fn on<T>(
+        &self,
+        space: Space,
+        change: bool,
+        f: impl Fn(&AnySpace) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        match (space, change) {
+            (Space::Private, _) => f(&AnySpace::Private(&*self.private()?)),
+            (Space::Public, true) => self.public_at(|s, d| f(&AnySpace::Public(s, d))),
+            (Space::Public, false) => self.public_read(|s, d| f(&AnySpace::Public(s, d))),
+        }
     }
 
-    /// The Private entries with their content hashes (see [`PrivateFiles::hashed`]).
-    pub fn private_hashed(&self) -> Result<Vec<HashedEntry>, FilesError> {
-        self.private()?.hashed()
+    /// Reads a file for a model. The only way Private reaches one: `reader` says which, and
+    /// [`crate::policy::check_model_read`] decides.
+    pub fn read_for_model(
+        &self,
+        reader: &crate::policy::ModelReader,
+        space: Space,
+        path: &str,
+    ) -> Result<Vec<u8>, crate::error::CoreError> {
+        crate::policy::check_model_read(reader, space)?;
+        Ok(self.read(space, path)?)
     }
 
+    /// Files and folders whose content is on this device.
     pub fn list(&self, space: Space) -> Result<Vec<FileEntry>, FilesError> {
         match space {
             Space::Public => self.public().list(),
-            Space::Private => self.private()?.list(),
+            Space::Private => Ok(self
+                .private()?
+                .list()?
+                .into_iter()
+                .filter(|l| l.here)
+                .map(entry)
+                .collect()),
         }
     }
 
     pub fn write(&self, space: Space, path: &str, data: &[u8]) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.write(path, data)
-            }
-            Space::Private => self.private()?.write(path, data),
+            Space::Public => self.write_from(space, path, &mut &data[..]),
+            Space::Private => self.write_from(space, path, &mut &data[..]),
         }
     }
 
@@ -271,8 +373,8 @@ impl Files {
         src: &mut dyn std::io::Read,
     ) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => self.public_stream(src, |public, src| public.write_from(path, src)),
-            Space::Private => self.private()?.write_from(path, src),
+            Space::Public => self.public_stream(path, src, false),
+            Space::Private => self.private()?.write(path, src, false).map(entry),
         }
     }
 
@@ -281,17 +383,18 @@ impl Files {
     /// slow upload, and ends with `Moving` (its temp file removed).
     fn public_stream(
         &self,
+        path: &str,
         src: &mut dyn std::io::Read,
-        write: impl FnOnce(&PublicFiles, &mut dyn std::io::Read) -> Result<FileEntry, FilesError>,
+        new: bool,
     ) -> Result<FileEntry, FilesError> {
         let (_gate, public) = self.public_change()?;
         let mut src = Frozen {
             inner: src,
             moving: &self.public_moving,
         };
-        match write(&public, &mut src) {
+        match self.space.write(&public, path, &mut src, new) {
             Err(_) if self.public_moving() => Err(FilesError::Moving),
-            r => r,
+            r => r.map(entry),
         }
     }
 
@@ -304,26 +407,22 @@ impl Files {
         src: &mut dyn std::io::Read,
     ) -> Result<FileEntry, FilesError> {
         match space {
-            Space::Public => {
-                self.public_stream(src, |public, src| public.write_new_from(path, src))
-            }
-            Space::Private => self.private()?.write_new_from(path, src),
+            Space::Public => self.public_stream(path, src, true),
+            Space::Private => self.private()?.write(path, src, true).map(entry),
         }
-    }
-
-    /// A new Private file whose content must hash to `hash`; nothing is kept otherwise.
-    pub fn write_private_checked(
-        &self,
-        path: &str,
-        src: &mut dyn std::io::Read,
-        hash: &str,
-    ) -> Result<FileEntry, FilesError> {
-        self.private()?.write_new_checked(path, src, hash)
     }
 
     /// Where the Public file `path` is on disk.
     pub fn public_path(&self, path: &str) -> Result<PathBuf, FilesError> {
-        self.public().file_path(path)
+        self.public().file_path(&self.local(path))
+    }
+
+    /// The path on the disk of the Public file at `path` of the list: the same unless this
+    /// system does not take that name.
+    fn local(&self, path: &str) -> String {
+        let norm = path::normalize(path).unwrap_or_default();
+        let known = self.space.local(&self.public(), &norm);
+        known.ok().flatten().unwrap_or_else(|| path.into())
     }
 
     /// The size and a reader of `path`; private files are decrypted as they are read.
@@ -341,14 +440,14 @@ impl Files {
         start: impl Fn(u64, &str) -> u64,
     ) -> Result<OpenFile, FilesError> {
         let (size, version, start, reader): (_, _, _, BlobReader) = match space {
+            Space::Private => return self.private()?.open_from(path, start),
             Space::Public => {
-                let (size, version, mut f) = self.public().open_version(path)?;
+                let (size, version, mut f) = self.public().open_version(&self.local(path))?;
                 let start = start(size, &version).min(size);
                 f.seek(SeekFrom::Start(start))?;
                 let r = Box::new(std::io::BufReader::with_capacity(128 * 1024, f));
                 (size, version, start, r)
             }
-            Space::Private => self.private()?.open_version(path, start)?,
         };
         Ok(OpenFile {
             size,
@@ -391,7 +490,7 @@ impl Files {
     /// File size (plaintext for private files) without reading the content.
     pub fn size(&self, space: Space, path: &str) -> Result<u64, FilesError> {
         match space {
-            Space::Public => self.public().size(path),
+            Space::Public => self.public().size(&self.local(path)),
             Space::Private => self.private()?.size(path),
         }
     }
@@ -399,62 +498,47 @@ impl Files {
     /// Private files are decrypted in memory only.
     pub fn read(&self, space: Space, path: &str) -> Result<Vec<u8>, FilesError> {
         match space {
-            Space::Public => self.public().read(path),
-            Space::Private => self.private()?.read(path),
+            Space::Public => self.public().read(&self.local(path)),
+            Space::Private => {
+                let mut o = self.private()?.open_from(path, |_, _| 0)?;
+                let mut out = Vec::with_capacity(usize::try_from(o.size).unwrap_or(0));
+                o.reader
+                    .read_to_end(&mut out)
+                    .map_err(private::stream_err)?;
+                Ok(out)
+            }
         }
-    }
-
-    /// The share units of this device (opened on first use, with the private store).
-    pub fn shares(&self) -> Result<Arc<Shares>, FilesError> {
-        let mut slot = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = slot.as_ref() {
-            return Ok(s.clone());
-        }
-        let private = self.private()?;
-        let key = Key::load_or_create(&self.key_path)?;
-        let s = Shares::open(
-            &self.private_root.join("shares"),
-            key,
-            &self.node_id,
-            private,
-        )
-        .map_err(|e| match e {
-            ShareError::Files(f) => f,
-            _ => FilesError::Corrupt,
-        })?;
-        let s = Arc::new(s);
-        *slot = Some(s.clone());
-        Ok(s)
     }
 
     pub fn mkdir(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.mkdir(path)
-            }
+            Space::Public => self.public_do(|s, d| s.mkdir(d, path)),
             Space::Private => self.private()?.mkdir(path),
         }
     }
 
     pub fn rename(&self, space: Space, from: &str, to: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.rename(from, to)
-            }
-            Space::Private => self.private()?.rename(from, to),
+            Space::Public => self.public_at(|s, d| s.rename(d, from, None, to)),
+            Space::Private => self.private()?.rename(from, None, to),
         }
     }
 
     pub fn delete(&self, space: Space, path: &str) -> Result<(), FilesError> {
         match space {
-            Space::Public => {
-                let (_gate, public) = self.public_change()?;
-                public.delete(path)
-            }
-            Space::Private => self.private()?.delete(path),
+            // a folder only when it is empty, as ever for callers that show no version
+            Space::Public => self.public_at(|s, d| s.delete_empty(d, path)),
+            Space::Private => self.private()?.delete_empty(path),
         }
+    }
+}
+
+fn entry(l: space::Line) -> FileEntry {
+    FileEntry {
+        path: l.path,
+        kind: l.kind,
+        size: l.size,
+        modified: l.modified,
     }
 }
 

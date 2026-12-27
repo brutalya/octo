@@ -5,7 +5,6 @@ use super::{CHUNK_TIMEOUT, Cmd, HEAD_TIMEOUT, Link, Shared};
 use crate::bridge;
 use crate::tunnel::{Framed, ReqHead, RespHead};
 use octo_core::files::{FileEntry, FilesError};
-use octo_core::shares::ShareError;
 use octo_core::storage::Space;
 use octo_net::identity::NodeId;
 use std::sync::Arc;
@@ -47,12 +46,18 @@ pub(crate) enum PullError {
     Changed,
     Cancelled,
     Files(FilesError),
-    /// A share blob that did not unseal or verify, or could not be stored.
-    Share(ShareError),
     Internal,
 }
 
 impl PullError {
+    /// What the holder has is damaged: another one may have a good copy.
+    pub(super) fn is_bad_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::Files(FilesError::Crypto(_) | FilesError::HashMismatch)
+        )
+    }
+
     /// What the UI shows, naming the holder.
     pub fn reason(&self, name: &str) -> String {
         match self {
@@ -70,7 +75,6 @@ impl PullError {
             }
             Self::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
             Self::Files(e) => format!("saving failed: {e}"),
-            Self::Share(e) => format!("the file from {name} was refused: {e}"),
             Self::Internal => "internal error".into(),
         }
     }
@@ -225,7 +229,7 @@ async fn ask_rest(
 /// [`pull_stream`] that goes on where it stopped when the holder is back within `wait`.
 /// `sink` keeps what it has and waits for the rest, unless
 /// `frozen` (the store is needed for something else). Not after a restart of this app.
-async fn pull_resuming<T: Send + 'static>(
+pub(super) async fn pull_resuming<T: Send + 'static>(
     sh: &Arc<Shared>,
     peer: NodeId,
     uri: &str,
@@ -328,20 +332,36 @@ async fn pull_resuming<T: Send + 'static>(
     }
 }
 
+/// A file on this device to copy.
+pub(crate) enum Local {
+    File(Space, String),
+    /// Content of a space, by hash.
+    Content(Space, String),
+}
+
 /// Copies a file this device holds into `to_space`/`to_path` (Move to Private of a file
 /// that is here), streamed with progress and cancellation like a pull.
 pub(crate) async fn copy_local(
     sh: &Arc<Shared>,
-    (space, path): (Space, &str),
+    from: Local,
     (to_space, to_path): (Space, &str),
     progress: &Arc<Progress>,
     cancel: watch::Receiver<bool>,
-) -> Result<FileEntry, PullError> {
+) -> Result<(), PullError> {
     let files = sh.hub.files().clone();
-    let (src, dest) = (path.to_string(), to_path.to_string());
+    let dest = to_path.to_string();
     let progress = progress.clone();
     tokio::task::spawn_blocking(move || {
-        let (size, inner) = files.open_read(space, &src).map_err(|e| match e {
+        let open = || -> Result<(u64, octo_core::files::private::BlobReader), FilesError> {
+            match &from {
+                Local::File(space, path) => files.open_read(*space, path),
+                Local::Content(space, hash) => files.on(*space, false, |s| {
+                    let (size, _, r) = s.content(hash, 0)?;
+                    Ok((size, r))
+                }),
+            }
+        };
+        let (size, inner) = open().map_err(|e| match e {
             FilesError::NotFound => PullError::Refused {
                 status: 404,
                 msg: None,
@@ -359,6 +379,7 @@ pub(crate) async fn copy_local(
         };
         files
             .write_new_from(to_space, &dest, &mut reader)
+            .map(|_| ())
             .map_err(|e| match *cancel.borrow() {
                 true => PullError::Cancelled,
                 false => PullError::Files(e),

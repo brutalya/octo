@@ -4,6 +4,7 @@ import { errMsg } from '../lib/format';
 import { useFilesStore } from '../stores/files';
 import type { FilesRootCheck, FilesView } from '../api/types';
 import { useBack } from '../lib/back';
+import { KeepPeriod } from './KeepPeriod';
 
 const card = 'flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-4';
 const btn =
@@ -233,6 +234,7 @@ export function Files() {
               Seen by every device in the network and by agents in Public chats.
             </span>
           </section>
+          <KeepPeriod />
           <section className={card}>
             <h3 className="text-sm font-semibold text-slate-800">Private files</h3>
             <span className="text-xs text-slate-500">

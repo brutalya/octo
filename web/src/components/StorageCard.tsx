@@ -1,36 +1,83 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Lock } from 'lucide-react';
 import { api } from '../api/client';
-import type { VaultSummary } from '../api/client';
-import type { NodeInfo, StorageView } from '../api/types';
+import type { OnlyThere } from '../api/client';
+import type { NodeInfo, PublicStorageView, StorageView, WaitReason } from '../api/types';
 import { btn, card } from '../lib/cardStyles';
 import { errMsg } from '../lib/format';
-import { lossOf, privateSize, type Loss } from '../lib/storage';
 import { useNodesStore } from '../stores/nodes';
+import { Bar } from './Bar';
 import { Row } from './Card';
 import { Confirm, list } from './DeviceControls';
+import { PublicStorage } from './PublicStorage';
 import { RecoveryPhrase } from './RecoveryPhrase';
-import { StoreCopies } from './StoreCopies';
 import { fmtBytes } from './Transfers';
 
 const POLL_MS = 3000;
 const text = 'text-[13px] leading-relaxed text-slate-700';
 
-type Ask = { kind: 'delete'; loss: Loss } | { kind: 'update' } | { kind: 'phrase'; words: string[] };
+const waits: Record<WaitReason, string> = {
+  offline: 'waiting, offline',
+  no_space: 'waiting, no space left',
+  not_ready: 'waiting',
+  old_version: 'waiting, older Octo there',
+  no_phrase: 'waiting, no recovery phrase',
+  error: 'waiting, trying again',
+};
 
-/** The Private storage of another device: turn it on or off, how far every device's upload is,
- * restore, and deleting what is stored once it is off. For a device with Private access. */
-export function StorageCard({ n, selfId, selfName, keeper }: {
+type Ask = { kind: 'delete'; loss: OnlyThere } | { kind: 'update' } | { kind: 'phrase'; words: string[] };
+
+interface Props {
   n: NodeInfo;
-  selfId: string;
   selfName: string;
-  /** Seen to hold copies, though not (yet) known here as storage. */
-  keeper?: boolean;
-}) {
+}
+
+/** What a device keeps for the others: every Public file, and (another device) every Private one,
+ * encrypted. */
+export function StorageCard(p: Props) {
+  const id = p.n.node_id;
+  const [open, setOpen] = useState<PublicStorageView | null>(null);
+  /** The Private part as it was last seen; null until it answered. */
+  const [sealed, setSealed] = useState<{ free: number | null } | null>(null);
+  const live = useRef(true);
+  // Only the newest answer counts, as below.
+  const asked = useRef(0);
+  const load = useCallback(async () => {
+    const at = ++asked.current;
+    const v = await api.publicStorage(id).catch(() => null);
+    if (v && live.current && at === asked.current) setOpen(v);
+  }, [id]);
+  useEffect(() => {
+    live.current = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      await load();
+      if (live.current) timer = setTimeout(() => void poll(), POLL_MS);
+    };
+    void poll();
+    return () => {
+      live.current = false;
+      clearTimeout(timer);
+    };
+  }, [load]);
+  const free = open?.free ?? sealed?.free ?? null;
+  return (
+    <section aria-label="Storage" hidden={!open && !sealed} className={open || sealed ? card : undefined}>
+      <h2 className="font-semibold text-slate-800">Storage</h2>
+      {free !== null && <Row label="Free">{fmtBytes(free)}</Row>}
+      {open && <PublicStorage id={id} name={p.n.name} view={open} onChanged={load} />}
+      {open && sealed && <hr className="border-slate-200" />}
+      {!p.n.is_self && <PrivateStorage {...p} onSeen={setSealed} />}
+    </section>
+  );
+}
+
+/** The Private storage of another device: turn it on or off, how far the upload is, and deleting
+ * what is stored once it is off. For a device with Private access. */
+function PrivateStorage({ n, selfName, onSeen }: Props & { onSeen: (v: { free: number | null } | null) => void }) {
   const id = n.node_id;
   const nodes = useNodesStore((s) => s.nodes);
   const [view, setView] = useState<StorageView | null>(null);
-  const [copies, setCopies] = useState<VaultSummary[] | null>(null);
-  const [needs, setNeeds] = useState<{ bytes: number; all: boolean } | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,23 +85,10 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
   // Only the newest answer counts: one asked before a change must not undo what it shows.
   const asked = useRef(0);
 
-  // What the list of copies was read for; read again when that changes, or after a failure.
-  const listed = useRef('');
-
   const load = useCallback(async () => {
     const at = ++asked.current;
-    const newest = () => live.current && at === asked.current;
     const v = await api.storage(id).catch(() => null);
-    if (!v || !newest()) return;
-    setView(v);
-    if (!v.reachable && !v.old_version) return;
-    // While storage is on only whether there is a copy matters, not its size and age.
-    const now = [v.on, ...v.owners.map((o) => `${o.node_id} ${v.on ? o.up_to_date_at !== null : o.up_to_date_at}`)].join();
-    if (now === listed.current) return;
-    const c = await api.vaultOwners(id).catch(() => null);
-    if (!c || !newest()) return;
-    listed.current = now;
-    setCopies(c);
+    if (v && live.current && at === asked.current) setView(v);
   }, [id]);
   useEffect(() => {
     live.current = true;
@@ -71,21 +105,11 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
   }, [load]);
 
   const answers = view !== null && (view.reachable || view.old_version);
-  const kept = (view?.used ?? 0) > 0 || (copies?.length ?? 0) > 0;
-  const empty = view !== null && !view.on && answers && !kept;
-  useEffect(() => {
-    if (!empty) return;
-    let on = true;
-    void privateSize(id, useNodesStore.getState().nodes).then((s) => on && setNeeds(s));
-    return () => {
-      on = false;
-    };
-  }, [id, empty]);
-
+  const empty = view !== null && !view.on && answers && !((view.used ?? 0) > 0);
+  const seen = view !== null;
+  const free = view?.free ?? null;
+  useEffect(() => onSeen(seen ? { free } : null), [seen, free, onSeen]);
   if (!view) return null;
-  // Just back in through it: it holds copies, but whether its storage is on is not known yet.
-  const back = keeper === true && !view.on;
-  if (back && !answers) return null;
 
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -113,28 +137,34 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
   };
   const askDelete = () =>
     run(async () => {
-      const loss = await lossOf(id, view, nodes);
+      const loss = await api.storedOnly(id);
       if (live.current) setAsk({ kind: 'delete', loss });
     });
   const remove = () => {
     setAsk(null);
-    void run(async () => {
-      await api.deleteStored(id);
-      setCopies([]);
-    });
+    void run(() => api.deleteStored(id));
   };
 
-  const free = view.free === null ? '' : `, ${fmtBytes(view.free)} free`;
-  const space = view.used === null ? (n.online ? 'unknown' : `${n.name} is offline`) : `${fmtBytes(view.used)}${free}`;
-  const on = (
-    <button disabled={busy} onClick={() => void turnOn()} className={`${btn} disabled:opacity-40`}>
-      Turn on
-    </button>
-  );
-
+  // Out of reach with everything there is no reason to wait.
+  const waiting = view.waits !== null && (view.waits !== 'offline' || view.done < view.total);
+  const reason = waiting && view.waits ? waits[view.waits] : null;
+  const space = view.used === null ? (n.online ? 'unknown' : `${n.name} is offline`) : fmtBytes(view.used);
   return (
-    <section aria-label="Private storage" className={card}>
-      <h2 className="font-semibold text-slate-800">Private storage</h2>
+    <section aria-label="Private storage" className="flex flex-col gap-3">
+      <div className="flex items-center gap-2">
+        <Lock size={13} aria-hidden="true" className="shrink-0 text-violet-400" />
+        <h3 className="min-w-0 flex-1 text-sm font-semibold text-slate-800">Private</h3>
+        {ask ? null : view.on ? (
+          // Out of reach it could be an older one, which would delete everything.
+          <button disabled={busy || !answers} onClick={turnOff} className={`${btn} disabled:opacity-40`}>
+            Turn off
+          </button>
+        ) : (
+          <button disabled={busy} onClick={() => void turnOn()} className={`${btn} disabled:opacity-40`}>
+            Turn on
+          </button>
+        )}
+      </div>
       {empty && (
         <span className="text-sm text-slate-500">
           {n.name} can keep your Private files encrypted, so your devices get them when the others are off.
@@ -142,21 +172,20 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
         </span>
       )}
       {empty && ask?.kind !== 'phrase' && (
-        <Row label="Needs" action={on}>
-          {needs && `${needs.all ? '' : 'at least '}${fmtBytes(needs.bytes)}${free}`}
-        </Row>
+        <Row label="Needs">{fmtBytes(view.total)}</Row>
       )}
-      {!empty && !view.on && !back && (
-        <span className="text-sm text-slate-500">
-          Off. New changes are not uploaded. What is stored stays and can be restored.
-        </span>
-      )}
-      {!empty && (
-        <>
-          <Row label={view.on ? 'Uses' : 'Stored'}>{space}</Row>
-          {/* Keyed: a finished restore makes way for what is kept once storage is turned off. */}
-          <StoreCopies key={String(view.on)} keeper={id} keeperName={n.name} selfId={selfId} selfName={selfName} view={view} copies={copies} />
-        </>
+      {!empty && !view.on && <span className="text-sm text-slate-500">Off. New changes are not uploaded. What is stored stays.</span>}
+      {!empty && <Row label={view.on ? 'Uses' : 'Stored'}>{space}</Row>}
+      {view.on && (view.done < view.total || reason) && (
+        <div className="flex flex-col gap-2 rounded-lg bg-slate-100/50 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm text-slate-800">{reason ? `Uploading: ${reason}` : 'Uploading'}</span>
+            <span className="shrink-0 text-xs text-slate-500">
+              {fmtBytes(view.done)} of {fmtBytes(view.total)}
+            </span>
+          </div>
+          <Bar label="Uploading" done={view.done} total={view.total} />
+        </div>
       )}
       {ask?.kind === 'phrase' ? (
         <RecoveryPhrase
@@ -176,20 +205,12 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
         </Confirm>
       ) : ask?.kind === 'delete' ? (
         <Confirm tone="remove" title={`Delete stored files on ${n.name}?`} yes="Delete" onNo={() => setAsk(null)} onYes={remove}>
-          <LossList loss={ask.loss} members={view.owners.flatMap((o) => (o.is_self ? selfName : (o.name ?? [])))} />
+          <LossList loss={ask.loss} members={nodes.filter((x) => x.node_id !== id && (x.is_self || x.private === 'full')).map((x) => (x.is_self ? selfName : x.name))} />
           {view.used !== null && <span className={text}>Frees {fmtBytes(view.used)}.</span>}
         </Confirm>
-      ) : view.on ? (
-        <div>
-          {/* Out of reach it could be an older one, which would delete everything. */}
-          <button disabled={busy || !answers} onClick={turnOff} className={`${btn} disabled:opacity-40`}>
-            Turn off
-          </button>
-        </div>
       ) : (
-        !empty && !back && (
-          <div className="flex flex-wrap gap-2">
-            {on}
+        !view.on && !empty && (
+          <div>
             <button
               disabled={busy || !view.reachable}
               onClick={() => void askDelete()}
@@ -208,17 +229,16 @@ export function StorageCard({ n, selfId, selfName, keeper }: {
 const count = (k: number, one: string) => `${k} ${one}${k === 1 ? '' : 's'}`;
 
 /** What is lost for good first, then what stays. */
-function LossList({ loss, members }: { loss: Loss; members: string[] }) {
+function LossList({ loss, members }: { loss: OnlyThere; members: string[] }) {
   const names = members.length > 1 ? `${members.slice(0, -1).join(', ')} and ${members[members.length - 1]}` : members[0];
   return (
     <ul className={list}>
-      {loss.removed > 0 && <li>Lost for good: {count(loss.removed, 'deleted or replaced file')}, stored only here</li>}
-      {loss.gone > 0 && (
+      {loss.files > 0 && (
         <li>
-          Lost for good: {fmtBytes(loss.goneBytes)} of {loss.gone === 1 ? 'a removed device' : `${loss.gone} removed devices`}, stored only here
+          Lost for good: {count(loss.files, 'file')}, {fmtBytes(loss.bytes)}, stored only here
         </li>
       )}
-      {loss.unsure && <li>Some stored files could not be read, so more may be lost</li>}
+      {loss.old > 0 && <li>Lost for good: {count(loss.old, 'deleted or replaced file')}, stored only here</li>}
       {names && <li>The files on {names} stay</li>}
     </ul>
   );

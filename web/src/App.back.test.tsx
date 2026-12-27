@@ -351,15 +351,6 @@ describe('back on a phone', () => {
     expect(window.history.state).toEqual(start);
   });
 
-  it('a page opened as a keeper of Private copies is one again after back', async () => {
-    render(<App />);
-    act(() => useViewStore.getState().openDevice('pc', 'overview', true));
-    act(() => useViewStore.getState().setTab('chats'));
-    await settle();
-    await back();
-    expect(useViewStore.getState().page).toMatchObject({ device: 'pc', tab: 'overview', keeper: true });
-  });
-
   it('closes an inline question, not the page it is on', async () => {
     const onNo = vi.fn();
     render(<><App /><Confirm tone="remove" title="Remove?" yes="Remove" onYes={() => {}} onNo={onNo}>x</Confirm></>);

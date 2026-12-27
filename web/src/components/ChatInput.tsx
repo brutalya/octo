@@ -42,7 +42,9 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
     const dir = attachDir(title);
     // The chat's own device holds the attachments: this device's list, or the other one's.
     const node = currentNodeId();
-    const existing = node ? await api.filesOn(node, space).catch(() => []) : (store.entries[space] ?? []);
+    const known = store.entries[space] ?? [];
+    // Public is one list for all devices: a name of a file that is not on that device is taken, too.
+    const existing = node ? [...(await api.filesOn(node, space).catch(() => [])), ...(space === 'public' ? known : [])] : known;
     const taken = new Set(
       existing.filter((e) => e.path.startsWith(dir + '/')).map((e) => e.path.slice(dir.length + 1)),
     );
@@ -116,11 +118,7 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
     try {
       const a = JSON.parse(raw) as AttachmentRef;
       if (space && a.space === space && typeof a.path === 'string') {
-        add(
-          typeof a.unit === 'string' && typeof a.file_id === 'string'
-            ? { space: a.space, path: a.path, unit: a.unit, file_id: a.file_id }
-            : { space: a.space, path: a.path },
-        );
+        add({ space: a.space, path: a.path });
       }
     } catch {
       // not ours

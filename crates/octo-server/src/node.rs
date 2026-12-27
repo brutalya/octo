@@ -2,28 +2,24 @@
 //! pairing state machine. One actor task owns the relay handle and the sessions; HTTP handlers
 //! talk to it through commands. Tunneled requests are dispatched into the local router in-process.
 mod actor;
+mod files;
 mod liveness;
 mod master;
 mod pairing_flow;
 mod port_stream;
 mod pull;
 mod recover;
-mod restore;
-mod shares;
+mod storage;
 mod sync;
 mod transfers;
 mod tunnel_client;
 mod tunnel_server;
-mod vault;
 
-pub use restore::RemovedPick;
 pub use transfers::{FetchRequest, TransferState, TransferView};
 
 use actor::run;
 use liveness::{TunnelOpen, liveness, open_stream, start_ping};
-use sync::{
-    CHUNK_TIMEOUT, MAX_MANIFEST, SYNC_EVERY, debounce_hints, peer_get, trigger_public, trigger_sync,
-};
+use sync::{CHUNK_TIMEOUT, SYNC_EVERY};
 use tunnel_server::{Caller, dispatch, reply, serve_stream};
 
 use crate::policy::{self, TunnelReq};
@@ -38,7 +34,6 @@ use octo_core::nodes::{
     PrivateLevel, RelayCheck, RelayStatus, TrustLevel, distinct_names,
 };
 use octo_core::settings::NetSettings;
-use octo_core::shares::ShareError;
 use octo_net::NetError;
 use octo_net::access::{self, Action};
 use octo_net::identity::{NodeId, NodeKey};
@@ -47,7 +42,6 @@ use octo_net::mux::{Budget, Mux, Stream};
 use octo_net::pairing::{self, PAIR_TTL, PairHost, PairingCode};
 use octo_net::relay_client::{Event, LinkStatus, LinkWaker, RelayClientConfig, RelayHandle};
 use octo_net::session::{Handled, Sessions};
-use shares::ShareMsg;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -112,11 +106,12 @@ pub struct NodeOpts {
     /// How long a forwarded request waits for the answer's head once it is sent (a streamed
     /// upload waits [`UPLOAD_ANSWER_TIMEOUT`] instead: the target answers after storing it).
     pub answer_timeout: Duration,
-    /// How often a full device looks whether the storage devices have its Private; a change goes
-    /// out at once.
-    pub vault_every: Duration,
-    /// How soon a push that failed (a store offline or not yet aware it stores) is tried again.
-    pub vault_retry: Duration,
+    /// How often a device with access looks whether the storage devices have everything of
+    /// Private; a change goes out at once.
+    pub storage_every: Duration,
+    /// How soon it tries again when that failed (a storage device offline or not yet aware that
+    /// it stores).
+    pub storage_retry: Duration,
     /// Bytes an upload must leave free on the disk of a storage device.
     pub storage_reserve: u64,
     /// How long getting back in with the recovery phrase waits for a member to answer.
@@ -133,8 +128,8 @@ impl Default for NodeOpts {
             stall_timeout: Duration::from_secs(20),
             pair_grace: pairing::PEER_GRACE,
             answer_timeout: HEAD_TIMEOUT,
-            vault_every: VAULT_EVERY,
-            vault_retry: VAULT_RETRY,
+            storage_every: STORAGE_EVERY,
+            storage_retry: STORAGE_RETRY,
             storage_reserve: octo_core::files::SPACE_MARGIN,
             recover_wait: Duration::from_secs(20),
             resume_wait: Duration::from_secs(5 * 60),
@@ -142,11 +137,11 @@ impl Default for NodeOpts {
     }
 }
 
-/// Default of [`NodeOpts::vault_every`].
-const VAULT_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Default of [`NodeOpts::storage_every`].
+const STORAGE_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// Default of [`NodeOpts::vault_retry`].
-const VAULT_RETRY: Duration = Duration::from_secs(30);
+/// Default of [`NodeOpts::storage_retry`].
+const STORAGE_RETRY: Duration = Duration::from_secs(30);
 
 /// Request bodies go out in pieces this size, each within `stall_timeout`.
 const SEND_PIECE: usize = 256 << 10;
@@ -157,8 +152,6 @@ pub enum NodeError {
     NoRelay,
     #[error("a pairing is already in progress")]
     Busy,
-    #[error("a restore is already running")]
-    RestoreBusy,
     #[error("a recovery is already running")]
     RecoveryBusy,
     #[error("no pairing awaiting confirmation")]
@@ -181,16 +174,10 @@ pub enum NodeError {
     NoPhrase,
     #[error("These are not the words shown last: create the phrase again")]
     NotDrafted,
-    #[error("Only a device marked Mine can restore Private")]
+    #[error("Only a device marked Mine can see what others store")]
     NotMine,
-    #[error("That device keeps no vaults for this one")]
-    VaultRefused,
     #[error("Turn storage off on that device first")]
     StorageOn,
-    #[error("No such vault on that device")]
-    NoVault,
-    #[error("That vault does not open with this network's recovery phrase")]
-    VaultSealed,
     #[error("Those are not the words of a recovery phrase")]
     BadPhrase,
     #[error("No device of the network answered for this recovery phrase")]
@@ -211,10 +198,12 @@ pub enum NodeError {
     Unreachable,
     #[error("{0}")]
     Net(#[from] NetError),
-    #[error("share: {0}")]
-    Share(ShareError),
+    #[error("no device holding this file is online")]
+    NobodyOn,
     #[error("files: {0}")]
     Files(FilesError),
+    #[error("{0} runs an older Octo; update it first")]
+    OlderOcto(String),
     #[error("internal error")]
     Internal,
 }
@@ -238,10 +227,10 @@ enum Cmd {
     Recovery(NodeId),
     /// The peer was removed here: tell it if a session is up (or can be opened), then drop it.
     Removed(NodeId),
-    /// The peer was taken out of Private here: drop share messages queued for it.
-    Downgraded(NodeId),
-    /// Tell online members of the units changed here to pull (`share_hint`).
-    Hint,
+    /// Tell the online devices in a space that it changed here (`files_hint`, `private_hint`).
+    FilesHint(octo_core::storage::Space),
+    /// Tell the online devices with access that what this device stores changed (`store_hint`).
+    StoreHint,
     /// The UI is in front again: check the relay link now, reconnect without waiting.
     Wake,
 }
@@ -287,12 +276,6 @@ struct Shared {
     pair: Mutex<PairSlot>,
     cmd: mpsc::Sender<Cmd>,
     ts_path: std::path::PathBuf,
-    hint: tokio::sync::Notify,
-    /// Units changed here since the last `share_hint` round.
-    hint_units: Mutex<std::collections::HashSet<String>>,
-    /// Share control messages and trust changes, handled in order by the share worker.
-    share_tx: mpsc::UnboundedSender<ShareMsg>,
-    sync: Mutex<HashMap<NodeId, SyncSlot>>,
     /// Last ping result per peer: (online, misses in a row).
     pings: Mutex<HashMap<NodeId, (bool, u32)>>,
     /// Peers a member ping is running for (at most one per peer).
@@ -307,8 +290,12 @@ struct Shared {
     heard: Mutex<HashMap<NodeId, u64>>,
     /// Open tunneled requests per peer; an entry means its liveness watcher runs.
     tunnels: Mutex<HashMap<NodeId, usize>>,
-    /// Peers a Public auto-sync pull is running from (at most one per peer).
-    public_pulls: Mutex<std::collections::HashSet<NodeId>>,
+    /// Peers asked for changes of a space (at most once at a time per peer and space).
+    file_pulls: Mutex<HashMap<(NodeId, octo_core::storage::Space), SyncSlot>>,
+    /// Files between devices.
+    files: files::State,
+    /// Private on storage devices without access to it.
+    stores: storage::Stores,
     /// Every task spawned on behalf of the node (sync runs, streams, peer tasks, body pumps);
     /// aborted when the node is dropped.
     tasks: Mutex<tokio::task::JoinSet<()>>,
@@ -322,22 +309,13 @@ struct Shared {
     master_lock: Mutex<()>,
     /// The words shown last for a new phrase, until they are saved (memory only).
     draft: Mutex<Option<octo_core::recovery::Phrase>>,
-    /// `vault/`: the vaults this device keeps for others. Only their own request deletes them.
-    vault_root: std::path::PathBuf,
-    /// Wakes the vault pusher to ask every storage device again (storage turned on or off, one
-    /// is connected, another key).
-    vault_wake: tokio::sync::Notify,
-    /// How far this device's upload to each storage device is.
-    uploads: vault::Uploads,
     /// Whether this device answers for the recovery phrase on its recovery address.
     listens: std::sync::atomic::AtomicBool,
     /// A recovery with the phrase is running here.
     recovering: std::sync::atomic::AtomicBool,
-    /// The restore from a vault running here, or the last one (until the next starts).
-    restore: Mutex<Option<restore::RestoreJob>>,
 }
 
-/// At most one share pull per peer; `dirty` requests another run after the current one.
+/// At most one pull at a time; `dirty` requests another run after the current one.
 #[derive(Default)]
 struct SyncSlot {
     running: bool,
@@ -347,13 +325,11 @@ struct SyncSlot {
 pub struct Node {
     sh: Arc<Shared>,
     task: AbortHandle,
-    hint_task: JoinHandle<()>,
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
         self.task.abort();
-        self.hint_task.abort();
         if let Ok(mut t) = self.sh.tasks.lock() {
             t.abort_all();
         }
@@ -412,7 +388,7 @@ impl Shared {
             if guest {
                 access.private = access::PrivateAccess::None;
             }
-            Caller::Member { id: *id, access }
+            Caller::Member { access }
         })
     }
 
@@ -529,13 +505,15 @@ impl Shared {
         if let Err(e) = self.master() {
             eprintln!("octo: forgetting the master key: {e}");
         }
-        // What this device stores for the others stays; its own uploads end.
-        self.vault_wake.notify_one();
-        // Out of the network, out of every unit: the files held here stay as Private files.
-        match self.shares() {
-            Ok(s) => s.depart_all(),
-            Err(e) => eprintln!("octo: leaving the shares: {e}"),
+        // What this device stores for the others stays. So do the files it has; what the
+        // others have is no longer its to know.
+        self.files.leave();
+        for space in files::SPACES {
+            if let Err(e) = self.hub.files().on(space, false, |s| s.leave_network()) {
+                eprintln!("octo: leaving the files of the network: {e}");
+            }
         }
+        self.stores.leave();
         let patch = octo_core::settings::SettingsPatch {
             relay_url: Some(String::new()),
             network_name: Some(String::new()),
@@ -571,8 +549,10 @@ impl Node {
         members.set_me(key.node_id());
         let ts_path = data_dir.join("keys").join("ik_ts.json");
         let sessions = Sessions::with_store(key.clone(), &ts_path)?;
+        let files = files::State::load(data_dir)
+            .map_err(|e| NetError::Io(std::io::Error::other(e.to_string())))?;
+        let stores = storage::Stores::new(data_dir, &key.node_id());
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (share_tx, share_rx) = mpsc::unbounded_channel();
         let sh = Arc::new(Shared {
             key,
             members: RwLock::new(members),
@@ -590,11 +570,9 @@ impl Node {
             }),
             cmd: cmd_tx,
             ts_path,
-            hint: tokio::sync::Notify::new(),
-            hint_units: Mutex::new(std::collections::HashSet::new()),
-            share_tx,
-            sync: Mutex::new(HashMap::new()),
-            public_pulls: Mutex::new(std::collections::HashSet::new()),
+            file_pulls: Mutex::new(HashMap::new()),
+            files,
+            stores,
             pings: Mutex::new(HashMap::new()),
             pinging: Mutex::new(std::collections::HashSet::new()),
             ping_started: Mutex::new(HashMap::new()),
@@ -607,17 +585,9 @@ impl Node {
             master_path: data_dir.join("keys").join("master.key"),
             master_lock: Mutex::new(()),
             draft: Mutex::new(None),
-            vault_root: data_dir.join("vault"),
-            vault_wake: tokio::sync::Notify::new(),
-            uploads: vault::Uploads::load(&data_dir.join("vault-uploads.json")),
             listens: std::sync::atomic::AtomicBool::new(false),
             recovering: std::sync::atomic::AtomicBool::new(false),
-            restore: Mutex::new(None),
         });
-        // Uploads cut off by a crash; none runs yet.
-        if let Err(e) = octo_core::vault::VaultStore::new(&sh.vault_root).sweep() {
-            eprintln!("octo: cleaning up the vault: {e}");
-        }
         // A device that held the master key before the recovery key existed learns it here.
         sh.sync_recovery();
         let actor = tokio::spawn(run(sh.clone(), sessions, cmd_rx));
@@ -630,16 +600,11 @@ impl Node {
                 eprintln!("octo: node actor panicked: {e}");
             }
         });
-        let hint_task = tokio::spawn(debounce_hints(sh.clone()));
-        sh.spawn(shares::share_worker(sh.clone(), share_rx));
         sh.spawn(liveness(sh.clone()));
-        sh.spawn(vault::vault_loop(sh.clone()));
+        sh.spawn(storage::stores_loop(sh.clone()));
+        sh.spawn(files::files_loop(sh.clone()));
         sh.spawn(recover::listen_loop(sh.clone()));
-        Ok(Arc::new(Self {
-            sh,
-            task,
-            hint_task,
-        }))
+        Ok(Arc::new(Self { sh, task }))
     }
 
     /// What members reach web ports through (set once by the server).
@@ -715,26 +680,38 @@ impl Node {
         out
     }
 
-    /// Brings a Public file `path` to this node directly from a holder (or any member).
-    pub async fn public_fetch(&self, path: &str, from: &[String]) -> Result<(), NodeError> {
+    /// Brings the file at `path` here from a device that has it, and waits for it.
+    pub async fn bring_here(
+        &self,
+        space: octo_core::storage::Space,
+        path: &str,
+        from: &[String],
+    ) -> Result<(), NodeError> {
         use octo_core::storage::Space;
         let norm = octo_core::files::path::normalize(path).map_err(|_| NodeError::BadPath)?;
         if norm.is_empty() {
             return Err(NodeError::BadPath);
         }
         let files = self.sh.hub.files().clone();
-        if files.public_moving() {
+        if space == Space::Public && files.public_moving() {
             return Err(NodeError::Files(FilesError::Moving));
         }
         let p = norm.clone();
-        let have = tokio::task::spawn_blocking(move || files.size(Space::Public, &p))
+        let have = tokio::task::spawn_blocking(move || files.size(space, &p))
             .await
             .map_err(|_| NodeError::Internal)?;
         match have {
             Ok(_) => return Ok(()),
-            Err(FilesError::NotFound) => {}
+            Err(FilesError::NotFound | FilesError::NotHere) => {}
             Err(e) => return Err(NodeError::Files(e)),
         }
+        if self.get_shown(space, &norm, from).await? {
+            return Ok(());
+        }
+        if space == Space::Private {
+            return Err(NodeError::Files(FilesError::NotFound));
+        }
+        // a device with an older Octo knows only paths
         let me = self.node_id();
         let mut candidates: Vec<NodeId> = Vec::new();
         if !from.is_empty() {
@@ -789,7 +766,7 @@ impl Node {
                 Err(_) => continue,
             }
         }
-        Err(NodeError::Share(ShareError::Offline))
+        Err(NodeError::NobodyOn)
     }
 
     /// Starts pulling a file here from a holder (see `transfers`); returns the transfer id.
@@ -819,7 +796,7 @@ impl Node {
 
     /// Changes a member's network-wide trust: the decision goes to every full member, which
     /// apply it too, and to the member itself (it keeps its own state: a guest cannot add
-    /// devices). Taking a device out of Private also takes it out of every share unit.
+    /// devices).
     pub async fn set_trust(&self, id: &str, trust: Trust) -> Result<(), NodeError> {
         self.decide_member(id, |m| (trust, m.stores)).await
     }
@@ -875,17 +852,14 @@ impl Node {
         self.announce_change(&change, &to).await;
         let full = change.state == MemberState::Full;
         if was.0 == Trust::Full && !full {
-            let _ = self.sh.cmd.send(Cmd::Downgraded(peer)).await;
-            let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
+            self.sh.files.wake.notify_one();
         }
         if full || change.stores {
             // The master key; without access, the certificate a storage device answers for the
             // phrase with.
             self.send_master(peer).await;
         }
-        if was.1 != change.stores {
-            self.sh.vault_wake.notify_one();
-        }
+        self.sh.stores.wake.notify_one();
         Ok(())
     }
 
@@ -912,8 +886,7 @@ impl Node {
     }
 
     /// Removes a member from the network: it is kept as a tombstone (so it is told when it
-    /// connects), told now if reachable, and the decision goes to every full member. It is
-    /// also taken out of every share unit.
+    /// connects), told now if reachable, and the decision goes to every full member.
     pub async fn remove(&self, id: &str) -> Result<(), NodeError> {
         let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
         let me = self.node_id();
@@ -927,11 +900,10 @@ impl Node {
                 .ok_or(NodeError::UnknownNode)?;
             (change, managing_members(&g))
         };
-        self.sh.vault_wake.notify_one();
+        self.sh.stores.wake.notify_one();
         let _ = self.sh.cmd.send(Cmd::Removed(peer)).await;
         let _ = self.sh.cmd.send(Cmd::Reconfigure).await;
         self.announce_change(&change, &to).await;
-        let _ = self.sh.share_tx.send(ShareMsg::TrustLost(peer));
         Ok(())
     }
 

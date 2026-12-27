@@ -11,7 +11,6 @@ import { useViewStore } from '../stores/view';
 import type { NodeInfo, Thread, Window as Pin } from '../api/types';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
-const MIN = 60_000;
 const nodes: NodeInfo[] = [
   { node_id: 'me', name: 'Home', is_self: true, online: true, trust: null, agents: null },
   { node_id: 'vps', name: 'Vps', is_self: false, online: true, trust: 'public', agents: false, private: 'none' },
@@ -36,11 +35,11 @@ const bodyOf = (c: unknown[]) => JSON.parse((c[1] as RequestInit).body as string
 function Harness() {
   const page = useViewStore((s) => s.page);
   const n = useNodesStore((s) => s.nodes.find((x) => x.node_id === page?.device));
-  return page && n ? <DevicePage n={n} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : <span>no page</span>;
+  return page && n ? <DevicePage n={n} tab={page.tab} seq={page.seq} /> : <span>no page</span>;
 }
 
-async function open(id: string, tab: 'overview' | 'chats' = 'overview', keeper?: boolean) {
-  act(() => useViewStore.getState().openDevice(id, tab, keeper));
+async function open(id: string, tab: 'overview' | 'chats' = 'overview') {
+  act(() => useViewStore.getState().openDevice(id, tab));
   render(<Harness />);
   if (tab === 'overview') await screen.findByRole('heading', { name: 'Device' });
 }
@@ -68,14 +67,7 @@ beforeEach(() => {
     if (url === '/api/settings') return json(settings);
     if (url === '/api/relay') return json(relay);
     if (url === '/api/nodes') return json(nodes);
-    if (url === '/api/vault/box') return json({ owners: [{ owner: 'pc', name: 'Pc', ts: Date.now() - 4 * MIN, files: 5, bytes: 1024 ** 3 }] });
-    if (url === '/api/vault/box/storage')
-      return json({
-        on: true, reachable: true, old_version: false, used: 1024 ** 3, free: 1024 ** 3,
-        owners: [{ node_id: 'pc', name: 'Pc', is_self: false, state: 'up_to_date', reason: null, bytes_done: 1, bytes_total: 1, up_to_date_at: Date.now() }],
-      });
-    if (url === '/api/vault/restore') return json(null);
-    if (url.startsWith('/api/vault/')) return json({ error: 'node unreachable' }, 502);
+    if (url === '/api/storage/box') return json({ on: true, reachable: true, old_version: false, used: 1024 ** 3, free: 1024 ** 3, done: 1, total: 1, waits: null });
     if (url.startsWith('/api/nodes/')) return new Response(null, { status: 204 });
     return json([]);
   });
@@ -219,7 +211,7 @@ describe('Device page: Overview of another device', () => {
   it('has the storage card, but not on a guest', async () => {
     await open('box');
     expect(await screen.findByRole('region', { name: 'Private storage' })).toBeInTheDocument();
-    expect(await screen.findByRole('button', { name: 'Restore Pc here' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Turn off' })).toBeInTheDocument();
   });
 
   it('a guest has no storage card', async () => {
@@ -227,7 +219,7 @@ describe('Device page: Overview of another device', () => {
     await open('box');
     await act(async () => {});
     expect(screen.queryByRole('region', { name: 'Private storage' })).toBeNull();
-    expect(calls('GET', '/api/vault/box/storage')).toHaveLength(0);
+    expect(calls('GET', '/api/storage/box')).toHaveLength(0);
   });
 
   it('an offline device opens and says it is offline', async () => {

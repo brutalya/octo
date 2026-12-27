@@ -142,14 +142,20 @@ fn thread_list_is_filtered() {
 }
 
 #[test]
-fn sync_routes_denied_for_public_allowed_for_full() {
+fn what_devices_tell_each_other_does_not_go_through_the_api() {
+    // the node answers these itself, with their own checks; nothing passes them to the router
     for path in [
+        "/api/public-sync/changes",
+        "/api/private-sync/changes",
+        "/api/private-sync/blob/00",
+        "/api/sync/private-store/state",
         "/api/sync/private/manifest",
-        "/api/sync/private/blob/00",
-        "/api/sync/private/blob/abc?x=1",
+        "/api/shares",
+        "/api/shares/u/files/f/fetch",
+        "/api/spaces/private",
+        "/api/storage/x",
     ] {
-        assert!(!tunnel_allows(Trust::Public, &req("GET", path)), "{path}");
-        assert!(tunnel_allows(Trust::Full, &req("GET", path)), "{path}");
+        assert!(!path_allowed(path), "{path}");
     }
 }
 
@@ -228,7 +234,7 @@ fn path_allow_list_pins_percent_coupling() {
         "/api/threads",
         "/api/threads/t/messages?x=1",
         "/api/files/public/content?path=a%20b",
-        "/api/sync/private/manifest",
+        "/api/files/private/fetch",
     ] {
         assert!(path_allowed(ok), "{ok}");
     }
@@ -316,70 +322,13 @@ fn forwarded_response_headers_are_sanitized() {
 }
 
 #[test]
-fn shares_fetch_and_public_fetch_tunnel_policy() {
-    let fetch_share =
-        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files/bbbbbbbbbbbbbbbbbbbbbbbbbb/fetch";
-    assert!(path_allowed(fetch_share));
-    assert!(path_allowed("/api/files/public/fetch"));
-    assert!(!path_allowed("/api/shares"));
-    assert!(!path_allowed(
-        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files"
-    ));
-    assert!(!path_allowed(
-        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/members"
-    ));
-    assert!(!path_allowed(
-        "/api/shares/aaaaaaaaaaaaaaaaaaaaaaaaaa/files/bbbbbbbbbbbbbbbbbbbbbbbbbb/content"
-    ));
-
-    assert!(tunnel_allows(Trust::Full, &req("POST", fetch_share)));
-    assert!(!tunnel_allows(Trust::Full, &req("GET", fetch_share)));
-    assert!(!tunnel_allows(Trust::Public, &req("POST", fetch_share)));
-    assert!(tunnel_allows(
-        Trust::Full,
-        &req("POST", "/api/files/public/fetch")
-    ));
-    assert!(tunnel_allows(
-        Trust::Public,
-        &req("POST", "/api/files/public/fetch")
-    ));
-}
-
-#[test]
-fn message_share_units_extraction_and_fail_closed() {
-    use octo_server::policy::{is_thread_messages, message_share_units};
-
-    assert!(is_thread_messages("/api/threads/t1/messages"));
-    assert!(is_thread_messages("/api/threads/t1/messages?foo=bar"));
-    assert!(!is_thread_messages("/api/threads//messages"));
-    assert!(!is_thread_messages("/api/threads/t1"));
-    assert!(!is_thread_messages("/api/threads/t1/messages/extra"));
-
-    assert_eq!(message_share_units(br#"{"content":"hi"}"#), Some(vec![]));
-    assert_eq!(
-        message_share_units(
-            br#"{"content":"hi","attachments":[{"space":"private","path":"a.txt"}]}"#
-        ),
-        Some(vec![])
-    );
-    assert_eq!(
-        message_share_units(
-            br#"{"content":"hi","attachments":[{"space":"private","path":"a.txt","unit":null}]}"#
-        ),
-        Some(vec![])
-    );
-    assert_eq!(
-        message_share_units(
-            br#"{"content":"hi","attachments":[{"space":"private","path":"a.txt","unit":"u1","file_id":"f1"}]}"#
-        ),
-        Some(vec!["u1".into()])
-    );
-    // Non-JSON, non-object, non-array attachments, non-object attachment, or non-string unit fail closed.
-    assert!(message_share_units(b"{not-json").is_none());
-    assert!(message_share_units(b"[]").is_none());
-    assert!(message_share_units(br#"{"attachments":null}"#).is_none());
-    assert!(message_share_units(br#"{"attachments":[123]}"#).is_none());
-    assert!(message_share_units(br#"{"attachments":[{"unit":123}]}"#).is_none());
+fn a_member_makes_a_device_fetch_only_what_it_may_use_itself() {
+    let (public, private) = ("/api/files/public/fetch", "/api/files/private/fetch");
+    for t in [Trust::Full, Trust::Public] {
+        assert!(tunnel_allows(t, &req("POST", public)));
+    }
+    assert!(tunnel_allows(Trust::Full, &req("POST", private)));
+    assert!(!tunnel_allows(Trust::Public, &req("POST", private)));
 }
 
 #[test]
@@ -397,7 +346,7 @@ fn only_file_uploads_stream_through_the_tunnel() {
 #[test]
 fn tunnel_requests_map_to_v2_actions() {
     use octo_net::access::Action::*;
-    let cases: [(&str, &str, Option<Space>, &[octo_net::access::Action]); 7] = [
+    let cases: [(&str, &str, Option<Space>, &[octo_net::access::Action]); 6] = [
         ("GET", "/api/threads", None, &[ReadPublic]),
         ("POST", "/api/threads", None, &[ChangePublic]),
         (
@@ -419,14 +368,12 @@ fn tunnel_requests_map_to_v2_actions() {
             &[ChangePublic, ChangePrivate],
         ),
         ("POST", "/api/import", None, &[ChangePublic, RunAgent]),
-        ("POST", "/api/shares/u/files/f/fetch", None, &[ReadPrivate]),
     ];
     for (m, path, space, want) in cases {
         let mut r = req(m, path);
         r.thread_space = space;
         assert_eq!(octo_server::policy::tunnel_actions(&r), want, "{m} {path}");
     }
-    assert!(octo_server::policy::tunnel_actions(&req("GET", "/api/shares/u")).is_empty());
 }
 
 #[test]
@@ -441,7 +388,7 @@ fn a_managed_device_gets_nothing_through_the_tunnel() {
         ("GET", "/api/threads"),
         ("GET", "/api/files/public"),
         ("GET", "/api/files/private"),
-        ("POST", "/api/shares/u/files/f/fetch"),
+        ("POST", "/api/files/private/fetch"),
     ] {
         assert!(
             !octo_server::policy::tunnel_allows_caller(managed, &req(m, path)),

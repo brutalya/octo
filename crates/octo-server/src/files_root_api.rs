@@ -1,7 +1,6 @@
 //! `/api/settings/files*`: where the Public folder lives, and opening files in other apps. Settings routes are never tunneled
 //! (see `policy`), and these are not even part of the router member nodes are dispatched into.
 
-use crate::node::Node;
 use crate::{ApiError, ApiResult, Shared, blocking};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -95,34 +94,24 @@ struct RootBody {
     move_files: bool,
 }
 
-/// A file on this device: at `path` in `space`, or `fid` of the shared folder or file `share`
-/// (always Private).
+/// A file on this device.
 #[derive(Deserialize)]
 struct OpenWithBody {
     space: Space,
     path: String,
     #[serde(default)]
-    share: Option<ShareFile>,
-    #[serde(default)]
     choose: bool,
-}
-
-#[derive(Deserialize)]
-struct ShareFile {
-    id: String,
-    fid: String,
 }
 
 #[derive(Clone)]
 struct Ctx {
     hub: Shared,
-    node: Option<Arc<Node>>,
     folders: NativeFolders,
     /// Held while a Private file is copied and handed over.
     opening: Arc<Mutex<()>>,
 }
 
-pub(crate) fn routes(hub: Shared, node: Option<Arc<Node>>, folders: NativeFolders) -> Router {
+pub(crate) fn routes(hub: Shared, folders: NativeFolders) -> Router {
     Router::new()
         .route("/settings/files", get(view))
         .route("/settings/files/pick", post(pick))
@@ -133,7 +122,6 @@ pub(crate) fn routes(hub: Shared, node: Option<Arc<Node>>, folders: NativeFolder
         .route("/settings/files/root", post(set_root))
         .with_state(Ctx {
             hub,
-            node,
             folders,
             opening: Arc::default(),
         })
@@ -225,7 +213,7 @@ async fn open_with(State(c): State<Ctx>, Json(b): Json<OpenWithBody>) -> Respons
     let Some(app) = c.folders.open_with.clone() else {
         return not_here();
     };
-    let private = b.space == Space::Private || b.share.is_some();
+    let private = b.space == Space::Private;
     if private && !c.hub.open_private() {
         let msg = "Private files are not opened in other apps; allow it in Settings, Files";
         return (StatusCode::FORBIDDEN, Json(json!({"error": msg}))).into_response();
@@ -257,16 +245,9 @@ async fn open_private(c: &Ctx, b: OpenWithBody, app: OpenWith) -> Result<Respons
     if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '\0']) {
         return Err(CoreError::Invalid("bad file name").into());
     }
-    let (size, mut reader) = match &b.share {
-        Some(s) => {
-            let node = c.node.as_ref().ok_or(CoreError::NotFound)?;
-            node.share_content(&s.id, &s.fid).await?
-        }
-        None => {
-            let files = c.hub.files().clone();
-            blocking(move || files.open_read(Space::Private, &b.path)).await?
-        }
-    };
+    let choose = b.choose;
+    let files = c.hub.files().clone();
+    let (size, mut reader) = blocking(move || files.open_read(Space::Private, &b.path)).await?;
     let opening = c.opening.clone();
     let r = native(move || {
         let _one = opening.lock().unwrap_or_else(|e| e.into_inner());
@@ -274,7 +255,7 @@ async fn open_private(c: &Ctx, b: OpenWithBody, app: OpenWith) -> Result<Respons
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
         };
-        (app.show)(&path, b.choose).inspect_err(|_| {
+        (app.show)(&path, choose).inspect_err(|_| {
             if let Err(e) = drop_plain_copies(&app.dir) {
                 eprintln!("octo: cannot remove the copy of a file: {e}");
             }

@@ -4,7 +4,6 @@ mod local_ports;
 mod mcp;
 pub mod node;
 pub mod policy;
-mod shares_api;
 mod ssh_api;
 mod tunnel;
 mod windows_api;
@@ -212,9 +211,7 @@ impl IntoResponse for ApiError {
             ApiError::Passed(r) => return *r,
         };
         let space = match &err {
-            CoreError::Files(f) | CoreError::Share(octo_core::shares::ShareError::Files(f)) => {
-                shares_api::no_space(f)
-            }
+            CoreError::Files(f) => no_space(f),
             _ => None,
         };
         if let Some(r) = space {
@@ -234,9 +231,8 @@ impl IntoResponse for ApiError {
             | CoreError::Settings(octo_core::settings::SettingsError::BadRelayUrl) => {
                 StatusCode::BAD_REQUEST
             }
-            CoreError::Files(e) => shares_api::files_status(e),
+            CoreError::Files(e) => files_status(e),
             CoreError::FilesRoot(e) => files_root_api::status(e),
-            CoreError::Share(e) => shares_api::status(e),
             CoreError::Settings(_)
             | CoreError::Storage(_)
             | CoreError::Internal(_)
@@ -349,7 +345,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     let mcp = Router::new()
         .route("/mcp/{token}", post(mcp::handle))
         .with_state(hub.clone());
-    let files_root = files_root_api::routes(hub.clone(), node.clone(), folders);
+    let files_root = files_root_api::routes(hub.clone(), folders);
     let windows = windows_api::routes(hub.clone(), node.clone());
     // SSH hosts are used by this device and, through the tunnel, by callers allowed `RemoteShell`
     let ssh_ports = Arc::new(ssh_api::SshPorts::new(hub.data_dir()));
@@ -360,29 +356,18 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         Some(n) => {
             // Weak<Node> avoids an Arc<Node> <-> Router cycle in Node::set_router so Node::drop still runs.
             let weak = Arc::downgrade(&n);
-            let fetch = Router::new()
-                .route(
-                    "/files/public/fetch",
-                    post({
-                        let weak = weak.clone();
-                        move |body: Json<PublicFetchBody>| async move {
-                            let n = weak.upgrade().ok_or(NodeError::Unreachable)?;
-                            public_fetch(State(n), body).await
-                        }
-                    }),
-                )
-                .route(
-                    "/shares/{id}/files/{fid}/fetch",
-                    post(move |path: Path<(String, String)>| async move {
+            let fetch = Router::new().route(
+                "/files/{space}/fetch",
+                post(
+                    move |space: Path<Space>, body: Json<BringBody>| async move {
                         let n = weak.upgrade().ok_or(NodeError::Unreachable)?;
-                        shares_api::fetch(State(n), path).await
-                    }),
-                );
+                        bring_here(State(n), space, body).await
+                    },
+                ),
+            );
             n.set_ports(ssh_ports);
             n.set_router(Router::new().nest("/api", local.clone().merge(fetch)));
-            local
-                .merge(node_routes(n.clone()))
-                .merge(shares_api::routes(n))
+            local.merge(node_routes(n))
         }
         None => local,
     };
@@ -984,15 +969,52 @@ async fn delete_file(
 
 impl IntoResponse for NodeError {
     fn into_response(self) -> Response {
-        if let NodeError::Files(f) | NodeError::Share(octo_core::shares::ShareError::Files(f)) =
-            &self
-            && let Some(r) = shares_api::no_space(f)
+        if let NodeError::Files(f) = &self
+            && let Some(r) = no_space(f)
         {
             return r;
         }
         let (status, msg) = node_error_parts(&self);
         (status, Json(json!({"error": msg}))).into_response()
     }
+}
+
+/// HTTP status of a files error.
+fn files_status(f: &FilesError) -> StatusCode {
+    match f {
+        FilesError::NotFound => StatusCode::NOT_FOUND,
+        FilesError::Exists
+        | FilesError::NotEmpty
+        | FilesError::Moving
+        | FilesError::Changed
+        | FilesError::Busy
+        | FilesError::KeepsAll
+        | FilesError::NotHere
+        | FilesError::Unavailable => StatusCode::CONFLICT,
+        FilesError::Path(_)
+        | FilesError::IsDir
+        | FilesError::NotDir
+        | FilesError::HashMismatch
+        | FilesError::Invalid => StatusCode::BAD_REQUEST,
+        FilesError::NoSpace { .. } => StatusCode::INSUFFICIENT_STORAGE,
+        FilesError::Crypto(_) | FilesError::Corrupt | FilesError::Serialize | FilesError::Io(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+/// 507 `{error, code: "insufficient_space", needed, free}` when `f` is a lack of disk space.
+fn no_space(f: &FilesError) -> Option<Response> {
+    let FilesError::NoSpace { needed, free } = f else {
+        return None;
+    };
+    let body = json!({
+        "error": f.to_string(),
+        "code": "insufficient_space",
+        "needed": needed,
+        "free": free,
+    });
+    Some((StatusCode::INSUFFICIENT_STORAGE, Json(body)).into_response())
 }
 
 /// The status and message an error is answered with (the body of a 507 lacks its sizes).
@@ -1005,36 +1027,39 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
         | NodeError::BadPhrase => StatusCode::BAD_REQUEST,
         NodeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         NodeError::Busy
-        | NodeError::RestoreBusy
         | NodeError::RecoveryBusy
         | NodeError::InNetwork
         | NodeError::HasPhrase
         | NodeError::NoPhrase
         | NodeError::NotDrafted
         | NodeError::StorageOn
-        | NodeError::VaultSealed => StatusCode::CONFLICT,
+        | NodeError::OlderOcto(_) => StatusCode::CONFLICT,
         NodeError::NoPending
         | NodeError::UnknownNode
         | NodeError::UnknownTransfer
-        | NodeError::NoVault
         | NodeError::NoAnswer => StatusCode::NOT_FOUND,
         NodeError::Guest
         | NodeError::GuestDecides
         | NodeError::NotInPrivate
         | NodeError::NotMine
-        | NodeError::VaultRefused
         | NodeError::Refused => StatusCode::FORBIDDEN,
-        NodeError::Unreachable | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
+        NodeError::Unreachable | NodeError::NobodyOn | NodeError::Net(_) => StatusCode::BAD_GATEWAY,
         NodeError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-        NodeError::Share(e) => shares_api::status(e),
-        NodeError::Files(e) => shares_api::files_status(e),
+        NodeError::Files(e) => files_status(e),
     };
     let msg = match e {
         NodeError::Net(e) => {
             eprintln!("octo: node error: {e}");
             "network error".to_string()
         }
-        NodeError::Files(e @ (FilesError::Moving | FilesError::Unavailable)) => e.to_string(),
+        NodeError::Files(
+            e @ (FilesError::Moving
+            | FilesError::Unavailable
+            | FilesError::Changed
+            | FilesError::Busy
+            | FilesError::KeepsAll
+            | FilesError::NotHere),
+        ) => e.to_string(),
         // 502: the text says which device or file could not be reached
         _ if status == StatusCode::BAD_GATEWAY => e.to_string(),
         _ if status.is_server_error() => {
@@ -1048,7 +1073,7 @@ pub(crate) fn node_error_parts(e: &NodeError) -> (StatusCode, String) {
 
 fn node_routes(node: Arc<Node>) -> Router {
     Router::new()
-        .route("/files/public/fetch", post(public_fetch))
+        .route("/files/{space}/fetch", post(bring_here))
         .route("/files/fetch", post(fetch_file))
         .route("/transfers", get(list_transfers))
         .route("/transfers/{id}", axum::routing::delete(cancel_transfer))
@@ -1063,6 +1088,7 @@ fn node_routes(node: Arc<Node>) -> Router {
             "/nodes/{id}/storage",
             axum::routing::patch(set_node_storage),
         )
+        .merge(space_routes())
         .route("/nodes/{id}/agents", axum::routing::patch(set_node_agents))
         .route("/nodes/{id}/{*rest}", any(forward_to_node))
         .route("/relay", get(relay_status))
@@ -1084,19 +1110,153 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/recovery/phrase", post(recovery_phrase))
         .route("/recovery/phrase/replace", post(replace_phrase))
         .route("/recovery/join", post(recovery_join))
-        .route(
-            "/vault/restore",
-            get(vault_restore_status).delete(vault_restore_cancel),
-        )
-        .route("/vault/{keeper}", get(vault_owners))
-        .route("/vault/{keeper}/restore", post(vault_restore))
-        .route("/vault/{keeper}/removed", get(vault_removed))
-        .route("/vault/{keeper}/storage", get(vault_storage))
-        .route(
-            "/vault/{keeper}/stored",
-            axum::routing::delete(vault_delete_stored),
-        )
+        .route("/storage/{id}", get(private_storage).delete(delete_stored))
+        .route("/storage/{id}/only", get(stored_only))
         .with_state(node)
+}
+
+/// Public and Private with versions, for this device's own UI only: members use the routes of
+/// `/files`.
+fn space_routes() -> Router<Arc<Node>> {
+    Router::new()
+        .route("/spaces/{space}", get(files_list).delete(files_delete))
+        .route("/spaces/{space}/rename", post(files_rename))
+        .route("/spaces/{space}/remove", post(files_remove))
+        .route("/spaces/{space}/deleted", get(files_deleted))
+        .route("/spaces/{space}/versions", get(files_versions))
+        .route("/spaces/{space}/restore", post(files_restore))
+        .route("/public/period", get(public_period).put(set_public_period))
+        .route("/public/period/loses", get(public_period_loses))
+        .route("/public/storage/{id}", get(public_storage))
+}
+
+#[derive(Deserialize)]
+struct SpaceFile {
+    path: String,
+    /// The version the user saw (none for a folder): another one now is refused.
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SpaceRename {
+    #[serde(flatten)]
+    file: SpaceFile,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct SpaceRestore {
+    versions: Vec<String>,
+    /// The file that gets the earlier version, as shown; none for deleted files.
+    #[serde(default)]
+    onto: Option<Onto>,
+}
+
+#[derive(Deserialize)]
+struct Onto {
+    path: String,
+    version: String,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct Period {
+    days: u32,
+}
+
+async fn files_list(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.files_list(space).await?))
+}
+
+async fn files_rename(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+    Json(b): Json<SpaceRename>,
+) -> Result<StatusCode, NodeError> {
+    n.files_rename(space, &b.file.path, b.file.version.as_deref(), &b.to)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn files_delete(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+    Query(q): Query<SpaceFile>,
+) -> Result<StatusCode, NodeError> {
+    n.files_delete(space, &q.path, q.version.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn files_remove(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+    Json(b): Json<SpaceFile>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(
+        n.files_remove(space, &b.path, b.version.as_deref()).await?,
+    ))
+}
+
+async fn files_deleted(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.files_deleted(space).await?))
+}
+
+async fn files_versions(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+    Query(q): Query<SpaceFile>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.files_versions(space, &q.path).await?))
+}
+
+async fn files_restore(
+    State(n): State<Arc<Node>>,
+    Path(space): Path<Space>,
+    Json(b): Json<SpaceRestore>,
+) -> Result<StatusCode, NodeError> {
+    let onto = b
+        .onto
+        .as_ref()
+        .map(|o| (o.path.as_str(), o.version.as_str()));
+    n.files_restore(space, &b.versions, onto).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_period(State(n): State<Arc<Node>>) -> impl IntoResponse {
+    Json(Period {
+        days: n.public_period(),
+    })
+}
+
+async fn set_public_period(
+    State(n): State<Arc<Node>>,
+    Json(b): Json<Period>,
+) -> Result<StatusCode, NodeError> {
+    n.set_public_period(b.days).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// How many deleted files and old versions a shorter period takes at once.
+async fn public_period_loses(
+    State(n): State<Arc<Node>>,
+    Query(q): Query<Period>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(
+        json!({ "files": n.public_period_loses(q.days).await? }),
+    ))
+}
+
+async fn public_storage(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.public_storage(&id).await?))
 }
 
 /// The master key this device holds (its public id only), or `null`, the network's public
@@ -1151,89 +1311,44 @@ async fn replace_phrase(
     Ok(Json(json!({ "id": n.save_phrase(&b.words, true).await? })))
 }
 
-/// The vaults a store keeps that open with this network's key.
-async fn vault_owners(
+/// The Private storage of a device.
+async fn private_storage(
     State(n): State<Arc<Node>>,
-    Path(keeper): Path<String>,
-) -> Result<Json<serde_json::Value>, NodeError> {
-    Ok(Json(json!({ "owners": n.vault_owners(&keeper).await? })))
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.private_storage(&id).await?))
 }
 
-#[derive(Deserialize)]
-struct RestoreBody {
-    owner: String,
-    /// Only these removed files, instead of all that is there.
-    #[serde(default)]
-    removed: Option<Vec<node::RemovedPick>>,
-}
-
-#[derive(Deserialize)]
-struct OwnerQuery {
-    owner: String,
-}
-
-/// The files of `owner` deleted or replaced there, whose content the vault still has.
-async fn vault_removed(
+/// What no other device has of the files a device keeps sealed.
+async fn stored_only(
     State(n): State<Arc<Node>>,
-    Path(keeper): Path<String>,
-    Query(q): Query<OwnerQuery>,
-) -> Result<Json<serde_json::Value>, NodeError> {
-    Ok(Json(
-        json!({ "files": n.vault_removed(&keeper, &q.owner).await? }),
-    ))
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.stored_only(&id).await?))
 }
 
-/// The Private storage of a device: space, and how far every owner's upload is.
-async fn vault_storage(
+/// Deletes everything a device keeps sealed for the others; only while its storage is off.
+async fn delete_stored(
     State(n): State<Arc<Node>>,
-    Path(keeper): Path<String>,
-) -> Result<Json<octo_core::nodes::StorageView>, NodeError> {
-    Ok(Json(n.vault_storage(&keeper).await?))
-}
-
-/// Deletes everything a device stored for the others; only while its storage is off.
-async fn vault_delete_stored(
-    State(n): State<Arc<Node>>,
-    Path(keeper): Path<String>,
+    Path(id): Path<String>,
 ) -> Result<StatusCode, NodeError> {
-    n.vault_delete_stored(&keeper).await?;
+    n.delete_stored(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Starts copying a vault a store keeps into this device's Private; existing paths are kept.
-async fn vault_restore(
-    State(n): State<Arc<Node>>,
-    Path(keeper): Path<String>,
-    Json(b): Json<RestoreBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), NodeError> {
-    let s = n
-        .vault_restore(&keeper, &b.owner, b.removed.as_deref())
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(json!(s))))
-}
-
-/// The restore running here, or the last one (null before the first).
-async fn vault_restore_status(State(n): State<Arc<Node>>) -> Json<serde_json::Value> {
-    Json(json!(n.vault_restore_status()))
-}
-
-async fn vault_restore_cancel(State(n): State<Arc<Node>>) -> StatusCode {
-    n.vault_restore_cancel();
-    StatusCode::NO_CONTENT
-}
-
 #[derive(Deserialize)]
-struct PublicFetchBody {
+struct BringBody {
     path: String,
     #[serde(default)]
     from: Vec<String>,
 }
 
-async fn public_fetch(
+async fn bring_here(
     State(n): State<Arc<Node>>,
-    Json(b): Json<PublicFetchBody>,
+    Path(space): Path<Space>,
+    Json(b): Json<BringBody>,
 ) -> Result<StatusCode, NodeError> {
-    n.public_fetch(&b.path, &b.from).await?;
+    n.bring_here(space, &b.path, &b.from).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1386,16 +1501,24 @@ async fn set_node_private(
 
 #[derive(Deserialize)]
 struct StorageBody {
-    private: bool,
+    #[serde(default)]
+    private: Option<bool>,
+    #[serde(default)]
+    public: Option<bool>,
 }
 
-/// Turns the Private storage of a device on or off; nothing stored is deleted.
+/// Turns the storage of a space on a device on or off; nothing stored is deleted.
 async fn set_node_storage(
     State(n): State<Arc<Node>>,
     Path(id): Path<String>,
     Json(b): Json<StorageBody>,
 ) -> Result<StatusCode, NodeError> {
-    n.set_storage(&id, b.private).await?;
+    if let Some(on) = b.public {
+        n.set_public_storage(&id, on).await?;
+    }
+    if let Some(on) = b.private {
+        n.set_storage(&id, on).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

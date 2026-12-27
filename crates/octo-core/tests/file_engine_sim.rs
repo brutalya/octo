@@ -5,7 +5,7 @@
 //!
 //! Long run: `SIM_RUNS=200000 cargo test --release -p octo-core --test file_engine_sim -- --ignored`
 use octo_core::files::engine::{
-    Ask, Content, DAY_MS, Engine, Net, Purge, Records, Ref, Removal, Scan, Storage, items,
+    Ask, Content, DAY_MS, Engine, Found, Net, Purge, Records, Ref, Removal, Scan, Storage, items,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -101,11 +101,16 @@ struct Sim {
     /// Clock jumps so far; each may count for up to a day.
     jumps: u64,
     outside_deletes: bool,
+    /// Programs outside Octo make, edit, move and remove files, too.
+    programs: bool,
     settling: bool,
     next_content: u64,
     next_id: u64,
     log: Vec<String>,
 }
+
+/// Seeds from here on have programs outside Octo at work.
+const PROGRAMS: u64 = 1 << 40;
 
 const PATHS: [&str; 10] = [
     "a.txt",
@@ -188,6 +193,7 @@ impl Sim {
             outside: BTreeSet::new(),
             jumps: 0,
             outside_deletes,
+            programs: seed >= PROGRAMS,
             settling: false,
             next_content: 1000,
             next_id: 0,
@@ -478,6 +484,9 @@ impl Sim {
     /// Something the user does on device `i`.
     fn user(&mut self, i: usize) {
         let now = self.time(i);
+        if self.programs && self.rng.chance(40) {
+            return self.program(i);
+        }
         match self.rng.below(12) {
             0..=3 => {
                 let path = if self.rng.chance(50) {
@@ -592,6 +601,65 @@ impl Sim {
                     }
                 }
             }
+        }
+    }
+
+    /// Something a program outside Octo does in the folder of device `i`.
+    fn program(&mut self, i: usize) {
+        let now = self.time(i);
+        if self.devs[i].unplugged {
+            return;
+        }
+        let net = self.net();
+        let there: Vec<(String, Ref)> = self.devs[i]
+            .engine
+            .places(&net)
+            .into_iter()
+            .filter(|p| !p.item.is_dir())
+            .filter_map(|p| Some((p.item.path, p.show?)))
+            .collect();
+        let some = (!there.is_empty()).then(|| there[self.rng.below(there.len())].clone());
+        let path = PATHS[self.rng.below(PATHS.len())].to_string();
+        let id = self.id();
+        let hash_of = |s: &Self, r: &Ref| {
+            let v = s.devs[i].engine.records().version(r);
+            v.map(|v| v.hash.clone()).unwrap_or_default()
+        };
+        let (path, base, h) = match (self.rng.below(4), some) {
+            (0, Some((p, r))) => {
+                self.say(format!("a program removes {p} from dev{i}, a twin stays"));
+                self.devs[i].engine.gone(&[(p, r)], now);
+                self.save(i);
+                return;
+            }
+            (1, Some((_, r))) => {
+                let h = hash_of(self, &r);
+                (path, Some(r), h)
+            }
+            (2, Some((p, r))) => (p, Some(r), self.content()),
+            // the disk shows no file there
+            _ if there.iter().any(|(p, _)| *p == path) => return,
+            _ => (path, None, self.content()),
+        };
+        if !self.devs[i].disk.contains(&h) && !self.put(i, &h) {
+            return;
+        }
+        let f = Found {
+            path: path.clone(),
+            content: Content {
+                hash: h.clone(),
+                size: 1,
+                modified: 0,
+            },
+            base,
+            id,
+        };
+        let ok = self.devs[i].engine.found(&[f], now).is_ok();
+        if self.save(i) {
+            self.say(format!(
+                "a program puts {path} = {} on dev{i}: {ok}",
+                &h[60..]
+            ));
         }
     }
 
@@ -1093,10 +1161,19 @@ fn short_run() {
 }
 
 #[test]
+fn short_run_with_programs() {
+    run_all(&(PROGRAMS..PROGRAMS + 2000).collect::<Vec<_>>());
+}
+
+#[test]
 #[ignore = "long: by hand before the engine is used for a space"]
 fn long_run() {
     let runs = std::env::var("SIM_RUNS").ok().and_then(|s| s.parse().ok());
-    let seeds: Vec<u64> = (1_000_000..1_000_000 + runs.unwrap_or(100_000)).collect();
+    let from = |start: u64| start + 1_000_000..start + 1_000_000 + runs.unwrap_or(100_000) / 2;
+    let seeds: Vec<u64> = from(0)
+        .zip(from(PROGRAMS))
+        .flat_map(|(a, b)| [a, b])
+        .collect();
     run_all(&seeds);
 }
 

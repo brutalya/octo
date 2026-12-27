@@ -26,8 +26,6 @@ pub enum CoreError {
     #[error(transparent)]
     Files(#[from] FilesError),
     #[error(transparent)]
-    Share(#[from] crate::shares::ShareError),
-    #[error(transparent)]
     FilesRoot(#[from] crate::files::root::RootError),
     #[error(transparent)]
     Settings(#[from] SettingsError),

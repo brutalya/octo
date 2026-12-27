@@ -10,7 +10,7 @@ use crate::files::public::PublicFiles;
 use crate::files::root::{self, MoveState, MoveStatus, RootCheck, RootError};
 use crate::import::{self, SessionData, SessionSummary};
 use crate::policy::PolicyError;
-use crate::policy::{check_attachment, check_thread};
+use crate::policy::{ModelReader, check_attachment, check_thread};
 use crate::providers::{
     AgentEvent, AgyAcpDirs, ChatMessage, CliExtra, Effort, ImageData, Invocation, ModelInfo,
     ProviderKind, ProviderStatus, acp, antigravity, build_invocation, cli_models, detect, history,
@@ -90,14 +90,16 @@ impl Hub {
                 Ok(PublicFiles::open_existing(&root::prepare(r)?)?)
             },
         );
+        let missing = settings.files_root.is_some();
         let public = match chosen {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 eprintln!(
                     "octo: files folder cannot be used ({e}); Public files are in Octo's data folder"
                 );
-                PublicFiles::open(&config.data_dir.join("public"))?
+                PublicFiles::stand_in(&config.data_dir.join("public"))?
             }
+            None if missing => PublicFiles::stand_in(&public)?,
             None => PublicFiles::open(&public)?,
         };
         let files = Files::open_with_public(&config.data_dir, public, node_id);
@@ -276,13 +278,27 @@ impl Hub {
             next.save(&self.config.settings_path())?;
             *s = next;
         }
-        self.files.set_public(opened);
+        self.files.set_public(opened, moved_from.map(|(_, r)| r))?;
         if let Some((old, renamed)) = moved_from
             && let Err(e) = self.follow_moved_threads(old, new_public, renamed)
         {
             eprintln!("octo: Public files moved, but thread folders were not all updated: {e}");
         }
         Ok(())
+    }
+
+    /// Goes back to the chosen files folder once it is there again (a drive plugged in after
+    /// the start).
+    pub fn find_files_root(&self) {
+        if !self.files.public_stands_in() {
+            return;
+        }
+        let root = self.settings.read().unwrap_or_else(|e| e.into_inner());
+        let root = root.files_root.clone().filter(|r| r.is_dir());
+        let back = root.and_then(|r| PublicFiles::open_existing(&root::prepare(&r).ok()?).ok());
+        if let Some(back) = back {
+            self.files.public_is_back(back);
+        }
     }
 
     /// Threads working inside `old` now work in the same place inside `new`.
@@ -855,14 +871,6 @@ impl Hub {
     ) -> Result<(String, Vec<ImageData>), CoreError> {
         for a in attachments {
             check_attachment(thread.space, a.space)?;
-            if a.unit.is_some() != a.file_id.is_some() {
-                return Err(CoreError::Invalid(
-                    "attachment unit and file_id must be provided together",
-                ));
-            }
-            if a.unit.is_some() && a.space != Space::Private {
-                return Err(PolicyError::AttachmentSpace.into());
-            }
         }
         if attachments.len() > MAX_ATTACHMENTS {
             return Err(CoreError::TooLarge(format!(
@@ -871,24 +879,15 @@ impl Hub {
         }
         let store = self.files.clone();
         let refs = attachments.to_vec();
+        let (chat, provider) = (thread.space, thread.provider);
+        let url = settings.ollama_url.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let mut out = vec![];
             let mut total = 0usize;
             for a in &refs {
                 // sizes first (metadata / index): nothing big is ever read or decrypted
-                let (label, size) = match (&a.unit, &a.file_id) {
-                    (Some(u), Some(fid)) => {
-                        let (unit_path, sz) = store.shares()?.attach_info(u, fid)?;
-                        let label = if a.path.is_empty() {
-                            unit_path
-                        } else {
-                            crate::files::path::normalize(&a.path)
-                                .map_err(crate::files::FilesError::from)?
-                        };
-                        (label, sz as usize)
-                    }
-                    _ => (a.path.clone(), store.size(a.space, &a.path)? as usize),
-                };
+                let label = &a.path;
+                let size = store.size(a.space, label)? as usize;
                 if size > MAX_READ_BYTES {
                     return Err(CoreError::UnsupportedMedia(format!(
                         "{label}: larger than 20 MB"
@@ -900,22 +899,13 @@ impl Hub {
                 }
             }
             for a in &refs {
-                let (label, data) = match (&a.unit, &a.file_id) {
-                    (Some(u), Some(fid)) => {
-                        let shares = store.shares()?;
-                        let (unit_path, _) = shares.attach_info(u, fid)?;
-                        let data = shares.attach_read(u, fid)?;
-                        let label = if a.path.is_empty() {
-                            unit_path
-                        } else {
-                            crate::files::path::normalize(&a.path)
-                                .map_err(crate::files::FilesError::from)?
-                        };
-                        (label, data)
-                    }
-                    _ => (a.path.clone(), store.read(a.space, &a.path)?),
+                let reader = ModelReader {
+                    space: chat,
+                    provider,
+                    ollama_url: &url,
                 };
-                out.push((label.clone(), a.space, load(&label, &data)?));
+                let data = store.read_for_model(&reader, a.space, &a.path)?;
+                out.push((a.path.clone(), a.space, load(&a.path, &data)?));
             }
             Ok::<_, CoreError>(out)
         })
@@ -929,7 +919,8 @@ impl Hub {
                 Loaded::Text(t) => files.push((path, t)),
                 Loaded::Image { mime, data } => {
                     if space == Space::Public {
-                        let abs = self.files.public_dir().join(&path);
+                        // it may have another name on this disk
+                        let abs = self.files.public_path(&path)?;
                         image_paths.push(abs.to_string_lossy().into_owned());
                     }
                     images.push(ImageData { mime, data });

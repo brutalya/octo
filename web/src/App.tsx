@@ -237,7 +237,7 @@ export function App() {
   const body = (
     <>
       {notice && <div className="px-4 pt-2 text-xs text-slate-500">{notice}</div>}
-      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} keeper={page.keeper} seq={page.seq} /> : pageServer ? <SshPage key={pageServer.key} d={pageServer} tab={page?.tab ?? 'overview'} /> : chat}
+      {page && pageNode ? <DevicePage n={pageNode} tab={page.tab} seq={page.seq} /> : pageServer ? <SshPage key={pageServer.key} d={pageServer} tab={page?.tab ?? 'overview'} /> : chat}
     </>
   );
   // The device page replaces the open chat; the chat comes back when the page closes.

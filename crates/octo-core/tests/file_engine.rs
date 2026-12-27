@@ -1,7 +1,7 @@
 //! Single rules of the file engine; `file_engine_sim.rs` checks them together.
 use octo_core::files::engine::{
-    Ask, Content, DAY_MS, Engine, EngineError, NameRules, Net, Purge, Records, Ref, Removal, Scan,
-    Storage, items, local_paths, new_id,
+    Ask, Content, DAY_MS, Engine, EngineError, Found, NameRules, Net, Purge, Records, Ref, Removal,
+    Scan, Storage, items, local_paths, new_id,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -290,6 +290,44 @@ fn updates_follow_the_users_last_word() {
     assert!(b.confirmed(&ask.hash, ask.seq, &n, T + 6));
     write(&mut a, "n.txt", 3, T + 7);
     sync(&mut a, &mut b, T + 8);
+    assert!(b.fetches(&n).is_empty());
+}
+
+#[test]
+fn auto_sync_turned_off_leaves_here_what_is_here() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    let n = net(&["a", "b"], &[]);
+    b.set_autosync(true);
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1)], &n, T);
+    // the same content under another name is never fetched
+    write(&mut a, "copy.txt", 1, T + 1);
+    write(&mut a, "later.txt", 2, T + 1);
+    sync(&mut a, &mut b, T + 1);
+    b.set_autosync(false);
+    let l = b.list(&n);
+    let here: Vec<bool> = l.iter().map(|x| x.here && x.wanted).collect();
+    assert_eq!(here, [true, false, true]); // copy, later, n
+    assert!(b.fetches(&n).is_empty());
+}
+
+#[test]
+fn a_removed_file_stays_removed_when_the_device_is_let_in_again() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    let n = net(&["a", "b"], &[]);
+    b.set_autosync(true);
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1)], &n, T);
+    let ask = remove(&mut b, "n.txt", &n);
+    assert!(a.confirm(&ask, true, T + 1));
+    assert!(b.confirmed(&ask.hash, ask.seq, &n, T + 1));
+    b.leave_network(T + 2);
+    assert!(b.list(&n).is_empty());
+    write(&mut a, "n.txt", 2, T + 3);
+    sync(&mut a, &mut b, T + 4);
+    assert_eq!(b.list(&n).len(), 1);
     assert!(b.fetches(&n).is_empty());
 }
 
@@ -762,4 +800,215 @@ fn time_with_50000_files() {
     time("stored, one batch", &mut || b.stored(&all, &n, T));
     time("write", &mut || write(&mut b, "new.txt", 1, T));
     time("purge", &mut || assert!(b.purge(&n, T).is_empty()));
+}
+
+fn left(path: &str, n: u8, base: Option<Ref>) -> Found {
+    Found {
+        path: path.into(),
+        content: content(n),
+        base,
+        id: new_id(),
+    }
+}
+
+#[test]
+fn a_program_that_makes_a_file_at_a_taken_path_replaces_nothing() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    // b does not have the content, so its disk shows no such file
+    b.found(&[left("n.txt", 2, None)], T + 5).unwrap();
+    assert_eq!(paths(&b), ["n (dev b).txt", "n.txt"]);
+    // the same content is the same file
+    b.found(&[left("n.txt", 1, None)], T + 6).unwrap();
+    assert_eq!(paths(&b).len(), 2);
+}
+
+#[test]
+fn a_program_edits_and_moves_files() {
+    let mut a = dev("a");
+    let first = [left("a.txt", 1, None), left("d/b.txt", 2, None)];
+    let r = a.found(&first, T).unwrap();
+    let moved = [
+        left("a.txt", 3, Some(r[0].clone())),
+        left("e/b.txt", 2, Some(r[1].clone())),
+    ];
+    let r2 = a.found(&moved, T + 5).unwrap();
+    assert_eq!(paths(&a), ["a.txt", "e/b.txt"]);
+    assert_eq!(
+        (&r2[0].file_id, &r2[1].file_id),
+        (&r[0].file_id, &r[1].file_id)
+    );
+    assert_eq!(a.history("a.txt").unwrap(), [r[0].clone()]);
+    // folders are found, too
+    a.found(
+        &[Found {
+            content: Content {
+                hash: String::new(),
+                size: 0,
+                modified: 0,
+            },
+            ..left("empty", 1, None)
+        }],
+        T + 7,
+    )
+    .unwrap();
+    assert_eq!(paths(&a), ["a.txt", "e/b.txt", "empty"]);
+    // nothing changed: nothing new
+    let again = a
+        .found(&[left("a.txt", 3, Some(r2[0].clone()))], T + 9)
+        .unwrap();
+    assert_eq!(again, [r2[0].clone()]);
+}
+
+#[test]
+fn a_file_removed_by_a_program_stays_removed_also_with_a_twin() {
+    let mut a = dev("a");
+    a.set_autosync(true);
+    let r = a
+        .found(&[left("a.txt", 1, None), left("b.txt", 1, None)], T)
+        .unwrap();
+    a.gone(&[("a.txt".into(), r[0].clone())], T + 5);
+    let n = net(&["a"], &[]);
+    let shown: Vec<bool> = a.places(&n).iter().map(|p| p.show.is_some()).collect();
+    assert_eq!(shown, [false, true]);
+    // a storage device gets it back
+    let n = net(&["a"], &["a"]);
+    assert!(a.places(&n).iter().all(|p| p.show.is_some()));
+}
+
+#[test]
+fn the_disk_shows_the_earlier_version_until_the_new_one_is_here() {
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    let n = net(&["a", "b"], &[]);
+    b.set_autosync(true);
+    write(&mut a, "n.txt", 1, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1)], &n, T);
+    let old = head(&a, "n.txt");
+    write(&mut a, "n.txt", 2, T + 5);
+    sync(&mut a, &mut b, T + 6);
+    assert_eq!(b.places(&n)[0].show, Some(old));
+    b.stored(&[h(2)], &n, T + 7);
+    assert_eq!(b.places(&n)[0].show, Some(head(&a, "n.txt")));
+}
+
+#[test]
+fn a_shorter_period_says_what_it_takes() {
+    let mut a = dev("a");
+    let n = net(&["a"], &[]);
+    write(&mut a, "n.txt", 1, T);
+    write(&mut a, "n.txt", 2, T + 1);
+    let old = a.history("n.txt").unwrap()[0].clone();
+    let t = days(&mut a, T, 10);
+    write(&mut a, "n.txt", 3, t);
+    // a millisecond had passed when it was replaced
+    assert_eq!(a.left(&old, &n), Some(20 * DAY_MS + 1));
+    assert_eq!(a.left(&head(&a, "n.txt"), &n), None);
+    assert_eq!(a.lost_with(7 * DAY_MS, &n), 1);
+    assert_eq!(a.lost_with(0, &n), 2);
+    assert_eq!(a.lost_with(90 * DAY_MS, &n), 0);
+}
+
+/// A member may send any records, also versions of others with other content.
+#[test]
+fn a_rewritten_version_does_not_end_a_period() {
+    // expired versions, one of the content itself; the content is current in b.txt
+    for old in [1, 7] {
+        let n = net(&["a", "b"], &[]);
+        let mut a = dev("a");
+        write(&mut a, "old.txt", old, T);
+        delete(&mut a, "old.txt", T + 1);
+        let now = days(&mut a, T, 31);
+        write(&mut a, "b.txt", 7, now);
+        let mut all = a.records().clone();
+        all.holdings.clear();
+        // first the old one gets the content, then the current one loses it; and at once
+        let mut first = all.clone();
+        for v in first.entries.values_mut().flat_map(|e| &mut e.versions) {
+            v.hash = h(7);
+        }
+        let mut second = first.clone();
+        for v in second.entries.values_mut().flat_map(|e| &mut e.versions) {
+            if v.path == "b.txt" {
+                v.hash = h(9);
+            }
+        }
+        let mut at_once = a.clone();
+        at_once.merge(&second, now);
+        a.merge(&first, now);
+        a.merge(&second, now);
+        for mut e in [a, at_once] {
+            assert!(!e.purge(&n, now).contains(&h(7)), "{old}");
+            let now = days(&mut e, now, 29);
+            assert!(!e.purge(&n, now).contains(&h(7)), "{old}");
+        }
+    }
+}
+
+/// Replaced, then not: records a member can make, and what leaving a network can do.
+#[test]
+fn a_version_that_is_current_again_starts_a_new_period() {
+    let n = net(&["a", "b"], &[]);
+    let mut a = dev("a");
+    write(&mut a, "n.txt", 7, T);
+    let x = head(&a, "n.txt");
+    let mut b = dev("b");
+    sync(&mut a, &mut b, T);
+    write(&mut b, "n.txt", 8, T + 1);
+    let mut child = b.records().clone();
+    child.holdings.clear();
+    a.merge(&child, T + 1);
+    assert_ne!(head(&a, "n.txt"), x);
+    for v in child.entries.values_mut().flat_map(|e| &mut e.versions) {
+        if v.hash == h(8) {
+            v.parents.clear();
+            v.path = "z.txt".into();
+        }
+    }
+    a.merge(&child, T + 2);
+    assert_eq!(head(&a, "n.txt"), x);
+    let now = days(&mut a, T, 31);
+    assert!(a.purge(&n, now).is_empty());
+    delete(&mut a, "n.txt", now);
+    let now = days(&mut a, now, 29);
+    assert!(a.purge(&n, now).is_empty());
+    let now = days(&mut a, now, 2);
+    assert_eq!(a.purge(&n, now), [h(7)]);
+}
+
+/// Nobody asked for its removal: another device that says it has it is not enough.
+#[test]
+fn deleted_content_is_released_only_to_a_storage_device() {
+    let n = net(&["a", "b", "s"], &["s"]);
+    let (mut a, mut b, mut s) = (dev("a"), dev("b"), dev("s"));
+    write(&mut a, "n.txt", 7, T);
+    sync(&mut a, &mut b, T);
+    sync(&mut a, &mut s, T);
+    s.stored(&[h(7)], &n, T);
+    delete(&mut a, "n.txt", T + 1);
+    sync(&mut a, &mut s, T + 1);
+    let asks = a.release(&n, T + 1);
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].storage_only);
+}
+
+/// The mark "removed here" goes from a version to those made from it, and any member can make
+/// one with any content.
+#[test]
+fn content_that_only_looks_removed_here_stays() {
+    let n = net(&["a", "b"], &[]);
+    let (mut a, mut b) = (dev("a"), dev("b"));
+    write(&mut a, "r.txt", 1, T);
+    write(&mut a, "n.txt", 7, T);
+    sync(&mut a, &mut b, T);
+    b.stored(&[h(1), h(7)], &n, T);
+    sync(&mut a, &mut b, T);
+    let ask = remove(&mut a, "r.txt", &n);
+    assert!(a.confirmed(&ask.hash, ask.seq, &n, T));
+    sync(&mut a, &mut b, T);
+    delete(&mut b, "n.txt", T + 1);
+    write(&mut b, "r.txt", 7, T + 1);
+    sync(&mut a, &mut b, T + 1);
+    assert!(a.release(&n, T + 1).is_empty());
 }

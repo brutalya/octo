@@ -1,14 +1,12 @@
 import { useCallback, useId, useRef, useState, type KeyboardEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Cloud, CloudOff, File as FileIcon, Folder, HardDrive, Loader2, Lock, Minus, MoreHorizontal, RefreshCw, Users } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Cloud, CloudOff, File as FileIcon, Folder, HardDrive, Loader2, Lock, Minus, MoreHorizontal } from 'lucide-react';
 import { useFilesStore } from '../stores/files';
-import { useSharesStore } from '../stores/shares';
 import { useNodesStore } from '../stores/nodes';
 import { useTransfersStore } from '../stores/transfers';
 import { GB, GetConfirm, TransferStatus } from './Transfers';
 import { api } from '../api/client';
-import { ShareDialog, type ShareTarget } from './ShareDialog';
-import { attachDisableReason, folderDisableReason, mergedSpaceEntries, nodeName, otherMembers } from '../lib/shareTree';
-import type { ShareDetails, ShareUnit } from '../api/shares';
+import { RecentlyDeleted, Versions } from './FileDialogs';
+import { attachDisableReason, chatDevice, folderDisableReason, mergedSpaceEntries } from '../lib/spaceTree';
 import { useClickOutside } from '../lib/useClickOutside';
 import { buildTree, type TreeNode } from '../lib/tree';
 import { missingUnder, type SharedEntry } from '../lib/shared';
@@ -104,6 +102,9 @@ const fmtSize = (n: number) =>
 
 type Held = SharedEntry['on'][number];
 
+const syncState = (s: { on: boolean; noSpace?: boolean }) =>
+  !s.on ? 'Auto-sync off' : s.noSpace ? 'No space left' : 'Auto-sync on';
+
 /**
  * One tree of the space across devices, seen from this device (`device`): files that are
  * only elsewhere are dimmed with the devices that have them.
@@ -135,8 +136,8 @@ export function FileTree({
   onDisabledPick?: (reason: string) => void;
   /** Offered in a file's menu when a chat can take it. */
   onAttach?: (e: SharedEntry) => void;
-  /** This device's Public auto-sync. */
-  autoSync?: { on: boolean; toggle: () => void };
+  /** This device's auto-sync of the space. */
+  autoSync?: { on: boolean; noSpace?: boolean; toggle: () => void };
   newRoot?: boolean;
   onNewRootDone?: () => void;
 }) {
@@ -150,19 +151,18 @@ export function FileTree({
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   /** Files a Get asks about first (several, large, or more than fits here). */
   const [getting, setGetting] = useState<SharedEntry[] | null>(null);
-  const [versions, setVersions] = useState<ShareDetails | null>(null);
-  const [dialog, setDialog] = useState<ShareTarget | null>(null);
+  /** The deleted files, or the versions of a file. */
+  const [past, setPast] = useState<{ versions: string | null } | null>(null);
   const setMenu = (m: Menu | null) => {
     setMenuRaw(m);
     setMoving(null);
     setConfirm(null);
     setGetting(null);
-    setVersions(null);
     setNotice(null);
   };
   const [editing, setEditing] = useState<Editing | null>(null);
-  /** Where the folder upload goes: a Private/Public folder, or a folder inside a shared unit. */
-  const [uploadDir, setUploadDir] = useState<{ dir: string; unit?: string }>({ dir: '' });
+  /** Where the folder upload goes. */
+  const [uploadDir, setUploadDir] = useState('');
   /** Why the last action did nothing (a holder does not answer). */
   const [notice, setNotice] = useState<string | null>(null);
   const inputId = useId();
@@ -173,7 +173,6 @@ export function FileTree({
     setMoving(null);
     setConfirm(null);
     setGetting(null);
-    setVersions(null);
   }, []);
   useClickOutside(menuRef, menu !== null, closeMenu);
 
@@ -195,18 +194,11 @@ export function FileTree({
     // A holder that was away still has it: keep the failed transfer and its Retry.
     if (await useFilesStore.getState().removeEverywhere(space, e)) await useTransfersStore.getState().forget(space, e.path);
   };
-  const units = useSharesStore((s) => s.units);
-  const unitFiles = useSharesStore((s) => s.files);
   const nodes = useNodesStore((s) => s.nodes);
   const trying = useNodesStore((s) => s.trying);
   const me = nodes.find((n) => n.is_self)?.node_id ?? null;
-  const chatDeviceName = chatNode ? nodeName(chatNode, nodes) : device;
-  // Private: the shared folders and files sit in place in the same tree.
-  const merged = mergedSpaceEntries(space, device, entries, others, units, unitFiles, me, nodes);
-  const sharedWith = (u: ShareUnit) => {
-    const names = otherMembers(u, me, nodes).map((m) => m.name);
-    return names.length ? `Shared with ${names.join(', ')}` : 'Shared with no other device';
-  };
+  const chat = chatDevice(chatNode, device, nodes);
+  const merged = mergedSpaceEntries(device, entries, others, me, nodes);
   const byPath = new Map(merged.map((e) => [e.path, e]));
   const label = space === 'private' ? 'Private' : 'Public';
   const root: SharedEntry = { path: '', kind: 'dir', size: 0, modified: 0, here: true, on: [] };
@@ -223,10 +215,8 @@ export function FileTree({
   const filesUnder = (dir: string) => fileEntriesUnder(dir).map((e) => e.path);
   const attachableUnder = (dir: string) =>
     fileEntriesUnder(dir)
-      .filter((e) => attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null)
+      .filter((e) => attachDisableReason(e, space, threadSpace, chat) === null)
       .map((e) => e.path);
-  /** The unit an entry belongs to and its path inside it ('' = the shared folder itself). */
-  const inUnit = (e: SharedEntry | undefined) => (e?.share ? { unit: e.share.unit, rel: e.share.file?.path ?? '' } : null);
   const pickState = (paths: string[]): 'all' | 'some' | 'none' => {
     const n = paths.filter((p) => selected?.has(p)).length;
     return n === 0 ? 'none' : n === paths.length ? 'all' : 'some';
@@ -237,20 +227,12 @@ export function FileTree({
     setEditing(null);
     if (!name || !e) return;
     const st = useFilesStore.getState();
-    const sh = useSharesStore.getState();
     if (e.kind === 'rename') {
       const next = join(parentOf(e.path), name);
       const entry = byPath.get(e.path);
-      const u = inUnit(entry);
       if (next === e.path || !entry) return;
-      if (u && entry.share?.file) await sh.renameFile(u.unit.id, entry.share.file.file_id, join(parentOf(u.rel), name));
-      else if (u) await sh.renameUnit(u.unit, name);
-      else await st.renameEverywhere(space, entry, next);
-    } else {
-      const u = inUnit(byPath.get(e.dir));
-      if (u) await sh.mkdir(u.unit.id, join(u.rel, name));
-      else await st.mkdir(space, join(e.dir, name));
-    }
+      await st.renameEverywhere(space, entry, next);
+    } else await st.mkdir(space, join(e.dir, name));
   };
 
   const openMenu = (el: HTMLElement, entry: SharedEntry) => {
@@ -260,8 +242,8 @@ export function FileTree({
 
   /** Only holders that have not answered this session: their entries are last known, not confirmed. */
   const cachedOnly = (e: SharedEntry) => !e.here && e.on.every((h) => h.stale);
-  /** Holders that do not answer: a change must reach every device that has the entry. */
-  const silent = (e: SharedEntry) => e.on.filter((h) => h.stale);
+  /** Holders that do not answer and must be told of a change; the others learn it by themselves. */
+  const silent = (e: SharedEntry) => e.on.filter((h) => h.stale && !h.synced);
   /** A copy can be fetched from a device that answered. */
   const fetchable = (e: SharedEntry) => e.on.some((h) => !h.stale);
   /** Does not answer and is not being tried either. */
@@ -284,6 +266,8 @@ export function FileTree({
 
   const elsewhere = (e: SharedEntry) => {
     if (e.here) return null;
+    // Only an earlier version of it is left somewhere.
+    if (e.on.length === 0) return e.kind === 'file' ? <span className="shrink-0 text-xs text-slate-400">on no device</span> : null;
     const names = e.on.map((h) => h.name).join(', ');
     const offline = cachedOnly(e) && e.on.every(isOffline);
     return (
@@ -325,29 +309,16 @@ export function FileTree({
     const inside = isDir ? attachableUnder(entry.path) : [entry.path];
     const disabledReason = isDir
       ? dirFiles.length > 0
-        ? folderDisableReason(entry.path, dirFiles, space, threadSpace, chatNode, chatDeviceName)
+        ? folderDisableReason(dirFiles, space, threadSpace, chat)
         : null
-      : attachDisableReason(entry, space, threadSpace, chatNode, chatDeviceName);
-    const shareFile = entry.share?.file;
-    const outdated = shareFile?.outdated;
-    // The shared folder itself, or a shared single file: marked, members on hover.
-    const unitRow = entry.share && (!shareFile || entry.share.unit.kind === 'file') ? entry.share.unit : null;
+      : attachDisableReason(entry, space, threadSpace, chat);
     const transfer = transferOf(entry);
     return (
       <li key={entry.path}>
         {/* The name is the button; the checkbox and actions sit beside it, never inside. */}
         <div
           draggable={!isDir && disabledReason === null && onChat(entry)}
-          onDragStart={(e) =>
-            e.dataTransfer.setData(
-              DRAG_TYPE,
-              JSON.stringify(
-                entry.share && shareFile
-                  ? { space, path: entry.path, unit: entry.share.unit.id, file_id: shareFile.file_id }
-                  : { space, path: entry.path },
-              ),
-            )
-          }
+          onDragStart={(e) => e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ space, path: entry.path }))}
           onContextMenu={(e) => {
             e.preventDefault();
             setMenu({ x: e.clientX, y: e.clientY, entry });
@@ -379,10 +350,8 @@ export function FileTree({
               onClick={(e) => {
                 setNotice(null);
                 if (isDir) toggle(entry.path);
-                else if (outdated) openMenu(e.currentTarget, entry); // the choice comes first
-                else if (entry.here && shareFile && entry.share) void useSharesStore.getState().open(entry.share.unit.id, shareFile, entry.path);
                 else if (entry.here) void useFilesStore.getState().open(space, entry.path);
-                else if (!fetchable(entry)) setNotice(blocker(entry.on)); // only offline devices have it
+                else if (entry.on.length > 0 && !fetchable(entry)) setNotice(blocker(entry.on)); // only offline devices have it
                 else openMenu(e.currentTarget, entry); // not here: what can be done with it
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-left"
@@ -390,23 +359,7 @@ export function FileTree({
               {isDir ? (open ? <ChevronDown size={14} className="shrink-0" /> : <ChevronRight size={14} className="shrink-0" />) : <span className="w-3.5 shrink-0" />}
               {isDir ? <Folder size={14} className="shrink-0" /> : <FileIcon size={14} className="shrink-0" />}
               <span className="min-w-0 flex-1 truncate">{n.name}</span>
-              {unitRow && (
-                <span className="flex shrink-0 items-center gap-1 text-violet-400" title={sharedWith(unitRow)}>
-                  {unitRow.autosync && <RefreshCw size={12} role="img" aria-label="Auto-sync on" />}
-                  <Users size={13} role="img" aria-label="Shared" />
-                </span>
-              )}
-              {outdated ? (
-                // The row stays short so the name shows; the new name is on hover and in the menu.
-                <span
-                  className="min-w-0 max-w-[55%] shrink truncate text-xs text-amber-600"
-                  title={outdated.renamed ? `Renamed on ${nodeName(outdated.by, nodes)} to ${outdated.path.slice(outdated.path.lastIndexOf('/') + 1)}` : undefined}
-                >
-                  {outdated.renamed ? `renamed on ${nodeName(outdated.by, nodes)}` : `newer on ${nodeName(outdated.by, nodes)}`}
-                </span>
-              ) : transfer ? null : (
-                elsewhere(entry)
-              )}
+              {!transfer && elsewhere(entry)}
             </button>
           )}
           {transfer && <TransferStatus t={transfer} onRetry={() => void useTransfersStore.getState().retry(transfer.id)} />}
@@ -426,7 +379,10 @@ export function FileTree({
     );
   };
 
-  const item = 'flex w-full items-center gap-2 px-3 py-1.5 max-md:py-3 text-left text-sm text-slate-700 hover:bg-slate-100';
+  const menuRow = 'flex w-full items-center gap-2 px-3 py-1.5 max-md:py-3 text-left text-sm hover:bg-slate-100';
+  const item = `${menuRow} text-slate-700`;
+  // never both colours: the order in the stylesheet decides, not the one here
+  const danger = `${menuRow} text-red-500`;
   const act = (f: () => void) => () => {
     f();
     setMenu(null);
@@ -437,7 +393,7 @@ export function FileTree({
     const places = [
       '',
       ...merged
-        .filter((d) => d.kind === 'dir' && !d.share)
+        .filter((d) => d.kind === 'dir')
         .map((d) => d.path)
         .sort((a, b) => a.localeCompare(b)),
     ].filter((d) => d !== from && d !== e.path && !d.startsWith(e.path + '/'));
@@ -474,10 +430,42 @@ export function FileTree({
     setMenu(null);
   };
 
+  /** Asks before a delete that reaches every device. */
+  const askDelete = (e: SharedEntry, name: string) => async () => {
+    // What only devices with an older Octo have is not kept.
+    const kept = e.here || e.on.some((h) => h.synced);
+    const days = kept ? await api.publicPeriod().catch(() => null) : 0;
+    const after = days === 0 ? 'It cannot be restored.' : days === null ? '' : `You can restore it for ${days} days.`;
+    setConfirm({
+      text: `Deletes ${name} on every device. ${after}`.trim(),
+      label: 'Delete everywhere',
+      run: () => void deleteEverywhere(e),
+    });
+  };
+  const removeHere = async (e: SharedEntry, name: string) => {
+    const kept = await useFilesStore.getState().removeHere(space, e);
+    if (!kept) return;
+    if (e.kind === 'file') setNotice(`${name} stays: no other device that is on has it`);
+    else setNotice(`${kept} ${kept === 1 ? 'file stays: no other device that is on has it' : 'files stay: no other device that is on has them'}`);
+  };
+  /** The end of the menu of a file or folder. */
+  const menuEnd = (e: SharedEntry, name: string, hereToo: boolean) => (
+    <>
+      {hereToo && (
+        <button role="menuitem" className={item} onClick={act(() => void removeHere(e, name))}>
+          Remove from {device}
+        </button>
+      )}
+      <button role="menuitem" className={danger} onClick={unless(silent(e), () => void askDelete(e, name)())}>
+        Delete everywhere...
+      </button>
+    </>
+  );
+
   const confirmBody = (c: Confirm) => (
     <>
       <p className="px-3 pb-1.5 pt-1 text-sm text-slate-600">{c.text}</p>
-      <button role="menuitem" className={`${item} font-medium text-red-500`} onClick={act(c.run)}>
+      <button role="menuitem" className={`${danger} font-medium`} onClick={act(c.run)}>
         {c.label}
       </button>
       <button role="menuitem" className={item} onClick={() => setConfirm(null)}>
@@ -485,206 +473,6 @@ export function FileTree({
       </button>
     </>
   );
-
-  /** A device name, marked when it is offline. */
-  const holderName = (h: Held) => (isOffline(h) ? `${h.name} (offline)` : h.name);
-
-  /** The menu of a shared folder or file, or of an entry inside a shared folder. */
-  const sharedBody = (e: SharedEntry, share: NonNullable<SharedEntry['share']>) => {
-    const { unit, file } = share;
-    const sh = useSharesStore.getState();
-    const rel = file?.path ?? '';
-    const name = e.path.slice(e.path.lastIndexOf('/') + 1);
-    const isDir = e.kind === 'dir';
-    const isUnit = !file || unit.kind === 'file';
-    const what = isDir ? 'folder' : 'file';
-    if (versions) {
-      return (
-        <>
-          <div className="truncate border-b border-slate-200 px-3 pb-1.5 pt-1 text-xs text-slate-400">Versions of {name}</div>
-          <ul aria-label="Versions" className="max-h-64 overflow-y-auto py-1">
-            {[...versions.versions]
-              .sort((a, b) => b.ver.ts - a.ver.ts)
-              .map((v) => {
-                const isHere = versions.here?.ts === v.ver.ts && versions.here.by === v.ver.by;
-                const on = v.holders.map((h) => (h === me ? device : nodeName(h, nodes)));
-                const vName = v.path.slice(v.path.lastIndexOf('/') + 1);
-                return (
-                  <li key={`${v.ver.ts}-${v.ver.by}`} className="flex flex-col px-3 py-1 text-xs text-slate-500">
-                    <span className="text-sm text-slate-700">
-                      {new Date(v.ver.ts).toLocaleString()}
-                      {isHere && <span className="text-xs text-slate-400"> · here</span>}
-                    </span>
-                    {vName !== name && <span className="truncate text-slate-600">{vName}</span>}
-                    <span>
-                      {fmtSize(v.size)} · by {v.ver.by === me ? device : nodeName(v.ver.by, nodes)}
-                      {on.length > 0 && ` · on ${on.join(', ')}`}
-                    </span>
-                  </li>
-                );
-              })}
-          </ul>
-        </>
-      );
-    }
-    const missing = isDir ? missingUnder(merged, e.path) : [];
-    const where = e.here
-      ? e.on.length
-        ? `on ${device} and ${e.on.map(holderName).join(', ')}`
-        : `on ${device}`
-      : `on ${e.on.map(holderName).join(', ')} · not on ${device}`;
-    const out = file?.outdated;
-    const by = out ? nodeName(out.by, nodes) : '';
-    return (
-      <>
-        <div className="border-b border-slate-200 px-3 pb-1.5 pt-1 text-xs text-slate-400">
-          <div className="truncate text-sm font-medium text-slate-700">{name}</div>
-          <div className="truncate">
-            {isDir ? `${filesUnder(e.path).length} files${missing.length > 0 ? ` · ${missing.length} not on ${device}` : ''}` : `${fmtSize(e.size)} · ${where}`}
-          </div>
-          {isUnit && <div className="truncate">{sharedWith(unit)}</div>}
-        </div>
-        {out && file && !out.renamed && (
-          <>
-            <div className="px-3 pt-1 text-xs text-amber-600">Newer on {by}</div>
-            <button role="menuitem" className={item} onClick={act(() => void sh.update(unit.id, file))}>
-              Update
-            </button>
-            <button role="menuitem" className={item} onClick={act(() => void sh.keep(unit.id, file))}>
-              Keep mine
-            </button>
-            <button role="menuitem" className={item} onClick={act(() => void sh.saveCopy(unit.id, file))}>
-              Save as copy
-            </button>
-          </>
-        )}
-        {out && file && out.renamed && (
-          <>
-            <div className="truncate px-3 pt-1 text-xs text-amber-600">
-              Renamed on {by} to {out.path.slice(out.path.lastIndexOf('/') + 1)}
-            </div>
-            <button role="menuitem" className={item} onClick={act(() => void sh.update(unit.id, file))}>
-              Apply
-            </button>
-            <button role="menuitem" className={item} onClick={act(() => void sh.keep(unit.id, file))}>
-              Keep
-            </button>
-          </>
-        )}
-        {out && <div className="my-1 border-t border-slate-200" />}
-        {!isDir && !e.here && file && (
-          <button role="menuitem" className={item} onClick={unless(fetchable(e) ? [] : e.on, act(() => void sh.get(unit.id, file.file_id)))}>
-            Get on {device}
-          </button>
-        )}
-        {!isDir && e.here && file && otherApps && (
-          <button role="menuitem" className={item} onClick={act(() => void useFilesStore.getState().openInApp(space, e.path, { id: unit.id, fid: file.file_id }))}>
-            Open with
-          </button>
-        )}
-        {!isDir && onAttach && attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null && (
-          <button role="menuitem" className={item} onClick={act(() => onAttach(e))}>
-            Attach to chat
-          </button>
-        )}
-        {isDir && (
-          <>
-            <button
-              role="menuitem"
-              className={item}
-              onClick={act(() => {
-                setExpanded((p) => new Set(p).add(e.path));
-                setEditing({ kind: 'mkdir', dir: e.path });
-              })}
-            >
-              New folder
-            </button>
-            <button
-              role="menuitem"
-              className={item}
-              onClick={act(() => {
-                setUploadDir({ dir: rel, unit: unit.id });
-                document.getElementById(inputId)?.click();
-              })}
-            >
-              Upload here
-            </button>
-            {missing.length > 0 && (
-              <button
-                role="menuitem"
-                className={item}
-                onClick={unless(missing.some(fetchable) ? [] : missing.flatMap((m) => m.on), act(() => void sh.getDir(unit.id, rel)))}
-              >
-                Get all on {device}
-              </button>
-            )}
-          </>
-        )}
-        {!isDir && file && (
-          <button
-            role="menuitem"
-            className={item}
-            onClick={() => {
-              setNotice(null);
-              api.shareDetails(unit.id, file.file_id).then(setVersions, () => {
-                closeMenu();
-                setNotice('Versions are not available');
-              });
-            }}
-          >
-            Versions
-          </button>
-        )}
-        {isUnit && (
-          <>
-            <button
-              role="menuitemcheckbox"
-              aria-checked={unit.autosync}
-              className={item}
-              onClick={act(() => void sh.setAutosync(unit.id, !unit.autosync))}
-            >
-              <span className="flex-1">Auto-sync</span>
-              <span className={`relative h-5 w-9 shrink-0 rounded-full ${unit.autosync ? 'bg-indigo-500' : 'bg-slate-200'}`}>
-                <span className={`absolute top-0.5 h-4 w-4 rounded-full transition-[left] ${unit.autosync ? 'left-[18px] bg-slate-50' : 'left-0.5 bg-slate-400'}`} />
-              </span>
-            </button>
-            <button role="menuitem" className={item} onClick={act(() => setDialog({ kind: 'unit', id: unit.id }))}>
-              Share
-            </button>
-          </>
-        )}
-        {(e.here || !file) && (
-          <button role="menuitem" className={item} onClick={act(() => setEditing({ kind: 'rename', path: e.path }))}>
-            Rename
-          </button>
-        )}
-        {file && e.here && (
-          <button
-            role="menuitem"
-            className={`${item} text-red-500`}
-            onClick={() =>
-              setConfirm({
-                text: e.on.length ? 'Removes the copy on this device' : `No other device has this ${what}`,
-                label: 'Delete',
-                run: () => void sh.remove(unit.id, file.file_id),
-              })
-            }
-          >
-            Delete
-          </button>
-        )}
-        {isUnit && (
-          <button
-            role="menuitem"
-            className={`${item} text-red-500`}
-            onClick={() => setConfirm({ text: 'Files not on this device will no longer be listed', label: 'Leave', run: () => void sh.leave(unit.id) })}
-          >
-            Leave
-          </button>
-        )}
-      </>
-    );
-  };
 
   const menuBody = (m: Menu) => {
     const e = m.entry;
@@ -705,13 +493,6 @@ export function FileTree({
         />
       );
     }
-    if (e.share) return sharedBody(e, e.share);
-    // Sharing in place (never a folder that already holds a shared one: no nested shares).
-    const shareItem = space === 'private' && !isRoot && !merged.some((x) => x.share && x.path.startsWith(e.path + '/')) && (
-      <button role="menuitem" className={item} onClick={act(() => setDialog({ kind: 'path', path: e.path, dir: e.kind === 'dir' }))}>
-        Share
-      </button>
-    );
     const moveItem = (
       <button role="menuitem" className={item} onClick={unless(silent(e), () => setMoving(e))}>
         Move to folder
@@ -740,7 +521,7 @@ export function FileTree({
             className={item}
             onClick={act(() => {
               // The chooser must open synchronously inside the tap; closing the menu first would be too late.
-              setUploadDir({ dir: e.path });
+              setUploadDir(e.path);
               document.getElementById(inputId)?.click();
             })}
           >
@@ -768,29 +549,32 @@ export function FileTree({
               </span>
             </button>
           )}
-          {shareItem}
+          {isRoot && (
+            <button role="menuitem" className={item} onClick={act(() => setPast({ versions: null }))}>
+              Recently deleted
+            </button>
+          )}
           {!isRoot && (
             <>
               <button role="menuitem" className={item} onClick={unless(silent(e), act(() => setEditing({ kind: 'rename', path: e.path })))}>
                 Rename
               </button>
               {moveItem}
-              <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void deleteEverywhere(e)))}>
-                {e.on.length ? 'Delete on all devices' : 'Delete'}
-              </button>
+              {menuEnd(e, name, fileEntriesUnder(e.path).some((f) => f.here))}
             </>
           )}
         </>
       );
     }
-    const where = e.here ? (e.on.length ? `on ${device} and ${e.on.map((h) => h.name).join(', ')}` : `on ${device}`) : `on ${e.on.map((h) => h.name).join(', ')} · not on ${device}`;
+    const names = e.on.map((h) => h.name).join(', ');
+    const where = e.here ? (names ? `on ${device} and ${names}` : `on ${device}`) : names ? `on ${names} · not on ${device}` : 'on no device';
     return (
       <>
         <div className="border-b border-slate-200 px-3 pb-1.5 pt-1 text-xs text-slate-400">
           <div className="truncate text-sm font-medium text-slate-700">{name}</div>
           {fmtSize(e.size)} · {where}
         </div>
-        {!e.here && (
+        {!e.here && e.on.length > 0 && (
           <button role="menuitem" className={item} onClick={unless(fetchable(e) ? [] : e.on, askGet([e]))}>
             Get on {device}
           </button>
@@ -800,7 +584,7 @@ export function FileTree({
             Open with
           </button>
         )}
-        {onAttach && attachDisableReason(e, space, threadSpace, chatNode, chatDeviceName) === null && (
+        {onAttach && attachDisableReason(e, space, threadSpace, chat) === null && (
           <button role="menuitem" className={item} onClick={act(() => onAttach(e))}>
             Attach to chat
           </button>
@@ -809,15 +593,17 @@ export function FileTree({
           Rename
         </button>
         {moveItem}
-        {shareItem}
-        {space === 'public' && (
+        {space === 'public' && (e.here || e.on.length > 0) && (
           <button role="menuitem" className={item} onClick={unless(silent(e), act(() => void st.moveToPrivate(e)))}>
             Move to Private
           </button>
         )}
-        <button role="menuitem" className={`${item} text-red-500`} onClick={unless(silent(e), act(() => void deleteEverywhere(e)))}>
-          {e.on.length ? 'Delete on all devices' : 'Delete'}
-        </button>
+        {e.version && (
+          <button role="menuitem" className={item} onClick={act(() => setPast({ versions: e.path }))}>
+            Previous versions
+          </button>
+        )}
+        {menuEnd(e, name, e.here)}
       </>
     );
   };
@@ -825,7 +611,7 @@ export function FileTree({
   const rootFiles = fileEntriesUnder('');
   const all = attachableUnder('');
   const rootDisabled =
-    rootFiles.length > 0 ? folderDisableReason('', rootFiles, space, threadSpace, chatNode, chatDeviceName) : null;
+    rootFiles.length > 0 ? folderDisableReason(rootFiles, space, threadSpace, chat) : null;
   const rootOpen = expanded.has('');
   return (
     <>
@@ -838,9 +624,7 @@ export function FileTree({
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []);
           e.target.value = '';
-          if (!files.length) return;
-          if (uploadDir.unit) void useSharesStore.getState().upload(uploadDir.unit, uploadDir.dir, files);
-          else void useFilesStore.getState().upload(space, uploadDir.dir, files);
+          if (files.length) void useFilesStore.getState().upload(space, uploadDir, files);
         }}
       />
       <div
@@ -863,7 +647,7 @@ export function FileTree({
           {rootOpen ? <ChevronDown size={14} className="shrink-0 text-slate-400" /> : <ChevronRight size={14} className="shrink-0 text-slate-400" />}
           {space === 'private' ? <Lock size={14} className="shrink-0 text-violet-400" /> : <HardDrive size={14} className="shrink-0 text-slate-500" />}
           <span className="font-semibold text-slate-800">{label}</span>
-          {autoSync && <span className="min-w-0 flex-1 truncate text-xs text-slate-400">{autoSync.on ? 'Auto-sync on' : 'Auto-sync off'}</span>}
+          {autoSync && <span className="min-w-0 flex-1 truncate text-xs text-slate-400">{syncState(autoSync)}</span>}
         </button>
         {actions(root, label)}
       </div>
@@ -893,7 +677,7 @@ export function FileTree({
           {buildTree(merged as FileEntry[]).map((n) => row(n, 0))}
         </ul>
       )}
-      {dialog && <ShareDialog target={dialog} onClose={() => setDialog(null)} />}
+      {past && (past.versions === null ? <RecentlyDeleted space={space} onClose={() => setPast(null)} /> : <Versions space={space} path={past.versions} onClose={() => setPast(null)} />)}
       {menu && (
         <div
           ref={menuRef}

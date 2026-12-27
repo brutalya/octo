@@ -266,7 +266,7 @@ pub fn local_paths(
 
 /// Equal for names some file system takes as one. Upper case first, as Windows compares: the
 /// two lower-case sigmas have one capital.
-fn fold_case(p: &str) -> String {
+pub fn fold_case(p: &str) -> String {
     let upper: String = p.nfc().flat_map(char::to_uppercase).collect();
     upper.to_lowercase().nfc().collect()
 }

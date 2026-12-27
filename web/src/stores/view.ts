@@ -9,11 +9,10 @@ export const terminalTab = (key: string): DeviceTab => `terminal:${key}`;
 /** The tab of the web port `key` (see the ports store). */
 export const portTab = (key: string): DeviceTab => `port:${key}`;
 
-/** A device page in the main area; `keeper`: the device is known to hold Private copies. */
+/** A device page in the main area. */
 export interface DevicePageRef {
   device: string;
   tab: DeviceTab;
-  keeper?: boolean;
   /** Grows on every open: a page opened again starts fresh. */
   seq: number;
 }
@@ -26,9 +25,9 @@ interface ViewState {
   adding: boolean;
   /** Settings opens on Create a network with this relay code (may be empty). */
   relayCode: string | null;
-  openDevice: (device: string, tab?: DeviceTab, keeper?: boolean) => void;
+  openDevice: (device: string, tab?: DeviceTab) => void;
   /** Opens a device page without a step for back (it is where back returns to). */
-  showPage: (device: string, tab: DeviceTab, keeper?: boolean) => void;
+  showPage: (device: string, tab: DeviceTab) => void;
   setTab: (tab: DeviceTab) => void;
   /** The open tab was closed: back does not return to it. */
   leaveTab: () => void;
@@ -43,9 +42,9 @@ export const useViewStore = create<ViewState>((set, get) => ({
   settings: false,
   adding: false,
   relayCode: null,
-  openDevice: (device, tab = 'overview', keeper) => moveTo(() => get().showPage(device, tab, keeper)),
-  showPage: (device, tab, keeper) =>
-    set({ page: { device, tab, keeper, seq: (get().page?.seq ?? 0) + 1 }, settings: false }),
+  openDevice: (device, tab = 'overview') => moveTo(() => get().showPage(device, tab)),
+  showPage: (device, tab) =>
+    set({ page: { device, tab, seq: (get().page?.seq ?? 0) + 1 }, settings: false }),
   setTab: (tab) => {
     const { page } = get();
     if (page) moveTo(() => set({ page: { ...page, tab } }));

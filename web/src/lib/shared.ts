@@ -1,5 +1,4 @@
-import type { FileEntry } from '../api/types';
-import type { ShareFile, ShareUnit } from '../api/shares';
+import type { FileEntry, SpaceEntry } from '../api/types';
 
 /** A device and its files in one space; `id` is the API node id (null = this device). */
 export interface Holder {
@@ -13,18 +12,31 @@ export interface Holder {
 /** Whether a device answers: `connecting` = trying (or a retry is due), `offline` = retries used up. */
 export type Reach = 'online' | 'connecting' | 'offline';
 
+/** Another device that has an entry. */
+export interface Held {
+  id: string | null;
+  name: string;
+  stale?: Reach;
+  /** It takes changes by itself, now or once it is back; an older Octo must be told each one. */
+  synced?: true;
+}
+
+/** A line of this device's own list, which also tells which devices have the file. */
+export type Line = FileEntry & Partial<Pick<SpaceEntry, 'here' | 'on' | 'version'>>;
+
 /** A path of the shared tree: `here` = on the open device; `on` = other devices that have it. */
 export interface SharedEntry extends FileEntry {
   here: boolean;
-  on: { id: string | null; name: string; stale?: Reach }[];
-  /** Part of a shared Private unit: the unit's folder itself (no `file`) or one of its entries. */
-  share?: { unit: ShareUnit; file?: ShareFile };
+  on: Held[];
+  /** The version shown (none for a folder, or a file only older devices have). */
+  version?: string | null;
 }
 
-/** One tree of every device's files, seen from the open device (`here`). */
-export function mergeDevices(here: Holder, others: Holder[]): SharedEntry[] {
+/** One tree of every device's files, seen from the open device (`here`). `held` tells about a
+ * device this device's own list names. */
+export function mergeDevices(here: Holder & { entries: Line[] }, others: Holder[], held: (id: string) => Held = (id) => ({ id, name: id })): SharedEntry[] {
   const out = new Map<string, SharedEntry>();
-  for (const e of here.entries) out.set(e.path, { ...e, here: true, on: [] });
+  for (const e of here.entries) out.set(e.path, { ...e, here: e.here ?? true, on: (e.on ?? []).map(held) });
   for (const h of others) {
     for (const e of h.entries) {
       const cur = out.get(e.path);

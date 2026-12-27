@@ -33,6 +33,21 @@ impl NodeId {
         &self.0
     }
 
+    /// Whether the device with this id signed `msg` ([`NodeKey::sign`]). The proof carries the
+    /// public key, which the id is a hash of: no list of members is needed.
+    pub fn signed(&self, msg: &[u8], proof: &[u8]) -> bool {
+        let Some((pk, sig)) = proof.split_first_chunk::<32>() else {
+            return false;
+        };
+        let Ok(sig) = ed25519_dalek::Signature::from_slice(sig) else {
+            return false;
+        };
+        let point = curve25519_dalek::MontgomeryPoint(*pk).to_edwards(0);
+        let key = point.and_then(|p| ed25519_dalek::VerifyingKey::from_bytes(&p.compress().0).ok());
+        Self::from_pubkey(pk) == *self
+            && key.is_some_and(|k| k.verify_strict(&signed_message(msg), &sig).is_ok())
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         let v = BASE32_NOPAD
             .decode(s.to_ascii_uppercase().as_bytes())
@@ -64,6 +79,11 @@ impl<'de> serde::Deserialize<'de> for NodeId {
         let s = String::deserialize(d)?;
         NodeId::parse(&s).map_err(serde::de::Error::custom)
     }
+}
+
+/// Nothing else is ever signed with a node key, and this can be nothing else.
+fn signed_message(msg: &[u8]) -> Vec<u8> {
+    [b"octo-node-signature-v1:", msg].concat()
 }
 
 /// Static X25519 keypair. The secret is zeroized on drop and never printed.
@@ -135,6 +155,39 @@ impl NodeKey {
         NodeId::from_pubkey(&self.public)
     }
 
+    /// Signs `msg` for any device that knows this one's id: the public key, then the signature.
+    /// The construction is XEdDSA's (an X25519 key used for ed25519), with ed25519's own
+    /// deterministic nonce.
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        use blake2::Blake2sMac256;
+        use blake2::digest::{KeyInit, Mac};
+        use curve25519_dalek::scalar::{Scalar, clamp_integer};
+        use ed25519_dalek::hazmat::{ExpandedSecretKey, raw_sign};
+        let mut scalar = Scalar::from_bytes_mod_order(clamp_integer(*self.secret));
+        let mut public = (&ExpandedSecretKey {
+            scalar,
+            hash_prefix: [0; 32],
+        })
+            .into();
+        // A Montgomery key does not say which of two points it is: the one with sign 0.
+        if ed25519_dalek::VerifyingKey::as_bytes(&public)[31] >> 7 == 1 {
+            scalar = -scalar;
+            public = (&ExpandedSecretKey {
+                scalar,
+                hash_prefix: [0; 32],
+            })
+                .into();
+        }
+        let mut prefix = <Blake2sMac256 as KeyInit>::new((&*self.secret).into());
+        prefix.update(b"octo-node-signature-nonce-v1");
+        let key = ExpandedSecretKey {
+            scalar,
+            hash_prefix: prefix.finalize().into_bytes().into(),
+        };
+        let sig = raw_sign::<sha2::Sha512>(&key, &signed_message(msg), &public);
+        [&self.public[..], &sig.to_bytes()[..]].concat()
+    }
+
     pub(crate) fn secret(&self) -> &[u8; 32] {
         &self.secret
     }
@@ -183,6 +236,29 @@ mod tests {
 
     fn denied(_: &Path, _: &Path) -> std::io::Result<()> {
         Err(Error::from(ErrorKind::PermissionDenied))
+    }
+
+    #[test]
+    fn a_signature_is_of_one_device_and_one_message() {
+        // both signs of the public point
+        for _ in 0..32 {
+            let (a, b) = (NodeKey::generate(), NodeKey::generate());
+            let p = a.sign(b"records");
+            assert!(a.node_id().signed(b"records", &p));
+            assert_eq!(p, a.sign(b"records"));
+            assert!(!a.node_id().signed(b"other", &p));
+            assert!(!b.node_id().signed(b"records", &p));
+            let mut as_b = b.public().to_vec();
+            as_b.extend(&p[32..]);
+            assert!(!b.node_id().signed(b"records", &as_b));
+            for i in [0, 40, 95] {
+                let mut bad = p.clone();
+                bad[i] ^= 1;
+                assert!(!a.node_id().signed(b"records", &bad));
+            }
+            assert!(!a.node_id().signed(b"records", &p[..95]));
+            assert!(!a.node_id().signed(b"records", b""));
+        }
     }
 
     #[test]
