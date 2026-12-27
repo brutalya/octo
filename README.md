@@ -11,6 +11,7 @@ AI interaction hub: Claude Code / agy CLI, Ollama, OpenRouter. Private / Public 
 | Windows | `Octo_<version>_x64-setup.exe` |
 | Linux | `.AppImage`, `.deb` |
 | Android (arm64) | `octo-<version>-arm64-debug.apk` |
+| Linux server, no UI (x86_64, aarch64) | `octo-server-linux-<arch>` and its `.sha256` ([deploy](docs/deploy.md#headless-binary)) |
 | Server / relay | Docker images `ghcr.io/<owner>/<repo>-node`, `-relay` ([deploy](docs/deploy.md)) |
 
 Android: copy the APK to the phone, allow installing from unknown sources for your file manager/browser, open it. It is a debug build signed with one fixed key, so a new APK installs over the old one and keeps its data (APKs before 0.2.8 had a random key each: uninstall those once).
@@ -57,7 +58,7 @@ Multi-device checks (pairing, presence, access, files, UI on reload) follow `doc
 
 ## Releases
 
-Bump the version in `crates/octo-desktop/tauri.conf.json` and `crates/octo-desktop/Cargo.toml` in a pull request. When it is merged, `release.yml` tags `v<version>` and publishes a release with the Windows, Linux and Android builds. Merges without a version change publish nothing.
+Bump the version in `crates/octo-desktop/tauri.conf.json` and `crates/octo-desktop/Cargo.toml` in a pull request. When it is merged, `release.yml` tags `v<version>` and publishes a release with the Windows, Linux and Android builds and the headless `octo-server` for Linux. Merges without a version change publish nothing.
 
 Updater signing key (one time, optional; without it releases build without updater artifacts; the app does not check for updates yet):
 

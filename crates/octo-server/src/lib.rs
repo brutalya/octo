@@ -1,5 +1,6 @@
 mod bridge;
 mod files_root_api;
+pub mod local;
 mod local_ports;
 mod mcp;
 pub mod node;
@@ -38,6 +39,18 @@ pub use files_root_api::{NativeFolders, OpenFolder, OpenWith, PickFolder, ShowFi
 pub use local_ports::LocalPorts;
 
 type Shared = Arc<Hub>;
+
+/// The version of Octo this was built as: the one of the release, kept in `tauri.conf.json`.
+pub fn version() -> &'static str {
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let conf = include_str!("../../octo-desktop/tauri.conf.json");
+        serde_json::from_str::<serde_json::Value>(conf)
+            .ok()
+            .and_then(|v| v["version"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    });
+    &VERSION
+}
 
 /// Told to the handlers of a served app when it stops: a stream without an end of its own ends.
 #[derive(Clone)]

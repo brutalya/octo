@@ -1,11 +1,14 @@
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use octo_core::{Config, Hub};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
+#[command(version = octo_server::version(), args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:7878")]
@@ -56,6 +59,55 @@ struct Args {
     relay_max_rate: u32,
 }
 
+/// Commands for the node that runs on this machine.
+#[derive(Subcommand)]
+enum Command {
+    /// Print the version and the network of the node as JSON.
+    Status {
+        #[command(flatten)]
+        node: LocalNode,
+    },
+    /// Join a network: reads the pairing code from standard input, prints the number to compare,
+    /// and joins once the number the other device shows is typed in.
+    Join {
+        #[command(flatten)]
+        node: LocalNode,
+        /// This device's name in the network.
+        #[arg(long, default_value = "")]
+        name: String,
+        /// Let the device that made the code run agents here.
+        #[arg(long)]
+        allow_agents: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct LocalNode {
+    /// Where the node listens (loopback only).
+    #[arg(long, default_value = "127.0.0.1:7878")]
+    addr: String,
+    /// The node's --token-file.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+}
+
+fn run(command: Command) -> Result<()> {
+    use octo_server::local::{self, Local};
+    let open = |n: LocalNode| Local::new(&n.addr, n.token_file.as_deref());
+    match command {
+        Command::Status { node } => println!("{}", local::status(&open(node)?)?),
+        Command::Join {
+            node,
+            name,
+            allow_agents,
+        } => {
+            let (mut input, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
+            local::join(&open(node)?, &name, allow_agents, &mut input, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolves on Ctrl-C or SIGTERM.
 async fn termination() {
     #[cfg(unix)]
@@ -93,9 +145,16 @@ fn callback_addr(mut a: std::net::SocketAddr) -> std::net::SocketAddr {
     a
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let mut args = Args::parse();
+    match args.command.take() {
+        Some(c) => run(c),
+        None => serve(args),
+    }
+}
+
+#[tokio::main]
+async fn serve(mut args: Args) -> Result<()> {
     if let Some(a) = &args.healthcheck {
         if let Err(e) = octo_server::healthcheck(a) {
             eprintln!("unhealthy: {e}");

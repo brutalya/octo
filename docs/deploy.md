@@ -8,6 +8,7 @@
 | From source | development | `scripts/dev.sh`, or `cd web && npm ci && npm run build` then `cargo run --release -p octo-server`. |
 | Docker relay | public/own relay | `deploy/relay/docker-compose.yml`, below. |
 | Docker node | own server node | `deploy/node/docker-compose.yml`, below. |
+| Headless binary | Linux server, no Docker | `octo-server-linux-<arch>` of the latest release, below. |
 | systemd | no Docker | `deploy/systemd/` (units, Caddyfile example); binary at `/opt/octo/bin/octo-server`, user and paths adjustable. |
 
 Images (built by `.github/workflows/docker.yml` on merges to `main` that change code or deploy files, and for every release tag; linux/amd64):
@@ -53,6 +54,18 @@ Volumes: `/data` (database, keys, token, Public files), `/home/octo/.claude` (CL
 Public files live in `/data/public` unless Settings > Files (in a browser: an absolute path on the node) moves them to `<folder>/octo/public`. To keep them on another volume, mount it (e.g. `/files`) and choose that path; back it up as well. Deleted files and earlier versions are in its hidden folder `.octo-versions` for the period set in Settings > Files (30 days by default); do not change anything in it. The choice is `files_root` in `/data/settings.json`; if the folder is missing at start the node falls back to `/data/public` and logs `octo: files folder ... is missing`. While a move runs, Public changes, new turns in Public threads and Public auto-sync on that node answer 409 "Public folder is moving". If the chosen folder disappears while the node runs, Public files answer 409 "Public folder is not available" and nothing is recreated. The Files endpoints (`/api/settings/files*`) are local only, never reachable through the network tunnel.
 
 Update: `docker compose pull && docker compose up -d`.
+
+## Headless binary
+
+Each release has `octo-server-linux-x86_64` and `octo-server-linux-aarch64`: static, for any distribution, without the web UI (use the node from another device of the network, or pass `--web-dir`). Check the file before it is started:
+
+    sha256sum -c octo-server-linux-x86_64.sha256
+
+Commands for the node that runs on the same machine (`--addr`, default `127.0.0.1:7878`, loopback only; `--token-file` when the node has one):
+
+- `octo-server --version`: the release it is from.
+- `octo-server status`: `{"version", "network"}` as JSON; `version` is the one of this file, also when an older node still runs.
+- `octo-server join [--name <name>] [--allow-agents]`: adds the node to a network. It reads the pairing code of the other device from standard input, prints `number <digits>` and waits for the number the other device shows. Only the same number lets it join (`joined`, exit code 0); another one, or the end of the input, ends the pairing on both devices. `--name` becomes the node's name; `--allow-agents` lets the device that made the code run agents here.
 
 ## Flags
 
