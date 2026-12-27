@@ -179,7 +179,8 @@ fn finish(
     while running(node)? {
         std::thread::sleep(POLL);
     }
-    if node.get("/api/network")?["joined"] != true {
+    // `joined` alone is also true for a node that only has a relay.
+    if node.get("/api/network")?["devices"].as_u64() < Some(2) {
         return Err(LocalError::Failed("the pairing did not finish".into()));
     }
     writeln!(out, "joined")?;
