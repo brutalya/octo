@@ -149,6 +149,7 @@ pub async fn start_server_with(
             token: Some(token.clone()),
             node: Some(node.clone()),
             allowed_host: None,
+            framed: false,
             folders,
             ports: ports.clone(),
         },

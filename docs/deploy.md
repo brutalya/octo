@@ -57,9 +57,11 @@ Update: `docker compose pull && docker compose up -d`.
 
 ## Headless binary
 
-Each release has `octo-server-linux-x86_64` and `octo-server-linux-aarch64`: static, for any distribution, without the web UI (use the node from another device of the network, or pass `--web-dir`). Check the file before it is started:
+Each release has `octo-server-linux-x86_64` and `octo-server-linux-aarch64`: static, for any distribution, with the web UI inside. Check the file before it is started:
 
     sha256sum -c octo-server-linux-x86_64.sha256
+
+The same from source: `cd web && npm ci && npm run build`, then `cargo build --release -p octo-server --features web-ui`.
 
 Commands for the node that runs on the same machine (`--addr`, default `127.0.0.1:7878`, loopback only; `--token-file` when the node has one):
 
@@ -69,7 +71,7 @@ Commands for the node that runs on the same machine (`--addr`, default `127.0.0.
 
 ## Flags
 
-`--addr` (API, default `127.0.0.1:7878`; non-loopback needs `--token` or `--token-file`), `--token-file <path>` (created with a random token, mode 0600, if missing; **preferred**: `--token <secret>` is visible in the process list), `--token <secret>` (must not be empty), `--relay-addr`, `--relay-only`, `--relay-secret-file <path>` (private relay: clients need `?key=<secret>` in the relay URL; created with a random secret, mode 0600, if missing; the log prints the relay code), `--relay-public-url <ws(s)://...>` (the address devices reach the relay at, used in the printed relay code; default the local listener), `--relay-max-rate <MiB/s>` (default 32, 1 to 1024; see Limits), `--data-dir`, `--web-dir <dir>` (default `./web/dist` if it exists; an explicit path that is not a directory is a startup error), `--healthcheck <addr>` (probe `/healthz`, exit code 0/1).
+`--addr` (API, default `127.0.0.1:7878`; non-loopback needs `--token` or `--token-file`), `--token-file <path>` (created with a random token, mode 0600, if missing; **preferred**: `--token <secret>` is visible in the process list), `--token <secret>` (must not be empty), `--relay-addr`, `--relay-only`, `--relay-secret-file <path>` (private relay: clients need `?key=<secret>` in the relay URL; created with a random secret, mode 0600, if missing; the log prints the relay code), `--relay-public-url <ws(s)://...>` (the address devices reach the relay at, used in the printed relay code; default the local listener), `--relay-max-rate <MiB/s>` (default 32, 1 to 1024; see Limits), `--data-dir`, `--web-dir <dir>` (default: the web UI inside the release binary, else `./web/dist` if it exists; an explicit path that is not a directory is a startup error), `--framed` (Octo on another device may show the web UI in a port tab, over SSH; needs a token, given as `http://127.0.0.1:<port>/#token=<token>`: the part after `#` is not sent to the server), `--healthcheck <addr>` (probe `/healthz`, exit code 0/1).
 
 An empty `--token` or an empty token file is a startup error. Configuration is validated before any port is bound. SIGTERM and Ctrl-C stop accepting connections, end running agent processes and exit.
 

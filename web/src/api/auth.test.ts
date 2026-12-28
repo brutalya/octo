@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { api } from './client';
+import { takeToken } from './token';
 
 afterEach(() => {
   delete (window as unknown as { __OCTO_TOKEN__?: string }).__OCTO_TOKEN__;
+  window.location.hash = '';
   vi.restoreAllMocks();
 });
 
@@ -32,6 +34,31 @@ describe('api token', () => {
     const init = (fn.mock.calls[0] as unknown as [string, RequestInit])[1];
     expect(new Headers(init.headers).get('content-type')).toBe('application/json');
     expect(authHeader(fn)).toBe('Bearer abc');
+  });
+
+  it('takes the token of the address, which no server sees', async () => {
+    window.location.hash = '#token=aB3';
+    takeToken();
+    const fn = mockFetch();
+    await api.providers();
+    expect(authHeader(fn)).toBe('Bearer aB3');
+  });
+
+  it('keeps the token of the app over one in the address', async () => {
+    (window as unknown as { __OCTO_TOKEN__?: string }).__OCTO_TOKEN__ = 'abc';
+    window.location.hash = '#token=other';
+    takeToken();
+    const fn = mockFetch();
+    await api.providers();
+    expect(authHeader(fn)).toBe('Bearer abc');
+  });
+
+  it('ignores anything that is not a token', () => {
+    for (const h of ['#token=', '#token=a%20b', '#x', '#token=a&b']) {
+      window.location.hash = h;
+      takeToken();
+      expect((window as unknown as { __OCTO_TOKEN__?: string }).__OCTO_TOKEN__).toBeUndefined();
+    }
   });
 
   it('sends no authorization without a token', async () => {

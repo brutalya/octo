@@ -142,8 +142,16 @@ jobs:
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked -p octo-server --target "$TARGET"
+      - name: Build web (it goes into the binary)
+        working-directory: web
+        run: npm ci && npm run build
+      - run: cargo build --release --locked -p octo-server --features web-ui --target "$TARGET"
       - name: Check and name the binary
         run: |
           mkdir dist
@@ -154,6 +162,12 @@ jobs:
             exit 1
           fi
           test "$("dist/$NAME" --version)" = "octo-server ${VERSION_TAG#v}"
+          data=$(mktemp -d)
+          "dist/$NAME" --addr 127.0.0.1:7979 --data-dir "$data" &
+          node=$!
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:7979/ | grep -q 'id="root"'
+          kill "$node"
+          wait "$node" || true
           (cd dist && sha256sum "$NAME" > "$NAME.sha256")
           cat "dist/$NAME.sha256"
       - name: Upload to the draft release
