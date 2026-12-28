@@ -78,6 +78,8 @@ function ssh(prefix: string, path: string, method: string, body: Record<string, 
     return json(view(h));
   }
   if (act === 'ports') return json({ state: 'ok', ports: [] });
+  if (act === 'node') return json({ state: 'ok', system: 'Ubuntu', node: { state: 'none', version: '0.2.29', linger: false } });
+  if (act?.startsWith('node/')) return json({ error: 'not found' }, 404);
   if (method === 'DELETE') {
     kept[prefix] = list.filter((x) => x !== h);
     return new Response(null, { status: 204 });
@@ -494,7 +496,7 @@ describe('SSH device page', () => {
     expect(d).toHaveTextContent(KEY_B);
     expect(kept[''][0].host_key).toBe(KEY_A);
     await click('Trust the new key');
-    expect(await screen.findByRole('status')).toHaveTextContent('Linux');
+    expect(await within(await screen.findByRole('dialog', { name: /SSH access/ })).findByRole('status')).toHaveTextContent('Linux');
     expect(sent('POST', '/api/ssh/hosts/h1/trust-key')).toEqual([{ fingerprint: KEY_B, replaces: KEY_A }]);
     await click('Save');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

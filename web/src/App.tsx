@@ -15,6 +15,7 @@ import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
 import { useViewStore } from './stores/view';
 import { DevicePage } from './components/DevicePage';
+import { NodeRunDialog } from './components/NodeRun';
 import { SshPage } from './components/SshPage';
 import { sshOf, sshOnly, useSshStore } from './stores/ssh';
 import { formatAddress } from './lib/sshAddress';
@@ -254,6 +255,7 @@ export function App() {
         <FilesPanel />
         <NewThreadDialog />
         <AddDeviceDialog />
+        <NodeRunDialog />
         <NamePrompt />
       </div>
     );
@@ -307,6 +309,7 @@ export function App() {
       {sheet && <FilesPanel sheet onClose={dismiss} onNavigate={() => setSheet(false)} />}
       <NewThreadDialog />
       <AddDeviceDialog />
+        <NodeRunDialog />
       <NamePrompt />
     </div>
   );

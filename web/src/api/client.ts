@@ -3,6 +3,7 @@ import type {
   ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
+  NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, ServerLook,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
 import type { FetchRequest, TransferView } from './transfers';
@@ -14,6 +15,12 @@ export type OnlyThere = { files: number; bytes: number; old: number };
 
 /** Names this window among the readers of a terminal. */
 const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+/** What is done with the Octo node of a server. */
+export type NodeAction =
+  | { kind: 'install'; name: string; private: PrivateLevel; linger: boolean }
+  | { kind: 'add' | 'move'; name: string; private: PrivateLevel }
+  | { kind: 'update' | 'restart' | 'uninstall' };
 
 export interface TerminalSize { cols: number; rows: number }
 
@@ -235,6 +242,19 @@ export const api = {
     (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}/trust-key`, jsonInit('POST', { fingerprint, replaces }))).json(),
   sshRemove: async (via: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  /** The Octo node of a server. This device only: no device installs through another one. */
+  serverNode: async (host: string, secret?: string): Promise<ServerLook> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node`, jsonInit('POST', { secret }))).json(),
+  serverNodeLog: async (host: string, secret?: string): Promise<NodeAnswer> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/log`, jsonInit('POST', { secret }))).json(),
+  nodeRunStart: async (host: string, action: NodeAction, secret?: string): Promise<NodeRunStart> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run`, jsonInit('POST', { action, secret }))).json(),
+  /** The last run on a server, its output from line `from` on. */
+  nodeRun: async (host: string, from: number): Promise<NodeRun> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run?from=${from}`)).json(),
+  nodeRunCancel: async (host: string): Promise<void> => {
+    await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run/cancel`, { method: 'POST' });
   },
   /** The ports a server listens on; `secret` as for a check. */
   sshPorts: async (via: string | null, host: string, secret?: string): Promise<PortList> =>

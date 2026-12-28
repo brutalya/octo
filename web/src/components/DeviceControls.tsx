@@ -5,6 +5,9 @@ import { api } from '../api/client';
 import type { NodeInfo, PrivateLevel } from '../api/types';
 import { useBack } from '../lib/back';
 import { Permission } from './Permission';
+import { useNodesStore } from '../stores/nodes';
+import { useNodeRunsStore } from '../stores/nodeRuns';
+import { sshOf, useSshStore } from '../stores/ssh';
 
 type Ask = 'give' | 'take' | 'agents' | 'remove';
 type Tone = 'private' | 'agents' | 'remove' | 'plain';
@@ -113,6 +116,9 @@ export function DeviceControls({
   act: Act;
 }) {
   const [asking, setAsk] = useState<Ask | null>(null);
+  const [uninstall, setUninstall] = useState(false);
+  const nodes = useNodesStore((s) => s.nodes);
+  const server = sshOf(n.node_id, nodes, useSshStore((s) => s.hosts)).find((d) => d.from.is_self);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
   const base = useId();
   const cid = (what: Ask | 'private') => `${base}-${what === 'give' || what === 'take' ? 'private' : what}`;
@@ -223,13 +229,20 @@ export function DeviceControls({
           onNo={close}
           onYes={() => {
             setAsk(null);
-            void act(() => api.removeNode(n.node_id));
+            if (server && uninstall) void useNodeRunsStore.getState().start(server, { kind: 'uninstall' });
+            else void act(() => api.removeNode(n.node_id));
           }}
         >
           <span className="text-[13px] leading-relaxed text-slate-700">
             It disappears on every device and leaves all shared folders. Its own files stay on it. To bring it
             back you pair it again.
           </span>
+          {server && (
+            <label className="flex min-h-9 items-center gap-2 text-sm text-slate-800 max-md:min-h-11">
+              <input type="checkbox" checked={uninstall} onChange={(e) => setUninstall(e.target.checked)} />
+              Also uninstall Octo from the server
+            </label>
+          )}
         </Confirm>
       ) : guest ? (
         <span className="text-xs text-slate-500">
@@ -239,7 +252,10 @@ export function DeviceControls({
         <button
           id={cid('remove')}
           disabled={ask !== null}
-          onClick={() => setAsk('remove')}
+          onClick={() => {
+            setUninstall(false);
+            setAsk('remove');
+          }}
           className="h-9 self-start rounded-lg border border-red-200 px-3 text-sm text-red-400 hover:bg-red-50 disabled:opacity-40 max-md:h-11"
         >
           Remove from network...
