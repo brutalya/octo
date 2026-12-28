@@ -82,10 +82,10 @@ export function PairingCard({
           </div>
         )}
         <div className="flex gap-2">
-          <button aria-label="Reject" onClick={() => void pairing.answer(false)} className={`${btn} flex-1`}>
+          <button aria-label="Reject" onClick={() => void pairing.answer(false)} className={`${btn} flex-1 max-md:h-11`}>
             Numbers differ
           </button>
-          <button aria-label="Confirm" onClick={() => void pairing.answer(true)} className={`${primary} flex-1`}>
+          <button aria-label="Confirm" onClick={() => void pairing.answer(true)} className={`${primary} flex-1 max-md:h-11`}>
             Confirm
           </button>
         </div>
