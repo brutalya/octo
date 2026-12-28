@@ -627,6 +627,26 @@ async fn a_node_of_another_network_is_moved_only_when_asked() {
         .await;
     assert_eq!(end["state"], "failed");
     assert!(s.members().await.is_empty());
+    println!(
+        "[Step 2b] a move that fails after the node left its network does not claim it is back"
+    );
+    let bin = s.home.join(".local/bin");
+    std::fs::rename(bin.join("octo-server"), bin.join("kept")).unwrap();
+    let fails = format!(
+        "#!/bin/sh\n[ \"$1\" = join ] && exit 1\nexec '{}' \"$@\"\n",
+        program().display()
+    );
+    exe(&bin.join("octo-server"), &fails);
+    let (end, run) = s
+        .run(json!({"kind": "move", "name": "x", "private": "none"}))
+        .await;
+    std::fs::rename(bin.join("kept"), bin.join("octo-server")).unwrap();
+    assert_eq!(
+        (&end["state"], &end["undone"]),
+        (&json!("failed"), &json!(false)),
+        "{run:#}"
+    );
+    assert_eq!(s.look().await["network"]["kind"], "none");
     println!("[Step 3/3] moved here");
     let (end, run) = s
         .run(json!({"kind": "move", "name": "moved", "private": "none"}))

@@ -7,7 +7,7 @@ import { btn, card } from '../lib/cardStyles';
 import { formatAddress, shortKey } from '../lib/sshAddress';
 import { atWork, useNodeRunsStore } from '../stores/nodeRuns';
 import { useNodesStore } from '../stores/nodes';
-import { sshLine, sshOf, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
+import { signInKey, sshLine, sshOf, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
 import { usePortsStore } from '../stores/ports';
 import { useTerminalsStore } from '../stores/terminals';
 import { useViewStore, type DeviceTab } from '../stores/view';
@@ -57,7 +57,7 @@ export function SshPage({ d, tab }: { d: SshDevice; tab: DeviceTab }) {
     <DeviceTabs name={d.host.name} how={`SSH ${formatAddress(d.host)} · from ${d.from.name}`} tabs={['overview']} tab={tab} ways={[d]}>
       {() => (
         <>
-          {d.from.is_self && <NodeCard key={`node ${formatAddress(d.host)}`} d={d} />}
+          {d.from.is_self && <NodeCard key={`node ${signInKey(d)}`} d={d} />}
           <section aria-label="Connection" className={card}>
             <h2 className="font-semibold text-slate-800">Connection</h2>
             <Row label="Relay">no</Row>

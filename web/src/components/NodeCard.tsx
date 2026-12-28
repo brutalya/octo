@@ -62,7 +62,13 @@ function Plan({ what, node, name, onGo, onClose }: {
           {what === 'move' && <li>take it out of the network it is in{other && <> (<span className="break-all">{other}</span>)</>}</li>}
           <li>add it to this network as <b className="break-words text-slate-800">{name}</b></li>
           <li>let <b className="break-words text-slate-800">{self}</b> run agents on it</li>
-          {level === 'full' && <li>let it see Private chats and files on all your devices</li>}
+          {level === 'full' && (
+            <>
+              <li>let it see Private chats and files on all your devices</li>
+              <li>give it the Private key</li>
+              <li>let it add, remove and trust devices</li>
+            </>
+          )}
         </ul>
         {what === 'install' && <span className="text-slate-500">SSH settings, users and the firewall stay as they are.</span>}
       </div>

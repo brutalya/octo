@@ -180,6 +180,8 @@ struct Progress {
     dropped: usize,
     /// Something may have been changed on the server.
     begun: bool,
+    /// The node is out of the network it was in, which cannot be taken back.
+    left: bool,
     /// Past the point where it can be taken back.
     committed: bool,
     end: Option<RunEnd>,
@@ -205,6 +207,7 @@ impl Run {
                 log: Vec::new(),
                 dropped: 0,
                 begun: false,
+                left: false,
                 committed: false,
                 end: None,
             }),
@@ -654,6 +657,9 @@ impl Work {
                     p.begun && !p.committed
                 };
                 let undone = to_undo && self.undo(server).await;
+                // A new node goes as a whole; one that was there before stays without its network.
+                let moved = matches!(action, Action::Move { .. }) && self.run.progress().left;
+                let undone = undone && !moved;
                 match stop {
                     Stop::Cancelled => RunEnd::Cancelled { undone },
                     Stop::Failed(why) => RunEnd::Failed { why, undone },
@@ -803,6 +809,7 @@ impl Work {
         let invite = node.invite().await.map_err(failed)?;
         // Only now, when the way into this one is open.
         if leaves {
+            run.progress().left = true;
             server.leave(&mut |l| run.say(l)).await?;
         }
         let mut talk = server.join(name).await?;

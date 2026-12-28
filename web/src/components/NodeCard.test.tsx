@@ -156,6 +156,8 @@ describe('the Octo node of a server', () => {
     expect(screen.queryByText(/on all your devices/)).toBeNull();
     await userEvent.click(await screen.findByRole('radio', { name: 'Full' }));
     expect(screen.getByText(/see Private chats and files on all your devices/)).toBeVisible();
+    expect(screen.getByText('give it the Private key')).toBeVisible();
+    expect(screen.getByText('let it add, remove and trust devices')).toBeVisible();
     await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Install' }));
     expect(actions()).toMatchObject([{ private: 'full' }]);
   });
@@ -218,6 +220,22 @@ describe('the Octo node of a server', () => {
     await press('Install');
     await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Install' }));
     expect(sent('/api/ssh/hosts/h1/node/run')).toMatchObject([{ secret: 'pw' }]);
+  });
+
+  it('what was typed for one way to sign in is not sent for another', async () => {
+    host = { ...host, auth: { kind: 'key', path: '~/.ssh/id' } };
+    needs = 'phrase';
+    await open();
+    await press('Connect');
+    await userEvent.type(await screen.findByLabelText('Password'), 'phrase{Enter}');
+    await says('Not installed');
+    needs = null;
+    const asked = () => sent('/api/ssh/hosts/h1/node');
+    const before = asked().length;
+    host = { ...host, auth: { kind: 'password', saved: true } };
+    await act(() => useSshStore.getState().loadFrom(me));
+    await waitFor(() => expect(asked().length).toBeGreaterThan(before));
+    expect(asked().slice(before).every((b) => b.secret === undefined)).toBe(true);
   });
 
   it('a server that cannot be reached can be edited or tried again', async () => {

@@ -18,7 +18,7 @@ import { NodeCard } from './NodeCard';
 import { DeviceTabs } from './DeviceTabs';
 import { WebPorts } from './WebPorts';
 import { formatAddress } from '../lib/sshAddress';
-import { bestWay, sshOf, useSshStore, type SshDevice } from '../stores/ssh';
+import { bestWay, signInKey, sshOf, useSshStore, type SshDevice } from '../stores/ssh';
 import type { NodeInfo, RelayStatus, SettingsView } from '../api/types';
 
 function Dot({ on }: { on: boolean }) {
@@ -126,7 +126,7 @@ function Overview({ n, way, own }: { n: NodeInfo; way?: SshDevice; own?: SshDevi
           </Row>
         </section>
       )}
-      {own && <NodeCard key={`node ${own.key} ${formatAddress(own.host)}`} d={own} member={n} />}
+      {own && <NodeCard key={`node ${own.key} ${signInKey(own)}`} d={own} member={n} />}
       <section aria-label="Connection" className={card}>
         <h2 className="font-semibold text-slate-800">Connection</h2>
         <Row
