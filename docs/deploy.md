@@ -65,7 +65,7 @@ Commands for the node that runs on the same machine (`--addr`, default `127.0.0.
 
 - `octo-server --version`: the release it is from.
 - `octo-server status`: `{"version", "network"}` as JSON; `version` is the one of this file, also when an older node still runs.
-- `octo-server join [--name <name>] [--allow-agents]`: adds the node to a network. It reads the pairing code of the other device from standard input, prints `number <digits>` and waits for the number the other device shows. Only the same number lets it join (`joined`, exit code 0); another one, or the end of the input, ends the pairing on both devices. `--name` becomes the node's name; `--allow-agents` lets the device that made the code run agents here.
+- `octo-server join [--name <name>] [--allow-agents]`: adds the node to a network. It reads the pairing code of the other device from standard input, prints `number <digits>` and waits for the number the other device shows. Only the same number lets it join (`joined`, exit code 0); another one, the end of the input, or Ctrl-C ends the pairing on both devices. `--name` becomes the node's name once it joined; `--allow-agents` lets the device that made the code run agents here.
 
 ## Flags
 

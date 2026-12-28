@@ -158,8 +158,12 @@ jobs:
       - name: Upload to the draft release
         run: |
           # By id: a draft has no tag to find it by yet.
+          # An asset left by a failed run is replaced.
           for f in "$NAME" "$NAME.sha256"; do
-            curl -fsS --retry 3 -o /dev/null -X POST \
+            for old in $(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$f\") | .id"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"
+            done
+            curl -fsS -o /dev/null -X POST \
               -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
               --data-binary "@dist/$f" \
               "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$f"

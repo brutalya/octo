@@ -4,10 +4,13 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(300);
+/// Longer than a pairing can take (its code's five minutes and the wait for the last message).
+const SETTLE: Duration = Duration::from_secs(400);
 /// Most of an answer that is read.
 const MAX_ANSWER: u64 = 4 << 20;
 
@@ -34,6 +37,7 @@ pub enum LocalError {
 }
 
 /// The API of the node on this machine.
+#[derive(Clone)]
 pub struct Local {
     addr: SocketAddr,
     token: Option<String>,
@@ -131,60 +135,108 @@ pub fn join(
     node: &Local,
     name: &str,
     allow_agents: bool,
-    input: &mut impl BufRead,
+    input: &Receiver<String>,
     out: &mut impl Write,
 ) -> Result<(), LocalError> {
-    let code = line(input)?.ok_or(LocalError::NoCode)?;
+    let code = input.recv().map_err(|_| LocalError::NoCode)?;
     node.post("/api/pairing/join", &json!({"code": code, "name": name}))?;
-    let done = named(node, name).and_then(|()| finish(node, allow_agents, input, out));
-    if done.is_err() {
-        // Nothing to end when the pairing itself failed.
-        let _ = node.post("/api/pairing/cancel", &json!({}));
+    if let Err(e) = agree(node, allow_agents, input, out) {
+        give_up(node);
+        return Err(e);
     }
-    done
-}
-
-/// Keeps the name in the settings: the device tells it to the others whenever it connects.
-fn named(node: &Local, name: &str) -> Result<(), LocalError> {
+    settle(node)?;
+    // Kept in the settings too: the device tells it to the others whenever it connects.
     if !name.trim().is_empty() {
-        node.patch("/api/settings", &json!({"node_name": name}))?;
+        node.patch("/api/settings", &json!({"node_name": name}))
+            .map_err(|e| LocalError::Failed(format!("joined, but the name was not saved: {e}")))?;
     }
+    writeln!(out, "joined")?;
+    out.flush()?;
     Ok(())
 }
 
-fn finish(
+/// The lines of `input` as they come; the channel closes at its end. Read apart, so that a
+/// pairing that ends meanwhile is noticed.
+pub fn lines(input: impl BufRead + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = input;
+        let mut l = String::new();
+        // A pairing code is far shorter.
+        while matches!(input.by_ref().take(4096).read_line(&mut l), Ok(n) if n > 0) {
+            if tx.send(l.trim().to_owned()).is_err() {
+                return;
+            }
+            l.clear();
+        }
+    });
+    rx
+}
+
+/// Ends a join that was not agreed to. One that was goes on: cut short it could leave the two
+/// devices with different ideas of the network.
+pub fn give_up(node: &Local) {
+    let stage = node.get("/api/pairing").map(|v| v["stage"].clone());
+    if stage.is_ok_and(|s| s == "joining" || s == "confirm") {
+        let _ = node.post("/api/pairing/cancel", &json!({}));
+    }
+}
+
+/// Up to the confirmation, by the right number only.
+fn agree(
     node: &Local,
     allow_agents: bool,
-    input: &mut impl BufRead,
+    input: &Receiver<String>,
     out: &mut impl Write,
 ) -> Result<(), LocalError> {
+    let ended = || LocalError::Failed("the pairing was cancelled".into());
     let number = loop {
+        // Asked first: numbers that come in between are seen below.
+        let runs = running(node)?;
         match node.get("/api/pairing/pending") {
             Ok(v) => break v["sas"].as_str().ok_or(LocalError::BadAnswer)?.to_owned(),
-            Err(LocalError::Refused { status: 404, .. }) => {}
+            Err(LocalError::Refused { status: 404, .. }) if runs => {}
+            Err(LocalError::Refused { status: 404, .. }) => return Err(ended()),
             Err(e) => return Err(e),
         }
-        running(node)?;
         std::thread::sleep(POLL);
     };
     writeln!(out, "number {number}")?;
     out.flush()?;
-    if line(input)?.as_deref() != Some(number.as_str()) {
-        return Err(LocalError::OtherNumber);
+    loop {
+        match input.recv_timeout(POLL) {
+            Ok(theirs) if theirs == number => break,
+            Ok(_) | Err(RecvTimeoutError::Disconnected) => return Err(LocalError::OtherNumber),
+            Err(RecvTimeoutError::Timeout) => {
+                if !running(node)? {
+                    return Err(ended());
+                }
+            }
+        }
     }
-    node.post(
-        "/api/pairing/confirm",
-        &json!({"allow_agents": allow_agents}),
-    )?;
-    while running(node)? {
-        std::thread::sleep(POLL);
+    let agents = json!({"allow_agents": allow_agents});
+    node.post("/api/pairing/confirm", &agents)?;
+    Ok(())
+}
+
+/// Waits for the end of a pairing that both sides agreed to. An answer that does not come is
+/// asked for again: the pairing goes on without it.
+fn settle(node: &Local) -> Result<(), LocalError> {
+    let end = Instant::now() + SETTLE;
+    loop {
+        match running(node) {
+            Ok(true) | Err(LocalError::Io(_)) if Instant::now() < end => std::thread::sleep(POLL),
+            Ok(false) => break,
+            Err(e) => return Err(e),
+            Ok(true) => {
+                return Err(LocalError::Failed("the pairing takes too long".into()));
+            }
+        }
     }
     // `joined` alone is also true for a node that only has a relay.
     if node.get("/api/network")?["devices"].as_u64() < Some(2) {
         return Err(LocalError::Failed("the pairing did not finish".into()));
     }
-    writeln!(out, "joined")?;
-    out.flush()?;
     Ok(())
 }
 
@@ -195,15 +247,6 @@ fn running(node: &Local) -> Result<bool, LocalError> {
         Some(e) => Err(LocalError::Failed(e.to_owned())),
         None => Ok(v["stage"] != "idle"),
     }
-}
-
-/// The next line, `None` at the end of the input.
-fn line(input: &mut impl BufRead) -> Result<Option<String>, LocalError> {
-    let mut l = String::new();
-    // A pairing code is far shorter.
-    input.by_ref().take(4096).read_line(&mut l)?;
-    let l = l.trim();
-    Ok((!l.is_empty()).then(|| l.to_owned()))
 }
 
 #[cfg(test)]

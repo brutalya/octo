@@ -101,10 +101,39 @@ fn run(command: Command) -> Result<()> {
             name,
             allow_agents,
         } => {
-            let (mut input, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
-            local::join(&open(node)?, &name, allow_agents, &mut input, &mut out)?;
+            let node = open(node)?;
+            on_interrupt(Local::clone(&node))?;
+            let input = local::lines(std::io::BufReader::new(std::io::stdin()));
+            local::join(&node, &name, allow_agents, &input, &mut std::io::stdout())?;
         }
     }
+    Ok(())
+}
+
+/// Ctrl-C, SIGTERM or a lost terminal ends the join on both devices before this process goes.
+fn on_interrupt(node: octo_server::local::Local) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // Listens from here on, not only once the thread runs.
+    #[cfg(unix)]
+    let mut hangup = {
+        let _in_runtime = rt.enter();
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?
+    };
+    std::thread::spawn(move || {
+        rt.block_on(async {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = termination() => {}
+                _ = hangup.recv() => {}
+            }
+            #[cfg(not(unix))]
+            termination().await;
+        });
+        octo_server::local::give_up(&node);
+        std::process::exit(130);
+    });
     Ok(())
 }
 

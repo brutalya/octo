@@ -138,6 +138,16 @@ impl Join {
         l.trim().to_owned()
     }
 
+    /// As [`Self::end`], for a command that must end by itself.
+    fn end_with_open_input(mut self) -> (bool, String) {
+        let input = self.input.take();
+        wait_for("end of the command", || {
+            self.child.try_wait().unwrap().is_some()
+        });
+        drop(input);
+        self.end()
+    }
+
     /// Whether it worked, and what it said on stderr.
     fn end(mut self) -> (bool, String) {
         self.input = None;
@@ -163,14 +173,24 @@ fn number(host: &Node) -> String {
     panic!("no numbers to compare");
 }
 
-fn idle(n: &Node) {
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
-        if n.api().get("/api/pairing").unwrap()["stage"] == "idle" {
+        if done() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("the pairing did not end");
+    panic!("no {what}");
+}
+
+fn idle(n: &Node) {
+    wait_for("end of the pairing", || {
+        n.api().get("/api/pairing").unwrap()["stage"] == "idle"
+    });
+}
+
+fn name(n: &Node) -> Value {
+    n.api().get("/api/settings").unwrap()["node_name"].clone()
 }
 
 #[test]
@@ -210,9 +230,12 @@ fn a_device_joins_when_it_is_told_the_number_of_the_other_one() {
     // Its own setting too: a device tells the others that name whenever it connects.
     let settings = new.api().get("/api/settings").unwrap();
     assert_eq!(settings["node_name"], "vps-2");
-    let nodes = host.api().get("/api/nodes").unwrap();
-    let named = |n: &Value| n["name"] == "vps-2";
-    assert!(nodes.as_array().unwrap().iter().any(named), "{nodes}");
+    let named = || {
+        let nodes = host.api().get("/api/nodes").unwrap();
+        let mut nodes = nodes.as_array().unwrap().iter();
+        nodes.any(|n| n["name"] == "vps-2")
+    };
+    wait_for("its name on the other device", named);
 
     // It is in a network now: another code changes nothing.
     let (ok, err) = Join::start(&new, &invite(&host)).end();
@@ -237,7 +260,69 @@ fn another_number_or_none_is_a_refusal() {
         idle(&host);
         idle(&new);
         assert_eq!((host.members(), new.members()), (0, 0));
+        assert_eq!(name(&new), Value::Null, "renamed without joining");
     }
+}
+
+/// The input stays open all the time: the end of the pairing alone ends the command.
+#[test]
+fn a_pairing_that_ends_elsewhere_ends_the_command() {
+    let d = tempfile::tempdir().unwrap();
+    let (_relay, host, new) = devices(d.path());
+
+    let mut j = Join::start(&new, &invite(&host));
+    j.line();
+    number(&host);
+    host.api().post("/api/pairing/reject", &json!({})).unwrap();
+    let (ok, err) = j.end_with_open_input();
+    assert!(!ok && err.contains("Rejected on the other device"), "{err}");
+
+    // Cancelled here before there is a number: nobody is at the other end of this code.
+    idle(&host);
+    let code = invite(&host);
+    host.api().post("/api/pairing/cancel", &json!({})).unwrap();
+    let j = Join::start(&new, &code);
+    wait_for("join", || {
+        new.api().get("/api/pairing").unwrap()["stage"] == "joining"
+    });
+    new.api().post("/api/pairing/cancel", &json!({})).unwrap();
+    let (ok, err) = j.end_with_open_input();
+    assert!(!ok && err.contains("cancelled"), "{err}");
+}
+
+#[test]
+fn an_interrupted_command_ends_the_pairing_on_both_devices() {
+    let d = tempfile::tempdir().unwrap();
+    let (_relay, host, new) = devices(d.path());
+    for signal in ["-INT", "-TERM", "-HUP"] {
+        let mut j = Join::start(&new, &invite(&host));
+        j.line();
+        number(&host);
+        let pid = j.child.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+        assert!(!j.end_with_open_input().0);
+        idle(&new);
+        idle(&host);
+    }
+    assert_eq!((host.members(), new.members()), (0, 0));
+}
+
+#[test]
+fn a_node_starts_on_a_system_without_certificates() {
+    let d = tempfile::tempdir().unwrap();
+    let none = d.path().join("none.pem");
+    std::fs::write(&none, "").unwrap();
+    let empty = d.path().join("certs");
+    std::fs::create_dir(&empty).unwrap();
+    start(
+        bin()
+            .env("SSL_CERT_FILE", &none)
+            .env("SSL_CERT_DIR", &empty)
+            .args(["--addr", "127.0.0.1:0", "--data-dir"])
+            .arg(d.path().join("data")),
+        "Octo: http://",
+    );
 }
 
 #[test]
