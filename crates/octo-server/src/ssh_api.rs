@@ -63,6 +63,10 @@ impl SshPorts {
         }
     }
 
+    pub(crate) fn store(&self) -> Arc<HostStore> {
+        self.store.clone()
+    }
+
     /// The host, signed in. A page that needs many streams at once waits for one sign-in.
     async fn host(
         &self,

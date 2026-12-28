@@ -32,7 +32,31 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 - Host keys are trusted on first use after the user confirms the fingerprint; a changed key is refused until accepted explicitly.
 - Key files are read by path, never copied. A saved password is sealed with the device at-rest key and never leaves the device.
 - Octo never changes a server's SSH setup, users or firewall.
-- Installing a node over SSH puts the headless `octo-server` in the user's home as a user service (or Docker), bound to `127.0.0.1`, and adds it to the network by relay pairing with the SAS check.
+- Installing a node over SSH puts the headless `octo-server` in the user's home as a user service, bound to `127.0.0.1`, and adds it to the network by relay pairing with the SAS check.
+
+### Octo node on a server
+
+The device that connects installs, updates and removes the node (`octo-ssh/src/install.sh`, sent to `sh` over SSH). These routes are local only, also for a full member: with them a device could bring a server of its own into the network and give it Private.
+
+| Route | |
+|---|---|
+| `POST /api/ssh/hosts/{id}/node` | `{secret?}`; `{state: "ok", system, node}` or `{state: "failed", check}`. `node.state`: `none` (`version`, `linger`: what an installation does there), `impossible` (`why`), `stopped`, `running` (`version`, `update`, `network`: `none`, `here`, `other`) |
+| `POST /api/ssh/hosts/{id}/node/run` | `{secret?, action}`; `action.kind`: `install` (`name`, `private`, `linger`), `update`, `restart` (also starts), `add`, `move` (`name`, `private`), `uninstall`. One run per server at a time |
+| `GET /api/ssh/hosts/{id}/node/run?from=` | `{steps, at, log, next, cancellable, end}`; `log` from line `from` on; `end` is `null` while it goes on, else `done`, `cancelled` or `failed` (`undone`: the changes were taken back) |
+| `POST /api/ssh/hosts/{id}/node/run/cancel` | 204, or 409 when it is too late |
+| `POST /api/ssh/hosts/{id}/node/log` | The end of the service's log |
+| `POST /api/ssh/hosts/{id}/node/page` | `{port, token}` of the node's own page, for a web port tab |
+
+- Needs on the server: Linux x86_64 or aarch64, `systemd --user`, `curl` or `wget`, `sha256sum`. No root.
+- Files: `~/.local/bin/octo-server`, `~/.local/share/octo-node` (data and token), `~/.config/systemd/user/octo-node.service`; `~/.cache/octo-install` only during a run.
+- The version is the one of the installing device. It gets the checksum itself and the server downloads the file; another checksum is refused.
+- `linger`: the user's services run without a session, so after a reboot (`loginctl enable-linger`). It is turned on only when the user agreed to it, and stays on after removal, as other services may need it.
+- What a run changes is noted in `~/.cache/octo-install` first. A run that fails or is cancelled before the devices agree on the pairing number is taken back from there, over a new connection if need be, and only that run. After that point the node stays installed. What a run that was cut off for good left half done is taken back by the next one, except data.
+- The token and the pairing code are only given to the service itself: the script checks that its process holds the port.
+- The numbers of the pairing are compared by the installing device: its own, and the one the node shows over SSH.
+- Which device a server is comes from the pairing or from the user, never from what the server says: removing a node removes only that device from the network.
+- The installing device may run agents on the server; the server may not run agents on it.
+- Removing takes the node out of the network and deletes the program and the service. Its data stays on the server.
 
 ### SSH hosts: store and API
 

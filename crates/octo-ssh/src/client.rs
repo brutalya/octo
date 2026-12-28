@@ -253,11 +253,52 @@ impl Connection {
         Some(String::from_utf8_lossy(&out).into_owned())
     }
 
+    /// Starts `command`; its input and output stay open until it ends or is dropped.
+    pub(crate) async fn start(&self, command: &str) -> Option<Running> {
+        let ch = self.session.channel_open_session().await.ok()?;
+        ch.exec(true, command).await.ok()?;
+        Some(Running(ch))
+    }
+
     async fn detect(&self) -> Option<Detected> {
         if let Some(d) = detect::parse_unix(&self.output(detect::UNIX).await?) {
             return Some(d);
         }
         detect::parse_windows(&self.output(detect::WINDOWS).await?)
+    }
+}
+
+pub(crate) enum Said {
+    /// Of either output.
+    Text(Vec<u8>),
+    Exit(u32),
+}
+
+/// A command on the server.
+pub(crate) struct Running(russh::Channel<client::Msg>);
+
+impl Running {
+    pub(crate) async fn write(&self, data: &[u8]) -> Option<()> {
+        self.0.data(data).await.ok()
+    }
+
+    /// Nothing more is written.
+    pub(crate) async fn end(&self) -> Option<()> {
+        self.0.eof().await.ok()
+    }
+
+    /// None: it ended, or the connection did.
+    pub(crate) async fn next(&mut self) -> Option<Said> {
+        loop {
+            match self.0.wait().await? {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    return Some(Said::Text(data.to_vec()));
+                }
+                ChannelMsg::ExitStatus { exit_status } => return Some(Said::Exit(exit_status)),
+                ChannelMsg::Failure | ChannelMsg::Close => return None,
+                _ => {}
+            }
+        }
     }
 }
 

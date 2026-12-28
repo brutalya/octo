@@ -121,11 +121,21 @@ fn parse(answer: &[u8]) -> Result<Value, LocalError> {
 
 /// What runs here, as one line of JSON.
 pub fn status(node: &Local) -> Result<Value, LocalError> {
+    let nodes = node.get("/api/nodes")?;
+    let own = nodes
+        .as_array()
+        .and_then(|a| a.iter().find(|n| n["is_self"] == true));
     Ok(json!({
         // The one of this program; the running node was started from it or from an older one.
         "version": crate::version(),
+        "id": own.map_or(&Value::Null, |n| &n["node_id"]),
         "network": node.get("/api/network")?,
     }))
+}
+
+/// Takes the node out of its network; nothing to do when it is in none.
+pub fn leave(node: &Local) -> Result<(), LocalError> {
+    node.post("/api/network/leave", &json!({})).map(|_| ())
 }
 
 /// Joins the network of the device whose code is the first line of `input`. Prints

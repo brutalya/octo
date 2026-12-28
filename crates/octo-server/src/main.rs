@@ -67,8 +67,13 @@ struct Args {
 /// Commands for the node that runs on this machine.
 #[derive(Subcommand)]
 enum Command {
-    /// Print the version and the network of the node as JSON.
+    /// Print the version, the device id and the network of the node as JSON.
     Status {
+        #[command(flatten)]
+        node: LocalNode,
+    },
+    /// Take the node out of its network. Its data stays.
+    Leave {
         #[command(flatten)]
         node: LocalNode,
     },
@@ -101,6 +106,7 @@ fn run(command: Command) -> Result<()> {
     let open = |n: LocalNode| Local::new(&n.addr, n.token_file.as_deref());
     match command {
         Command::Status { node } => println!("{}", local::status(&open(node)?)?),
+        Command::Leave { node } => local::leave(&open(node)?)?,
         Command::Join {
             node,
             name,
