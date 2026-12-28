@@ -3,6 +3,7 @@ import { render, screen, act, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AddDeviceDialog } from './AddDeviceDialog';
 import { SettingsModal } from './SettingsModal';
+import { findCode, shownCode } from '../test/qr';
 import { useNodesStore } from '../stores/nodes';
 import { useViewStore } from '../stores/view';
 
@@ -71,7 +72,7 @@ describe('AddDeviceDialog', () => {
     console.log('[Step 1/3] the code is there at once');
     open();
     const d = await dialog();
-    expect(await within(d).findByText('ws://r/relay#TOK')).toBeInTheDocument();
+    await findCode('ws://r/relay#TOK');
     expect(calls('POST', '/api/pairing/invite')).toHaveLength(1);
     console.log('[Step 2/3] the other device came: compare the numbers and confirm');
     pending = { sas: '123456', peer_name: 'Phone' };
@@ -89,12 +90,12 @@ describe('AddDeviceDialog', () => {
   it('a failed pairing stays with its reason and offers a new code', async () => {
     render(<AddDeviceDialog />);
     open();
-    await screen.findByText('ws://r/relay#TOK');
+    await findCode('ws://r/relay#TOK');
     pairing = { stage: 'idle', invite: null, error: 'Rejected on the other device' };
     expect(await screen.findByText('Rejected on the other device', {}, { timeout: 4000 })).toBeInTheDocument();
-    expect(screen.queryByText('ws://r/relay#TOK')).toBeNull();
+    expect(shownCode()).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'New code' }));
-    expect(await screen.findByText('ws://r/relay#TOK')).toBeInTheDocument();
+    await findCode('ws://r/relay#TOK');
     expect(screen.queryByText('Rejected on the other device')).toBeNull();
   });
 
@@ -109,20 +110,20 @@ describe('AddDeviceDialog', () => {
   it('closing keeps the code valid; opened again it shows the same one', async () => {
     render(<AddDeviceDialog />);
     open();
-    await screen.findByText('ws://r/relay#TOK');
+    await findCode('ws://r/relay#TOK');
     await userEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(calls('POST', '/api/pairing/cancel')).toHaveLength(0);
     pairing = { stage: 'inviting', invite: { code: 'ws://r/relay#OLD', expires_at: soon() }, error: null };
     open();
-    expect(await screen.findByText('ws://r/relay#OLD')).toBeInTheDocument();
+    await findCode('ws://r/relay#OLD');
     expect(calls('POST', '/api/pairing/invite')).toHaveLength(1);
   });
 
   it('Cancel ends the invite and closes', async () => {
     render(<AddDeviceDialog />);
     open();
-    await screen.findByText('ws://r/relay#TOK');
+    await findCode('ws://r/relay#TOK');
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(calls('POST', '/api/pairing/cancel')).toHaveLength(1);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -165,7 +166,7 @@ describe('AddDeviceDialog: when something goes wrong', () => {
     await act(async () => {});
     expect(screen.queryByText('Connecting to the other device')).toBeNull();
     pairing = { stage: 'inviting', invite: { code: 'ws://r/relay#OLD', expires_at: soon() }, error: null };
-    expect(await screen.findByText('ws://r/relay#OLD', {}, { timeout: 4000 })).toBeInTheDocument();
+    await findCode('ws://r/relay#OLD', { timeout: 4000 });
     expect(calls('POST', '/api/pairing/invite')).toHaveLength(0);
   });
 
@@ -189,10 +190,10 @@ describe('AddDeviceDialog: when something goes wrong', () => {
     failing = ['/api/pairing/cancel'];
     render(<AddDeviceDialog />);
     open();
-    await screen.findByText('ws://r/relay#TOK');
+    await findCode('ws://r/relay#TOK');
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('the node did not answer');
-    expect(screen.getByText('ws://r/relay#TOK')).toBeInTheDocument();
+    expect(shownCode()).toBe('ws://r/relay#TOK');
   });
 
   it('a Confirm that fails keeps the numbers, to answer again', async () => {
@@ -217,7 +218,7 @@ describe('AddDeviceDialog: when something goes wrong', () => {
     expect(await screen.findByLabelText('Node name')).toHaveValue('devbox');
     expect(calls('POST', '/api/pairing/invite')).toHaveLength(0);
     await userEvent.click(screen.getByRole('button', { name: 'Save name' }));
-    expect(await screen.findByText('ws://r/relay#TOK')).toBeInTheDocument();
+    await findCode('ws://r/relay#TOK');
   });
 
   it('a relay code goes on to Create a network in Settings', async () => {
@@ -239,8 +240,8 @@ describe('Add device in Settings', () => {
     const onClose = vi.fn();
     render(<SettingsModal onClose={onClose} />);
     await userEvent.click(await screen.findByRole('button', { name: 'Add device' }));
-    const d = await dialog();
-    expect(await within(d).findByText('ws://r/relay#TOK')).toBeInTheDocument();
+    await dialog();
+    await findCode('ws://r/relay#TOK');
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByRole('dialog', { name: 'Add device' })).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
@@ -249,10 +250,10 @@ describe('Add device in Settings', () => {
   it('closed while the code is out, the pairing goes on in Settings', async () => {
     render(<SettingsModal onClose={() => {}} />);
     await userEvent.click(await screen.findByRole('button', { name: 'Add device' }));
-    await screen.findByText('ws://r/relay#TOK');
+    await findCode('ws://r/relay#TOK');
     await userEvent.click(within(await dialog()).getByRole('button', { name: 'Close' }));
     pending = { sas: '123456', peer_name: 'Phone' };
-    expect(screen.getByText('ws://r/relay#TOK')).toBeInTheDocument();
+    expect(shownCode()).toBe('ws://r/relay#TOK');
     expect(await screen.findByText('123456', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: 'Add device' })).toBeNull();
   });
