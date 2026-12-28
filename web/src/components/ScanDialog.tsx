@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Dialog } from './Dialog';
 import { readFrame } from '../lib/camera';
-import { classifyCode } from '../lib/relay';
+import { classifyCode, relayFromCode, splitRelay } from '../lib/relay';
 
 const EVERY = 200;
 
@@ -10,6 +10,12 @@ function why(e: unknown): string {
   if (name === 'NotAllowedError') return 'Octo may not use the camera. Allow it in the settings of this device, or paste the code.';
   if (name === 'NotFoundError') return 'This device has no camera. Paste the code instead.';
   return 'The camera does not start. Paste the code instead.';
+}
+
+/** A code of Octo. A relay's has its scheme or key: a bare host name could be anybody's code. */
+function isOcto(text: string): boolean {
+  const kind = classifyCode(text);
+  return kind === 'device' || (kind === 'relay' && (/^wss?:\/\//i.test(text.trim()) || splitRelay(relayFromCode(text)).key !== ''));
 }
 
 /** Looks through the camera for a code of Octo. The camera is off again once this is gone. */
@@ -27,10 +33,13 @@ export function ScanDialog({ onCode, onClose }: { onCode: (code: string) => void
     let stream: MediaStream | null = null;
     let timer: ReturnType<typeof setTimeout>;
     const canvas = document.createElement('canvas');
+    const off = () => {
+      clearTimeout(timer);
+      stream?.getTracks().forEach((t) => t.stop());
+    };
     const look = () => {
       const text = video.current && readFrame(video.current, canvas);
-      const kind = text ? classifyCode(text) : 'empty';
-      if (text && (kind === 'device' || kind === 'relay')) {
+      if (text && isOcto(text)) {
         found.current(text);
         return;
       }
@@ -42,21 +51,27 @@ export function ScanDialog({ onCode, onClose }: { onCode: (code: string) => void
         const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
         stream = s;
         if (stopped || !video.current) {
-          s.getTracks().forEach((t) => t.stop());
+          off();
           return;
         }
+        // Not fired by stop(): the system or the user took the camera away.
+        s.getTracks().forEach((t) => t.addEventListener('ended', () => {
+          stopped = true;
+          off();
+          setError('The camera stopped. Open the scanner again, or paste the code.');
+        }));
         video.current.srcObject = s;
         await video.current.play();
         if (!stopped) look();
       } catch (e) {
+        off();
         if (!stopped) setError(why(e));
       }
     };
     void start();
     return () => {
       stopped = true;
-      clearTimeout(timer);
-      stream?.getTracks().forEach((t) => t.stop());
+      off();
     };
   }, []);
 

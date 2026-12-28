@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { Dialog } from './Dialog';
 import { JoinForm } from './Pairing';
 import { QrCode } from './QrCode';
 import { pixels } from '../test/qr';
@@ -8,6 +9,8 @@ import { pixels } from '../test/qr';
 const CODE = `wss://relay.example.com/relay?key=${'k'.repeat(48)}#${'a'.repeat(52)}`;
 const RELAY = 'wss://relay.example.com/relay?key=abc';
 let stop: ReturnType<typeof vi.fn>;
+/** The camera is taken away. */
+let end: () => void;
 let camera: ReturnType<typeof vi.fn>;
 /** What the camera looks at; null: nothing. */
 let sees: string | null;
@@ -22,8 +25,10 @@ function picture() {
 
 beforeEach(() => {
   sees = null;
+  end = undefined as never;
   stop = vi.fn();
-  camera = vi.fn(async () => ({ getTracks: () => [{ stop }] }));
+  const track = { stop, addEventListener: (_: string, f: () => void) => { end = f; } };
+  camera = vi.fn(async () => ({ getTracks: () => [track] }));
   vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: camera } });
   vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(pointer: coarse)', addEventListener: () => {}, removeEventListener: () => {} }));
   // jsdom has no camera picture and no canvas; the decoder is the real one.
@@ -92,8 +97,44 @@ describe('Scan QR code', () => {
     form();
     await scan();
     await userEvent.click(screen.getByRole('button', { name: 'Close' }));
-    ready({ getTracks: () => [{ stop }] });
+    ready({ getTracks: () => [{ stop, addEventListener: () => {} }] });
     await waitFor(() => expect(stop).toHaveBeenCalled());
+  });
+
+  it.each(['example.com', 'mailto:info@example.com', 'WIFI:S:home;P:secret;;'])('%s is no relay code', async (text) => {
+    const { onRelayCode } = form();
+    await scan();
+    sees = text;
+    expect(await screen.findByText('This is not a code from Octo.', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(onRelayCode).not.toHaveBeenCalled();
+  });
+
+  it('a picture that does not start turns the camera off', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockRejectedValue(new Error('no'));
+    form();
+    await scan();
+    expect(await screen.findByRole('alert')).toHaveTextContent('The camera does not start');
+    expect(stop).toHaveBeenCalled();
+  });
+
+  it('says so when the camera is taken away', async () => {
+    form();
+    await scan();
+    await waitFor(() => expect(end).toBeDefined());
+    act(() => end());
+    expect(await screen.findByRole('alert')).toHaveTextContent('The camera stopped');
+  });
+
+  it('Escape closes the scanner and not the dialog under it', async () => {
+    const onClose = vi.fn();
+    render(<Dialog title="Add device" onClose={onClose}><JoinForm onJoin={async () => true} onRelayCode={() => {}} /></Dialog>);
+    await scan();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Scan QR code' })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    await userEvent.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('is not offered with a mouse or without a camera API', () => {
