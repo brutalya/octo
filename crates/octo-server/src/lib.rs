@@ -1159,6 +1159,8 @@ fn node_routes(node: Arc<Node>) -> Router {
         .route("/pairing/reject", post(pairing_reject))
         .route("/pairing/cancel", post(pairing_cancel))
         .route("/pairing", get(pairing_state))
+        .route("/pairing/nearby", post(nearby))
+        .route("/pairing/nearby/{id}/add", post(nearby_add))
         .route("/network", get(network_view))
         .route("/network/create", post(network_create))
         .route("/network/leave", post(network_leave))
@@ -1498,6 +1500,18 @@ async fn pairing_join(
 ) -> Result<StatusCode, NodeError> {
     n.join(&b.code, &b.name)?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Keeps looking (or keeps this device visible) for a while: the UI asks again while it is open.
+async fn nearby(State(n): State<Arc<Node>>) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.nearby()?))
+}
+
+async fn nearby_add(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, NodeError> {
+    Ok(Json(n.add_nearby(&id).await?))
 }
 
 async fn pairing_pending(State(n): State<Arc<Node>>) -> Result<impl IntoResponse, NodeError> {

@@ -4,17 +4,6 @@ use super::*;
 impl Node {
     // ------------------------------------------------------------ pairing
 
-    fn reserve(&self, st: Pair) -> Result<u64, NodeError> {
-        let mut p = self.sh.pair();
-        if !matches!(p.st, Pair::Idle) {
-            return Err(NodeError::Busy);
-        }
-        p.gen_ += 1;
-        p.st = st;
-        p.error = None;
-        Ok(p.gen_)
-    }
-
     fn release(&self, gen_: u64) {
         self.sh.finish_pair(gen_);
     }
@@ -32,7 +21,7 @@ impl Node {
             return Err(NodeError::Guest);
         }
         let url = self.relay_url()?;
-        let gen_ = self.reserve(Pair::Starting)?;
+        let gen_ = self.sh.reserve(Pair::Starting)?;
         let mut host = match PairHost::start(&url, &self.sh.key, &self.sh.name(), PAIR_TTL).await {
             Ok(h) => h,
             Err(e) => {
@@ -59,7 +48,7 @@ impl Node {
             host_flow(&sh, gen_, &mut host).await;
             sh.finish_pair(gen_);
         });
-        self.store_abort(gen_, &task);
+        self.sh.store_abort(gen_, &task);
         Ok(invite)
     }
 
@@ -95,33 +84,7 @@ impl Node {
 
     pub fn join(&self, code: &str, name: &str) -> Result<(), NodeError> {
         let code = PairingCode::parse(code).map_err(|_| NodeError::BadCode)?;
-        // Adopting another network only works while this one has no members; refuse up front
-        // instead of letting the host add a device that then never joins.
-        if !self.sh.membership().members().is_empty() {
-            return Err(NodeError::InNetwork);
-        }
-        let name: String = name.trim().chars().take(64).collect();
-        let name = if name.is_empty() {
-            self.sh.name()
-        } else {
-            name
-        };
-        let gen_ = self.reserve(Pair::Joining)?;
-        let sh = self.sh.clone();
-        let task = tokio::spawn(async move {
-            join_flow(&sh, gen_, code, name).await;
-            sh.finish_pair(gen_);
-        });
-        self.store_abort(gen_, &task);
-        Ok(())
-    }
-
-    /// Remembers how to cancel the pairing task, unless it already finished.
-    fn store_abort(&self, gen_: u64, task: &JoinHandle<()>) {
-        let mut p = self.sh.pair();
-        if p.gen_ == gen_ && !matches!(p.st, Pair::Idle) {
-            p.abort = Some(task.abort_handle());
-        }
+        join_with(&self.sh, code, name)
     }
 
     pub fn pending(&self) -> Option<PairingPending> {
@@ -211,6 +174,46 @@ impl Node {
         tx.send((accept, trust, allow_agents))
             .map_err(|_| NodeError::NoPending)
     }
+}
+
+impl Shared {
+    fn reserve(&self, st: Pair) -> Result<u64, NodeError> {
+        let mut p = self.pair();
+        if !matches!(p.st, Pair::Idle) {
+            return Err(NodeError::Busy);
+        }
+        p.gen_ += 1;
+        p.st = st;
+        p.error = None;
+        Ok(p.gen_)
+    }
+
+    /// Remembers how to cancel the pairing task, unless it already finished.
+    fn store_abort(&self, gen_: u64, task: &JoinHandle<()>) {
+        let mut p = self.pair();
+        if p.gen_ == gen_ && !matches!(p.st, Pair::Idle) {
+            p.abort = Some(task.abort_handle());
+        }
+    }
+}
+
+/// Joins the network of `code`, introducing this device as `name` (blank: its own name).
+pub(super) fn join_with(sh: &Arc<Shared>, code: PairingCode, name: &str) -> Result<(), NodeError> {
+    // Adopting another network only works while this one has no members; refuse up front
+    // instead of letting the host add a device that then never joins.
+    if !sh.membership().members().is_empty() {
+        return Err(NodeError::InNetwork);
+    }
+    let name: String = name.trim().chars().take(64).collect();
+    let name = if name.is_empty() { sh.name() } else { name };
+    let gen_ = sh.reserve(Pair::Joining)?;
+    let task_sh = sh.clone();
+    let task = tokio::spawn(async move {
+        join_flow(&task_sh, gen_, code, name).await;
+        task_sh.finish_pair(gen_);
+    });
+    sh.store_abort(gen_, &task);
+    Ok(())
 }
 
 // ---------------------------------------------------------------- pairing flows

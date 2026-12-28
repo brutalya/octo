@@ -129,6 +129,21 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 
 "Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.
 
+### Same local network
+
+The API is there; the dialog follows (#192). Devices find each other over mDNS (`octo-net/src/nearby.rs`), and only the pairing code is handed over this way: the pairing goes through the relay, and both users compare its numbers. Local only, not reachable through the tunnel:
+
+| Route | What |
+|---|---|
+| `POST /api/pairing/nearby` | `{visible_as, devices: [{id, name, version}]}`. A device in no network can be found under the name `visible_as` and lists nothing; one in a network (`visible_as: null`) lists those. Goes on for 10 seconds, so the UI asks again while its dialog is open. 403 for a guest |
+| `POST /api/pairing/nearby/{id}/add` | Offers that device a pairing code; answers like `POST /api/pairing/invite`. 404 when it is no longer there |
+
+- A device to add announces `_octo._tcp` with its name, its Octo version and a public key made for this announcement: no node id, no host name. One in a network announces nothing until it adds a device: then `_octo-offer._tcp` with the code sealed to that key.
+- Neither opens a port besides mDNS (UDP 5353). A firewall that blocks it, or a guest Wi-Fi that keeps devices apart, hides them from each other; the pairing code still works.
+- The device to add starts the pairing by itself when a code comes, while it can be found and is in no network. Anyone on the network can offer one or use a made-up name: nothing is joined before both users confirm the same numbers.
+
+### SSH
+
 SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). When that device has keys in `~/.ssh`, the form starts on Key with the first of them; the list next to the path has the others. In the desktop app "Choose file" opens the native file dialog for a key of this device (`POST /api/settings/files/pick-key`, local only). A path can always be typed. Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
 
 A server that is no network device is listed in the sidebar as "SSH only", with a page of its own (Connection, Edit, Remove). It has no online dot: nothing is connected to it. A network device gets SSH access on its page ("Add SSH access"), which links the host to it by `device_id`; when that device leaves the network, the host shows as "SSH only". Edit tries a changed key or address before saving; a changed host key is shown next to the saved one and trusted only by choice. The list of servers is not stored in the browser.

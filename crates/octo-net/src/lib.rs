@@ -5,6 +5,7 @@ pub mod error;
 pub mod identity;
 pub mod membership;
 pub mod mux;
+pub mod nearby;
 pub mod pairing;
 pub mod recovery;
 pub mod relay;

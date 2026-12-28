@@ -23,6 +23,7 @@ ed25519-dalek = { version = "3.0.0", features = ["hazmat"] }
 curve25519-dalek = "5.1.0"
 sha2 = "0.11"
 zeroize = "1.9.1"
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

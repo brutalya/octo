@@ -217,6 +217,25 @@ pub struct PairingInvite {
     pub expires_at: u64,
 }
 
+/// A device on the same local network that wants to be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NearbyDevice {
+    /// Of this announcement only: another one each time.
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// The local network while "Add device" is open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NearbyView {
+    /// The name others see this device by; null when it is in a network and looks for others.
+    pub visible_as: Option<String>,
+    pub devices: Vec<NearbyDevice>,
+}
+
 /// Where this node's pairing stands; lets Settings show a running invite again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

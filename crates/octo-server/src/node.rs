@@ -5,6 +5,7 @@ mod actor;
 mod files;
 mod liveness;
 mod master;
+mod nearby;
 mod pairing_flow;
 mod port_stream;
 mod pull;
@@ -119,6 +120,10 @@ pub struct NodeOpts {
     /// How long a file transfer that was cut waits for the holder to come back and goes on
     /// where it stopped.
     pub resume_wait: Duration,
+    /// UDP port of mDNS (devices on the same local network).
+    pub mdns_port: u16,
+    /// How long this device looks or can be found after the UI last asked.
+    pub nearby_keep: Duration,
 }
 
 impl Default for NodeOpts {
@@ -133,6 +138,8 @@ impl Default for NodeOpts {
             storage_reserve: octo_core::files::SPACE_MARGIN,
             recover_wait: Duration::from_secs(20),
             resume_wait: Duration::from_secs(5 * 60),
+            mdns_port: octo_net::nearby::MDNS_PORT,
+            nearby_keep: Duration::from_secs(10),
         }
     }
 }
@@ -274,6 +281,8 @@ struct Shared {
     /// Web ports of this device's SSH hosts, for members with `RemoteShell`.
     ports: OnceLock<Arc<crate::ssh_api::SshPorts>>,
     pair: Mutex<PairSlot>,
+    /// Devices on the same local network, while the UI asks for them.
+    nearby: Mutex<Option<nearby::Nearby>>,
     cmd: mpsc::Sender<Cmd>,
     ts_path: std::path::PathBuf,
     /// Last ping result per peer: (online, misses in a row).
@@ -568,6 +577,7 @@ impl Node {
                 error: None,
                 waker: None,
             }),
+            nearby: Mutex::new(None),
             cmd: cmd_tx,
             ts_path,
             file_pulls: Mutex::new(HashMap::new()),

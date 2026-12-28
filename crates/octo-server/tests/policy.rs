@@ -245,6 +245,8 @@ fn path_allow_list_pins_percent_coupling() {
         "/api/settings/files/open-with",
         "/api/nodes/x",
         "/api/pairing/invite",
+        "/api/pairing/nearby",
+        "/api/pairing/nearby/ab/add",
         "/api/threads/../settings",
         "/api/threads/./x",
         "/api",

@@ -18,6 +18,8 @@ export type { Origin } from './Origin';
 export type { SessionSummary } from './SessionSummary';
 export type { NodeInfo } from './NodeInfo';
 export type { PairingInvite } from './PairingInvite';
+export type { NearbyDevice } from './NearbyDevice';
+export type { NearbyView } from './NearbyView';
 export type { PairingPending } from './PairingPending';
 export type { PairingStage } from './PairingStage';
 export type { PairingState } from './PairingState';
