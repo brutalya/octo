@@ -1,6 +1,6 @@
 name: Release
 # A merge to main that changes the app version publishes release v<version> with the Windows,
-# Linux and Android builds. A failed run leaves only a draft; re-run it (or "Run workflow").
+# Linux and Android builds and the headless octo-server for Linux. A failed run leaves only a draft; re-run it (or "Run workflow").
 on:
   push:
     branches: [main]
@@ -114,6 +114,63 @@ jobs:
           includeUpdaterJson: true
           args: ${{ env.TAURI_ARGS }}
 
+  # Headless octo-server for servers: static, so it runs on any distribution. Each binary comes
+  # with a .sha256 file that an installer checks.
+  server:
+    needs: version
+    # "Run workflow" on a released version builds and checks them, and uploads nothing.
+    if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      NAME: octo-server-linux-${{ matrix.arch }}
+      VERSION_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_ID: ${{ needs.version.outputs.release_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked -p octo-server --target "$TARGET"
+      - name: Check and name the binary
+        run: |
+          mkdir dist
+          install -m 755 "target/$TARGET/release/octo-server" "dist/$NAME"
+          strip "dist/$NAME"
+          if readelf -l "dist/$NAME" | grep -q INTERP; then
+            echo "::error::$NAME is not static"
+            exit 1
+          fi
+          test "$("dist/$NAME" --version)" = "octo-server ${VERSION_TAG#v}"
+          (cd dist && sha256sum "$NAME" > "$NAME.sha256")
+          cat "dist/$NAME.sha256"
+      - name: Upload to the draft release
+        if: needs.version.outputs.release == 'true'
+        run: |
+          # By id: a draft has no tag to find it by yet.
+          # An asset left by a failed run is replaced.
+          for f in "$NAME" "$NAME.sha256"; do
+            for old in $(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq ".[] | select(.name == \"$f\") | .id"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"
+            done
+            curl -fsS -o /dev/null -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary "@dist/$f" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$f"
+          done
+
   android:
     needs: version
     if: needs.version.outputs.release == 'true'
@@ -123,7 +180,7 @@ jobs:
     secrets: inherit # the stable APK signing key
 
   publish:
-    needs: [version, desktop, android]
+    needs: [version, desktop, server, android]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

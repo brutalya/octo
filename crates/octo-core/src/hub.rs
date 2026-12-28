@@ -70,6 +70,18 @@ struct CachedBreakdown {
     data: crate::providers::claude::ContextBreakdown,
 }
 
+/// Trusts the system's certificates; a minimal server may have none, then the built-in ones.
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    let builder = || reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    builder().build().or_else(|_| {
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|c| reqwest::Certificate::from_der(c))
+            .collect::<reqwest::Result<Vec<_>>>()?;
+        builder().tls_certs_only(roots).build()
+    })
+}
+
 impl Hub {
     /// `node_id` stamps the revisions of local private-file changes.
     pub fn new(config: Config, node_id: &str) -> Result<Self, CoreError> {
@@ -103,10 +115,7 @@ impl Hub {
             None => PublicFiles::open(&public)?,
         };
         let files = Files::open_with_public(&config.data_dir, public, node_id);
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| CoreError::Internal("cannot build http client"))?;
+        let http = http_client().map_err(|_| CoreError::Internal("cannot build http client"))?;
         Ok(Self {
             config: config.clone(),
             storage,

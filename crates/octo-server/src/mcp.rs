@@ -63,7 +63,7 @@ pub(crate) async fn handle(
                 json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "octo", "version": env!("CARGO_PKG_VERSION")}
+                    "serverInfo": {"name": "octo", "version": crate::version()}
                 }),
             )
         }

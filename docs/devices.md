@@ -51,7 +51,7 @@ Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) o
 
 `state` of a check: `ok` (with `os`, `arch`, `octo_installed`, `octo_running`, `octo_version`), `unknown_key` (`fingerprint`), `changed_key` (`trusted`, `fingerprint`), `needs_password`, `needs_passphrase` (`wrong`), `key_unreadable`, `auth_failed`, `unreachable` (`error`). The host key is checked before anything about the user is sent. A check takes at most 20 s, at most 8 run at a time, and its connection closes with it.
 
-Limits: `octo_version` stays `null` until the node reports one (#191); keyboard-interactive and two-step sign-in, SSH agents and jump hosts are not supported. A device with `RemoteShell` can make this one connect to any address and try any key file path (it learns only whether the key worked), and sees the names of the private keys in `~/.ssh`.
+Limits: `octo_version` is `null` for a node of 0.2.28 or older (it has no `--version`); keyboard-interactive and two-step sign-in, SSH agents and jump hosts are not supported. A device with `RemoteShell` can make this one connect to any address and try any key file path (it learns only whether the key worked), and sees the names of the private keys in `~/.ssh`.
 
 ### Terminals
 
