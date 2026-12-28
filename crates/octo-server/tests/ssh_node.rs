@@ -144,7 +144,10 @@ async fn site(sum: Option<&str>) -> Site {
     );
     exe(&bin.join("curl"), CURL);
     // Whatever runs on this machine is not on the server.
-    exe(&bin.join("pgrep"), "#!/bin/sh\nexit 1\n");
+    exe(
+        &bin.join("pgrep"),
+        "#!/bin/sh\ncat \"$HOME/.fake/others\" 2>/dev/null\n",
+    );
 
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -464,6 +467,29 @@ async fn a_port_someone_else_holds_gets_no_token() {
     s.clean();
     l.set_nonblocking(true).unwrap();
     assert!(l.accept().is_err(), "nothing was said to it");
+}
+
+/// A relay is the same program, often on the server the node is to run on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_on_the_server_is_no_other_node() {
+    let s = site(None).await;
+    for (args, state) in [
+        (vec!["--relay-only", "--relay-addr", "127.0.0.1:0"], "none"),
+        (vec!["--addr", "127.0.0.1:0"], "impossible"),
+    ] {
+        let mut other = Command::new(program())
+            .args(&args)
+            .arg("--data-dir")
+            .arg(s.home.join("other"))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::write(s.fake("others"), format!("{}\n", other.id())).unwrap();
+        let v = s.look().await;
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(v["state"], state, "{args:?} {v}");
+    }
 }
 
 /// An older node in `home` that is in no network.

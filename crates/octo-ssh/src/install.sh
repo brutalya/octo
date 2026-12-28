@@ -51,6 +51,14 @@ wait_ours() {
 
 lingers() { [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ]; }
 
+# Whether a node runs here that is not ours, in a container say. A relay is no node.
+other_node() {
+  for q in $(pgrep -x octo-server 2>/dev/null); do
+    tr '\0' ' ' <"/proc/$q/cmdline" 2>/dev/null | grep -qF -e --relay-only || return 0
+  done
+  return 1
+}
+
 look() {
   echo octo-look
   echo "os=$(uname -s)"
@@ -66,7 +74,7 @@ look() {
     p=$(unit_port)
     p=${p:-$port}
     echo unit=1
-  elif command -v octo-server >/dev/null 2>&1 || pgrep -x octo-server >/dev/null 2>&1; then
+  elif other_node; then
     echo other=1
   fi
   echo "port=$p"
