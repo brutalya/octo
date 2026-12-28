@@ -4,6 +4,6 @@
  */
 export function takeToken(): void {
   const w = window as { __OCTO_TOKEN__?: string };
-  const token = /^#token=([A-Za-z0-9]+)$/.exec(window.location.hash)?.[1];
+  const token = /^#token=([\w.~+/=-]+)$/.exec(window.location.hash)?.[1];
   if (token) w.__OCTO_TOKEN__ ??= token;
 }

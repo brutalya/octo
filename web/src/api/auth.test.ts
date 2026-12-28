@@ -37,11 +37,11 @@ describe('api token', () => {
   });
 
   it('takes the token of the address, which no server sees', async () => {
-    window.location.hash = '#token=aB3';
+    window.location.hash = '#token=aB3_-.~+/=';
     takeToken();
     const fn = mockFetch();
     await api.providers();
-    expect(authHeader(fn)).toBe('Bearer aB3');
+    expect(authHeader(fn)).toBe('Bearer aB3_-.~+/=');
   });
 
   it('keeps the token of the app over one in the address', async () => {

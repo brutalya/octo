@@ -163,7 +163,8 @@ jobs:
           fi
           test "$("dist/$NAME" --version)" = "octo-server ${VERSION_TAG#v}"
           data=$(mktemp -d)
-          "dist/$NAME" --addr 127.0.0.1:7979 --data-dir "$data" &
+          # From an empty folder: web/dist of this checkout must not stand in for the built-in UI.
+          (cd "$data" && exec "$GITHUB_WORKSPACE/dist/$NAME" --addr 127.0.0.1:7979 --data-dir "$data") &
           node=$!
           curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:7979/ | grep -q 'id="root"'
           kill "$node"
