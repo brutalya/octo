@@ -180,6 +180,8 @@ struct Progress {
     dropped: usize,
     /// Something may have been changed on the server.
     begun: bool,
+    /// The node is out of the network it was in, which cannot be taken back.
+    left: bool,
     /// Past the point where it can be taken back.
     committed: bool,
     end: Option<RunEnd>,
@@ -205,6 +207,7 @@ impl Run {
                 log: Vec::new(),
                 dropped: 0,
                 begun: false,
+                left: false,
                 committed: false,
                 end: None,
             }),
@@ -308,6 +311,8 @@ struct Ctx {
     node: Arc<Node>,
     ssh: Arc<SshPorts>,
     runs: Arc<Runs>,
+    /// One run at a time adds its device.
+    pairing: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Router {
@@ -322,6 +327,7 @@ pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Rout
             node,
             ssh,
             runs: Arc::default(),
+            pairing: Arc::default(),
         })
 }
 
@@ -477,6 +483,14 @@ async fn start(
         if n.guest {
             return Err(crate::NodeError::Guest.into());
         }
+    }
+    // Refused at the end, it would leave a device in the network that is gone from its server.
+    if matches!(action, Action::Uninstall)
+        && c.node.network().guest
+        && let Some(d) = c.linked(&id).await?
+        && c.member(&d).await
+    {
+        return Err(crate::NodeError::Guest.into());
     }
     let server = match c.connect(&id, b.secret.clone()).await? {
         Ok(s) => s,
@@ -643,6 +657,9 @@ impl Work {
                     p.begun && !p.committed
                 };
                 let undone = to_undo && self.undo(server).await;
+                // A new node goes as a whole; one that was there before stays without its network.
+                let moved = matches!(action, Action::Move { .. }) && self.run.progress().left;
+                let undone = undone && !moved;
                 match stop {
                     Stop::Cancelled => RunEnd::Cancelled { undone },
                     Stop::Failed(why) => RunEnd::Failed { why, undone },
@@ -779,14 +796,20 @@ impl Work {
         leaves: bool,
     ) -> Result<(), Stop> {
         let (node, run) = (&self.c.node, &self.run);
-        if !matches!(node.pairing_state().stage, PairingStage::Idle) {
-            return Err(failed("Another device is being added right now"));
+        let busy = || failed("Another device is being added right now");
+        let _one = self.c.pairing.try_lock().map_err(|_| busy())?;
+        match node.pairing_state().stage {
+            PairingStage::Idle => {}
+            // A code nobody used, as the Add device dialog leaves one: this device takes its place.
+            PairingStage::Inviting => node.cancel_pairing(),
+            _ => return Err(busy()),
         }
         // Before the wait: a run cancelled during it must not leave the invite open.
         let mut pairing = Pairing(Some(node.clone()));
         let invite = node.invite().await.map_err(failed)?;
         // Only now, when the way into this one is open.
         if leaves {
+            run.progress().left = true;
             server.leave(&mut |l| run.say(l)).await?;
         }
         let mut talk = server.join(name).await?;

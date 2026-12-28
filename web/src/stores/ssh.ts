@@ -95,6 +95,9 @@ export function sshOf(id: string, nodes: NodeInfo[], hosts: Record<string, SshHo
   return devicesOf(nodes, hosts).filter((d) => d.host.device_id === id);
 }
 
+/** Changes when the server is signed in to in another way: what was typed for the old one is no use, or no business, there. */
+export const signInKey = ({ host }: SshDevice): string => `${formatAddress(host)} ${JSON.stringify(host.auth)}`;
+
 /** How a server is reached, in one line. */
 export function sshLine({ host, from }: SshDevice): string {
   const how = host.auth.kind === 'key' ? 'key' : host.auth.saved ? 'password saved' : 'password not saved';

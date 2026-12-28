@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { RemoveButton, Row } from './Card';
+import { NodeCard } from './NodeCard';
 import { SshForm } from './SshForm';
 import { btn, card } from '../lib/cardStyles';
 import { formatAddress, shortKey } from '../lib/sshAddress';
+import { atWork, useNodeRunsStore } from '../stores/nodeRuns';
 import { useNodesStore } from '../stores/nodes';
-import { sshLine, sshOf, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
+import { signInKey, sshLine, sshOf, useSshStore, viaOf, type SshDevice } from '../stores/ssh';
 import { usePortsStore } from '../stores/ports';
 import { useTerminalsStore } from '../stores/terminals';
 import { useViewStore, type DeviceTab } from '../stores/view';
@@ -22,7 +24,11 @@ async function remove(d: SshDevice): Promise<void> {
   usePortsStore.getState().forget(d.key);
 }
 
+/** Something is being done on the server: its entry is needed until that ends. */
+const useAtWork = (id: string) => useNodeRunsStore((s) => atWork(s.runs[id]));
+
 function SshRows({ d }: { d: SshDevice }) {
+  const work = useAtWork(d.host.id);
   const [editing, setEditing] = useState(false);
   // A new key can be trusted there without saving the form.
   const close = () => {
@@ -31,7 +37,7 @@ function SshRows({ d }: { d: SshDevice }) {
   };
   return (
     <>
-      <Row label="SSH" action={<button onClick={() => setEditing(true)} className={btn}>Edit</button>}>
+      <Row label="SSH" action={<button disabled={work} onClick={() => setEditing(true)} className={`${btn} disabled:opacity-40`}>Edit</button>}>
         <span className="min-w-0 break-words">{sshLine(d)}</span>
       </Row>
       {d.host.host_key && (
@@ -46,10 +52,12 @@ function SshRows({ d }: { d: SshDevice }) {
 
 /** A server known by SSH only. */
 export function SshPage({ d, tab }: { d: SshDevice; tab: DeviceTab }) {
+  const work = useAtWork(d.host.id);
   return (
     <DeviceTabs name={d.host.name} how={`SSH ${formatAddress(d.host)} · from ${d.from.name}`} tabs={['overview']} tab={tab} ways={[d]}>
       {() => (
         <>
+          {d.from.is_self && <NodeCard key={`node ${signInKey(d)}`} d={d} />}
           <section aria-label="Connection" className={card}>
             <h2 className="font-semibold text-slate-800">Connection</h2>
             <Row label="Relay">no</Row>
@@ -58,6 +66,7 @@ export function SshPage({ d, tab }: { d: SshDevice; tab: DeviceTab }) {
           <WebPorts key={formatAddress(d.host)} d={d} />
           <RemoveButton
             label="Remove..."
+            disabled={work}
             question={`Remove ${d.host.name}? ${d.from.name} forgets its address, sign-in and key. Nothing changes on the server.`}
             onRemove={async () => {
               await remove(d);
@@ -75,6 +84,7 @@ export function SshAccess({ n }: { n: NodeInfo }) {
   const nodes = useNodesStore((s) => s.nodes);
   const hosts = useSshStore((s) => s.hosts);
   const [adding, setAdding] = useState(false);
+  const runs = useNodeRunsStore((s) => s.runs);
   useEffect(() => void useSshStore.getState().load(), []);
   const ways = sshOf(n.node_id, nodes, hosts);
   return (
@@ -84,6 +94,7 @@ export function SshAccess({ n }: { n: NodeInfo }) {
           <SshRows d={d} />
           <RemoveButton
             label="Remove SSH access..."
+            disabled={atWork(runs[d.host.id])}
             question={`Remove SSH access to ${n.name}? ${d.from.name} forgets its address, sign-in and key. ${n.name} stays in the network.`}
             onRemove={() => remove(d)}
           />

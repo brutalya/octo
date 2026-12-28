@@ -14,10 +14,11 @@ import { useChatRow } from './ThreadRow';
 import { Row } from './Card';
 import { btn, card } from '../lib/cardStyles';
 import { SshAccess } from './SshPage';
+import { NodeCard } from './NodeCard';
 import { DeviceTabs } from './DeviceTabs';
 import { WebPorts } from './WebPorts';
 import { formatAddress } from '../lib/sshAddress';
-import { bestWay, sshOf, useSshStore, type SshDevice } from '../stores/ssh';
+import { bestWay, signInKey, sshOf, useSshStore, type SshDevice } from '../stores/ssh';
 import type { NodeInfo, RelayStatus, SettingsView } from '../api/types';
 
 function Dot({ on }: { on: boolean }) {
@@ -53,12 +54,13 @@ export function DevicePage({ n, tab, seq = 0 }: { n: NodeInfo; tab: DeviceTab; s
 
   return (
     <DeviceTabs name={n.name} how={how} tabs={tabs} tab={tab} ways={ways}>
-      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} way={bestWay(ways)} /> : <Chats n={n} />)}
+      {(shown) => (shown === 'overview' ? <Overview key={`${n.node_id}-${seq}`} n={n} way={bestWay(ways)} own={ways.find((w) => w.from.is_self)} /> : <Chats n={n} />)}
     </DeviceTabs>
   );
 }
 
-function Overview({ n, way }: { n: NodeInfo; way?: SshDevice }) {
+/** `own`: the server as this device itself connects to it, which installing takes. */
+function Overview({ n, way, own }: { n: NodeInfo; way?: SshDevice; own?: SshDevice }) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [relay, setRelay] = useState<RelayStatus | null>(null);
   const [guest, setGuest] = useState<boolean | null>(null);
@@ -124,6 +126,7 @@ function Overview({ n, way }: { n: NodeInfo; way?: SshDevice }) {
           </Row>
         </section>
       )}
+      {own && <NodeCard key={`node ${own.key} ${signInKey(own)}`} d={own} member={n} />}
       <section aria-label="Connection" className={card}>
         <h2 className="font-semibold text-slate-800">Connection</h2>
         <Row

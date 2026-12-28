@@ -13,13 +13,13 @@ export function Row({ label, children, action }: { label: string; children: Reac
 }
 
 /** Removal asks first, in place. */
-export function RemoveButton({ label, question, onRemove }: { label: string; question: string; onRemove: () => Promise<void> }) {
+export function RemoveButton({ label, question, onRemove, disabled = false }: { label: string; question: string; onRemove: () => Promise<void>; disabled?: boolean }) {
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!asking) {
     return (
-      <button onClick={() => setAsking(true)} className="flex h-9 w-fit items-center rounded-lg border border-slate-300 px-3.5 text-sm text-red-500 hover:bg-slate-100 max-md:h-11">
+      <button disabled={disabled} onClick={() => setAsking(true)} className="flex h-9 w-fit items-center rounded-lg border border-slate-300 px-3.5 text-sm text-red-500 hover:bg-slate-100 disabled:opacity-40 max-md:h-11">
         {label}
       </button>
     );
@@ -31,7 +31,7 @@ export function RemoveButton({ label, question, onRemove }: { label: string; que
       <div className="flex justify-end gap-2">
         <button autoFocus onClick={() => setAsking(false)} className={btn}>Cancel</button>
         <button
-          disabled={busy}
+          disabled={busy || disabled}
           onClick={() => {
             setBusy(true);
             onRemove().catch((e: unknown) => {

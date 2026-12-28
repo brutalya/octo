@@ -28,6 +28,8 @@ interface ViewState {
   openDevice: (device: string, tab?: DeviceTab) => void;
   /** Opens a device page without a step for back (it is where back returns to). */
   showPage: (device: string, tab: DeviceTab) => void;
+  /** The device of the open page goes by another id now; nothing else on screen changes. */
+  movePage: (device: string) => void;
   setTab: (tab: DeviceTab) => void;
   /** The open tab was closed: back does not return to it. */
   leaveTab: () => void;
@@ -45,6 +47,10 @@ export const useViewStore = create<ViewState>((set, get) => ({
   openDevice: (device, tab = 'overview') => moveTo(() => get().showPage(device, tab)),
   showPage: (device, tab) =>
     set({ page: { device, tab, seq: (get().page?.seq ?? 0) + 1 }, settings: false }),
+  movePage: (device) => {
+    const { page } = get();
+    if (page) set({ page: { device, tab: page.tab === 'chats' ? 'overview' : page.tab, seq: page.seq + 1 } });
+  },
   setTab: (tab) => {
     const { page } = get();
     if (page) moveTo(() => set({ page: { ...page, tab } }));

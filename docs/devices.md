@@ -53,10 +53,13 @@ The device that connects installs, updates and removes the node (`octo-ssh/src/i
 - `linger`: the user's services run without a session, so after a reboot (`loginctl enable-linger`). It is turned on only when the user agreed to it, and stays on after removal, as other services may need it.
 - What a run changes is noted in `~/.cache/octo-install` first. A run that fails or is cancelled before the devices agree on the pairing number is taken back from there, over a new connection if need be, and only that run. After that point the node stays installed. What a run that was cut off for good left half done is taken back by the next one, except data.
 - The token and the pairing code are only given to the service itself: the script checks that its process holds the port.
+- A pairing code that is out and that nobody used stops being valid when the node is added; a pairing in progress makes the run fail.
 - The numbers of the pairing are compared by the installing device: its own, and the one the node shows over SSH.
 - Which device a server is comes from the pairing or from the user, never from what the server says: removing a node removes only that device from the network.
 - The installing device may run agents on the server; the server may not run agents on it.
 - Removing takes the node out of the network and deletes the program and the service. Its data stays on the server.
+
+In the UI: the card "Octo node" on the page of a server that this device itself connects to, also when it is a network device. It says what is on the server and offers the next thing to do (Install, Start, Update, Add or Move to this network); its menu has Restart, Show log, Check for updates and Remove node. The plan with the Private level (Stores copies unless changed) comes before anything runs. The progress window can be closed: the run goes on and "Show" opens it again, also after a reload. A password that is not saved is asked for once per page and kept in memory only. Removing a device from the network offers to uninstall its node too.
 
 ### SSH hosts: store and API
 

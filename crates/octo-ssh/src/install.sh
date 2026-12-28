@@ -56,7 +56,7 @@ lingers() { [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" 
 
 # Whether a node runs here that is not ours, in a container say. A relay is no node.
 other_node() {
-  for q in $(pgrep -x octo-server 2>/dev/null); do
+  for q in $(pgrep -x 'octo-server|octo-desktop' 2>/dev/null); do
     tr '\0' ' ' <"/proc/$q/cmdline" 2>/dev/null | grep -qF -e --relay-only || return 0
   done
   return 1
