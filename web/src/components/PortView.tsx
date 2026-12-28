@@ -47,7 +47,9 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
     const to = `/${(typed ?? '').trim().replace(/^\/+/, '')}`;
     setPath(to);
     setTyped(to);
-    setVisit((v) => v + 1);
+    // The node's page is signed in to anew with every load.
+    if (token) void store().connect(key);
+    else setVisit((v) => v + 1);
   };
   const loaded = () => {
     if (first.current) {
@@ -61,8 +63,6 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
   const base = state.kind === 'open' ? `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:${state.local}` : null;
 
   const to = path + (token && !path.includes('#') ? `#token=${token}` : '');
-  // The app starts the browser as a program, and other users of the device can see what it was given.
-  const browser = !(token && inApp());
 
   return (
     <div role="tabpanel" aria-label={`:${port}`} hidden={hidden} className={hidden ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
@@ -91,8 +91,9 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
           />
           <span className="shrink-0 font-sans text-slate-400 max-md:hidden">through SSH</span>
         </form>
-        {base && browser && (
-          <ExternalLink href={base + to} aria-label="Open in browser" className={`${btn} gap-1.5 max-md:w-11 max-md:px-0`}>
+        {/* A token would stay in the browser's history. */}
+        {base && !token && (
+          <ExternalLink href={base + path} aria-label="Open in browser" className={`${btn} gap-1.5 max-md:w-11 max-md:px-0`}>
             <OpenIcon size={14} />
             <span className="max-md:hidden">Open in browser</span>
           </ExternalLink>

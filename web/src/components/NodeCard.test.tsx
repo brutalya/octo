@@ -367,7 +367,7 @@ describe('the Octo node of a server', () => {
     node = HERE;
     await open();
     await says('0.2.29');
-    act(() => void usePortsStore.getState().open(useSshStore.getState().hosts.me.map((h) => ({ key: 'ssh:me:h1', from: me, host: h }))[0], 7878));
+    act(() => void usePortsStore.getState().open({ key: 'ssh:me:h1', from: me, host }, 7878));
     await waitFor(() => expect(usePortsStore.getState().ports[0].state.kind).toBe('open'));
     for (const token of ['tok-1', 'tok-2']) {
       page = { state: 'page', port: 7878, token };
@@ -390,13 +390,50 @@ describe('the Octo node of a server', () => {
     expect(within(await card()).queryByRole('button', { name: 'Open page' })).toBeNull();
   });
 
-  it('the app does not give the token to another program', async () => {
+  const frame = () => screen.getByTitle('Port 7878 of vps-2');
+  const back = () => act(() => useViewStore.getState().openDevice('ssh:me:h1'));
+
+  it('the token does not go to the browser, where it would stay in the history', async () => {
     node = HERE;
-    vi.stubGlobal('__OCTO_APP__', true);
     await open();
     await press('Open page');
     await screen.findByTitle('Port 7878 of vps-2');
     expect(screen.queryByRole('link', { name: 'Open in browser' })).toBeNull();
+  });
+
+  it('a reload does not hand the token to another program that has the port by now', async () => {
+    node = HERE;
+    await open();
+    await press('Open page');
+    await screen.findByTitle('Port 7878 of vps-2');
+    page = { state: 'refused', why: 'The node is not running' };
+    await userEvent.click(screen.getByRole('button', { name: 'Reload' }));
+    await screen.findByText('The node is not running');
+    expect(screen.queryByTitle('Port 7878 of vps-2')).toBeNull();
+    page = { state: 'page', port: 7878, token: 'tok-1' };
+    back();
+    await press('Open page');
+    await waitFor(() => expect(frame()).toHaveAttribute('src', 'http://localhost:17878/#token=tok-1'));
+  });
+
+  it('Open page signs in a tab that is still connecting', async () => {
+    node = HERE;
+    await open();
+    await says('0.2.29');
+    let answer = () => {};
+    const held = new Promise<void>((r) => {
+      answer = r;
+    });
+    const real = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (u: string, i?: RequestInit) => {
+      if (u === '/api/windows/ports') await held;
+      return real(u, i);
+    });
+    act(() => void usePortsStore.getState().open({ key: 'ssh:me:h1', from: me, host }, 7878));
+    await press('Open page');
+    await waitFor(() => expect(sent('/api/ssh/hosts/h1/node/page')).toHaveLength(1));
+    answer();
+    await waitFor(() => expect(frame()).toHaveAttribute('src', 'http://localhost:17878/#token=tok-1'));
   });
 
   it('a guest is offered nothing that changes the network', async () => {
