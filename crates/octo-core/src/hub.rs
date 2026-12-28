@@ -155,6 +155,30 @@ impl Hub {
     }
 
     /// Where this device keeps its data.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// A small text file from the web, such as the checksum of a release.
+    pub async fn small_text(&self, url: &str) -> Result<String, CoreError> {
+        const MAX: usize = 4096;
+        let get = async {
+            let mut r = self.http.get(url).send().await?.error_for_status()?;
+            let mut text = Vec::new();
+            while let Some(b) = r.chunk().await? {
+                text.extend_from_slice(&b);
+                if text.len() > MAX {
+                    break;
+                }
+            }
+            Ok::<_, reqwest::Error>(text)
+        };
+        let text = tokio::time::timeout(Duration::from_secs(20), get).await;
+        let text = text.ok().and_then(Result::ok).filter(|t| t.len() <= MAX);
+        text.and_then(|t| String::from_utf8(t).ok())
+            .ok_or(CoreError::Internal("cannot fetch the file"))
+    }
+
     pub fn data_dir(&self) -> &std::path::Path {
         &self.config.data_dir
     }

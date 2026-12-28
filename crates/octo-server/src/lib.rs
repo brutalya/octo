@@ -6,6 +6,7 @@ mod mcp;
 pub mod node;
 pub mod policy;
 mod ssh_api;
+mod ssh_node;
 mod tunnel;
 mod windows_api;
 
@@ -369,6 +370,9 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     let ssh_ports = Arc::new(ssh_api::SshPorts::new(hub.data_dir()));
     let local_ports = local_ports::routes(ports, ssh_ports.clone(), node.clone());
     let ssh = ssh_api::routes(ssh_ports.clone());
+    let ssh_node = node
+        .clone()
+        .map(|n| ssh_node::routes(hub.clone(), n, ssh_ports.clone()));
     let local = local_api(hub).merge(ssh);
     let api = match node {
         Some(n) => {
@@ -391,6 +395,10 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     };
     // not in `local`: member nodes never reach these through the tunnel
     let api = api.merge(files_root).merge(windows).merge(local_ports);
+    let api = match ssh_node {
+        Some(r) => api.merge(r),
+        None => api,
+    };
     // an unknown /api path is an API error, never the web UI
     let api = api.fallback(api_not_found);
     let guard_host = token.is_none();

@@ -3811,6 +3811,14 @@ async fn ssh_hosts_of_another_device_need_full_private_access() {
     );
     assert_eq!(b.json("GET", "/api/ssh/hosts", None).await.1, json!([h]));
     assert_eq!(a.json("GET", "/api/ssh/hosts", None).await.1, json!([]));
+    // a could bring a server of its own into b's network, with Private: not even a full device.
+    for rest in ["", "/run", "/run/cancel", "/log", "/page"] {
+        let uri = format!("{base}/hosts/{id}/node{rest}");
+        let (s, v) = a
+            .json("POST", &uri, Some(json!({"action": {"kind": "restart"}})))
+            .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{uri} {v}");
+    }
 
     println!("[Step 2/3] b takes a out of Private, but lets it run agents");
     let trust = format!("/api/nodes/{id_a}/trust");

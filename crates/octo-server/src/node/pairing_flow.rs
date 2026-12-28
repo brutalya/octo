@@ -139,6 +139,14 @@ impl Node {
         }
     }
 
+    /// The number of the running pairing and the device it is with.
+    pub(crate) fn pending_with(&self) -> Option<(String, String)> {
+        match &self.sh.pair().st {
+            Pair::Pending { sas, peer_id, .. } => Some((sas.clone(), peer_id.to_string())),
+            _ => None,
+        }
+    }
+
     /// The other device's name on the numbers card, with its short id when this device or a
     /// member (other than itself) has the same name.
     fn distinct_peer_name(&self, name: &str, id: &NodeId) -> String {

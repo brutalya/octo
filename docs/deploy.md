@@ -55,6 +55,13 @@ Public files live in `/data/public` unless Settings > Files (in a browser: an ab
 
 Update: `docker compose pull && docker compose up -d`.
 
+## Install over SSH
+
+Octo installs the node itself on a server of its SSH list: a user service on `127.0.0.1:7878`, no root, no open ports, no change to SSH, users or the firewall. See [devices.md](devices.md#octo-node-on-a-server). By hand:
+
+    systemctl --user status octo-node
+    journalctl --user -u octo-node
+
 ## Headless binary
 
 Each release has `octo-server-linux-x86_64` and `octo-server-linux-aarch64`: static, for any distribution, with the web UI inside. Check the file before it is started:
@@ -66,7 +73,8 @@ The same from source: `cd web && npm ci && npm run build`, then `cargo build --r
 Commands for the node that runs on the same machine (`--addr`, default `127.0.0.1:7878`, loopback only; `--token-file` when the node has one):
 
 - `octo-server --version`: the release it is from.
-- `octo-server status`: `{"version", "network"}` as JSON; `version` is the one of this file, also when an older node still runs.
+- `octo-server status`: `{"version", "id", "network"}` as JSON; `version` is the one of this file, also when an older node still runs.
+- `octo-server leave`: takes the node out of its network; its data stays.
 - `octo-server join [--name <name>] [--allow-agents]`: adds the node to a network. It reads the pairing code of the other device from standard input, prints `number <digits>` and waits for the number the other device shows. Only the same number lets it join (`joined`, exit code 0); another one, the end of the input, or Ctrl-C ends the pairing on both devices. `--name` becomes the node's name once it joined; `--allow-agents` lets the device that made the code run agents here.
 
 ## Flags

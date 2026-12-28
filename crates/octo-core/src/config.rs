@@ -9,6 +9,10 @@ pub struct Config {
     pub agy_bin: PathBuf,
     /// OpenRouter API root; overridable so tests can point at a fake server.
     pub openrouter_base: String,
+    /// Where the files of a release are: `<releases>/v<version>/<file>`; tests use their own.
+    pub releases: String,
+    /// The port a node installed over SSH listens on, on its server's loopback.
+    pub install_port: u16,
     /// Claude Code session storage (`<home>/.claude/projects`).
     pub claude_projects_dir: PathBuf,
     /// Antigravity CLI storage (`<home>/.gemini/antigravity-cli`).
@@ -42,6 +46,11 @@ impl Config {
             claude_bin: "claude".into(),
             agy_bin: "agy".into(),
             openrouter_base: "https://openrouter.ai/api/v1".into(),
+            releases: format!(
+                "https://github.com/{}/releases/download",
+                option_env!("GITHUB_REPOSITORY").unwrap_or("brutalya/octo")
+            ),
+            install_port: 7878,
             local_api: None,
             approval_timeout: std::time::Duration::from_secs(600),
         }

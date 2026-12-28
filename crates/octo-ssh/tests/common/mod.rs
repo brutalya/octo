@@ -17,6 +17,10 @@ pub enum Exec {
     /// Runs it in `sh` with this `HOME` and nothing but the system's `PATH`.
     #[cfg(unix)]
     Shell { home: PathBuf },
+    /// The same with input and output as they come, and `path` searched first. Like `sshd`, it
+    /// leaves the command running when the connection ends.
+    #[cfg(unix)]
+    Live { home: PathBuf, path: PathBuf },
     /// Answers by the start of the command; anything else fails with 1.
     Canned(Vec<(&'static str, &'static str)>),
     /// Never answers.
@@ -85,6 +89,7 @@ pub async fn serve_at(
                 size: String::new(),
                 flooded: f.clone(),
                 forwards: Vec::new(),
+                inputs: Default::default(),
             };
             let (config, open) = (config.clone(), o.clone());
             tokio::spawn(async move {
@@ -116,6 +121,8 @@ struct Conn {
     flooded: Arc<AtomicUsize>,
     /// Channels that are forwarded: their data is not typed into a shell.
     forwards: Vec<ChannelId>,
+    /// What commands of [`Exec::Live`] read; closed at the end of the input.
+    inputs: std::collections::HashMap<ChannelId, tokio::process::ChildStdin>,
 }
 
 fn verdict(ok: bool) -> Auth {
@@ -236,6 +243,11 @@ impl server::Handler for Conn {
         if self.forwards.contains(&ch) {
             return Ok(());
         }
+        if let Some(i) = self.inputs.get_mut(&ch) {
+            use tokio::io::AsyncWriteExt;
+            let _ = i.write_all(data).await;
+            return Ok(());
+        }
         let line = String::from_utf8_lossy(data).trim().to_owned();
         match line.split_once(' ').unwrap_or((&line, "")) {
             ("size", _) => session.data(ch, format!("[{}]", self.size)),
@@ -261,6 +273,15 @@ impl server::Handler for Conn {
         }
     }
 
+    async fn channel_eof(
+        &mut self,
+        ch: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.inputs.remove(&ch);
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         ch: ChannelId,
@@ -281,6 +302,34 @@ impl server::Handler for Conn {
                 Some((_, out)) => (out.as_bytes().to_vec(), 0),
                 None => (Vec::new(), 1),
             },
+            #[cfg(unix)]
+            Exec::Live { home, path } => {
+                let mut child = tokio::process::Command::new("/bin/sh")
+                    .args(["-c", &format!("exec 2>&1; {cmd}")])
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("PATH", format!("{}:/usr/bin:/bin", path.display()))
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()?;
+                self.inputs.insert(ch, child.stdin.take().unwrap());
+                let mut out = child.stdout.take().unwrap();
+                let h = session.handle();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut b = vec![0; 4096];
+                    while let Ok(n) = out.read(&mut b).await {
+                        if n == 0 || h.data(ch, b[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    let code = child.wait().await.ok().and_then(|s| s.code());
+                    let _ = h.exit_status_request(ch, code.unwrap_or(1) as u32).await;
+                    let _ = h.eof(ch).await;
+                    let _ = h.close(ch).await;
+                });
+                return Ok(());
+            }
             #[cfg(unix)]
             Exec::Shell { home } => {
                 let o = tokio::process::Command::new("/bin/sh")

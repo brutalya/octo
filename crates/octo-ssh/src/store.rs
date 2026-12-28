@@ -355,6 +355,14 @@ impl HostStore {
         self.save(&file)
     }
 
+    /// Which network device this server is; none: known by SSH only.
+    pub fn link(&self, id: &str, device_id: Option<&str>) -> Result<HostView> {
+        self.change(id, |h| {
+            h.device_id = device_id.map(Into::into);
+            Ok(())
+        })
+    }
+
     /// Trusts the host key the user confirmed. To replace a trusted key, `replaces` must name it.
     pub fn trust_key(
         &self,

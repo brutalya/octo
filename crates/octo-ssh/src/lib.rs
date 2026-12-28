@@ -6,6 +6,7 @@
 pub mod client;
 pub mod config_file;
 mod detect;
+pub mod install;
 pub mod keys;
 mod listening;
 pub mod ports;
