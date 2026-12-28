@@ -248,6 +248,9 @@ export const api = {
     (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node`, jsonInit('POST', { secret }))).json(),
   serverNodeLog: async (host: string, secret?: string): Promise<NodeAnswer> =>
     (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/log`, jsonInit('POST', { secret }))).json(),
+  /** The port and the token of its own page. */
+  serverNodePage: async (host: string, secret?: string): Promise<NodeAnswer> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/page`, jsonInit('POST', { secret }))).json(),
   nodeRunStart: async (host: string, action: NodeAction, secret?: string): Promise<NodeRunStart> =>
     (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run`, jsonInit('POST', { action, secret }))).json(),
   /** The last run on a server, its output from line `from` on. */

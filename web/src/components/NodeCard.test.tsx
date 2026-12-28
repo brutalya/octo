@@ -7,7 +7,8 @@ import { useNodeRunsStore } from '../stores/nodeRuns';
 import { useNodesStore } from '../stores/nodes';
 import { useSshStore } from '../stores/ssh';
 import { useViewStore } from '../stores/view';
-import type { NodeInfo, NodeRun, NodeStep, RunEnd, ServerNode, SshHost } from '../api/types';
+import { usePortsStore } from '../stores/ports';
+import type { NodeAnswer, NodeInfo, NodeRun, NodeStep, RunEnd, ServerNode, SshHost } from '../api/types';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const me: NodeInfo = { node_id: 'me', name: 'Home', is_self: true, online: true, trust: null, agents: null };
@@ -25,6 +26,7 @@ let run: NodeRun | null;
 let log: string[];
 let removed: string[];
 let guest: boolean;
+let page: NodeAnswer;
 let f: ReturnType<typeof vi.fn>;
 
 const STEPS: Record<string, NodeStep[]> = {
@@ -48,6 +50,10 @@ function api(url: string, method: string, body: Record<string, unknown>): Respon
   const at = '/api/ssh/hosts/h1/node';
   if (url === '/api/ssh/hosts/h1/ports') return json({ state: 'ok', ports: [] });
   if (url === at) return json(failed(body.secret) ?? { state: 'ok', system: 'Ubuntu', node });
+  if (url === `${at}/page`) return json(failed(body.secret) ?? page);
+  if (url === '/api/windows/ports') return json(failed(body.secret) ?? { state: 'open', id: 'p1', local: 17878, embeds: true });
+  if (url.startsWith('/api/windows/ports/p1/check')) return json({ state: 'open', id: 'p1', local: 17878, embeds: true });
+  if (url.startsWith('/api/windows/ports/')) return new Response(null, { status: 204 });
   if (url === `${at}/log`) return json(failed(body.secret) ?? { state: 'log', lines: ['first line', 'last line'] });
   if (url === `${at}/run` && method === 'POST') {
     const no = failed(body.secret);
@@ -107,6 +113,8 @@ beforeEach(() => {
   log = [];
   removed = [];
   guest = false;
+  page = { state: 'page', port: 7878, token: 'tok-1' };
+  usePortsStore.getState().ports.forEach((p) => usePortsStore.getState().close(p.key));
   f = vi.fn(async (url: string, init?: RequestInit) => api(url, init?.method ?? 'GET', JSON.parse((init?.body as string | undefined) ?? '{}') as Record<string, unknown>));
   vi.stubGlobal('fetch', f);
   useNodeRunsStore.setState({ runs: {}, shown: null });
@@ -336,6 +344,96 @@ describe('the Octo node of a server', () => {
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(button).toHaveFocus();
+  });
+
+  it('Open page shows its own page in a tab, signed in', async () => {
+    node = HERE;
+    needs = 'pw';
+    host = { ...host, auth: { kind: 'password', saved: false } };
+    await open();
+    await press('Connect');
+    await userEvent.type(await screen.findByLabelText('Password'), 'pw{Enter}');
+    await press('Open page');
+    const frame = await screen.findByTitle('Port 7878 of vps-2');
+    expect(frame).toHaveAttribute('src', 'http://localhost:17878/#token=tok-1');
+    expect(screen.queryByLabelText('Password')).toBeNull();
+    // Neither the address on screen nor anything stored has the token.
+    expect(screen.getByLabelText('Path')).toHaveValue('/');
+    expect(JSON.stringify({ ...localStorage })).not.toContain('tok-1');
+    expect(window.location.href).not.toContain('tok-1');
+  });
+
+  it('a page that was open without its token is signed in, and a new token replaces the old one', async () => {
+    node = HERE;
+    await open();
+    await says('0.2.29');
+    act(() => void usePortsStore.getState().open({ key: 'ssh:me:h1', from: me, host }, 7878));
+    await waitFor(() => expect(usePortsStore.getState().ports[0].state.kind).toBe('open'));
+    for (const token of ['tok-1', 'tok-2']) {
+      page = { state: 'page', port: 7878, token };
+      act(() => useViewStore.getState().openDevice('ssh:me:h1'));
+      await press('Open page');
+      await waitFor(() => expect(screen.getByTitle('Port 7878 of vps-2')).toHaveAttribute('src', `http://localhost:17878/#token=${token}`));
+    }
+    expect(usePortsStore.getState().ports).toHaveLength(1);
+  });
+
+  it('says why its page cannot be opened, and a stopped one has none', async () => {
+    node = HERE;
+    page = { state: 'refused', why: 'The node is not running' };
+    await open();
+    await press('Open page');
+    expect(await within(await card()).findByRole('alert')).toHaveTextContent('The node is not running');
+    node = { state: 'stopped', version: '0.2.29', update: null };
+    await pick('Check for updates');
+    await says('stopped');
+    expect(within(await card()).queryByRole('button', { name: 'Open page' })).toBeNull();
+  });
+
+  const frame = () => screen.getByTitle('Port 7878 of vps-2');
+  const back = () => act(() => useViewStore.getState().openDevice('ssh:me:h1'));
+
+  it('the token does not go to the browser, where it would stay in the history', async () => {
+    node = HERE;
+    await open();
+    await press('Open page');
+    await screen.findByTitle('Port 7878 of vps-2');
+    expect(screen.queryByRole('link', { name: 'Open in browser' })).toBeNull();
+  });
+
+  it('a reload does not hand the token to another program that has the port by now', async () => {
+    node = HERE;
+    await open();
+    await press('Open page');
+    await screen.findByTitle('Port 7878 of vps-2');
+    page = { state: 'refused', why: 'The node is not running' };
+    await userEvent.click(screen.getByRole('button', { name: 'Reload' }));
+    await screen.findByText('The node is not running');
+    expect(screen.queryByTitle('Port 7878 of vps-2')).toBeNull();
+    page = { state: 'page', port: 7878, token: 'tok-1' };
+    back();
+    await press('Open page');
+    await waitFor(() => expect(frame()).toHaveAttribute('src', 'http://localhost:17878/#token=tok-1'));
+  });
+
+  it('Open page signs in a tab that is still connecting', async () => {
+    node = HERE;
+    await open();
+    await says('0.2.29');
+    let answer = () => {};
+    const held = new Promise<void>((r) => {
+      answer = r;
+    });
+    const real = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (u: string, i?: RequestInit) => {
+      if (u === '/api/windows/ports') await held;
+      return real(u, i);
+    });
+    act(() => void usePortsStore.getState().open({ key: 'ssh:me:h1', from: me, host }, 7878));
+    await press('Open page');
+    await waitFor(() => expect(sent('/api/ssh/hosts/h1/node/page')).toHaveLength(1));
+    answer();
+    await waitFor(() => expect(frame()).toHaveAttribute('src', 'http://localhost:17878/#token=tok-1'));
   });
 
   it('a guest is offered nothing that changes the network', async () => {
