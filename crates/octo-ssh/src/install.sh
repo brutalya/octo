@@ -104,13 +104,14 @@ begin() {
     elif [ -z "$(find "$run" -maxdepth 0 -mmin +20)" ]; then
       fail "another device is installing Octo here now"
     fi
+    end_work
     # The node may have been in use since: data is never taken back this late.
     rm -f "$run/made-data" "$run/made-linger"
     p=$(unit_port)
     if [ -n "$p" ] && ours "$p"; then rm -rf "$run"; else take_back; fi
   fi
   mkdir "$run" || fail "cannot write to $HOME/.cache"
-  echo "$by" >"$run/by" || fail "cannot write to $HOME/.cache"
+  echo "$by" >"$run/by" || { rm -rf "$run"; fail "cannot write to $HOME/.cache"; }
 }
 
 download() {
@@ -173,12 +174,8 @@ UNIT
   rm -f "$run/pid"
 }
 
-# Only what the run $by did.
-undo() {
-  if [ "$(cat "$run/by" 2>/dev/null)" = "$by" ]; then take_back; fi
-}
-
-take_back() {
+# Ends the process of the run that $run is of.
+end_work() {
   p= t=
   [ -f "$run/pid" ] && read -r p t <"$run/pid"
   if [ -n "$t" ] && [ "$(born "$p")" = "$t" ] && kill "$p" 2>/dev/null; then
@@ -186,6 +183,15 @@ take_back() {
     while kill -0 "$p" 2>/dev/null && [ "$n" -lt 25 ]; do n=$((n + 1)); sleep 0.2; done
     kill -9 "$p" 2>/dev/null
   fi
+}
+
+# Only what the run $by did.
+undo() {
+  if [ "$(cat "$run/by" 2>/dev/null)" = "$by" ]; then take_back; fi
+}
+
+take_back() {
+  end_work
   if [ -e "$run/made-unit" ]; then
     $ctl disable --now octo-node.service >/dev/null 2>&1
     rm -f "$unit"
@@ -206,7 +212,9 @@ take_back() {
   rm -rf "$run"
 }
 
-finish() { rm -rf "$run"; }
+finish() {
+  if [ "$(cat "$run/by" 2>/dev/null)" = "$by" ]; then rm -rf "$run"; fi
+}
 
 mine() {
   port=$(unit_port)

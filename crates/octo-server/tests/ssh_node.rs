@@ -817,6 +817,45 @@ async fn a_server_that_claims_to_be_another_device_does_not_remove_it() {
     assert_eq!(s.members().await.len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_do_not_get_in_the_way_of_each_other() {
+    let s = site(None).await;
+    older(&s, "0.0.1");
+    s.run(json!({"kind": "restart"})).await;
+    let run_dir = s.home.join(".cache/octo-install");
+
+    println!("[Step 1/3] adding the node does not touch the run of another device");
+    left_behind(&s, "another-device:1:1");
+    let (end, run) = s
+        .run(json!({"kind": "add", "name": "x", "private": "none"}))
+        .await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(run_dir.join("by").exists());
+    std::fs::remove_dir_all(&run_dir).unwrap();
+
+    println!("[Step 2/3] an update is cut off for good");
+    std::fs::write(s.fake("slow"), "").unwrap();
+    s.start(json!({"kind": "update"})).await;
+    while !s.fake("downloading").exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let by = std::fs::read_to_string(run_dir.join("by")).unwrap();
+    s.call("POST", &s.url("/run/cancel"), json!({})).await;
+    s.end().await;
+    std::fs::remove_file(s.fake("slow")).unwrap();
+    left_behind(&s, by.trim());
+    let mut old = Command::new("sleep").arg("60").spawn().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", old.id())).unwrap();
+    let born = stat.split(' ').nth(21).unwrap();
+    std::fs::write(run_dir.join("pid"), format!("{} {born}\n", old.id())).unwrap();
+
+    println!("[Step 3/3] something else in between; the next update ends what is left of it");
+    s.run(json!({"kind": "restart"})).await;
+    let (end, run) = s.run(json!({"kind": "update"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(old.try_wait().unwrap().is_some(), "its process still runs");
+}
+
 /// The same on a real server: `sshd` and systemd. CI makes a user for it and runs this with
 /// `OCTO_TEST_SSH=user@host`, `OCTO_TEST_SSH_KEY` and `OCTO_TEST_SSH_HOST_KEY` (fingerprint).
 #[tokio::test(flavor = "multi_thread")]

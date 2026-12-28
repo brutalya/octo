@@ -292,9 +292,9 @@ impl Server {
         self.call("undo", &[("by", by)], QUICK * 2, log).await
     }
 
-    /// The run is complete: there is nothing to take back any more.
-    pub async fn finish(&self) -> Result<(), InstallError> {
-        self.call("finish", &[], QUICK, &mut |_| {}).await
+    /// The run `by` is complete: there is nothing to take back any more.
+    pub async fn finish(&self, by: &str) -> Result<(), InstallError> {
+        self.call("finish", &[("by", by)], QUICK, &mut |_| {}).await
     }
 
     /// Also starts a service that is stopped.

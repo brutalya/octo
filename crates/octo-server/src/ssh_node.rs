@@ -188,7 +188,7 @@ struct Progress {
 struct Run {
     /// Its name on the server, `device:program:number`.
     by: String,
-    /// The run before it on this server.
+    /// The last run before it that may have changed something on this server.
     prev: Option<String>,
     progress: Mutex<Progress>,
     cancel: watch::Sender<bool>,
@@ -489,7 +489,13 @@ async fn start(
     {
         return Err(CoreError::Conflict("Octo is already at work on this server").into());
     }
-    let prev = all.get(&id).map(|(r, _)| r.by.clone());
+    let prev = all.get(&id).and_then(|(r, _)| {
+        // One that changed nothing does not hide what the one before it left.
+        match r.progress().begun {
+            true => Some(r.by.clone()),
+            false => r.prev.clone(),
+        }
+    });
     let by = format!(
         "{}:{}:{:08x}",
         c.node.node_id(),
@@ -696,7 +702,7 @@ impl Work {
                 let plan = install::plan(&found).map_err(failed)?;
                 self.put(server, &plan.arch, plan.port, false).await?;
                 run.commit()?;
-                server.finish().await?;
+                server.finish(&run.by).await?;
             }
             Action::Restart => {
                 run.commit()?;
@@ -799,10 +805,12 @@ impl Work {
         run.say(format!("Both devices show {number}"));
         // Not taken back from here on: the node may be in the network already when this fails.
         run.commit()?;
-        server.finish().await?;
+        server.finish(&run.by).await?;
         node.agree(&number, &device, private == PrivateLevel::Full)
             .map_err(failed)?;
         pairing.0 = None;
+        // At once: whatever happens from here on, removing the node must find the device.
+        let linked = self.c.link(&self.host, Some(device.clone())).await;
         let settled = async {
             talk.send(&format!("{number}\n")).await?;
             let mut joined = false;
@@ -830,7 +838,6 @@ impl Work {
         timeout(PAIR, member)
             .await
             .map_err(|_| failed("The pairing did not finish"))?;
-        let linked = self.c.link(&self.host, Some(device.clone())).await;
         node.set_private(&device, private).await.map_err(failed)?;
         linked.map_err(|_| failed("The device was added, but not noted as this server"))?;
         run.say(format!("{name} is in the network"));
