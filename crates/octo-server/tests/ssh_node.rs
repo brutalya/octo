@@ -735,6 +735,20 @@ async fn a_run_cut_off_long_ago_costs_no_data() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn adding_a_node_ends_the_installation_that_was_cut_off() {
+    let s = site(None).await;
+    older(&s, "0.0.1");
+    s.run(json!({"kind": "restart"})).await;
+    left_behind(&s, &format!("{}:before:1", s._node.node_id()));
+    let (end, run) = s
+        .run(json!({"kind": "add", "name": "x", "private": "none"}))
+        .await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(!s.there(".cache/octo-install"), "it blocks other devices");
+    assert_eq!(s.look().await["state"], "running");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_node_removed_while_stopped_can_be_installed_again() {
     let s = site(None).await;
     s.install("none").await;
@@ -824,13 +838,17 @@ async fn runs_do_not_get_in_the_way_of_each_other() {
     s.run(json!({"kind": "restart"})).await;
     let run_dir = s.home.join(".cache/octo-install");
 
-    println!("[Step 1/3] adding the node does not touch the run of another device");
+    println!("[Step 1/3] while another device is at work here, the node is not added");
     left_behind(&s, "another-device:1:1");
     let (end, run) = s
         .run(json!({"kind": "add", "name": "x", "private": "none"}))
         .await;
-    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(
+        end["why"].as_str().unwrap().contains("another device"),
+        "{run:#}"
+    );
     assert!(run_dir.join("by").exists());
+    assert!(s.members().await.is_empty());
     std::fs::remove_dir_all(&run_dir).unwrap();
 
     println!("[Step 2/3] an update is cut off for good");

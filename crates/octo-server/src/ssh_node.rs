@@ -708,7 +708,7 @@ impl Work {
                 run.commit()?;
                 server.restart(&mut log).await?;
             }
-            Action::Add { .. } | Action::Move { .. } => {}
+            Action::Add { .. } | Action::Move { .. } => self.begin(server).await?,
             Action::Uninstall => return self.uninstall(server).await,
         }
         if let Some((name, private)) = action.joins() {
@@ -724,13 +724,21 @@ impl Work {
         Ok(found)
     }
 
+    /// Takes the server for this run: another device waits, and what an earlier run left goes.
+    async fn begin(&self, server: &Server) -> Result<(), Stop> {
+        let run = &self.run;
+        run.progress().begun = true;
+        let prev = run.prev.as_deref();
+        server.begin(&run.by, prev, &mut |l| run.say(l)).await?;
+        Ok(())
+    }
+
     /// Downloads this device's release and starts it as the service.
     async fn put(&self, server: &Server, arch: &str, port: u16, linger: bool) -> Result<(), Stop> {
         let run = &self.run;
         let mut log = |l: String| run.say(l);
         let program = self.program(arch).await?;
-        run.progress().begun = true;
-        server.begin(&run.by, run.prev.as_deref(), &mut log).await?;
+        self.begin(server).await?;
         run.step(NodeStep::Download);
         server.download(&program, &mut log).await?;
         run.step(NodeStep::Service);
