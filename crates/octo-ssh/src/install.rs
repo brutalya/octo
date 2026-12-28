@@ -13,6 +13,8 @@ const FUNCTIONS: &str = include_str!("install.sh");
 const FAIL: &str = "octo-fail: ";
 /// Longest line of output that is kept.
 const MAX_LINE: usize = 2000;
+/// Most output of one command, over all its lines.
+const MAX_OUTPUT: usize = 1 << 20;
 const QUICK: Duration = Duration::from_secs(60);
 const DOWNLOAD: Duration = Duration::from_secs(15 * 60);
 
@@ -63,6 +65,8 @@ pub struct Look {
     pub other: bool,
     pub port: u16,
     pub busy: bool,
+    /// Data of a node, of one removed earlier too.
+    pub data: bool,
     pub running: bool,
     pub status: Option<Status>,
 }
@@ -118,6 +122,7 @@ fn parse(out: &[String]) -> Option<Look> {
             "other" => f.other = yes,
             "port" => f.port = v.parse().ok()?,
             "busy" => f.busy = yes,
+            "data" => f.data = yes,
             "running" => f.running = yes,
             "status" => f.status = serde_json::from_str(v).ok(),
             _ => {}
@@ -212,9 +217,12 @@ impl Server {
         limit: Duration,
         log: Log<'_>,
     ) -> Result<(), InstallError> {
-        let mut talk = self.talk(call, vars).await?;
-        let _ = talk.running.end().await;
         let end = Instant::now() + limit;
+        let mut talk = match timeout_at(end, self.talk(call, vars)).await {
+            Ok(t) => t?,
+            Err(_) => return Err(InstallError::TooLong),
+        };
+        let _ = timeout_at(end, talk.running.end()).await;
         loop {
             match timeout_at(end, talk.line()).await {
                 Ok(Ok(Some(l))) => log(l),
@@ -232,6 +240,7 @@ impl Server {
             rest: Vec::new(),
             why: None,
             code: None,
+            read: 0,
         };
         talk.send(&script(call, vars)).await?;
         Ok(talk)
@@ -253,10 +262,16 @@ impl Server {
         }
     }
 
-    /// Before the first change. `by`: this device, whose own earlier run that was cut off is
-    /// taken back first.
-    pub async fn begin(&self, by: &str, log: Log<'_>) -> Result<(), InstallError> {
-        self.call("begin", &[("by", by)], QUICK, log).await
+    /// Before the first change. `by` names this run as `device:program:number`; `prev` is the
+    /// one before it, which has ended. What an earlier run left half done is taken back first.
+    pub async fn begin(
+        &self,
+        by: &str,
+        prev: Option<&str>,
+        log: Log<'_>,
+    ) -> Result<(), InstallError> {
+        let vars = [("by", by), ("prev", prev.unwrap_or_default())];
+        self.call("begin", &vars, QUICK * 2, log).await
     }
 
     pub async fn download(&self, p: &Program, log: Log<'_>) -> Result<(), InstallError> {
@@ -272,9 +287,9 @@ impl Server {
         self.call("service", &vars, QUICK * 2, log).await
     }
 
-    /// Takes back what the run since [`Server::begin`] did.
-    pub async fn undo(&self, log: Log<'_>) -> Result<(), InstallError> {
-        self.call("undo", &[], QUICK * 2, log).await
+    /// Takes back what the run `by` did; what another one did stays.
+    pub async fn undo(&self, by: &str, log: Log<'_>) -> Result<(), InstallError> {
+        self.call("undo", &[("by", by)], QUICK * 2, log).await
     }
 
     /// The run is complete: there is nothing to take back any more.
@@ -317,19 +332,17 @@ impl Server {
 
     /// `octo-server join` on the server, ready for the pairing code.
     pub async fn join(&self, name: &str) -> Result<Talk, InstallError> {
-        let mut talk = self.talk("join", &[("name", name)]).await?;
         let ready = async {
+            let mut talk = self.talk("join", &[("name", name)]).await?;
             while let Some(l) = talk.line().await? {
                 if l == "octo-ready" {
-                    return Ok(());
+                    return Ok(talk);
                 }
             }
             Err(InstallError::Lost)
         };
-        match timeout_at(Instant::now() + QUICK, ready).await {
-            Ok(r) => r.map(|()| talk),
-            Err(_) => Err(InstallError::TooLong),
-        }
+        let done = timeout_at(Instant::now() + QUICK, ready).await;
+        done.unwrap_or(Err(InstallError::TooLong))
     }
 }
 
@@ -339,6 +352,8 @@ pub struct Talk {
     rest: Vec<u8>,
     why: Option<String>,
     code: Option<u32>,
+    /// Bytes so far.
+    read: usize,
 }
 
 impl Talk {
@@ -362,7 +377,13 @@ impl Talk {
             // A line without end is not kept whole.
             self.rest.truncate(MAX_LINE * 4);
             match self.running.next().await {
-                Some(Said::Text(t)) => self.rest.extend_from_slice(&t),
+                Some(Said::Text(t)) => {
+                    self.read += t.len();
+                    if self.read > MAX_OUTPUT {
+                        return Err(InstallError::Failed("the server says too much".into()));
+                    }
+                    self.rest.extend_from_slice(&t);
+                }
                 Some(Said::Exit(c)) => self.code = Some(c),
                 None if !self.rest.is_empty() => self.rest.push(b'\n'),
                 None => break,

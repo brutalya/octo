@@ -130,30 +130,13 @@ impl Drop for Site {
     }
 }
 
-/// This device in a network, and a server it knows by SSH.
-async fn site(sum: Option<&str>) -> Site {
-    let dir = tempfile::tempdir().unwrap();
-    let (home, bin) = (dir.path().join("home"), dir.path().join("bin"));
-    std::fs::create_dir_all(home.join(".fake")).unwrap();
-    std::fs::create_dir_all(&bin).unwrap();
-    exe(&bin.join("systemctl"), SYSTEMCTL);
-    exe(&bin.join("loginctl"), LOGINCTL);
-    exe(
-        &bin.join("journalctl"),
-        "#!/bin/sh\ncat \"$HOME/.fake/log\"\n",
-    );
-    exe(&bin.join("curl"), CURL);
-    // Whatever runs on this machine is not on the server.
-    exe(
-        &bin.join("pgrep"),
-        "#!/bin/sh\ncat \"$HOME/.fake/others\" 2>/dev/null\n",
-    );
-
+/// This device: its routes, its node and the port nodes it installs listen on.
+async fn this_device(dir: &Path, sum: Option<&str>) -> (Router, Arc<Node>, u16) {
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let data = dir.path().join("device");
+    let data = dir.join("device");
     let mut cfg = Config::new(Some(data.clone()));
     cfg.claude_bin = "no-such-claude".into();
     cfg.agy_bin = "no-such-agy".into();
@@ -170,6 +153,33 @@ async fn site(sum: Option<&str>) -> Site {
             ..Default::default()
         },
     );
+    (app, node, port)
+}
+
+/// This device in a network, and a server it knows by SSH.
+async fn site(sum: Option<&str>) -> Site {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, bin) = (dir.path().join("home"), dir.path().join("bin"));
+    std::fs::create_dir_all(home.join(".fake")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    exe(&bin.join("systemctl"), SYSTEMCTL);
+    exe(&bin.join("loginctl"), LOGINCTL);
+    exe(
+        &bin.join("journalctl"),
+        "#!/bin/sh\ncat \"$HOME/.fake/log\"\n",
+    );
+    exe(&bin.join("curl"), CURL);
+    exe(
+        &bin.join("cp"),
+        "#!/bin/sh\n[ -e \"$HOME/.fake/full\" ] && exit 1\nexec /bin/cp \"$@\"\n",
+    );
+    // Whatever runs on this machine is not on the server.
+    exe(
+        &bin.join("pgrep"),
+        "#!/bin/sh\ncat \"$HOME/.fake/others\" 2>/dev/null\n",
+    );
+
+    let (app, node, port) = this_device(dir.path(), sum).await;
     let exec = ssh::Exec::Live {
         home: home.clone(),
         path: bin,
@@ -587,6 +597,15 @@ async fn a_node_of_another_network_is_moved_only_when_asked() {
         n["network"],
         json!({"kind": "other", "relay_host": "127.0.0.1"})
     );
+    println!("[Step 1b] while another device is being added it stays where it is");
+    let (st, _) = s.call("POST", "/api/pairing/invite", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (end, _) = s
+        .run(json!({"kind": "move", "name": "x", "private": "none"}))
+        .await;
+    assert_eq!(end["state"], "failed");
+    assert_eq!(s.look().await["network"]["kind"], "other");
+    s.call("POST", "/api/pairing/cancel", json!({})).await;
     println!("[Step 2/3] it is not simply added");
     let (end, _) = s
         .run(json!({"kind": "add", "name": "x", "private": "none"}))
@@ -647,4 +666,226 @@ async fn another_program_on_the_port_of_the_node_gets_nothing() {
     assert!(l.accept().is_err(), "nothing was said to it");
     other.kill().unwrap();
     other.wait().unwrap();
+}
+
+/// What a run that was cut off left on the server.
+fn left_behind(s: &Site, by: &str) {
+    let run = s.home.join(".cache/octo-install");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("by"), format!("{by}\n")).unwrap();
+    for m in ["made-data", "made-bin", "made-unit", "made-linger"] {
+        std::fs::write(run.join(m), "").unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_run_takes_back_nothing_of_another_device() {
+    let s = site(None).await;
+    older(&s, "0.0.1");
+    s.run(json!({"kind": "restart"})).await;
+    left_behind(&s, "another-device:1:1");
+    let update = s.run(json!({"kind": "update"})).await.0;
+    assert!(
+        update["why"].as_str().unwrap().contains("another device"),
+        "{update}"
+    );
+    let install = s.install("none").await.0;
+    assert!(
+        install["why"].as_str().unwrap().contains("already"),
+        "{install}"
+    );
+    assert_eq!(s.look().await["state"], "running");
+    assert!(s.there(".local/share/octo-node/octo.db"));
+    assert!(s.there(".cache/octo-install/by"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cut_off_long_ago_costs_no_data() {
+    let s = site(None).await;
+    older(&s, "0.0.1");
+    s.run(json!({"kind": "restart"})).await;
+    let own = s._node.node_id().to_string();
+    let kept = s.home.join(".local/share/octo-node/public/mine.txt");
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, "mine").unwrap();
+
+    println!("[Step 1/3] the node runs since: it stays");
+    left_behind(&s, &format!("{own}:before:1"));
+    let (end, run) = s.run(json!({"kind": "update"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(kept.exists());
+
+    println!("[Step 2/3] it does not run: half of an installation goes, the data stays");
+    std::fs::write(s.fake("broken"), "").unwrap();
+    s.run(json!({"kind": "restart"})).await;
+    std::fs::remove_file(s.fake("broken")).unwrap();
+    older(&s, "0.0.1");
+    left_behind(&s, &format!("{own}:before:1"));
+    let (end, run) = s.run(json!({"kind": "update"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(kept.exists());
+
+    println!("[Step 3/3] removing Octo forgets it too");
+    left_behind(&s, &format!("{own}:before:1"));
+    s.run(json!({"kind": "uninstall"})).await;
+    assert!(!s.there(".cache/octo-install"));
+    let (end, run) = s.install("none").await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(kept.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_removed_while_stopped_can_be_installed_again() {
+    let s = site(None).await;
+    s.install("none").await;
+    std::fs::write(s.fake("broken"), "").unwrap();
+    s.run(json!({"kind": "restart"})).await;
+    std::fs::remove_file(s.fake("broken")).unwrap();
+    assert_eq!(s.look().await["state"], "stopped");
+    let (end, run) = s.run(json!({"kind": "uninstall"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(s.members().await.is_empty());
+    let (end, run) = s.install("stores").await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert_eq!(s.members().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_disk_leaves_the_old_program() {
+    let s = site(None).await;
+    older(&s, "0.0.1");
+    s.run(json!({"kind": "restart"})).await;
+    std::fs::write(s.fake("full"), "").unwrap();
+    let (end, run) = s.run(json!({"kind": "update"})).await;
+    assert_eq!(
+        (&end["state"], &end["undone"]),
+        (&json!("failed"), &json!(true)),
+        "{run:#}"
+    );
+    let n = s.look().await;
+    assert_eq!(
+        (&n["state"], &n["version"]),
+        (&json!("running"), &json!("0.0.1"))
+    );
+}
+
+/// A server can say it is any device: that costs no other one its place in the network.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_claims_to_be_another_device_does_not_remove_it() {
+    let s = site(None).await;
+    let (end, _) = s.install("none").await;
+    assert_eq!(end["state"], "done");
+    let id = s.members().await[0]["node_id"].as_str().unwrap().to_owned();
+    println!("[Step 1/2] the same server under an entry that is not linked, and it lies");
+    let lies = format!(
+        "#!/bin/sh\ncase \"$1\" in\nstatus) echo '{{\"id\":\"{id}\",\"network\":{{\"devices\":2,\"relay_host\":null}}}}' ;;\nleave) ;;\n*) exec '{}' \"$@\" ;;\nesac\n",
+        program().display()
+    );
+    exe(&s.home.join(".local/bin/octo-server.new"), &lies);
+    let bin = s.home.join(".local/bin");
+    std::fs::rename(bin.join("octo-server.new"), bin.join("octo-server")).unwrap();
+    let new = json!({
+        "name": "liar", "user": ssh::USER, "host": "127.0.0.1", "port": s._server.addr.port(),
+        "auth": {"kind": "password", "password": ssh::PASSWORD}, "host_key": s._server.fingerprint,
+    });
+    let (_, h) = s.call("POST", "/api/ssh/hosts", new).await;
+    let url = format!("/api/ssh/hosts/{}/node", h["id"].as_str().unwrap());
+    s.call("POST", &url, json!({})).await;
+    let (_, all) = s.call("GET", "/api/ssh/hosts", json!({})).await;
+    let liar = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == h["id"])
+        .unwrap();
+    assert_eq!(liar["device_id"], Value::Null, "its word links nothing");
+    println!("[Step 2/2] uninstalled there: the other device stays");
+    s.call(
+        "POST",
+        &format!("{url}/run"),
+        json!({"action": {"kind": "uninstall"}}),
+    )
+    .await;
+    loop {
+        let (_, v) = s.call("GET", &format!("{url}/run"), json!({})).await;
+        if !v["end"].is_null() {
+            assert_eq!(v["end"]["state"], "done", "{v:#}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.members().await.len(), 1);
+}
+
+/// The same on a real server: `sshd` and systemd. CI makes a user for it and runs this with
+/// `OCTO_TEST_SSH=user@host`, `OCTO_TEST_SSH_KEY` and `OCTO_TEST_SSH_HOST_KEY` (fingerprint).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn on_a_real_server() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let to = var("OCTO_TEST_SSH");
+    let (user, host) = to.split_once('@').unwrap();
+    let mut s = site(None).await;
+    let new = json!({
+        "name": "real", "user": user, "host": host,
+        "auth": {"kind": "key", "path": var("OCTO_TEST_SSH_KEY")},
+        "host_key": var("OCTO_TEST_SSH_HOST_KEY"),
+    });
+    let (st, h) = s.call("POST", "/api/ssh/hosts", new).await;
+    assert_eq!(st, StatusCode::CREATED, "{h}");
+    s.host = h["id"].as_str().unwrap().to_owned();
+    let look = s.look().await;
+    assert_eq!(
+        (&look["state"], &look["linger"]),
+        (&json!("none"), &json!(true)),
+        "{look}"
+    );
+
+    println!("[Step 1/5] cancelled while the service starts, or just before: nothing is left");
+    let a = json!({"kind": "install", "name": "vps", "private": "stores", "linger": true});
+    s.start(a).await;
+    for _ in 0..600 {
+        let (_, v) = s.call("GET", &s.url("/run"), json!({})).await;
+        if v["at"].as_u64() >= Some(1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    s.call("POST", &s.url("/run/cancel"), json!({})).await;
+    let (end, run) = s.end().await;
+    assert_eq!(
+        end,
+        json!({"state": "cancelled", "undone": true}),
+        "{run:#}"
+    );
+    assert_eq!(s.look().await, look);
+
+    println!("[Step 2/5] installed");
+    let (end, run) = s.install("stores").await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    println!("{run:#}");
+    assert_eq!(s.members().await[0]["private"], "stores");
+
+    println!("[Step 3/5] no connection is open: the service lives on, and its page is there");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let n = s.look().await;
+    assert_eq!(
+        (&n["state"], &n["network"]["kind"]),
+        (&json!("running"), &json!("here")),
+        "{n}"
+    );
+    let (_, p) = s.call("POST", &s.url("/page"), json!({})).await;
+    assert_eq!(p["state"], "page", "{p}");
+    let (_, l) = s.call("POST", &s.url("/log"), json!({})).await;
+    println!("{l:#}");
+
+    println!("[Step 4/5] restarted");
+    let (end, run) = s.run(json!({"kind": "restart"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+
+    println!("[Step 5/5] removed");
+    let (end, run) = s.run(json!({"kind": "uninstall"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert!(s.members().await.is_empty());
+    assert_eq!(s.look().await["state"], "none");
 }

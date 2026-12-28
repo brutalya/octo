@@ -171,7 +171,33 @@ impl Node {
         trust_private: bool,
         allow_agents: bool,
     ) -> Result<(), NodeError> {
+        self.decide_in(&mut self.sh.pair(), accept, trust_private, allow_agents)
+    }
+
+    /// Accepts device `peer` with `number`, as compared; another one pending by now is not. It
+    /// may not run agents here.
+    pub(crate) fn agree(
+        &self,
+        number: &str,
+        peer: &str,
+        trust_private: bool,
+    ) -> Result<(), NodeError> {
         let mut p = self.sh.pair();
+        match &p.st {
+            Pair::Pending { sas, peer_id, .. } if sas == number && peer_id.to_string() == peer => {
+                self.decide_in(&mut p, true, trust_private, false)
+            }
+            _ => Err(NodeError::NoPending),
+        }
+    }
+
+    fn decide_in(
+        &self,
+        p: &mut PairSlot,
+        accept: bool,
+        trust_private: bool,
+        allow_agents: bool,
+    ) -> Result<(), NodeError> {
         let Pair::Pending { decide, .. } = &mut p.st else {
             return Err(NodeError::NoPending);
         };

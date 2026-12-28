@@ -65,6 +65,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p octo-server --features web-ui -- -D warnings
       - run: cargo test --workspace --no-fail-fast
+      - name: Install a node on a real server (sshd and systemd of this machine)
+        run: |
+          sudo useradd -m -s /bin/bash octo-e2e
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/e2e"
+          sudo install -d -m 700 -o octo-e2e -g octo-e2e /home/octo-e2e/.ssh
+          sudo install -m 600 -o octo-e2e -g octo-e2e "$RUNNER_TEMP/e2e.pub" /home/octo-e2e/.ssh/authorized_keys
+          sudo ssh-keygen -A
+          sudo systemctl start ssh
+          export OCTO_TEST_SSH=octo-e2e@127.0.0.1 OCTO_TEST_SSH_KEY="$RUNNER_TEMP/e2e"
+          OCTO_TEST_SSH_HOST_KEY=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d ' ' -f 2)
+          export OCTO_TEST_SSH_HOST_KEY
+          cargo test -p octo-server --test ssh_node -- --ignored --nocapture on_a_real_server
 
   # Windows: tests only (fmt/clippy are platform-independent and run on Linux). The desktop
   # crate is compiled for Windows by release.yml.

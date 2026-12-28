@@ -78,6 +78,7 @@ look() {
     echo other=1
   fi
   echo "port=$p"
+  [ -d "$data" ] && echo data=1
   [ -n "$(listener "$p")" ] && echo busy=1
   if ours "$p"; then
     echo running=1
@@ -86,23 +87,34 @@ look() {
   echo octo-end
 }
 
-# Takes the place of a run: one at a time for this user.
+# When process $1 started: a number that is used again is told apart by it.
+born() { cut -d ' ' -f 22 "/proc/$1/stat" 2>/dev/null; }
+at_work() { echo "$$ $(born $$)" >"$run/pid"; }
+
+# Takes the place of a run: one at a time for this user. $by is `device:program:number`, $prev
+# the one before from the same place, which has ended.
 begin() {
   mkdir -p "$HOME/.cache"
   if [ -d "$run" ]; then
-    # Left behind by the same device, or by one that went away.
-    if [ "$(cat "$run/by" 2>/dev/null)" = "$by" ] || [ -n "$(find "$run" -maxdepth 0 -mmin +20)" ]; then
-      undo
-    else
+    held=$(cat "$run/by" 2>/dev/null)
+    if [ "${held%%:*}" = "${by%%:*}" ] && [ "${held%:*}" != "${by%:*}" ]; then
+      : # the same device before it was started again
+    elif [ -n "$prev" ] && [ "$held" = "$prev" ]; then
+      :
+    elif [ -z "$(find "$run" -maxdepth 0 -mmin +20)" ]; then
       fail "another device is installing Octo here now"
     fi
+    # The node may have been in use since: data is never taken back this late.
+    rm -f "$run/made-data" "$run/made-linger"
+    p=$(unit_port)
+    if [ -n "$p" ] && ours "$p"; then rm -rf "$run"; else take_back; fi
   fi
   mkdir "$run" || fail "cannot write to $HOME/.cache"
-  echo "$by" >"$run/by"
+  echo "$by" >"$run/by" || fail "cannot write to $HOME/.cache"
 }
 
 download() {
-  echo "$$" >"$run/pid"
+  at_work
   echo "$ download $url"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL -o "$run/new" "$url" &
@@ -124,17 +136,17 @@ download() {
 }
 
 service() {
-  echo "$$" >"$run/pid"
+  at_work
   [ -d "$data" ] || : >"$run/made-data"
   $ctl is-active -q octo-node.service 2>/dev/null && : >"$run/was-active"
   if [ ! -f "$unit" ] && [ -n "$(listener "$port")" ]; then
     fail "port $port is in use on this server"
   fi
   mkdir -p "$HOME/.local/bin" "$units" "$data"
-  if [ -e "$bin" ]; then cp -p "$bin" "$run/old-bin.part" && mv "$run/old-bin.part" "$run/old-bin"; else : >"$run/made-bin"; fi
-  if [ -e "$unit" ]; then cp -p "$unit" "$run/old-unit.part" && mv "$run/old-unit.part" "$run/old-unit"; else : >"$run/made-unit"; fi
+  if [ -e "$bin" ]; then cp -p "$bin" "$run/old-bin.part" && mv "$run/old-bin.part" "$run/old-bin" || fail "the disk of the server is full"; else : >"$run/made-bin"; fi
+  if [ -e "$unit" ]; then cp -p "$unit" "$run/old-unit.part" && mv "$run/old-unit.part" "$run/old-unit" || fail "the disk of the server is full"; else : >"$run/made-unit"; fi
   mv -f "$run/new" "$bin" || fail "cannot write $bin"
-  cat >"$run/unit" <<UNIT
+  cat >"$run/unit" <<UNIT || fail "the disk of the server is full"
 [Unit]
 Description=Octo node
 
@@ -161,10 +173,15 @@ UNIT
   rm -f "$run/pid"
 }
 
+# Only what the run $by did.
 undo() {
-  [ -d "$run" ] || return 0
-  p=$(cat "$run/pid" 2>/dev/null)
-  if [ -n "$p" ] && [ "$p" != "$$" ] && kill "$p" 2>/dev/null; then
+  if [ "$(cat "$run/by" 2>/dev/null)" = "$by" ]; then take_back; fi
+}
+
+take_back() {
+  p= t=
+  [ -f "$run/pid" ] && read -r p t <"$run/pid"
+  if [ -n "$t" ] && [ "$(born "$p")" = "$t" ] && kill "$p" 2>/dev/null; then
     n=0
     while kill -0 "$p" 2>/dev/null && [ "$n" -lt 25 ]; do n=$((n + 1)); sleep 0.2; done
     kill -9 "$p" 2>/dev/null
@@ -187,7 +204,6 @@ undo() {
   if [ -e "$run/made-linger" ]; then loginctl --no-ask-password disable-linger; fi
   if [ -e "$run/made-data" ]; then rm -rf "$data"; fi
   rm -rf "$run"
-  echo octo-undone
 }
 
 finish() { rm -rf "$run"; }
@@ -234,6 +250,7 @@ uninstall() {
   if ours "$port"; then "$bin" leave --addr "127.0.0.1:$port" --token-file "$token" 2>&1; fi
   say $ctl disable --now octo-node.service || fail "the service did not stop"
   rm -f "$unit" "$bin"
+  rm -rf "$run"
   $ctl daemon-reload
   echo "kept $data"
 }

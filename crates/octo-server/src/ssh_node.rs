@@ -178,24 +178,33 @@ struct Progress {
     at: usize,
     log: Vec<String>,
     dropped: usize,
+    /// Something may have been changed on the server.
+    begun: bool,
     /// Past the point where it can be taken back.
     committed: bool,
     end: Option<RunEnd>,
 }
 
 struct Run {
+    /// Its name on the server, `device:program:number`.
+    by: String,
+    /// The run before it on this server.
+    prev: Option<String>,
     progress: Mutex<Progress>,
     cancel: watch::Sender<bool>,
 }
 
 impl Run {
-    fn new(steps: &[NodeStep]) -> Self {
+    fn new(steps: &[NodeStep], by: String, prev: Option<String>) -> Self {
         Self {
+            by,
+            prev,
             progress: Mutex::new(Progress {
                 steps: steps.to_vec(),
                 at: 0,
                 log: Vec::new(),
                 dropped: 0,
+                begun: false,
                 committed: false,
                 end: None,
             }),
@@ -270,12 +279,24 @@ fn failed(why: impl std::fmt::Display) -> Stop {
     Stop::Failed(why.to_string())
 }
 
-#[derive(Default)]
-struct Runs(Mutex<HashMap<String, (Arc<Run>, AbortHandle)>>);
+struct Runs {
+    /// Of this start of the program.
+    instance: String,
+    all: Mutex<HashMap<String, (Arc<Run>, AbortHandle)>>,
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Self {
+            instance: format!("{:016x}", rand::random::<u64>()),
+            all: Mutex::default(),
+        }
+    }
+}
 
 impl Drop for Runs {
     fn drop(&mut self) {
-        for (_, task) in self.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for (_, task) in self.all.lock().unwrap_or_else(|e| e.into_inner()).values() {
             task.abort();
         }
     }
@@ -405,14 +426,6 @@ async fn look(
         }
     };
     let node = c.describe(&found).await;
-    if let ServerNode::Running {
-        network: NodeNetwork::Here { device_id },
-        ..
-    } = &node
-        && c.linked(&id).await?.as_ref() != Some(device_id)
-    {
-        c.link(&id, Some(device_id.clone())).await?;
-    }
     Ok(Json(ServerLook::Ok {
         system: system(&found),
         node,
@@ -469,14 +482,21 @@ async fn start(
         Ok(s) => s,
         Err(check) => return Ok(Json(NodeRunStart::Failed { check })),
     };
-    let run = Arc::new(Run::new(action.steps()));
-    let mut all = c.runs.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = c.runs.all.lock().unwrap_or_else(|e| e.into_inner());
     if all
         .get(&id)
         .is_some_and(|(r, _)| r.progress().end.is_none())
     {
         return Err(CoreError::Conflict("Octo is already at work on this server").into());
     }
+    let prev = all.get(&id).map(|(r, _)| r.by.clone());
+    let by = format!(
+        "{}:{}:{:08x}",
+        c.node.node_id(),
+        c.runs.instance,
+        rand::random::<u32>()
+    );
+    let run = Arc::new(Run::new(action.steps(), by, prev));
     // `runs` is not held by its own task: it would never be dropped.
     let work = Work {
         c: Ctx {
@@ -495,7 +515,7 @@ async fn start(
 
 impl Ctx {
     fn run(&self, id: &str) -> ApiResult<Arc<Run>> {
-        let all = self.runs.0.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.runs.all.lock().unwrap_or_else(|e| e.into_inner());
         let run = all.get(id).map(|(r, _)| r.clone());
         Ok(run.ok_or(CoreError::NotFound)?)
     }
@@ -609,11 +629,14 @@ impl Work {
             r = self.act(&server, &action) => r,
             _ = cancel.wait_for(|c| *c) => Err(Stop::Cancelled),
         };
-        let changes = matches!(action, Action::Install { .. } | Action::Update);
         let end = match done {
             Ok(()) => RunEnd::Done,
             Err(stop) => {
-                let undone = changes && !self.run.progress().committed && self.undo(server).await;
+                let to_undo = {
+                    let p = self.run.progress();
+                    p.begun && !p.committed
+                };
+                let undone = to_undo && self.undo(server).await;
                 match stop {
                     Stop::Cancelled => RunEnd::Cancelled { undone },
                     Stop::Failed(why) => RunEnd::Failed { why, undone },
@@ -625,12 +648,8 @@ impl Work {
 
     async fn undo(&self, server: Server) -> bool {
         self.run.say("Taking back what was done");
-        let mut log = |l: String| {
-            if l != "octo-undone" {
-                self.run.say(l);
-            }
-        };
-        match server.undo(&mut log).await {
+        let mut log = |l: String| self.run.say(l);
+        match server.undo(&self.run.by, &mut log).await {
             Ok(()) => return true,
             Err(InstallError::Lost) => {}
             Err(e) => {
@@ -643,12 +662,13 @@ impl Work {
             self.run.say("The server cannot be reached");
             return false;
         };
-        again.undo(&mut log).await.is_ok()
+        again.undo(&self.run.by, &mut log).await.is_ok()
     }
 
     async fn act(&self, server: &Server, action: &Action) -> Result<(), Stop> {
         let run = &self.run;
         let mut log = |l: String| run.say(l);
+        let mut leaves = matches!(action, Action::Move { .. });
         match action {
             Action::Install { linger, .. } => {
                 let found = self.check(server).await?;
@@ -662,6 +682,8 @@ impl Work {
                     ));
                 }
                 self.put(server, &plan.arch, plan.port, plan.linger).await?;
+                // Kept from a node removed earlier, which may not have heard that it was.
+                leaves = found.data;
             }
             Action::Update => {
                 let found = self.check(server).await?;
@@ -680,18 +702,12 @@ impl Work {
                 run.commit()?;
                 server.restart(&mut log).await?;
             }
-            Action::Add { .. } => {}
-            Action::Move { .. } => {
-                run.commit()?;
-                server.leave(&mut log).await?;
-                run.say("The node left its network");
-                run.progress().committed = false;
-            }
+            Action::Add { .. } | Action::Move { .. } => {}
             Action::Uninstall => return self.uninstall(server).await,
         }
         if let Some((name, private)) = action.joins() {
             run.step(NodeStep::Network);
-            self.join(server, name, private).await?;
+            self.join(server, name, private, leaves).await?;
         }
         Ok(())
     }
@@ -707,9 +723,8 @@ impl Work {
         let run = &self.run;
         let mut log = |l: String| run.say(l);
         let program = self.program(arch).await?;
-        server
-            .begin(&self.c.node.node_id().to_string(), &mut log)
-            .await?;
+        run.progress().begun = true;
+        server.begin(&run.by, run.prev.as_deref(), &mut log).await?;
         run.step(NodeStep::Download);
         server.download(&program, &mut log).await?;
         run.step(NodeStep::Service);
@@ -741,13 +756,25 @@ impl Work {
 
     /// Pairs the node with this device. This end makes the code and compares the numbers: they
     /// come over SSH, so they are the same only when no one is between the two on the relay.
-    async fn join(&self, server: &Server, name: &str, private: PrivateLevel) -> Result<(), Stop> {
+    /// `leaves`: the node may still be in another network.
+    async fn join(
+        &self,
+        server: &Server,
+        name: &str,
+        private: PrivateLevel,
+        leaves: bool,
+    ) -> Result<(), Stop> {
         let (node, run) = (&self.c.node, &self.run);
         if !matches!(node.pairing_state().stage, PairingStage::Idle) {
             return Err(failed("Another device is being added right now"));
         }
-        let invite = node.invite().await.map_err(failed)?;
+        // Before the wait: a run cancelled during it must not leave the invite open.
         let mut pairing = Pairing(Some(node.clone()));
+        let invite = node.invite().await.map_err(failed)?;
+        // Only now, when the way into this one is open.
+        if leaves {
+            server.leave(&mut |l| run.say(l)).await?;
+        }
         let mut talk = server.join(name).await?;
         talk.send(&format!("{}\n", invite.code)).await?;
         let theirs = timeout(PAIR, number(&mut talk, run))
@@ -773,7 +800,7 @@ impl Work {
         // Not taken back from here on: the node may be in the network already when this fails.
         run.commit()?;
         server.finish().await?;
-        node.decide(true, private == PrivateLevel::Full, false)
+        node.agree(&number, &device, private == PrivateLevel::Full)
             .map_err(failed)?;
         pairing.0 = None;
         let settled = async {
@@ -822,8 +849,11 @@ impl Work {
         run.step(NodeStep::Network);
         let linked = self.c.linked(&self.host).await;
         let linked = linked.map_err(|_| failed("The list of servers cannot be read"))?;
-        let device = found.status.map(|s| s.id).or(linked);
-        if let Some(d) = device
+        // Which device it is comes from the pairing or the user, never from the server alone: it
+        // could name any other one.
+        let says = found.status.map(|s| s.id);
+        if let Some(d) = linked
+            && says.is_none_or(|s| s == d)
             && self.c.member(&d).await
         {
             self.c.node.remove(&d).await.map_err(failed)?;
