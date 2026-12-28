@@ -79,11 +79,22 @@ function Steps({ r, kind }: { r: NodeRunState; kind: Kind }) {
 /** Lines of output, the newest in sight. */
 export function Output({ label, lines }: { label: string; lines: string[] }) {
   const ref = useRef<HTMLPreElement>(null);
+  /** Not while the user reads further up. */
+  const end = useRef(true);
   useEffect(() => {
-    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+    if (ref.current && end.current) ref.current.scrollTop = ref.current.scrollHeight;
   }, [lines]);
   return (
-    <pre ref={ref} aria-label={label} tabIndex={0} className="m-0 h-40 shrink-0 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-600 outline-none focus-visible:border-indigo-500">
+    <pre
+      ref={ref}
+      aria-label={label}
+      tabIndex={0}
+      onScroll={(e) => {
+        const { scrollTop, clientHeight, scrollHeight } = e.currentTarget;
+        end.current = scrollTop + clientHeight >= scrollHeight - 8;
+      }}
+      className="m-0 h-40 shrink-0 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-600 outline-none focus-visible:border-indigo-500"
+    >
       {lines.join('\n')}
     </pre>
   );

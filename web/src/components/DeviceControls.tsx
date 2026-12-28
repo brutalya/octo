@@ -6,8 +6,8 @@ import type { NodeInfo, PrivateLevel } from '../api/types';
 import { useBack } from '../lib/back';
 import { Permission } from './Permission';
 import { useNodesStore } from '../stores/nodes';
-import { useNodeRunsStore } from '../stores/nodeRuns';
-import { sshOf, useSshStore } from '../stores/ssh';
+import { atWork, useNodeRunsStore } from '../stores/nodeRuns';
+import { sshOf, useSshStore, type SshDevice } from '../stores/ssh';
 
 type Ask = 'give' | 'take' | 'agents' | 'remove';
 type Tone = 'private' | 'agents' | 'remove' | 'plain';
@@ -117,6 +117,8 @@ export function DeviceControls({
 }) {
   const [asking, setAsk] = useState<Ask | null>(null);
   const [uninstall, setUninstall] = useState(false);
+  /** The server has a node of ours, which can go with the device. */
+  const [installed, setInstalled] = useState(false);
   const nodes = useNodesStore((s) => s.nodes);
   const server = sshOf(n.node_id, nodes, useSshStore((s) => s.hosts)).find((d) => d.from.is_self);
   // A confirm replaces the control that opened it; when it closes, the focus goes back there.
@@ -136,6 +138,20 @@ export function DeviceControls({
   const confirm = (f: () => Promise<void>) => {
     close();
     void act(f);
+  };
+  const look = async (d: SshDevice) => {
+    const l = await api.serverNode(d.host.id).catch(() => null);
+    setInstalled(l?.state === 'ok' && (l.node.state === 'running' || l.node.state === 'stopped'));
+  };
+  const removeBoth = async (d: SshDevice) => {
+    const { runs, start } = useNodeRunsStore.getState();
+    if (atWork(runs[d.host.id])) {
+      await act(() => Promise.reject(new Error(`Octo is at work on ${d.host.name}. Try again when it is done`)));
+      return;
+    }
+    const end = await start(d, { kind: 'uninstall' });
+    // The node there was another device than this one: this one goes too, as was asked.
+    if (end?.state === 'done' && useNodesStore.getState().nodes.some((x) => x.node_id === n.node_id)) await act(() => api.removeNode(n.node_id));
   };
   const full = levelOf(n) === 'full';
   const agents = n.agents === true;
@@ -229,7 +245,7 @@ export function DeviceControls({
           onNo={close}
           onYes={() => {
             setAsk(null);
-            if (server && uninstall) void useNodeRunsStore.getState().start(server, { kind: 'uninstall' });
+            if (server && uninstall) void removeBoth(server);
             else void act(() => api.removeNode(n.node_id));
           }}
         >
@@ -237,7 +253,7 @@ export function DeviceControls({
             It disappears on every device and leaves all shared folders. Its own files stay on it. To bring it
             back you pair it again.
           </span>
-          {server && (
+          {server && installed && (
             <label className="flex min-h-9 items-center gap-2 text-sm text-slate-800 max-md:min-h-11">
               <input type="checkbox" checked={uninstall} onChange={(e) => setUninstall(e.target.checked)} />
               Also uninstall Octo from the server
@@ -254,7 +270,9 @@ export function DeviceControls({
           disabled={ask !== null}
           onClick={() => {
             setUninstall(false);
+            setInstalled(false);
             setAsk('remove');
+            if (server) void look(server);
           }}
           className="h-9 self-start rounded-lg border border-red-200 px-3 text-sm text-red-400 hover:bg-red-50 disabled:opacity-40 max-md:h-11"
         >

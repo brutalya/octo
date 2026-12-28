@@ -478,6 +478,14 @@ async fn start(
             return Err(crate::NodeError::Guest.into());
         }
     }
+    // Refused at the end, it would leave a device in the network that is gone from its server.
+    if matches!(action, Action::Uninstall)
+        && c.node.network().guest
+        && let Some(d) = c.linked(&id).await?
+        && c.member(&d).await
+    {
+        return Err(crate::NodeError::Guest.into());
+    }
     let server = match c.connect(&id, b.secret.clone()).await? {
         Ok(s) => s,
         Err(check) => return Ok(Json(NodeRunStart::Failed { check })),

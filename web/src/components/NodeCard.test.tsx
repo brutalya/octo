@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
 import { useDevicesStore } from '../stores/devices';
@@ -24,6 +24,7 @@ let down: boolean;
 let run: NodeRun | null;
 let log: string[];
 let removed: string[];
+let guest: boolean;
 let f: ReturnType<typeof vi.fn>;
 
 const STEPS: Record<string, NodeStep[]> = {
@@ -39,7 +40,7 @@ const failed = (secret: unknown) => {
 function api(url: string, method: string, body: Record<string, unknown>): Response {
   if (url === '/api/nodes') return json(nodes);
   if (url === '/api/ssh/hosts') return json([host]);
-  if (url === '/api/network') return json({ joined: true, name: 'n', relay_host: 'r', devices: nodes.length, removed_by: null, guest: false });
+  if (url === '/api/network') return json({ joined: true, name: 'n', relay_host: 'r', devices: nodes.length, removed_by: null, guest });
   if (url.startsWith('/api/nodes/') && method === 'DELETE') {
     removed.push(url);
     return new Response(null, { status: 204 });
@@ -105,6 +106,7 @@ beforeEach(() => {
   run = null;
   log = [];
   removed = [];
+  guest = false;
   f = vi.fn(async (url: string, init?: RequestInit) => api(url, init?.method ?? 'GET', JSON.parse((init?.body as string | undefined) ?? '{}') as Record<string, unknown>));
   vi.stubGlobal('fetch', f);
   useNodeRunsStore.setState({ runs: {}, shown: null });
@@ -282,11 +284,111 @@ describe('the Octo node of a server', () => {
     await says('Not installed');
   });
 
-  it('a device whose node is gone from the server says so', async () => {
-    nodes = [me, vps];
+  it('a device whose node is gone from the server says so, and a second one is not offered', async () => {
+    nodes = [me, { ...vps, online: false }];
     host = { ...host, device_id: 'vps' };
     await open('vps');
     await says('Not installed, but still in this network');
+    expect(within(await card()).queryByRole('button')).toBeNull();
+  });
+
+  it('a device that runs the desktop app is not taken for one without Octo', async () => {
+    nodes = [me, vps];
+    host = { ...host, device_id: 'vps' };
+    await open('vps');
+    await says('Runs, but not as a service that Octo installed');
+    expect(within(await card()).queryByRole('button')).toBeNull();
+  });
+
+  it('a guest is offered nothing that changes the network', async () => {
+    guest = true;
+    node = HERE;
+    nodes = [me, vps];
+    host = { ...host, device_id: 'vps' };
+    await open('vps');
+    await says('0.2.29 · in this network as Vps');
+    await press('Node actions');
+    await waitFor(() => expect(screen.getAllByRole('menuitem').map((x) => x.textContent)).toEqual(['Restart', 'Show log', 'Check for updates']));
+  });
+
+  it('after a run nothing old is offered while the server is asked again', async () => {
+    node = { ...HERE, version: '0.2.28', update: '0.2.29' } as ServerNode;
+    await open();
+    await press('Update to 0.2.29');
+    let answer = () => {};
+    const held = new Promise<void>((r) => {
+      answer = r;
+    });
+    const real = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (u: string, i?: RequestInit) => {
+      if (u === '/api/ssh/hosts/h1/node') await held;
+      return real(u, i);
+    });
+    node = HERE;
+    end({ state: 'done' });
+    await screen.findByText('Done', undefined, { timeout: 3000 });
+    await says('Checking the device...');
+    expect(within(await card()).queryByRole('button', { name: /^Update/ })).toBeNull();
+    answer();
+    await says('0.2.29');
+  });
+
+  it('a run started in another window is shown instead of an error, also after one from here', async () => {
+    node = HERE;
+    await open();
+    await pick('Restart');
+    end({ state: 'done' });
+    await screen.findByText('Done', undefined, { timeout: 3000 });
+    await userEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: 'Close' })[1]);
+    await says('0.2.29');
+    run = { steps: STEPS.update, at: 1, log: [], next: 0, cancellable: true, end: null };
+    const real = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
+    f.mockImplementation(async (u: string, i?: RequestInit) =>
+      u === '/api/ssh/hosts/h1/node/run' && i?.method === 'POST' ? json({ error: 'Octo is already at work on this server' }, 409) : real(u, i));
+    await pick('Restart');
+    expect(await screen.findByRole('dialog', { name: 'Updating the node on vps-2' })).toBeVisible();
+  });
+
+  it('the output stays where the user reads it', async () => {
+    await open();
+    await press('Install');
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Install' }));
+    log = ['one'];
+    const box = await screen.findByLabelText('Output', undefined, { timeout: 3000 });
+    Object.defineProperties(box, { scrollHeight: { value: 900, configurable: true }, clientHeight: { value: 160, configurable: true } });
+    box.scrollTop = 100;
+    fireEvent.scroll(box);
+    log = ['one', 'two'];
+    await waitFor(() => expect(box).toHaveTextContent('two'), { timeout: 3000 });
+    expect(box.scrollTop).toBe(100);
+    box.scrollTop = 740;
+    fireEvent.scroll(box);
+    log = ['one', 'two', 'three'];
+    await waitFor(() => expect(box).toHaveTextContent('three'), { timeout: 3000 });
+    expect(box.scrollTop).toBe(900);
+  });
+
+  it('the server cannot be taken off the list while something is done there', async () => {
+    await open();
+    await press('Install');
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Install' }));
+    await screen.findByRole('dialog', { name: 'Installing on vps-2' });
+    expect(screen.getByRole('button', { name: 'Remove...' })).toBeDisabled();
+    end({ state: 'failed', why: 'no', undone: true }, 0);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Remove...' })).toBeEnabled(), { timeout: 3000 });
+  });
+
+  it('a list of devices that is late still brings the page of the new one', async () => {
+    await open();
+    await press('Install');
+    await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Install' }));
+    host = { ...host, device_id: 'vps' };
+    end({ state: 'done' });
+    await screen.findByText('Done', undefined, { timeout: 3000 });
+    await act(() => new Promise((r) => setTimeout(r, 200)));
+    expect(useViewStore.getState().page?.device).toBe('ssh:me:h1');
+    nodes = [me, vps];
+    await waitFor(() => expect(useViewStore.getState().page?.device).toBe('vps'), { timeout: 3000 });
   });
 
   it('a server that cannot have one says why', async () => {
@@ -298,10 +400,10 @@ describe('the Octo node of a server', () => {
 });
 
 describe('removing a device from the network', () => {
-  const ask = async () => {
+  const ask = async (there: ServerNode = HERE) => {
     nodes = [me, vps];
     host = { ...host, device_id: 'vps' };
-    node = HERE;
+    node = there;
     await open('vps');
     act(() => useViewStore.getState().openSettings(true));
     await userEvent.click(await screen.findByRole('button', { name: /^Network/ }));
@@ -312,7 +414,7 @@ describe('removing a device from the network', () => {
 
   it('leaves the server alone unless asked', async () => {
     const q = await ask();
-    expect(within(q).getByRole('checkbox', { name: 'Also uninstall Octo from the server' })).not.toBeChecked();
+    expect(await within(q).findByRole('checkbox', { name: 'Also uninstall Octo from the server' })).not.toBeChecked();
     await userEvent.click(within(q).getByRole('button', { name: 'Remove' }));
     await waitFor(() => expect(removed).toEqual(['/api/nodes/vps']));
     expect(actions()).toEqual([]);
@@ -320,10 +422,32 @@ describe('removing a device from the network', () => {
 
   it('can take the node off the server too', async () => {
     const q = await ask();
-    await userEvent.click(within(q).getByRole('checkbox'));
+    await userEvent.click(await within(q).findByRole('checkbox'));
     await userEvent.click(within(q).getByRole('button', { name: 'Remove' }));
     expect(await screen.findByRole('dialog', { name: 'Removing the node from vps-2' })).toBeVisible();
     expect(actions()).toEqual([{ kind: 'uninstall' }]);
+    nodes = [me];
+    host = { ...host, device_id: null };
+    end({ state: 'done' });
+    await waitFor(() => expect(useViewStore.getState().page?.device).toBe('ssh:me:h1'), { timeout: 3000 });
     expect(removed).toEqual([]);
+    // It happened behind the settings, which stay open.
+    expect(useViewStore.getState().settings).toBe(true);
+  });
+
+  it('goes even if the node on the server was another device', async () => {
+    const q = await ask();
+    await userEvent.click(await within(q).findByRole('checkbox'));
+    await userEvent.click(within(q).getByRole('button', { name: 'Remove' }));
+    await screen.findByRole('dialog', { name: 'Removing the node from vps-2' });
+    host = { ...host, device_id: null };
+    end({ state: 'done' });
+    await waitFor(() => expect(removed).toEqual(['/api/nodes/vps']), { timeout: 3000 });
+  });
+
+  it('does not offer to uninstall what Octo did not install', async () => {
+    const q = await ask(NONE);
+    await act(() => new Promise((r) => setTimeout(r, 100)));
+    expect(within(q).queryByRole('checkbox')).toBeNull();
   });
 });

@@ -17,6 +17,8 @@ import { useSshStore, type SshDevice } from '../stores/ssh';
 import type { NodeInfo, PrivateLevel, ServerNode } from '../api/types';
 
 type State = { kind: 'loading' } | { kind: 'found'; node: ServerNode } | NotSignedIn;
+/** `after`: the last run there when the server was asked. */
+type Seen = { state: State; after?: number };
 type Joining = Extract<NodeAction, { name: string }>['kind'];
 
 const main = 'flex h-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500 px-3.5 text-sm font-semibold text-slate-50 hover:bg-indigo-400 max-md:h-11';
@@ -120,7 +122,8 @@ function Menu({ items }: { items: { label: string; danger?: boolean; run: () => 
 /** The Octo node on the server `d`, which this device installs, updates and removes. `member`: the device it is here. */
 export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
   const { host } = d;
-  const [state, setState] = useState<State>({ kind: 'loading' });
+  const [seen, setSeen] = useState<Seen>({ state: { kind: 'loading' } });
+  const [guest, setGuest] = useState(false);
   /** The user asked whether there is an update. */
   const [checked, setChecked] = useState(false);
   const [open, setOpen] = useState<Joining | 'secret' | 'edit' | 'remove' | 'log' | null>(null);
@@ -130,11 +133,15 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
   const secret = useRef<string | undefined>(undefined);
   const latest = useRef(0);
   const work = useNodeRunsStore((s) => atWork(s.runs[host.id]));
+  const lastRun = useNodeRunsStore((s) => s.runs[host.id]?.no);
+  // What was there before a run says nothing about now.
+  const state: State = seen.after === lastRun ? seen.state : { kind: 'loading' };
   const nodes = useNodesStore((s) => s.nodes);
   const byKey = host.auth.kind === 'key';
 
   const look = useCallback(async () => {
     const mine = ++latest.current;
+    const after = useNodeRunsStore.getState().runs[host.id]?.no;
     let next: State;
     try {
       const l = await api.serverNode(host.id, secret.current);
@@ -145,7 +152,7 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
     if (mine !== latest.current) return;
     if (next.kind === 'secret') secret.current = undefined;
     else setOpen((o) => (o === 'secret' ? null : o));
-    setState(next);
+    setSeen({ state: next, after });
   }, [host.id, byKey]);
 
   const way = useRef(d);
@@ -157,11 +164,19 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
     return () => {
       latest.current += 1;
     };
-  }, [look, work]);
+  }, [look, work, lastRun]);
+  useEffect(() => {
+    let live = true;
+    api.network().then((v) => live && setGuest(v.guest)).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const again = () => {
     setProblem(null);
-    setState({ kind: 'loading' });
+    setSeen({ state: { kind: 'loading' }, after: lastRun });
+    void useNodeRunsStore.getState().resume(d);
     void look();
   };
   const run = (a: NodeAction) => {
@@ -205,7 +220,11 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
     if (state.kind === 'secret') return { text: 'Sign in to see the node', tone: quiet };
     if (state.kind === 'failed') return { text: `Cannot connect: ${state.problem}`, tone: 'text-red-500' };
     const f = state.node;
-    if (f.state === 'none') return { text: member ? 'Not installed, but still in this network' : 'Not installed', tone: quiet };
+    // Such as the desktop app, or a container.
+    if (member && (f.state === 'none' || f.state === 'impossible')) {
+      return { text: member.online ? 'Runs, but not as a service that Octo installed' : 'Not installed, but still in this network', tone: quiet };
+    }
+    if (f.state === 'none') return { text: 'Not installed', tone: quiet };
     if (f.state === 'impossible') return { text: `Cannot be installed: ${f.why}`, tone: quiet };
     const version = f.version ?? 'Unknown version';
     if (f.state === 'stopped') return { text: `${version} · stopped`, tone: 'text-amber-500' };
@@ -227,9 +246,10 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
         </>
       );
     }
-    if (node?.state === 'none') return <button onClick={() => setOpen('install')} className={main}>Install</button>;
+    // A second node beside the one of a member would be another device.
+    if (node?.state === 'none') return !member && !guest && <button onClick={() => setOpen('install')} className={main}>Install</button>;
     if (!has) return null;
-    const joins = has.state === 'running' && has.network.kind !== 'here' ? has.network.kind : null;
+    const joins = !guest && has.state === 'running' && has.network.kind !== 'here' ? has.network.kind : null;
     // One thing to do next stands out.
     const second = has.state === 'stopped' || joins === 'none';
     return (
@@ -249,7 +269,8 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
                 again();
               },
             },
-            { label: 'Remove node...', danger: true, run: () => setOpen('remove') },
+            // A guest removes no devices.
+            ...(guest && member ? [] : [{ label: 'Remove node...', danger: true, run: () => setOpen('remove') }]),
           ]}
         />
       </>

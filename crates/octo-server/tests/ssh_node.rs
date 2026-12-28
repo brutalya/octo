@@ -783,6 +783,46 @@ async fn a_full_disk_leaves_the_old_program() {
     );
 }
 
+/// A guest removes no devices, so it must not take the program away from under one either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_does_not_remove_the_node_of_a_member() {
+    let s = site(None).await;
+    let (end, run) = s.install("full").await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    println!("[Step 1/2] the new device takes Private back from the one that installed it");
+    let (_, all) = s.call("GET", "/api/nodes", json!({})).await;
+    let me = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["is_self"] == true);
+    let me = me.unwrap()["node_id"].as_str().unwrap().to_owned();
+    let token = std::fs::read_to_string(s.home.join(".local/share/octo-node/token")).unwrap();
+    let url = format!("http://127.0.0.1:{}/api/nodes/{me}/private", s.port);
+    let mut guest = false;
+    for _ in 0..100 {
+        let out = Command::new("curl")
+            .args(["-s", "-X", "PATCH", "-H", "content-type: application/json"])
+            .args(["-H", &format!("Authorization: Bearer {}", token.trim())])
+            .args(["-d", r#"{"private": "none"}"#, &url])
+            .output()
+            .unwrap();
+        let (_, n) = s.call("GET", "/api/network", json!({})).await;
+        guest = n["guest"] == true;
+        if guest {
+            break;
+        }
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(guest);
+    println!("[Step 2/2] removing is refused before anything is touched");
+    let body = json!({"action": {"kind": "uninstall"}});
+    let (st, v) = s.call("POST", &s.url("/run"), body).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(s.look().await["state"], "running");
+}
+
 /// A server can say it is any device: that costs no other one its place in the network.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_claims_to_be_another_device_does_not_remove_it() {

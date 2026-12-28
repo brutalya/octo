@@ -5,7 +5,7 @@ import { failure, type NotSignedIn } from '../lib/sshFailure';
 import { useNodesStore } from './nodes';
 import { sshKey, useSshStore, type SshDevice } from './ssh';
 import { useViewStore } from './view';
-import type { NodeRun } from '../api/types';
+import type { NodeRun, RunEnd } from '../api/types';
 
 export interface NodeRunState {
   /** Tells runs on one server apart. */
@@ -27,7 +27,8 @@ interface NodeRunsState {
   /** The server whose run is on screen. */
   shown: string | null;
   show: (host: string | null) => void;
-  start: (d: SshDevice, action: NodeAction, secret?: string) => Promise<void>;
+  /** How it ended; null when it did not start. */
+  start: (d: SshDevice, action: NodeAction, secret?: string) => Promise<RunEnd | null>;
   /** Goes on with a run that this window does not know, as after a reload. */
   resume: (d: SshDevice) => Promise<void>;
   cancel: (host: string) => Promise<void>;
@@ -37,6 +38,8 @@ let last = 0;
 
 const ASK_MS = 700;
 const LOG_LINES = 2000;
+/** How often the lists are asked for after a run, until they have what it changed. */
+const SETTLE = 15;
 
 /** Whether something is being done on the server now. */
 export const atWork = (r: NodeRunState | undefined): boolean => r !== undefined && r.problem === null && (r.run === null || r.run.end === null);
@@ -45,15 +48,17 @@ const wait = (ms: number) => new Promise<void>((done) => {
   setTimeout(done, ms);
 });
 
-/** The server became a device of the network, or is none any more: its open page goes along. */
-function follow(d: SshDevice, was: Set<string>): void {
+/** The server became a device of the network, or is none any more: its open page goes along.
+ * False while the device is not in the list yet. */
+function follow(d: SshDevice, was: Set<string>): boolean {
   const host = useSshStore.getState().hosts[d.from.node_id]?.find((h) => h.id === d.host.id);
-  if (!host) return;
+  if (!host) return true;
   const member = useNodesStore.getState().nodes.find((n) => n.node_id === host.device_id);
   const now = member?.node_id ?? sshKey(d.from, d.host);
   was.add(now);
-  const { page, showPage } = useViewStore.getState();
-  if (page && page.device !== now && was.has(page.device)) showPage(now, page.tab === 'chats' ? 'overview' : page.tab);
+  const { page, movePage } = useViewStore.getState();
+  if (page && page.device !== now && was.has(page.device)) movePage(now);
+  return !host.device_id || member !== undefined;
 }
 
 export const useNodeRunsStore = create<NodeRunsState>((set, get) => {
@@ -63,12 +68,12 @@ export const useNodeRunsStore = create<NodeRunsState>((set, get) => {
   const take = (id: string, no: number, run: NodeRun): boolean => {
     const r: NodeRunState | undefined = get().runs[id];
     if (r?.no !== no) return false;
-    put(id, { ...r, run, log: [...r.log, ...run.log].slice(-LOG_LINES) });
+    put(id, { ...r, run, log: run.log.length ? [...r.log, ...run.log].slice(-LOG_LINES) : r.log });
     return true;
   };
 
   /** Asks how far it is until it ends. */
-  const watch = async (d: SshDevice, no: number, first: NodeRun) => {
+  const watch = async (d: SshDevice, no: number, first: NodeRun): Promise<RunEnd | null> => {
     const { id } = d.host;
     const was = new Set([sshKey(d.from, d.host), ...(d.host.device_id ? [d.host.device_id] : [])]);
     const lists = () => Promise.all([useNodesStore.getState().load(), useSshStore.getState().loadFrom(d.from)]);
@@ -88,8 +93,13 @@ export const useNodeRunsStore = create<NodeRunsState>((set, get) => {
       run = take(id, no, next) ? next : null;
     }
     await lists();
+    // A list that was on its way already may be older than the end of the run.
+    for (let i = 0; i < SETTLE && !follow(d, was); i++) {
+      await wait(ASK_MS);
+      await lists();
+    }
     stop.forEach((f) => f());
-    follow(d, was);
+    return run?.end ?? null;
   };
 
   return {
@@ -100,7 +110,7 @@ export const useNodeRunsStore = create<NodeRunsState>((set, get) => {
       const { id } = d.host;
       if (atWork(get().runs[id])) {
         set({ shown: id });
-        return;
+        return null;
       }
       const fresh: NodeRunState = { d, action, problem: null, run: null, log: [], no: ++last, cancelling: false };
       put(id, fresh);
@@ -110,26 +120,28 @@ export const useNodeRunsStore = create<NodeRunsState>((set, get) => {
         const r = await api.nodeRunStart(id, action, secret);
         if (r.state === 'failed') {
           put(id, { ...fresh, problem: failure(r.check, secret !== undefined && d.host.auth.kind === 'password', 'The connection was lost') });
-          return;
+          return null;
         }
         run = r.run;
         take(id, fresh.no, run);
       } catch (e) {
         put(id, { ...fresh, problem: { kind: 'failed', problem: errMsg(e), access: false } });
-        return;
+        // Another window is at work there, or the answer was lost and this one is.
+        void get().resume(d);
+        return null;
       }
-      await watch(d, fresh.no, run);
+      return watch(d, fresh.no, run);
     },
     resume: async (d) => {
       const { id } = d.host;
-      if (get().runs[id]) return;
+      if (atWork(get().runs[id])) return;
       let run: NodeRun;
       try {
         run = await api.nodeRun(id, 0);
       } catch {
         return;
       }
-      if (run.end || get().runs[id]) return;
+      if (run.end || atWork(get().runs[id])) return;
       const no = ++last;
       put(id, { d, no, problem: null, run: null, log: [], cancelling: false });
       take(id, no, run);
