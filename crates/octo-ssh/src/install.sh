@@ -3,8 +3,11 @@
 # What a run changes is noted in $run first, so that `undo` can take back just that.
 set -u
 umask 077
-: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
-export XDG_RUNTIME_DIR
+# Not set over some connections, and of another user after `su`.
+if [ ! -O "${XDG_RUNTIME_DIR:-/}" ] || [ "$(id -u)" = 0 ]; then
+  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 bin="$HOME/.local/bin/octo-server"
 data="$HOME/.local/share/octo-node"
 token="$data/token"
