@@ -432,6 +432,39 @@ async fn web_assets_have_csp_and_unknown_files_are_404() {
     }
 }
 
+/// A node installed on a server shows its page in a port tab of another device: only pages of
+/// that device's own loopback may frame it, and only when the node asks for a token.
+#[tokio::test]
+async fn the_page_can_be_framed_on_loopback_only_with_a_token() {
+    for (framed, token, expected) in [
+        (
+            true,
+            Some("secret"),
+            "frame-ancestors http://127.0.0.1:* http://localhost:*",
+        ),
+        (true, None, "frame-ancestors 'none'"),
+        (false, Some("secret"), "frame-ancestors 'none'"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let web = octo_server::WebAssets::Embedded(Arc::new(|p: &str| {
+            (p == "index.html").then(|| (b"octo".to_vec(), "text/html".to_string()))
+        }));
+        let app = octo_server::app(
+            Arc::new(Hub::new(Config::new(Some(d.path().into())), "test-node").unwrap()),
+            octo_server::AppConfig {
+                web: Some(web),
+                token: token.map(String::from),
+                framed,
+                ..Default::default()
+            },
+        );
+        let r = call(&app, "GET", "/", None).await;
+        let csp = r.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.ends_with(expected), "{framed} {token:?}: {csp}");
+        assert_eq!(csp.matches("frame-ancestors").count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn server_errors_do_not_leak_internals() {
     let (app, d) = app();

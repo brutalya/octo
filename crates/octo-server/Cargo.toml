@@ -3,7 +3,13 @@ name = "octo-server"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# The web UI (web/dist, built before) inside the binary.
+web-ui = ["dep:include_dir", "dep:mime_guess"]
+
 [dependencies]
+include_dir = { version = "0.7", optional = true }
+mime_guess = { version = "2", optional = true }
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.22"

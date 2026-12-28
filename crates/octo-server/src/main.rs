@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use octo_core::{Config, Hub};
+use octo_server::WebAssets;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,8 +14,8 @@ struct Args {
     data_dir: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:7878")]
     addr: String,
-    /// Built web UI to serve. Defaults to ./web/dist when it exists; an explicit path that is
-    /// not a directory is an error.
+    /// Built web UI to serve. Defaults to the one in this binary (release builds), else to
+    /// ./web/dist when it exists; an explicit path that is not a directory is an error.
     #[arg(long)]
     web_dir: Option<PathBuf>,
     /// Require `Authorization: Bearer <token>` on /api/*. Open when omitted. Visible in the
@@ -24,6 +25,10 @@ struct Args {
     /// Read the token from this file; a random one (0600) is created on first start.
     #[arg(long, conflicts_with = "token")]
     token_file: Option<PathBuf>,
+    /// Let Octo on another device show the web UI in a port tab (through SSH). It is opened with
+    /// `#token=<token>` after the address.
+    #[arg(long)]
+    framed: bool,
     /// Probe http://<ADDR>/healthz and exit 0/1 (for container HEALTHCHECK).
     #[arg(long, value_name = "ADDR")]
     healthcheck: Option<String>,
@@ -201,6 +206,9 @@ async fn serve(mut args: Args) -> Result<()> {
     if let Some(t) = &args.token {
         octo_server::check_token(t).map_err(anyhow::Error::msg)?;
     }
+    if args.framed && args.token.is_none() {
+        anyhow::bail!("--framed needs --token-file");
+    }
     // Everything that can be wrong with the configuration is checked before any port is bound.
     if args.relay_only && args.relay_addr.is_none() {
         anyhow::bail!("--relay-only needs --relay-addr");
@@ -216,10 +224,13 @@ async fn serve(mut args: Args) -> Result<()> {
     if !args.relay_only {
         octo_server::check_exposure(api_addr, args.token.as_deref()).map_err(anyhow::Error::msg)?;
     }
-    let web_dir = match args.web_dir {
-        Some(p) if p.is_dir() => Some(p),
+    let web = match args.web_dir {
+        Some(p) if p.is_dir() => Some(WebAssets::Dir(p)),
         Some(p) => anyhow::bail!("--web-dir {} is not a directory", p.display()),
-        None => Some(PathBuf::from("web/dist")).filter(|p| p.is_dir()),
+        None => octo_server::built_in_web().or_else(|| {
+            let built = PathBuf::from("web/dist");
+            built.is_dir().then_some(WebAssets::Dir(built))
+        }),
     };
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -274,8 +285,7 @@ async fn serve(mut args: Args) -> Result<()> {
     if let Some(p) = args.agy_dir {
         config.agy_dir = p;
     }
-    let web_built = web_dir.is_some();
-    let web = web_dir.map(octo_server::WebAssets::Dir);
+    let web_built = web.is_some();
     let data_dir = config.data_dir.clone();
     let hub = Arc::new(Hub::new(config, &octo_server::node::node_id(&data_dir)?)?);
     let node = octo_server::node::Node::start(hub.clone(), &data_dir, Default::default())?;
@@ -290,6 +300,7 @@ async fn serve(mut args: Args) -> Result<()> {
             token: args.token,
             node: Some(node),
             allowed_host,
+            framed: args.framed,
             folders: Default::default(),
             ports: Default::default(),
         },

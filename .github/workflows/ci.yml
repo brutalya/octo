@@ -63,6 +63,7 @@ jobs:
         run: mkdir -p web/dist
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p octo-server --features web-ui -- -D warnings
       - run: cargo test --workspace --no-fail-fast
 
   # Windows: tests only (fmt/clippy are platform-independent and run on Linux). The desktop

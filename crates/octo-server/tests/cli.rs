@@ -32,6 +32,8 @@ fn bad_configuration_is_an_error_at_startup() {
         d.path(),
     );
     assert!(e.contains("web-dir"), "{e}");
+    let e = fails(&["--framed"], d.path());
+    assert!(e.contains("--token-file"), "{e}");
     // Bad API config must not leave a relay listener bound: fail before binding anything.
     let e = fails(
         &["--addr", "0.0.0.0:0", "--relay-addr", "127.0.0.1:0"],

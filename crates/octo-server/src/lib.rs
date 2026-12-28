@@ -339,6 +339,9 @@ pub struct AppConfig {
     /// Host name (no port) of the configured listen address, accepted in the `Host` header
     /// besides the loopback names when no token is set.
     pub allowed_host: Option<String>,
+    /// The page may be shown in a port tab of Octo on another device, which reaches it on that
+    /// device's loopback. Only with a token: without one, any page there could frame it.
+    pub framed: bool,
     /// Native folder picker and file manager of the device (desktop app only).
     pub folders: NativeFolders,
     /// Web ports open for this device's tabs; the desktop app shows their pages.
@@ -352,9 +355,11 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         token,
         node,
         allowed_host,
+        framed,
         folders,
         ports,
     } = cfg;
+    let framed = framed && token.is_some();
     let mcp = Router::new()
         .route("/mcp/{token}", post(mcp::handle))
         .with_state(hub.clone());
@@ -411,6 +416,11 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
             async move { serve_embedded(&lookup, uri.path()) }
         })),
         None => router,
+    };
+    let router = if framed {
+        router.layer(middleware::map_response(allow_frame))
+    } else {
+        router
     };
     if guard_host {
         // Without a token the loopback listener is the only protection; a browser tricked into
@@ -498,6 +508,11 @@ pub type EmbeddedLookup = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send +
 const WEB_CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; \
 style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'";
 
+/// [`WEB_CSP`] for a page that port tabs may show.
+const FRAMED_CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; \
+style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src http://127.0.0.1:* http://localhost:*; \
+frame-ancestors http://127.0.0.1:* http://localhost:*";
+
 fn web_headers(mut resp: Response) -> Response {
     let h = resp.headers_mut();
     h.insert(
@@ -509,6 +524,29 @@ fn web_headers(mut resp: Response) -> Response {
         header::HeaderValue::from_static("nosniff"),
     );
     resp
+}
+
+async fn allow_frame(mut resp: Response) -> Response {
+    if let Some(csp) = resp.headers_mut().get_mut(header::CONTENT_SECURITY_POLICY) {
+        *csp = header::HeaderValue::from_static(FRAMED_CSP);
+    }
+    resp
+}
+
+/// The web UI built into this binary (feature `web-ui`: the headless release).
+#[cfg(feature = "web-ui")]
+pub fn built_in_web() -> Option<WebAssets> {
+    static DIST: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../web/dist");
+    Some(WebAssets::Embedded(Arc::new(|path| {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        DIST.get_file(path)
+            .map(|f| (f.contents().to_vec(), mime.to_string()))
+    })))
+}
+
+#[cfg(not(feature = "web-ui"))]
+pub fn built_in_web() -> Option<WebAssets> {
+    None
 }
 
 /// True if the last path segment has an extension (a file request, not a client route).
