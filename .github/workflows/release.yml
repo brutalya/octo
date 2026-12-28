@@ -118,7 +118,8 @@ jobs:
   # with a .sha256 file that an installer checks.
   server:
     needs: version
-    if: needs.version.outputs.release == 'true'
+    # "Run workflow" on a released version builds and checks them, and uploads nothing.
+    if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -156,6 +157,7 @@ jobs:
           (cd dist && sha256sum "$NAME" > "$NAME.sha256")
           cat "dist/$NAME.sha256"
       - name: Upload to the draft release
+        if: needs.version.outputs.release == 'true'
         run: |
           # By id: a draft has no tag to find it by yet.
           # An asset left by a failed run is replaced.
