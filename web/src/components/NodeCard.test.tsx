@@ -300,6 +300,26 @@ describe('the Octo node of a server', () => {
     expect(within(await card()).queryByRole('button')).toBeNull();
   });
 
+  it('Escape gives the focus back to the menu button, from the menu and from what it opened', async () => {
+    node = HERE;
+    await open();
+    await press('Node actions');
+    const button = screen.getByRole('button', { name: 'Node actions' });
+    act(() => screen.getByRole('menuitem', { name: 'Show log' }).focus());
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(button).toHaveFocus();
+    await pick('Show log');
+    await screen.findByRole('dialog', { name: 'Log of the node on vps-2' });
+    await userEvent.keyboard('{Escape}');
+    expect(button).toHaveFocus();
+    await pick('Remove node...');
+    await screen.findByRole('alertdialog');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(button).toHaveFocus();
+  });
+
   it('a guest is offered nothing that changes the network', async () => {
     guest = true;
     node = HERE;

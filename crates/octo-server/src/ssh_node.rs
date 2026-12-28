@@ -308,6 +308,8 @@ struct Ctx {
     node: Arc<Node>,
     ssh: Arc<SshPorts>,
     runs: Arc<Runs>,
+    /// One run at a time adds its device.
+    pairing: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Router {
@@ -322,6 +324,7 @@ pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Rout
             node,
             ssh,
             runs: Arc::default(),
+            pairing: Arc::default(),
         })
 }
 
@@ -787,8 +790,13 @@ impl Work {
         leaves: bool,
     ) -> Result<(), Stop> {
         let (node, run) = (&self.c.node, &self.run);
-        if !matches!(node.pairing_state().stage, PairingStage::Idle) {
-            return Err(failed("Another device is being added right now"));
+        let busy = || failed("Another device is being added right now");
+        let _one = self.c.pairing.try_lock().map_err(|_| busy())?;
+        match node.pairing_state().stage {
+            PairingStage::Idle => {}
+            // A code nobody used, as the Add device dialog leaves one: this device takes its place.
+            PairingStage::Inviting => node.cancel_pairing(),
+            _ => return Err(busy()),
         }
         // Before the wait: a run cancelled during it must not leave the invite open.
         let mut pairing = Pairing(Some(node.clone()));

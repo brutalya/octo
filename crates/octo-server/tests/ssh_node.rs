@@ -271,6 +271,22 @@ impl Site {
         all.filter(|n| n["is_self"] == false).cloned().collect()
     }
 
+    /// Another device used a code of this one, and both show their numbers. Keep what it returns.
+    async fn adds_another(&self) -> (tempfile::TempDir, Router, Arc<Node>) {
+        let (_, i) = self.call("POST", "/api/pairing/invite", json!({})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, node, _) = this_device(dir.path(), None).await;
+        node.join(i["code"].as_str().unwrap(), "phone").unwrap();
+        for _ in 0..200 {
+            let (_, p) = self.call("GET", "/api/pairing", json!({})).await;
+            if p["stage"] == "confirm" {
+                return (dir, app, node);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the other device does not come");
+    }
+
     async fn device(&self) -> Value {
         let (_, v) = self.call("GET", "/api/ssh/hosts", json!({})).await;
         v[0]["device_id"].clone()
@@ -454,8 +470,7 @@ async fn what_fails_before_the_network_is_taken_back() {
     s.clean();
 
     println!("[Step 3/3] this device adds another one right now: the service goes again");
-    let (st, _) = s.call("POST", "/api/pairing/invite", json!({})).await;
-    assert_eq!(st, StatusCode::OK);
+    let _other = s.adds_another().await;
     let (end, run) = s.install("none").await;
     assert_eq!(
         (&end["state"], &end["undone"]),
@@ -464,7 +479,7 @@ async fn what_fails_before_the_network_is_taken_back() {
     );
     s.clean();
     let (_, p) = s.call("GET", "/api/pairing", json!({})).await;
-    assert_eq!(p["stage"], "inviting", "the other pairing goes on");
+    assert_eq!(p["stage"], "confirm", "the other pairing goes on");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -598,14 +613,14 @@ async fn a_node_of_another_network_is_moved_only_when_asked() {
         json!({"kind": "other", "relay_host": "127.0.0.1"})
     );
     println!("[Step 1b] while another device is being added it stays where it is");
-    let (st, _) = s.call("POST", "/api/pairing/invite", json!({})).await;
-    assert_eq!(st, StatusCode::OK);
+    let other = s.adds_another().await;
     let (end, _) = s
         .run(json!({"kind": "move", "name": "x", "private": "none"}))
         .await;
     assert_eq!(end["state"], "failed");
     assert_eq!(s.look().await["network"]["kind"], "other");
     s.call("POST", "/api/pairing/cancel", json!({})).await;
+    drop(other);
     println!("[Step 2/3] it is not simply added");
     let (end, _) = s
         .run(json!({"kind": "add", "name": "x", "private": "none"}))
@@ -821,6 +836,18 @@ async fn a_guest_does_not_remove_the_node_of_a_member() {
     let (st, v) = s.call("POST", &s.url("/run"), body).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(s.look().await["state"], "running");
+}
+
+/// The Add device dialog asks for a code as it opens, and that stays valid when a server is added
+/// there instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_nobody_used_does_not_stop_an_installation() {
+    let s = site(None).await;
+    let (st, _) = s.call("POST", "/api/pairing/invite", json!({})).await;
+    assert!(st.is_success());
+    let (end, run) = s.install("stores").await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert_eq!(s.members().await.len(), 1);
 }
 
 /// A server can say it is any device: that costs no other one its place in the network.

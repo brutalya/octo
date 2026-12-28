@@ -53,6 +53,7 @@ The device that connects installs, updates and removes the node (`octo-ssh/src/i
 - `linger`: the user's services run without a session, so after a reboot (`loginctl enable-linger`). It is turned on only when the user agreed to it, and stays on after removal, as other services may need it.
 - What a run changes is noted in `~/.cache/octo-install` first. A run that fails or is cancelled before the devices agree on the pairing number is taken back from there, over a new connection if need be, and only that run. After that point the node stays installed. What a run that was cut off for good left half done is taken back by the next one, except data.
 - The token and the pairing code are only given to the service itself: the script checks that its process holds the port.
+- A pairing code that is out and that nobody used stops being valid when the node is added; a pairing in progress makes the run fail.
 - The numbers of the pairing are compared by the installing device: its own, and the one the node shows over SSH.
 - Which device a server is comes from the pairing or from the user, never from what the server says: removing a node removes only that device from the network.
 - The installing device may run agents on the server; the server may not run agents on it.

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import { Confirm, list } from './DeviceControls';
 import { Dialog } from './Dialog';
@@ -88,14 +88,18 @@ function Plan({ what, node, name, onGo, onClose }: {
   );
 }
 
-function Menu({ items }: { items: { label: string; danger?: boolean; run: () => void }[] }) {
+/** `button`: gets the focus back when the menu, or what it opened, closes. */
+function Menu({ button, items }: { button: RefObject<HTMLButtonElement | null>; items: { label: string; danger?: boolean; run: () => void }[] }) {
   const ref = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => {
+    if (ref.current?.contains(document.activeElement)) button.current?.focus();
+    setOpen(false);
+  }, [button]);
   useClickOutside(ref, open, close);
   return (
     <div ref={ref} className="relative">
-      <button aria-label="Node actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 max-md:h-11 max-md:w-11">
+      <button ref={button} aria-label="Node actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 max-md:h-11 max-md:w-11">
         <MoreHorizontal size={16} />
       </button>
       {open && (
@@ -132,6 +136,7 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
   /** Given for this page only, so that each step does not ask again. */
   const secret = useRef<string | undefined>(undefined);
   const latest = useRef(0);
+  const menu = useRef<HTMLButtonElement>(null);
   const work = useNodeRunsStore((s) => atWork(s.runs[host.id]));
   const lastRun = useNodeRunsStore((s) => s.runs[host.id]?.no);
   // What was there before a run says nothing about now.
@@ -259,6 +264,7 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
         {joins === 'none' && <button onClick={() => setOpen('add')} className={main}>Add to this network</button>}
         {joins === 'other' && <button onClick={() => setOpen('move')} className={btn}>Move to this network</button>}
         <Menu
+          button={menu}
           items={[
             ...(has.state === 'running' ? [{ label: 'Restart', run: () => run({ kind: 'restart' }) }] : []),
             { label: 'Show log', run: () => void showLog() },
@@ -288,7 +294,10 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
       </div>
       {problem && <span role="alert" className="break-words text-sm text-red-500">{problem}</span>}
       {open === 'remove' && has && (
-        <Confirm tone="remove" title={`Remove the node from ${host.name}?`} yes="Remove" onNo={() => setOpen(null)} onYes={() => run({ kind: 'uninstall' })}>
+        <Confirm tone="remove" title={`Remove the node from ${host.name}?`} yes="Remove" onNo={() => {
+          setOpen(null);
+          menu.current?.focus();
+        }} onYes={() => run({ kind: 'uninstall' })}>
           <ul className={list}>
             {member && <li>{member.name} leaves this network</li>}
             <li>The program and its service are deleted</li>
