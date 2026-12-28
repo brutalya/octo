@@ -20,7 +20,7 @@ type State = { kind: 'loading' } | { kind: 'found'; node: ServerNode } | NotSign
 type Joining = Extract<NodeAction, { name: string }>['kind'];
 
 const main = 'flex h-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500 px-3.5 text-sm font-semibold text-slate-50 hover:bg-indigo-400 max-md:h-11';
-const item = 'flex h-10 items-center rounded-lg px-3 text-left text-sm text-slate-800 hover:bg-slate-100 max-md:h-11';
+const item = 'flex h-10 items-center rounded-lg px-3 text-left text-sm max-md:h-11';
 const code = 'font-mono text-xs';
 
 const LEVELS: { level: PrivateLevel; label: string }[] = [
@@ -93,7 +93,7 @@ function Menu({ items }: { items: { label: string; danger?: boolean; run: () => 
   useClickOutside(ref, open, close);
   return (
     <div ref={ref} className="relative">
-      <button aria-label="Node actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className={`${btn} w-9 px-0 max-md:w-11`}>
+      <button aria-label="Node actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 max-md:h-11 max-md:w-11">
         <MoreHorizontal size={16} />
       </button>
       {open && (
@@ -106,7 +106,7 @@ function Menu({ items }: { items: { label: string; danger?: boolean; run: () => 
                 close();
                 i.run();
               }}
-              className={i.danger ? `${item} text-red-400 hover:bg-red-50` : item}
+              className={`${item} ${i.danger ? 'text-red-400 hover:bg-red-50' : 'text-slate-800 hover:bg-slate-100'}`}
             >
               {i.label}
             </button>

@@ -57,7 +57,7 @@ Update: `docker compose pull && docker compose up -d`.
 
 ## Install over SSH
 
-Octo installs the node itself on a server of its SSH list: a user service on `127.0.0.1:7878`, no root, no open ports, no change to SSH, users or the firewall. See [devices.md](devices.md#octo-node-on-a-server). By hand:
+Octo installs the node itself on a server of its SSH list (the server's page, Install): a user service on `127.0.0.1:7878`, no root, no open ports, no change to SSH, users or the firewall. See [devices.md](devices.md#octo-node-on-a-server). By hand:
 
     systemctl --user status octo-node
     journalctl --user -u octo-node

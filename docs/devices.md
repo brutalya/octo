@@ -58,6 +58,8 @@ The device that connects installs, updates and removes the node (`octo-ssh/src/i
 - The installing device may run agents on the server; the server may not run agents on it.
 - Removing takes the node out of the network and deletes the program and the service. Its data stays on the server.
 
+In the UI: the card "Octo node" on the page of a server that this device itself connects to, also when it is a network device. It says what is on the server and offers the next thing to do (Install, Start, Update, Add or Move to this network); its menu has Restart, Show log, Check for updates and Remove node. The plan with the Private level (Stores copies unless changed) comes before anything runs. The progress window can be closed: the run goes on and "Show" opens it again, also after a reload. A password that is not saved is asked for once per page and kept in memory only. Removing a device from the network offers to uninstall its node too.
+
 ### SSH hosts: store and API
 
 Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) of the device that connects. A saved password is sealed with the at-rest key (`keys/private.key`) and bound to the entry's id, user, host and port, so it opens for no other server. Changing the host or port drops the trusted key and the saved password; changing the user drops the saved password.
