@@ -14,7 +14,9 @@ import { useClickOutside } from '../lib/useClickOutside';
 import { atWork, useNodeRunsStore } from '../stores/nodeRuns';
 import { useNodesStore } from '../stores/nodes';
 import { useSshStore, type SshDevice } from '../stores/ssh';
-import type { NodeInfo, PrivateLevel, ServerNode } from '../api/types';
+import { usePortsStore } from '../stores/ports';
+import { portTab, useViewStore } from '../stores/view';
+import type { NodeAnswer, NodeInfo, PrivateLevel, ServerNode } from '../api/types';
 
 type State = { kind: 'loading' } | { kind: 'found'; node: ServerNode } | NotSignedIn;
 /** `after`: the last run there when the server was asked. */
@@ -142,6 +144,15 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
   /** Given for this page only, so that each step does not ask again. */
   const secret = useRef<string | undefined>(undefined);
   const latest = useRef(0);
+  const [opening, setOpening] = useState(false);
+  /** The card is on screen. */
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
   const menu = useRef<HTMLButtonElement>(null);
   const work = useNodeRunsStore((s) => atWork(s.runs[host.id]));
   const lastRun = useNodeRunsStore((s) => s.runs[host.id]?.no);
@@ -196,27 +207,44 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
     setChecked(false);
     void useNodeRunsStore.getState().start(d, a, secret.current);
   };
+  /** Why the server did not answer, or null when `take` had what it wanted. */
+  const ask = async (question: Promise<NodeAnswer>, take: (a: NodeAnswer) => boolean): Promise<string | null> => {
+    try {
+      const a = await question;
+      if (take(a)) return null;
+      if (a.state === 'failed') {
+        const f = failure(a.check, secret.current !== undefined && !byKey, 'The connection was lost');
+        return f.kind === 'failed' ? f.problem : 'The server asks to sign in again';
+      }
+      return a.state === 'refused' ? a.why : 'The server gave another answer than expected';
+    } catch (e) {
+      return errMsg(e);
+    }
+  };
   const showLog = async () => {
     setProblem(null);
     setLog(null);
     setOpen('log');
-    let why: string;
-    try {
-      const a = await api.serverNodeLog(host.id, secret.current);
-      if (a.state === 'log') {
-        setLog(a.lines);
-        return;
-      }
-      if (a.state === 'failed') {
-        const f = failure(a.check, secret.current !== undefined && !byKey, 'The connection was lost');
-        why = f.kind === 'failed' ? f.problem : 'The server asks to sign in again';
-      } else {
-        why = a.state === 'refused' ? a.why : 'There is no log';
-      }
-    } catch (e) {
-      why = errMsg(e);
-    }
+    const why = await ask(api.serverNodeLog(host.id, secret.current), (a) => {
+      if (a.state !== 'log') return false;
+      setLog(a.lines);
+      return true;
+    });
+    if (why === null) return;
     setOpen((o) => (o === 'log' ? null : o));
+    setProblem(why);
+  };
+  const openPage = async () => {
+    setProblem(null);
+    setOpening(true);
+    const why = await ask(api.serverNodePage(host.id, secret.current), (a) => {
+      if (a.state !== 'page') return false;
+      const key = usePortsStore.getState().open(d, a.port, { token: a.token, secret: secret.current });
+      // Not when the user went elsewhere meanwhile.
+      if (here.current) useViewStore.getState().setTab(portTab(key));
+      return true;
+    });
+    setOpening(false);
     setProblem(why);
   };
 
@@ -269,6 +297,7 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
         {has.state === 'stopped' && <button onClick={() => run({ kind: 'restart' })} className={main}>Start</button>}
         {joins === 'none' && <button onClick={() => setOpen('add')} className={main}>Add to this network</button>}
         {joins === 'other' && <button onClick={() => setOpen('move')} className={btn}>Move to this network</button>}
+        {has.state === 'running' && <button disabled={opening} onClick={() => void openPage()} className={`${btn} disabled:opacity-40`}>Open page</button>}
         <Menu
           button={menu}
           items={[

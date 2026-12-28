@@ -19,6 +19,8 @@ export interface PortTab {
   server: string;
   port: number;
   state: PortState;
+  /** Signs in to the page: goes after `#`, so it is sent to no server. In memory only. */
+  token?: string;
 }
 
 /** What the tab does not show. */
@@ -36,8 +38,8 @@ interface Run {
 
 interface PortsState {
   ports: PortTab[];
-  /** The tab of a port, made and connected if there is none. Returns its key. */
-  open: (d: SshDevice, port: number) => string;
+  /** The tab of a port, made and connected if there is none. Returns its key. `token`: see PortTab; `secret`: as for connect. */
+  open: (d: SshDevice, port: number, signIn?: { token: string; secret?: string }) => string;
   /** Connects (again) and loads the page anew. */
   connect: (key: string, secret?: string) => Promise<void>;
   /** The question for a password was closed. */
@@ -134,13 +136,20 @@ export const usePortsStore = create<PortsState>((set, get) => {
 
   return {
     ports: [],
-    open: (d, port) => {
+    open: (d, port, signIn) => {
       const key = `${d.key}/${port}`;
-      if (runs.has(key)) return key;
+      const token = signIn?.token;
+      if (runs.has(key)) {
+        if (token && tab(key)?.token !== token) {
+          set({ ports: get().ports.map((p) => (p.key === key ? { ...p, token } : p)) });
+          void get().connect(key, signIn.secret);
+        }
+        return key;
+      }
       runs.set(key, { via: viaOf(d.from), from: d.from.node_id, host: d.host.id, id: null, embeds: true, loads: 0, opening: false });
-      set({ ports: [...get().ports, { key, server: d.key, port, state: { kind: 'connecting' } }] });
+      set({ ports: [...get().ports, { key, server: d.key, port, state: { kind: 'connecting' }, token }] });
       watch();
-      void get().connect(key);
+      void get().connect(key, signIn?.secret);
       return key;
     },
     connect: async (key, secret) => {
