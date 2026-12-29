@@ -358,6 +358,41 @@ describe('chat store', () => {
     await second;
   });
 
+  it('a send refused right after Stop keeps the partial reply and the reason (#140)', async () => {
+    const prompt: Message = { id: 'm1', thread_id: 't1', role: 'user', content: 'one', attachments: [], created_at: 1 };
+    const partial: Message = { id: 'm2', thread_id: 't1', role: 'assistant', content: 'Half a rep', attachments: [], created_at: 2 };
+    const enc = new TextEncoder();
+    let saved = false;
+    let posts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/messages') && init?.method === 'POST') {
+        if (++posts > 1) return json({ error: 'a run is already in progress for this thread' }, 409);
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode('data: {"type":"text_delta","text":"Half a rep"}\n\n'));
+            init.signal?.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')));
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/cancel')) return new Response(null, { status: 204 });
+      if (url.endsWith('/run')) return json({ running: !saved });
+      if (url.endsWith('/messages')) return json(saved ? [prompt, partial] : [prompt]);
+      return json([thread]);
+    }));
+    const roles = () => useChatStore.getState().messages['t1'].map((m) => m.role);
+    const p = useChatStore.getState().send('t1', 'one');
+    await vi.waitFor(() => expect(useChatStore.getState().streaming['t1']?.text).toBe('Half a rep'));
+    await useChatStore.getState().stop('t1');
+    await p;
+    expect(await useChatStore.getState().send('t1', 'two')).toBe(false);
+    expect(await useChatStore.getState().send('t1', 'two')).toBe(false);
+    expect(roles()).toEqual(['user', 'assistant', 'error']);
+    saved = true;
+    await vi.waitFor(() => expect(useChatStore.getState().messages['t1'][1]).toEqual(partial));
+    expect(roles()).toEqual(['user', 'assistant', 'error']);
+  });
+
   it('load fetches messages for a thread', async () => {
     const m: Message = { id: 'm', thread_id: 't1', role: 'assistant', content: 'yo', attachments: [], created_at: 2 };
     vi.stubGlobal('fetch', vi.fn(async () => json([m])));
