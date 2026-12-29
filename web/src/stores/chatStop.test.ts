@@ -134,4 +134,22 @@ describe('the partial reply of a stopped run (#140)', () => {
     await chat().stop('t1');
     await second;
   });
+
+  it('the reason of a refused message stays when the thread is read again later', async () => {
+    const reason = 'OpenRouter API key is not configured';
+    let gone = true;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/messages') && init?.method === 'POST')
+        return new Response(JSON.stringify({ error: reason }), { status: 400, headers: { 'content-type': 'application/json' } });
+      if (gone) throw new TypeError('Failed to fetch');
+      if (url.endsWith('/run')) return json({ running: false });
+      if (url.endsWith('/messages')) return json([PROMPT, REPLY]);
+      return json([]);
+    }));
+    await chat().send('t1', 'two').catch(() => {});
+    expect(shown()).toEqual([expect.stringContaining(reason)]);
+    gone = false;
+    await chat().resume('t1');
+    expect(shown()).toEqual(['one', 'Half a rep', expect.stringContaining(reason)]);
+  });
 });

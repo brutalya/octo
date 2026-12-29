@@ -134,3 +134,49 @@ async fn a_turn_without_a_limit_keeps_the_known_one_until_the_model_changes() {
     hub.set_model(&t.id, Some("other"), None).unwrap();
     assert_eq!(context_of(&hub, &t.id), Some((used, None)));
 }
+
+/// A phone in the background stops reading while the run goes on (#140).
+#[tokio::test]
+async fn stop_does_not_wait_for_a_client_that_stopped_reading() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("cli.sh");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+case "$*" in *--version*) echo "9.9.9 (fake)"; exit 0 ;; esac
+cat >/dev/null
+i=0
+while [ $i -lt 2000 ]; do
+  echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"x"}}}'
+  i=$((i + 1))
+done
+exec sleep 30
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = Config::new(Some(dir.path().join("data")));
+    cfg.claude_bin = cli;
+    let hub = Hub::new(cfg, "test-node").unwrap();
+    let t = hub
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Auto,
+            None,
+            None,
+        )
+        .unwrap();
+    let unread = hub.send_message(&t.id, "go", &[]).await.unwrap();
+    // let every queue between the process and the client fill up
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let asked = std::time::Instant::now();
+    hub.stop(&t.id).await;
+    assert!(asked.elapsed().as_secs() < 5, "{:?}", asked.elapsed());
+    assert!(!hub.is_running(&t.id));
+    let m = hub.list_messages(&t.id).unwrap();
+    assert_eq!(m.len(), 2);
+    assert!(m[1].content.starts_with('x'));
+    drop(unread);
+}

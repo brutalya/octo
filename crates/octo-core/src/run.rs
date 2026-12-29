@@ -1,31 +1,29 @@
 use crate::providers::{AgentEvent, ProviderKind, parse_line};
 use crate::registry::{ProcEvent, ProcessRegistry, RunHandle};
 use crate::storage::{Role, Storage};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 /// Cancel switch of one running thread.
 #[derive(Default)]
 pub struct RunCtl {
-    cancelled: AtomicBool,
-    notify: Notify,
+    cancelled: watch::Sender<bool>,
     ended: watch::Sender<bool>,
 }
 
 impl RunCtl {
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_one();
+        self.cancelled.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        *self.cancelled.borrow()
     }
 
     /// Resolves when cancel was requested (also if it was requested earlier).
     pub async fn cancelled(&self) {
-        self.notify.notified().await
+        // cannot fail: the sender lives as long as `self`
+        let _ = self.cancelled.subscribe().wait_for(|c| *c).await;
     }
 
     /// The run is over: its outcome is stored and its thread is free.
@@ -35,7 +33,6 @@ impl RunCtl {
 
     /// Resolves once the run is over (also if it already is).
     pub async fn ended(&self) {
-        // cannot fail: the sender lives as long as `self`
         let _ = self.ended.subscribe().wait_for(|e| *e).await;
     }
 }
@@ -95,7 +92,8 @@ pub fn cli_events(
 }
 
 /// Forwards events to the client and persists the outcome. A completion that races with
-/// a cancel is dropped: cancel never reports done, and the partial text is kept.
+/// a cancel is dropped: cancel never reports done, and the partial text is kept. Returns
+/// whether the turn finished (false: cut off).
 pub async fn drive(
     storage: &Storage,
     thread_id: &str,
@@ -103,7 +101,7 @@ pub async fn drive(
     mut session_saved: bool,
     mut events: mpsc::Receiver<AgentEvent>,
     out: &mpsc::Sender<AgentEvent>,
-) {
+) -> bool {
     let mut text = String::new();
     let mut finished = false;
     // agy repeats a step's usage on each of its updates: written once per change
@@ -143,11 +141,22 @@ pub async fn drive(
             }
             _ => {}
         }
-        let _ = out.send(e).await;
+        forward(ctl, out, e).await;
     }
     if !finished && let Err(err) = persist(storage, thread_id, Role::Assistant, &text) {
         // cancelled (or the source vanished): keep what was streamed so far
-        let _ = out.send(save_failed(&err)).await;
+        forward(ctl, out, save_failed(&err)).await;
+    }
+    finished
+}
+
+/// A client that stopped reading must not hold up a cancelled run: what does not fit into
+/// its queue then is dropped (the text is stored anyway).
+async fn forward(ctl: &RunCtl, out: &mpsc::Sender<AgentEvent>, e: AgentEvent) {
+    tokio::select! {
+        biased;
+        _ = out.send(e) => {}
+        () = ctl.cancelled() => {}
     }
 }
 

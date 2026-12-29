@@ -1,4 +1,4 @@
-use octo_core::providers::ProviderKind;
+use octo_core::providers::{AgentEvent, ProviderKind};
 use octo_core::storage::{Approval, Origin, Role, Space};
 use octo_core::{Config, CoreError, Hub};
 use std::path::{Path, PathBuf};
@@ -245,6 +245,50 @@ mod runs {
             run(&hub, &t.id).await,
             work.canonicalize().unwrap().to_string_lossy()
         );
+    }
+
+    /// The CLI writes the prompt to its session, not the block it was cut off in (#140).
+    #[tokio::test]
+    async fn a_stopped_run_of_an_imported_thread_keeps_its_partial_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(format!("projects/-srv-demo/{S1}.jsonl"));
+        copy_dir(
+            &fixtures().join("claude/projects"),
+            &root.path().join("projects"),
+        );
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("/srv/demo", work.to_str().unwrap())).unwrap();
+        let cli = root.path().join("cli.sh");
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in *--version*) echo "9.9.9 (fake)"; exit 0 ;; esac
+prompt=$(cat)
+printf '{{"type":"user","isSidechain":false,"timestamp":"2026-03-01T11:00:00.000Z","message":{{"role":"user","content":"%s"}}}}\n' "$prompt" >>'{}'
+printf '{{"type":"stream_event","event":{{"delta":{{"type":"text_delta","text":"Half a rep"}}}}}}\n'
+exec sleep 30
+"#,
+            file.display()
+        );
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = Config::new(Some(root.path().join("data")));
+        cfg.claude_bin = cli;
+        cfg.claude_projects_dir = root.path().join("projects");
+        cfg.agy_dir = root.path().join("none");
+        let hub = Hub::new(cfg, "test-node").unwrap();
+        let t = hub.import_session(ProviderKind::Claude, S1).unwrap();
+        let mut rx = hub.send_message(&t.id, "one more", &[]).await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TextDelta { .. }) {}
+        hub.stop(&t.id).await;
+        for _ in 0..2 {
+            let m = texts(&hub.list_messages(&t.id).unwrap());
+            assert_eq!(m.len(), 6, "{m:?}");
+            assert_eq!(m[4], (Role::User, "one more".into()));
+            assert_eq!(m[5], (Role::Assistant, "Half a rep".into()));
+        }
     }
 
     #[tokio::test]

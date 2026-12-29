@@ -413,6 +413,15 @@ impl Storage {
             .flatten())
     }
 
+    /// Marks the message cache as up to date with the source as of `stamp`.
+    pub fn set_sync_stamp(&self, id: &str, stamp: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "UPDATE threads SET sync_stamp=? WHERE id=?",
+            params![stamp, id],
+        )?;
+        Ok(())
+    }
+
     /// Replaces the message cache of a thread with the source's current content.
     pub fn replace_messages(
         &self,
