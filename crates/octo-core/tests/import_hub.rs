@@ -266,8 +266,10 @@ mod runs {
             r#"#!/bin/sh
 case "$*" in *--version*) echo "9.9.9 (fake)"; exit 0 ;; esac
 prompt=$(cat)
-printf '{{"type":"user","isSidechain":false,"timestamp":"2026-03-01T11:00:00.000Z","message":{{"role":"user","content":"%s"}}}}\n' "$prompt" >>'{}'
-printf '{{"type":"stream_event","event":{{"delta":{{"type":"text_delta","text":"Half a rep"}}}}}}\n'
+now=$(date -u +%Y-%m-%dT%H:%M:%S.999Z)
+printf '{{"type":"user","isSidechain":false,"timestamp":"'$now'","message":{{"role":"user","content":"%s"}}}}\n' "$prompt" >>'{0}'
+printf '{{"type":"assistant","isSidechain":false,"timestamp":"'$now'","message":{{"role":"assistant","content":[{{"type":"text","text":"Looking."}},{{"type":"tool_use","name":"Bash","input":{{"command":"ls"}}}}]}}}}\n' >>'{0}'
+printf '{{"type":"stream_event","event":{{"delta":{{"type":"text_delta","text":"Looking.Half a rep"}}}}}}\n'
 exec sleep 30
 "#,
             file.display()
@@ -280,14 +282,20 @@ exec sleep 30
         cfg.agy_dir = root.path().join("none");
         let hub = Hub::new(cfg, "test-node").unwrap();
         let t = hub.import_session(ProviderKind::Claude, S1).unwrap();
+        // the user went on in the terminal meanwhile
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("{\"type\":\"user\",\"isSidechain\":false,\"timestamp\":\"2026-03-01T11:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"elsewhere\"}}\n");
+        std::fs::write(&file, text).unwrap();
         let mut rx = hub.send_message(&t.id, "one more", &[]).await.unwrap();
         while !matches!(rx.recv().await.unwrap(), AgentEvent::TextDelta { .. }) {}
         hub.stop(&t.id).await;
         for _ in 0..2 {
             let m = texts(&hub.list_messages(&t.id).unwrap());
-            assert_eq!(m.len(), 6, "{m:?}");
-            assert_eq!(m[4], (Role::User, "one more".into()));
-            assert_eq!(m[5], (Role::Assistant, "Half a rep".into()));
+            assert_eq!(m.len(), 8, "{m:?}");
+            assert_eq!(m[4], (Role::User, "elsewhere".into()));
+            assert_eq!(m[5], (Role::User, "one more".into()));
+            assert!(m[6].1.contains("> Tool: Bash"), "{m:?}");
+            assert_eq!(m[7], (Role::Assistant, "Half a rep".into()));
         }
     }
 

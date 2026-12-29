@@ -1135,15 +1135,12 @@ impl Hub {
         tokio::spawn(async move {
             let finished = drive(&storage, &id, &ctl, has_session, events, &out).await;
             if let (false, Some((config, kind, ext))) = (finished, source) {
-                // The CLI's session lacks the reply that was cut off: keep the stored one
-                // until the session changes again.
                 let (storage, id) = (storage.clone(), id.clone());
                 let kept = tokio::task::spawn_blocking(move || {
-                    read_source(&config, kind, &ext)
-                        .map_or(Ok(()), |d| storage.set_sync_stamp(&id, &d.session.stamp))
+                    keep_partial(&storage, &config, kind, &id, &ext)
                 });
                 if !matches!(kept.await, Ok(Ok(()))) {
-                    eprintln!("octo: cannot mark an imported thread as read");
+                    eprintln!("octo: cannot keep the partial reply of an imported thread");
                 }
             }
             // release the thread before the client sees the stream end
@@ -1467,6 +1464,24 @@ async fn with_limit(
             break;
         }
     }
+}
+
+/// The CLI's session lacks the end of a reply that was cut off, and the next refresh would
+/// drop it: refreshes now and adds it. It stays until the session changes again.
+fn keep_partial(
+    storage: &Storage,
+    config: &Config,
+    kind: ProviderKind,
+    id: &str,
+    ext: &str,
+) -> rusqlite::Result<()> {
+    let Some(d) = read_source(config, kind, ext) else {
+        return Ok(());
+    };
+    if let Some(all) = import::cutoff::with_partial(&d.messages, &storage.list_messages(id)?) {
+        storage.replace_messages(id, &all, &d.session.stamp, d.session.updated_at)?;
+    }
+    Ok(())
 }
 
 /// The CLI's own copy of a session, unless it can only be read with losses.
