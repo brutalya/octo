@@ -37,9 +37,6 @@ const FOLLOW_EVERY_MS = 2000;
 const RECHECK_MS = 1000;
 /** A stream still open this long after its run ended is dead (lost in the background). */
 const DEAD_STREAM_MS = 1500;
-/** After a stop the device saves the partial reply when the run ends: asked this often, this many times. */
-const SETTLE_EVERY_MS = 250;
-const SETTLE_TRIES = 40;
 /** Abort reason of a stream given up for polling: not a stop by the user. */
 const DETACH = 'detach';
 /** The stream's own end said the tunnel to the device broke (not that the agent failed). */
@@ -58,16 +55,6 @@ const stopping = new WeakSet<AbortController>();
 const watching = new WeakSet<AbortController>();
 /** Threads whose reply was lost to an unreachable device; fetched again on resume. */
 const lost = new Set<string>();
-interface Stopped {
-  /** Which of the thread's prompts the run answers, counted from 1. */
-  turn: number;
-  /** What was streamed here; null if nothing was. */
-  reply: Message | null;
-}
-/** Stopped runs whose partial reply the device may not have stored yet, per thread (#140). */
-const unsettled = new Map<string, Stopped>();
-/** The ones `settle` is asking the device about. */
-const settling = new WeakSet<Stopped>();
 let localId = 0;
 
 function local(
@@ -77,25 +64,6 @@ function local(
   attachments: AttachmentRef[] = [],
 ): Message {
   return { id: `local-${++localId}`, thread_id: threadId, role, content, attachments, created_at: Date.now() };
-}
-
-const promptsIn = (list: Message[]) => list.filter((m) => m.role === 'user').length;
-
-/** The stored history with the partial reply of a stopped run in its place, unless it is stored. */
-function withPartial(threadId: string, stored: Message[]): Message[] {
-  const run = unsettled.get(threadId);
-  if (!run?.reply) return stored;
-  let turn = 0;
-  let end = 0;
-  for (const [i, m] of stored.entries()) {
-    if (m.role === 'user') turn++;
-    if (turn > run.turn) break;
-    if (turn === run.turn) {
-      if (m.role === 'assistant') return stored;
-      end = i + 1;
-    }
-  }
-  return end ? [...stored.slice(0, end), run.reply, ...stored.slice(end)] : stored;
 }
 
 const up = () => document.visibilityState === 'visible' && navigator.onLine !== false;
@@ -183,48 +151,20 @@ export const useChatStore = create<ChatState>((set, get) => {
   const setApprovals = (threadId: string, f: (l: PendingApproval[]) => PendingApproval[]) =>
     set((s) => ({ approvals: { ...s.approvals, [threadId]: f(s.approvals[threadId] ?? []) } }));
 
-  /**
-   * Replace the local-N messages with the persisted ones, keeping a local error the server did not
-   * store and the partial reply of a stopped run it has not stored yet. Returns whether it did.
-   */
+  /** Replace the local-N messages with the persisted ones, keeping a local error the server did not store. */
   const refetch = async (threadId: string, live: () => boolean, failure: Message | null) => {
+    const sends = sendsOf(threadId);
     try {
       const fresh = await api.messages(threadId);
-      if (!live()) return false;
-      const merged = withPartial(threadId, fresh);
-      const lostError = failure && !fresh.some((m) => m.role === 'error' && m.content === failure.content);
-      set((s) => ({ messages: { ...s.messages, [threadId]: lostError ? [...merged, failure] : merged } }));
-      return true;
-    } catch {
-      return false; // keep the local messages
-    }
-  };
-
-  /** After a stop: loads the history once more when the run has ended, its partial reply stored. */
-  const settle = async (threadId: string, live: () => boolean) => {
-    const run = unsettled.get(threadId);
-    if (!run || settling.has(run)) return;
-    settling.add(run);
-    try {
-      for (let i = 0; i < SETTLE_TRIES; i++) {
-        // A send or a followed run shows its own turn and comes back here when it ends.
-        const sends = sendsOf(threadId);
-        const current = () =>
-          live() && unsettled.get(threadId) === run && sends === sendsOf(threadId) && !controllers.has(threadId) && !halts.has(threadId);
-        if (!current()) return;
-        const state = await api.runState(threadId).catch(() => null);
-        if (state && !state.running) {
-          const last = get().messages[threadId]?.at(-1);
-          const failure = last?.role === 'error' && last.id.startsWith('local-') ? last : null;
-          if (await refetch(threadId, current, failure)) {
-            unsettled.delete(threadId);
-            return;
-          }
-        }
-        await new Promise((done) => setTimeout(done, SETTLE_EVERY_MS));
+      // A send started meanwhile shows its turn and reloads the history when it ends.
+      if (live() && sends === sendsOf(threadId)) {
+        const merged =
+          failure && !fresh.some((m) => m.role === 'error' && m.content === failure.content) ? [...fresh, failure] : fresh;
+        set((s) => ({ messages: { ...s.messages, [threadId]: merged } }));
       }
-    } finally {
-      settling.delete(run);
+    } catch {
+      // Keep the local messages; read again on the next resume.
+      if (live()) lost.add(threadId);
     }
   };
 
@@ -290,9 +230,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       const sends = sendsOf(threadId);
       const msgs = await api.messages(threadId);
       // A send started meanwhile shows its turn and reloads the history when it ends.
-      if (gen === nodeGeneration() && sends === sendsOf(threadId)) {
-        set((s) => ({ messages: { ...s.messages, [threadId]: withPartial(threadId, msgs) } }));
-      }
+      if (gen === nodeGeneration() && sends === sendsOf(threadId)) set((s) => ({ messages: { ...s.messages, [threadId]: msgs } }));
     },
 
     send: async (threadId, content, attachments) => {
@@ -309,8 +247,6 @@ export const useChatStore = create<ChatState>((set, get) => {
         stopping.has(ctrl) || halt.signal.aborted || (ctrl.signal.aborted && ctrl.signal.reason !== DETACH);
       const mine = local(threadId, 'user', content, attachments);
       append(threadId, mine);
-      const sends = sendsOf(threadId);
-      const turn = promptsIn(get().messages[threadId] ?? []);
       // An HTTP error instead of a stream: the server stored nothing, the input gets the text back.
       let rejected = false;
       setStreaming(threadId, { text: '', tool: null });
@@ -370,7 +306,7 @@ export const useChatStore = create<ChatState>((set, get) => {
             // The stream is gone, not necessarily the run: it goes on on the device (#113).
             const v = await follow(threadId, halt.signal, live);
             if (v.kind === 'ended') {
-              if (text && !cancelled()) append(threadId, local(threadId, 'assistant', text));
+              if (text) append(threadId, local(threadId, 'assistant', text));
             } else if (v.kind === 'unreachable') {
               lost.add(threadId);
               fail(unreachableText(v.error));
@@ -380,12 +316,9 @@ export const useChatStore = create<ChatState>((set, get) => {
           } else if (sawDone && text) {
             append(threadId, local(threadId, 'assistant', text));
           }
-        }
-        // Stopped before anything came: what an earlier stopped run left still counts.
-        if (live() && cancelled() && (text || !unsettled.has(threadId))) {
-          const reply = text ? local(threadId, 'assistant', text) : null;
-          unsettled.set(threadId, { turn, reply });
-          if (reply) append(threadId, reply);
+        } else if (live() && text) {
+          // Stopped: the text stays on screen until the stored reply is loaded.
+          append(threadId, local(threadId, 'assistant', text));
         }
       } finally {
         if (controllers.get(threadId) === ctrl) controllers.delete(threadId);
@@ -396,9 +329,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         }
       }
       if (!live()) return true;
-      // A send started meanwhile reloads the history when it ends.
-      await refetch(threadId, () => live() && sends === sendsOf(threadId), failure);
-      void settle(threadId, live);
+      await refetch(threadId, live, failure);
       await useThreadsStore.getState().load();
       return !rejected;
     },
@@ -449,10 +380,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         if (live()) setStreaming(threadId, undefined);
       }
       if (!live()) return;
-      if (halt.signal.aborted) unsettled.set(threadId, { turn: promptsIn(get().messages[threadId] ?? []), reply: null });
-      const sends = sendsOf(threadId);
-      await refetch(threadId, () => live() && sends === sendsOf(threadId), failure);
-      void settle(threadId, live);
+      await refetch(threadId, live, failure);
       await useThreadsStore.getState().load();
     },
 
@@ -461,7 +389,6 @@ export const useChatStore = create<ChatState>((set, get) => {
       for (const h of halts.values()) h.abort();
       controllers.clear();
       halts.clear();
-      unsettled.clear();
       lost.clear();
       set({ messages: {}, streaming: {}, approvals: {} });
     },

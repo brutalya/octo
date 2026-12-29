@@ -3,13 +3,14 @@ use crate::registry::{ProcEvent, ProcessRegistry, RunHandle};
 use crate::storage::{Role, Storage};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 /// Cancel switch of one running thread.
 #[derive(Default)]
 pub struct RunCtl {
     cancelled: AtomicBool,
     notify: Notify,
+    ended: watch::Sender<bool>,
 }
 
 impl RunCtl {
@@ -25,6 +26,17 @@ impl RunCtl {
     /// Resolves when cancel was requested (also if it was requested earlier).
     pub async fn cancelled(&self) {
         self.notify.notified().await
+    }
+
+    /// The run is over: its outcome is stored and its thread is free.
+    pub fn end(&self) {
+        self.ended.send_replace(true);
+    }
+
+    /// Resolves once the run is over (also if it already is).
+    pub async fn ended(&self) {
+        // cannot fail: the sender lives as long as `self`
+        let _ = self.ended.subscribe().wait_for(|e| *e).await;
     }
 }
 
