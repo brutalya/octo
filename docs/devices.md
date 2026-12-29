@@ -127,7 +127,9 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 
 ## Adding a device
 
-"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.
+"Add device" offers QR code and SSH. The QR code is the pairing code (relay address and one-time token); "Copy code" gives the same as text for a device without a camera. A new device scans it (phones and tablets; the picture never leaves the device) or takes it pasted, then both users compare the numbers. A device is known by its key: the code of the network it is in already is refused and adds nothing twice.
+
+Planned (#192): the same code also holds the address on the local network, so devices at home connect directly and use the relay elsewhere.
 
 SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). When that device has keys in `~/.ssh`, the form starts on Key with the first of them; the list next to the path has the others. In the desktop app "Choose file" opens the native file dialog for a key of this device (`POST /api/settings/files/pick-key`, local only). A path can always be typed. Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
 
@@ -146,6 +148,6 @@ A server that is no network device is listed in the sidebar as "SSH only", with 
 | | #189 | Web port tabs |
 | 3. Node over SSH | #191 | Install, update, remove the node; headless release binaries |
 | | #114 | Desktop app updater (same "Update to x.y.z" pattern) |
-| 4. Later | #192 | Same Wi-Fi discovery |
+| 4. Same Wi-Fi | #192 | QR code; direct connection on the local network, relay elsewhere |
 
 Prerequisite for correct device lists: #150. Each SSH, pairing or install change goes through `/security-review`.

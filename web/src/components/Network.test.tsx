@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Network } from './Network';
+import { findCode, shownCode } from '../test/qr';
 import { useNodesStore } from '../stores/nodes';
 import { useViewStore } from '../stores/view';
 
@@ -147,7 +148,7 @@ describe('Network: in a network', () => {
     await act(async () => {
       screen.getByRole('button', { name: 'Add device' }).click();
     });
-    expect(await screen.findByText('ws://r/relay#TOK')).toBeInTheDocument();
+    await findCode('ws://r/relay#TOK');
     expect(screen.getByText('5:00')).toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
@@ -293,6 +294,14 @@ describe('Network: in a network', () => {
     expect(writeText).toHaveBeenCalledWith('ws://r/relay#TOK');
   });
 
+  it('without a clipboard Copy code shows the code to select', async () => {
+    vi.stubGlobal('navigator', { ...navigator, clipboard: undefined });
+    render(<Network />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Add device' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Copy code' }));
+    expect(await screen.findByText('ws://r/relay#TOK')).toBeInTheDocument();
+  });
+
   it('when adding a device the host shows whom the new device will meet and how', async () => {
     pending = json({ sas: '123456', peer_name: 'Phone' });
     render(<Network />);
@@ -314,7 +323,7 @@ describe('Network: in a network', () => {
     pairing = { stage: 'inviting', invite: { code: 'ws://r/relay#OLD', expires_at: Math.floor(Date.now() / 1000) + 200 } };
     render(<Network />);
     console.log('[Step 2/2] the code card is back, no new invite was asked for');
-    expect(await screen.findByText('ws://r/relay#OLD')).toBeInTheDocument();
+    await findCode('ws://r/relay#OLD');
     expect(screen.getByText('Waiting for the other device')).toBeInTheDocument();
     expect(calls('POST', '/api/pairing/invite')).toHaveLength(0);
   });
@@ -329,10 +338,10 @@ describe('Network: in a network', () => {
     render(<Network />);
     await loaded();
     await userEvent.click(screen.getByRole('button', { name: 'Add device' }));
-    await screen.findByText('ws://r/relay#TOK');
+    await findCode('ws://r/relay#TOK');
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(calls('POST', '/api/pairing/cancel')).toHaveLength(1);
-    expect(screen.queryByText('ws://r/relay#TOK')).toBeNull();
+    expect(shownCode()).toBeNull();
     expect(screen.getByRole('button', { name: 'Add device' })).toBeInTheDocument();
   });
 

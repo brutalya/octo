@@ -53,7 +53,7 @@ export function Network() {
   const nodes = useNodesStore((s) => s.nodes);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
-  const [way, setWay] = useState<Way>('relay');
+  const [way, setWay] = useState<Way>('code');
 
   const menuRef = useRef<HTMLDivElement>(null);
   /** The device whose row is open. */
@@ -69,7 +69,7 @@ export function Network() {
     onEnd: (failed) => {
       void loadNet();
       void loadSettings();
-      if (!failed && way === 'relay') setAdding(false);
+      if (!failed && way === 'code') setAdding(false);
     },
   });
   const toChoice = () => {
@@ -628,7 +628,7 @@ export function Network() {
             disabled={!named || net.guest}
             aria-describedby={net.guest ? guestNote : undefined}
             onClick={() => {
-              setWay('relay');
+              setWay('code');
               setAdding(true);
             }}
             className="flex h-12 items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40"

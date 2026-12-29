@@ -94,6 +94,15 @@ jobs:
           test "$(grep -cE 'REQUEST_INSTALL_PACKAGES|OpenProvider|octo_open_paths' "$manifest")" = 3 ||
             { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
           echo "--- manifest:"; cat "$manifest"
+      # Scanning the QR code of another device (web/src/components/ScanDialog.tsx); the web view
+      # asks the user. A device without a camera can still install the app.
+      - name: Allow the camera
+        working-directory: crates/octo-desktop
+        run: |
+          manifest=gen/android/app/src/main/AndroidManifest.xml
+          sed -i '0,/<uses-permission/s##<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-permission#' "$manifest"
+          test "$(grep -cE 'permission.CAMERA"|hardware.camera"' "$manifest")" = 2 ||
+            { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
       # Our launcher icon (adaptive, with a themed monochrome layer). The generated launcher icons
       # are removed first so no ic_launcher resource is defined twice (.png next to .webp).
       - name: Use our launcher icon
