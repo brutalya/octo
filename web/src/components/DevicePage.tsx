@@ -11,19 +11,16 @@ import { Spinner } from './Spinner';
 import { StorageCard } from './StorageCard';
 import { NameForm } from './DeviceName';
 import { useChatRow } from './ThreadRow';
-import { Row } from './Card';
+import { Dot, Row } from './Card';
 import { btn, card } from '../lib/cardStyles';
 import { SshAccess } from './SshPage';
+import { ConnectOverRow, OwnWifiRow, WifiRow } from './Wifi';
 import { NodeCard } from './NodeCard';
 import { DeviceTabs } from './DeviceTabs';
 import { WebPorts } from './WebPorts';
 import { formatAddress } from '../lib/sshAddress';
 import { bestWay, signInKey, sshOf, useSshStore, type SshDevice } from '../stores/ssh';
 import type { NodeInfo, RelayStatus, SettingsView } from '../api/types';
-
-function Dot({ on }: { on: boolean }) {
-  return <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${on ? 'bg-emerald-500' : 'bg-slate-300'}`} />;
-}
 
 /** The relay's address, without its key or scheme. */
 function relayHost(url: string): string {
@@ -74,19 +71,27 @@ function Overview({ n, way, own }: { n: NodeInfo; way?: SshDevice; own?: SshDevi
     api.settings().then((s) => live && setSettings(s)).catch(() => {});
     // Unknown: show the storage card; the device refuses what this one may not do.
     api.network().then((v) => live && setGuest(v.guest === true)).catch(() => live && setGuest(false));
-    if (n.is_self) api.relayStatus().then((r) => live && setRelay(r)).catch(() => {});
+    const ask = () => void api.relayStatus().then((r) => live && setRelay(r)).catch(() => {});
+    ask();
+    const tick = setInterval(ask, 5000);
     return () => {
       live = false;
+      clearInterval(tick);
     };
   }, [n.is_self]);
 
   const selfName = settings?.node_name || self?.name || 'this device';
+  const unused = n.link?.over === 'wifi';
+  // Over Wi-Fi the other device says nothing about the relay: this one's own link does.
+  const ownRelay = n.is_self || n.link?.in_use === 'wifi';
   const relayLine = (() => {
-    if (!n.is_self) return n.online ? 'connected' : tried ? 'connecting' : 'offline';
-    if (!relay?.active) return 'not in a network';
+    if (unused) return 'not used';
+    if (!ownRelay) return n.online ? (n.link ? 'connected, in use' : 'connected') : tried ? 'connecting' : 'offline';
+    if (!relay) return '';
+    if (!relay.active) return 'not in a network';
     return relay.online ? 'connected' : (relay.error ?? 'connecting');
   })();
-  const relayOn = n.is_self ? relay?.online === true : n.online;
+  const relayOn = !unused && (ownRelay ? relay?.online === true : n.online);
 
   return (
     <>
@@ -129,15 +134,18 @@ function Overview({ n, way, own }: { n: NodeInfo; way?: SshDevice; own?: SshDevi
       {own && <NodeCard key={`node ${own.key} ${signInKey(own)}`} d={own} member={n} />}
       <section aria-label="Connection" className={card}>
         <h2 className="font-semibold text-slate-800">Connection</h2>
+        {n.link && <ConnectOverRow n={n} link={n.link} />}
+        {n.link && <WifiRow name={n.name} link={n.link} />}
+        {n.is_self && <OwnWifiRow />}
         <Row
           label="Relay"
           action={
-            !n.is_self && !n.online && !tried && (
+            !n.is_self && !n.online && !tried && !unused && (
               <button onClick={() => useNodesStore.getState().reconnect(n.node_id)} className={btn}>Reconnect</button>
             )
           }
         >
-          {tried && !relayOn ? <Spinner /> : <Dot on={relayOn} />}
+          {tried && !relayOn && !unused ? <Spinner /> : <Dot on={relayOn} />}
           <span className="min-w-0 break-words">{relayLine}</span>
         </Row>
         {!n.is_self && <SshAccess n={n} />}

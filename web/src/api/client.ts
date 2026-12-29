@@ -4,6 +4,7 @@ import type {
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
   NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, ServerLook,
+  ConnectOver, LanView,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
 import type { FetchRequest, TransferView } from './transfers';
@@ -344,6 +345,12 @@ export const api = {
   pairingConfirm: async (trustPrivate = false, allowAgents = false): Promise<void> => {
     await request('/pairing/confirm', jsonInit('POST', { trust_private: trustPrivate, allow_agents: allowAgents }), true);
   },
+  /** How this device connects to another one; the choice is this device's own. */
+  setConnectOver: async (id: string, over: ConnectOver): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/connect-over`, jsonInit('PATCH', { over }), true);
+  },
+  /** Direct connections of this device on the local network. */
+  lan: async (): Promise<LanView> => (await request('/lan', undefined, true)).json(),
   setNodeAgents: async (id: string, agents: boolean): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}/agents`, jsonInit('PATCH', { agents }), true);
   },
