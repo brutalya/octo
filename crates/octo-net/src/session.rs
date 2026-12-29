@@ -429,6 +429,38 @@ impl Sessions {
         }
     }
 
+    /// The number of a data frame, which counts the sender's frames of a session from 0.
+    pub fn number(frame: &[u8]) -> Option<u64> {
+        match frame {
+            [WIRE_VERSION, K_DATA, n @ ..] => n.first_chunk().map(|n| u64::from_be_bytes(*n)),
+            _ => None,
+        }
+    }
+
+    /// The number of the next data frame from `peer` when none is lost; `None` without a session.
+    pub fn expects(&self, peer: &NodeId) -> Option<u64> {
+        match self.slots.get(peer) {
+            Some(Slot::Ready(r)) if r.recv.started => Some(r.recv.top + 1),
+            Some(Slot::Ready(_)) => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Whether a data frame is really from `peer` and new; nothing changes in the session.
+    pub fn authentic(&self, peer: &NodeId, frame: &[u8]) -> bool {
+        let (Some(n), Some(Slot::Ready(r))) = (Self::number(frame), self.slots.get(peer)) else {
+            return false;
+        };
+        let ct = frame.get(10..).unwrap_or_default();
+        let mut pl = vec![0; ct.len()];
+        n != u64::MAX && r.recv.check(n) && r.t.read_message(n, ct, &mut pl).is_ok()
+    }
+
+    /// Whether a handshake to `peer` waits for its answer.
+    pub fn is_dialing(&self, peer: &NodeId) -> bool {
+        self.init_pending(peer)
+    }
+
     /// Whether frames from `peer` were lost since the last call. The session itself carries on;
     /// anything built on it that needs every frame (the stream multiplexer) must restart.
     pub fn take_gap(&mut self, peer: &NodeId) -> bool {

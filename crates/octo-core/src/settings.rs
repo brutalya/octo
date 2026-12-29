@@ -22,6 +22,8 @@ pub struct Settings {
     pub private_sync: bool,
     /// Private files may be opened in other apps of this device, which get a decrypted copy.
     pub open_private: bool,
+    /// Direct connections on the local network; `None`: the default of this kind of device.
+    pub lan: Option<bool>,
     /// Octo's files folder (`<picked>/octo`) holding the Public folder; `None`: `<data>/public`.
     /// Changed only through [`crate::Hub::set_files_root`].
     pub files_root: Option<PathBuf>,
@@ -41,6 +43,7 @@ impl Default for Settings {
             public_sync: false,
             private_sync: false,
             open_private: false,
+            lan: None,
             files_root: None,
             pins: Vec::new(),
         }
@@ -63,6 +66,7 @@ impl std::fmt::Debug for Settings {
             .field("public_sync", &self.public_sync)
             .field("private_sync", &self.private_sync)
             .field("open_private", &self.open_private)
+            .field("lan", &self.lan)
             .field("files_root", &self.files_root)
             .field("pins", &self.pins.len())
             .finish()
@@ -96,6 +100,7 @@ pub struct NetSettings {
     pub node_name: Option<String>,
     pub public_sync: bool,
     pub private_sync: bool,
+    pub lan: Option<bool>,
 }
 
 /// Absent field = unchanged. `openrouter_api_key: ""` clears the key.
@@ -124,6 +129,9 @@ pub struct SettingsPatch {
     /// Let other apps of this device open Private files.
     #[ts(optional)]
     pub open_private: Option<bool>,
+    /// Direct connections on the local network.
+    #[ts(optional)]
+    pub lan: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -236,6 +244,7 @@ impl Settings {
             node_name: self.node_name.clone(),
             public_sync: self.public_sync,
             private_sync: self.private_sync,
+            lan: self.lan,
         }
     }
 
@@ -292,6 +301,9 @@ impl Settings {
         }
         if let Some(on) = p.open_private {
             self.open_private = on;
+        }
+        if let Some(on) = p.lan {
+            self.lan = Some(on);
         }
         if let Some(u) = url {
             self.ollama_url = u;

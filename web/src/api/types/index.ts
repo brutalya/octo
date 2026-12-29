@@ -68,3 +68,8 @@ export type { NodeStep } from './NodeStep';
 export type { RunEnd } from './RunEnd';
 export type { ServerLook } from './ServerLook';
 export type { ServerNode } from './ServerNode';
+export type { ConnectOver } from './ConnectOver';
+export type { Carrier } from './Carrier';
+export type { WifiProblem } from './WifiProblem';
+export type { LinkView } from './LinkView';
+export type { LanView } from './LanView';

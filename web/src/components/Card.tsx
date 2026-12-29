@@ -2,6 +2,10 @@ import { useState, type ReactNode } from 'react';
 import { errMsg } from '../lib/format';
 import { btn } from '../lib/cardStyles';
 
+export function Dot({ on }: { on: boolean }) {
+  return <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${on ? 'bg-emerald-500' : 'bg-slate-300'}`} />;
+}
+
 export function Row({ label, children, action }: { label: string; children: ReactNode; action?: ReactNode }) {
   return (
     <div className="flex min-h-9 items-center gap-3">

@@ -8,6 +8,7 @@ edition = "2024"
 web-ui = ["dep:include_dir", "dep:mime_guess"]
 
 [dependencies]
+if-addrs = "0.16"
 include_dir = { version = "0.7", optional = true }
 mime_guess = { version = "2", optional = true }
 anyhow = "1.0.104"

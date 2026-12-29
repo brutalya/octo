@@ -82,7 +82,8 @@ pub(super) async fn liveness(sh: Arc<Shared>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(LinkStatus::online);
+            .is_some_and(LinkStatus::online)
+            || sh.lan.any_up();
         let now = tokio::time::Instant::now();
         let mut wake = now + LIVENESS_EVERY;
         if up {

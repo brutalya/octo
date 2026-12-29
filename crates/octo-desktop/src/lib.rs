@@ -139,8 +139,16 @@ pub async fn start_server_with(
     let hub = Hub::new(config, &node_id)
         .with_context(|| format!("open data in {}", data_dir.display()))?;
     let hub = Arc::new(hub);
-    let node = octo_server::node::Node::start(hub.clone(), &data_dir, Default::default())
-        .context("start node")?;
+    let opts = octo_server::node::NodeOpts {
+        lan: octo_server::node::LanOpts {
+            // A phone connects to the others; nothing connects to it.
+            bind: (!cfg!(target_os = "android")).then_some(octo_server::node::LAN_ADDR),
+            on: true,
+        },
+        ..Default::default()
+    };
+    let node =
+        octo_server::node::Node::start(hub.clone(), &data_dir, opts).context("start node")?;
     let ports = Arc::<octo_server::LocalPorts>::default();
     let app = octo_server::app(
         hub.clone(),

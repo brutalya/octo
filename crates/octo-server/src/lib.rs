@@ -1149,7 +1149,12 @@ fn node_routes(node: Arc<Node>) -> Router {
         )
         .merge(space_routes())
         .route("/nodes/{id}/agents", axum::routing::patch(set_node_agents))
+        .route(
+            "/nodes/{id}/connect-over",
+            axum::routing::patch(set_connect_over),
+        )
         .route("/nodes/{id}/{*rest}", any(forward_to_node))
+        .route("/lan", get(lan_view))
         .route("/relay", get(relay_status))
         .route("/relay/check", post(relay_check))
         .route("/pairing/invite", post(pairing_invite))
@@ -1593,6 +1598,24 @@ async fn set_node_agents(
 ) -> Result<StatusCode, NodeError> {
     n.set_agents(&id, b.agents)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ConnectOverBody {
+    over: octo_core::nodes::ConnectOver,
+}
+
+async fn set_connect_over(
+    State(n): State<Arc<Node>>,
+    Path(id): Path<String>,
+    Json(b): Json<ConnectOverBody>,
+) -> Result<StatusCode, NodeError> {
+    n.connect_over(&id, b.over).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn lan_view(State(n): State<Arc<Node>>) -> impl IntoResponse {
+    Json(n.lan())
 }
 
 async fn remove_node(

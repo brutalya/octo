@@ -42,6 +42,11 @@ struct Args {
     /// Antigravity CLI dir (default: ~/.gemini/antigravity-cli).
     #[arg(long)]
     agy_dir: Option<PathBuf>,
+    /// Connect directly to own devices on the local network, and take their connections here
+    /// (e.g. 0.0.0.0:7879). Only members of the network get an answer. Without it this is off
+    /// until it is turned on in the UI.
+    #[arg(long)]
+    lan_addr: Option<std::net::SocketAddr>,
     /// Run a relay on a SEPARATE listener: only /relay (WebSocket) and /healthz.
     /// The API listener never serves /relay.
     #[arg(long)]
@@ -216,6 +221,14 @@ async fn serve(mut args: Args) -> Result<()> {
         anyhow::bail!("--framed needs --token-file");
     }
     // Everything that can be wrong with the configuration is checked before any port is bound.
+    if args
+        .lan_addr
+        .is_some_and(|a| !octo_server::node::can_listen(&a))
+    {
+        anyhow::bail!(
+            "--lan-addr must be 0.0.0.0 or a private IPv4 address, with port 1024 or higher"
+        );
+    }
     if args.relay_only && args.relay_addr.is_none() {
         anyhow::bail!("--relay-only needs --relay-addr");
     }
@@ -294,7 +307,14 @@ async fn serve(mut args: Args) -> Result<()> {
     let web_built = web.is_some();
     let data_dir = config.data_dir.clone();
     let hub = Arc::new(Hub::new(config, &octo_server::node::node_id(&data_dir)?)?);
-    let node = octo_server::node::Node::start(hub.clone(), &data_dir, Default::default())?;
+    let opts = octo_server::node::NodeOpts {
+        lan: octo_server::node::LanOpts {
+            bind: Some(args.lan_addr.unwrap_or(octo_server::node::LAN_ADDR)),
+            on: args.lan_addr.is_some(),
+        },
+        ..Default::default()
+    };
+    let node = octo_server::node::Node::start(hub.clone(), &data_dir, opts)?;
     let allowed_host = Some(match api_addr.ip() {
         std::net::IpAddr::V6(ip) => format!("[{ip}]"),
         ip => ip.to_string(),

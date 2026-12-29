@@ -3,6 +3,7 @@
 //! talk to it through commands. Tunneled requests are dispatched into the local router in-process.
 mod actor;
 mod files;
+mod lan;
 mod liveness;
 mod master;
 mod pairing_flow;
@@ -15,6 +16,7 @@ mod transfers;
 mod tunnel_client;
 mod tunnel_server;
 
+pub use lan::{LAN_ADDR, LanOpts, can_listen};
 pub use transfers::{FetchRequest, TransferState, TransferView};
 
 use actor::run;
@@ -30,8 +32,9 @@ use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode}
 use octo_core::Hub;
 use octo_core::files::FilesError;
 use octo_core::nodes::{
-    AccessView, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingStage, PairingState,
-    PrivateLevel, RelayCheck, RelayStatus, TrustLevel, distinct_names,
+    AccessView, Carrier, ConnectOver, LanView, LinkView, NetworkView, NodeInfo, PairingInvite,
+    PairingPending, PairingStage, PairingState, PrivateLevel, RelayCheck, RelayStatus, TrustLevel,
+    WifiProblem, distinct_names,
 };
 use octo_core::settings::NetSettings;
 use octo_net::NetError;
@@ -119,6 +122,8 @@ pub struct NodeOpts {
     /// How long a file transfer that was cut waits for the holder to come back and goes on
     /// where it stopped.
     pub resume_wait: Duration,
+    /// Direct connections on the local network.
+    pub lan: LanOpts,
 }
 
 impl Default for NodeOpts {
@@ -133,6 +138,7 @@ impl Default for NodeOpts {
             storage_reserve: octo_core::files::SPACE_MARGIN,
             recover_wait: Duration::from_secs(20),
             resume_wait: Duration::from_secs(5 * 60),
+            lan: LanOpts::default(),
         }
     }
 }
@@ -231,6 +237,8 @@ enum Cmd {
     FilesHint(octo_core::storage::Space),
     /// Tell the online devices with access that what this device stores changed (`store_hint`).
     StoreHint,
+    /// The user chose another way to reach the peer.
+    ConnectOver(NodeId, ConnectOver, oneshot::Sender<std::io::Result<()>>),
     /// The UI is in front again: check the relay link now, reconnect without waiting.
     Wake,
 }
@@ -301,6 +309,8 @@ struct Shared {
     tasks: Mutex<tokio::task::JoinSet<()>>,
     /// Status view of the actor's current relay link (None while no link is kept).
     link: Mutex<Option<LinkStatus>>,
+    /// Direct connections on the local network.
+    lan: lan::State,
     /// File transfers to this device ("Get here", "Move to Private").
     transfers: transfers::Registry,
     /// `keys/master.key`: the master key of Private while this device is in Private.
@@ -368,6 +378,11 @@ impl Shared {
         let mut set = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         while set.try_join_next().is_some() {} // reap finished tasks
         set.spawn(fut)
+    }
+
+    /// A member, or a removed one (which is only told that it is).
+    fn may_dial(&self, id: &NodeId) -> bool {
+        self.membership().session_key(id).is_some()
     }
 
     fn is_member(&self, id: &NodeId) -> bool {
@@ -553,6 +568,7 @@ impl Node {
             .map_err(|e| NetError::Io(std::io::Error::other(e.to_string())))?;
         let stores = storage::Stores::new(data_dir, &key.node_id());
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let lan_opts = opts.lan;
         let sh = Arc::new(Shared {
             key,
             members: RwLock::new(members),
@@ -581,6 +597,7 @@ impl Node {
             tunnels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             link: Mutex::new(None),
+            lan: lan::State::load(data_dir, lan_opts),
             transfers: transfers::Registry::default(),
             master_path: data_dir.join("keys").join("master.key"),
             master_lock: Mutex::new(()),
@@ -635,6 +652,7 @@ impl Node {
             agents: None,
             private: None,
             stores: Some(m.stores_here()),
+            link: None,
         }];
         // Answers from the last ping result (unknown = offline) and probes in the background:
         // the next call sees the outcome. A silent peer never delays the list.
@@ -646,11 +664,12 @@ impl Node {
             .clone();
         for mem in m.members() {
             start_ping(&self.sh, mem.node_id);
+            let online = known.get(&mem.node_id).is_some_and(|p| p.0);
             out.push(NodeInfo {
                 node_id: mem.node_id.to_string(),
                 name: mem.name.clone(),
                 is_self: false,
-                online: known.get(&mem.node_id).is_some_and(|p| p.0),
+                online,
                 // What the member may do here: nothing Private on a guest.
                 trust: Some(match mem.trust() {
                     Trust::Full if !m.is_guest() => TrustLevel::Full,
@@ -666,6 +685,7 @@ impl Node {
                     _ => PrivateLevel::None,
                 }),
                 stores: Some(!m.is_guest() && mem.stores),
+                link: Some(self.sh.lan.link(&mem.node_id, online, self.sh.lan_on())),
             });
         }
         // Two devices with one name stay apart: each such entry gets its short id.
@@ -883,6 +903,25 @@ impl Node {
         }
         g.set_agents(&peer, agents)?;
         Ok(())
+    }
+
+    /// Chooses the way this device reaches a member (local, the member only hears whether it
+    /// may connect directly).
+    pub async fn connect_over(&self, id: &str, over: ConnectOver) -> Result<(), NodeError> {
+        let peer = NodeId::parse(id).map_err(|_| NodeError::UnknownNode)?;
+        if !self.sh.is_member(&peer) {
+            return Err(NodeError::UnknownNode);
+        }
+        let (done, saved) = oneshot::channel();
+        let _ = self.sh.cmd.send(Cmd::ConnectOver(peer, over, done)).await;
+        saved
+            .await
+            .map_err(|_| NodeError::Net(NetError::Closed))?
+            .map_err(|e| NodeError::Net(NetError::Io(e)))
+    }
+
+    pub fn lan(&self) -> LanView {
+        self.sh.lan.view(self.sh.lan_on())
     }
 
     /// Removes a member from the network: it is kept as a tombstone (so it is told when it
