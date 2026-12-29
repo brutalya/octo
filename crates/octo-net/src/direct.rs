@@ -4,8 +4,9 @@
 //! Every message is `length u16 BE || noise bytes`. The handshake is Noise `IK` with the
 //! prologue `"octo-direct-v1" || network_id`; both sides know each other's key from the
 //! membership, so nothing on the wire names a device, and the listening side closes without a
-//! single byte in answer unless the caller proves to be a member. The first transport message
-//! comes from the caller: a recorded handshake alone never brings a link up.
+//! single byte in answer unless the handshake comes from a member's key. The first transport
+//! message comes from the caller: a recorded handshake alone gets an answer nobody but that
+//! member can read, and never brings a link up.
 //! Transport messages: `[0]` keepalive, `[1] || payload` a frame.
 use crate::NOISE_MAX;
 use crate::error::{NetError, Result};
@@ -27,7 +28,7 @@ const T_FRAME: u8 = 1;
 /// A write that takes longer than this ends the link.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Frames waiting to be written.
-const QUEUE: usize = 256;
+const QUEUE: usize = 2048;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -83,6 +84,14 @@ impl DirectLink {
         self.tx.send(payload).await.map_err(|_| NetError::Closed)
     }
 
+    /// Like `send`, but a full queue is an error: the link takes nothing.
+    pub fn try_send(&self, payload: Vec<u8>) -> Result<()> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(NetError::TooLarge);
+        }
+        self.tx.try_send(payload).map_err(|_| NetError::Closed)
+    }
+
     pub fn is_up(&self) -> bool {
         !self.tx.is_closed()
     }
@@ -125,8 +134,22 @@ fn conn(
     })
 }
 
-/// Connects to the device with key `peer` at `addr`; anyone else there cannot answer.
+/// [`begin`], then [`Conn::confirm`].
 pub async fn connect(
+    addr: SocketAddr,
+    key: &NodeKey,
+    peer: &[u8; 32],
+    network_id: &[u8; 32],
+    timing: Timing,
+) -> Result<Conn> {
+    let mut c = begin(addr, key, peer, network_id, timing).await?;
+    c.confirm().await?;
+    Ok(c)
+}
+
+/// Connects to the device with key `peer` at `addr`; anyone else there cannot answer. The
+/// other side takes the connection only once it is confirmed: of several made at once, one is.
+pub async fn begin(
     addr: SocketAddr,
     key: &NodeKey,
     peer: &[u8; 32],
@@ -149,10 +172,7 @@ pub async fn connect(
         write_msg(&mut wr, &buf[..n]).await?;
         let m2 = read_msg(&mut rd).await?;
         hs.read_message(&m2, &mut buf)?;
-        let mut c = conn(NodeId::from_pubkey(peer), rd, wr, hs, timing)?;
-        let ct = lock_link(&c.link).seal(&[T_KEEPALIVE])?;
-        write_msg(&mut c.wr, &ct).await?;
-        Ok(c)
+        conn(NodeId::from_pubkey(peer), rd, wr, hs, timing)
     };
     tokio::time::timeout(timing.handshake, run)
         .await
@@ -204,6 +224,14 @@ pub async fn accept(
 impl Conn {
     pub fn peer(&self) -> NodeId {
         self.peer
+    }
+
+    /// Tells the other side, which waits for it, that this connection is the one to use.
+    pub async fn confirm(&mut self) -> Result<()> {
+        let ct = lock_link(&self.link).seal(&[T_KEEPALIVE])?;
+        tokio::time::timeout(self.timing.handshake, write_msg(&mut self.wr, &ct))
+            .await
+            .map_err(|_| NetError::Timeout)?
     }
 
     /// Runs the link as number `link`; its frames and its end go to `events`.

@@ -221,6 +221,14 @@ async fn serve(mut args: Args) -> Result<()> {
         anyhow::bail!("--framed needs --token-file");
     }
     // Everything that can be wrong with the configuration is checked before any port is bound.
+    if args
+        .lan_addr
+        .is_some_and(|a| !octo_server::node::can_listen(&a))
+    {
+        anyhow::bail!(
+            "--lan-addr must be 0.0.0.0 or a private IPv4 address, with port 1024 or higher"
+        );
+    }
     if args.relay_only && args.relay_addr.is_none() {
         anyhow::bail!("--relay-only needs --relay-addr");
     }

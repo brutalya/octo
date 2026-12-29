@@ -20,6 +20,13 @@ fn opts() -> NodeOpts {
     }
 }
 
+/// Only connects itself: it says 127.0.0.1, where nothing listens.
+fn phone() -> NodeOpts {
+    let mut o = opts();
+    o.lan.bind = Some("127.0.0.2:0".parse().unwrap());
+    o
+}
+
 /// A relay that is off, connections included, once this is dropped.
 struct On(Option<tokio::runtime::Runtime>);
 
@@ -99,8 +106,12 @@ async fn lan(n: &N, on: bool) {
 }
 
 async fn two(url: &str) -> (N, N, String, String) {
+    two_with(url, opts()).await
+}
+
+async fn two_with(url: &str, second: NodeOpts) -> (N, N, String, String) {
     let a = start_with(url, "alpha", opts()).await;
-    let b = start_with(url, "beta", opts()).await;
+    let b = start_with(url, "beta", second).await;
     pair(&a, &b, true).await;
     let (ia, ib) = (a.id().await, b.id().await);
     (a, b, ia, ib)
@@ -190,6 +201,45 @@ async fn wifi_chosen_by_hand_never_falls_back_to_the_relay() {
     works(&a, &ib).await;
 }
 
+/// A phone takes no connections: it has to learn that the computer takes them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_follows_when_the_computer_goes_from_relay_to_wifi_only() {
+    let (url, _rt) = relay().await;
+    let (a, b, ia, ib) = two_with(&url, phone()).await;
+    reaches(&a, &ib, json!("wifi")).await;
+    over(&a, &ib, "relay").await;
+    reaches(&b, &ia, json!("relay")).await;
+    works(&a, &ib).await;
+    over(&a, &ib, "wifi").await;
+    reaches(&a, &ib, json!("wifi")).await;
+    works(&a, &ib).await;
+}
+
+/// Nothing can be told over the relay then: the phone tries where the computer was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_comes_back_to_a_computer_on_wifi_only_that_was_off() {
+    let (url, _rt) = relay().await;
+    let mut pc = opts();
+    // The same port again after off and on, as on a real computer.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    pc.lan.bind = Some(free.local_addr().unwrap());
+    drop(free);
+    let a = start_with(&url, "alpha", pc).await;
+    let b = start_with(&url, "beta", phone()).await;
+    pair(&a, &b, true).await;
+    let ib = b.id().await;
+    reaches(&a, &ib, json!("wifi")).await;
+    over(&a, &ib, "wifi").await;
+    lan(&a, false).await;
+    reaches(&a, &ib, Value::Null).await;
+    lan(&a, true).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let r = b.call("POST", "/api/network/wake", None).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    reaches(&a, &ib, json!("wifi")).await;
+    works(&a, &ib).await;
+}
+
 /// A download that is running when the devices find each other goes on where it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_download_survives_the_change_to_the_direct_way() {
@@ -198,21 +248,72 @@ async fn a_running_download_survives_the_change_to_the_direct_way() {
     lan(&b, false).await;
     reaches(&a, &ib, json!("relay")).await;
     works(&a, &ib).await;
+    download(&a, &b, &ib, async || {
+        lan(&b, true).await;
+        reaches(&a, &ib, json!("wifi")).await;
+    })
+    .await;
+}
+
+/// Reads a big file from `b` and calls `then` once a part of it is here.
+async fn download(a: &N, b: &N, ib: &str, then: impl AsyncFnOnce()) {
     let data: Vec<u8> = (0..12_000_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(b.hub.files().public_dir().join("big.bin"), &data).unwrap();
     let uri = format!("/api/nodes/{ib}/files/public/content?path=big.bin");
     let mut body = a.call("GET", &uri, None).await.into_body();
-    let mut got = Vec::new();
-    let mut moved = false;
+    let (mut got, mut then) = (Vec::new(), Some(then));
     while let Some(f) = body.frame().await {
         got.extend_from_slice(&f.expect("the download goes on").into_data().unwrap());
-        if !moved && got.len() > 1_000_000 {
-            moved = true;
-            lan(&b, true).await;
-            reaches(&a, &ib, json!("wifi")).await;
+        if got.len() > 1_000_000
+            && let Some(then) = then.take()
+        {
+            then().await;
         }
     }
-    assert!(moved && got == data, "{} of {}", got.len(), data.len());
+    assert!(
+        then.is_none() && got == data,
+        "{} of {}",
+        got.len(),
+        data.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_choice_that_keeps_the_way_interrupts_nothing() {
+    let (url, _rt) = relay().await;
+    let (a, b, _, ib) = two(&url).await;
+    reaches(&a, &ib, json!("wifi")).await;
+    works(&a, &ib).await;
+    download(&a, &b, &ib, async || {
+        over(&a, &ib, "wifi").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        over(&a, &ib, "auto").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+}
+
+/// It does not use the relay for the one that removed it, and was away then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_device_on_wifi_only_learns_it_directly() {
+    let (url, _rt) = relay().await;
+    let (a, b, ia, ib) = two(&url).await;
+    reaches(&b, &ia, json!("wifi")).await;
+    over(&b, &ia, "wifi").await;
+    lan(&b, false).await;
+    reaches(&b, &ia, Value::Null).await;
+    let r = a.call("DELETE", &format!("/api/nodes/{ib}"), None).await;
+    assert!(r.status().is_success());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!node(&b, &ia).await.is_null(), "not told yet");
+    lan(&b, true).await;
+    for _ in 0..200 {
+        if node(&b, &ia).await.is_null() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it was never told");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

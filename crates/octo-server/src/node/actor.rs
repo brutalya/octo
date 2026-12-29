@@ -17,14 +17,13 @@ const NETS_EVERY: Duration = Duration::from_secs(5);
 /// First and longest wait between two tries to connect directly.
 const DIRECT_RETRY: Duration = Duration::from_secs(2);
 const DIRECT_RETRY_MAX: Duration = Duration::from_secs(60);
-/// A direct link that takes no frame for this long is given up (the relay takes over).
-const DIRECT_STALL: Duration = Duration::from_secs(3);
 /// A peer that dials through the relay although a direct link is up lost its end of it, unless
 /// the link is this young (the dial was on its way before).
 const DIRECT_YOUNG: Duration = Duration::from_secs(5);
 /// How long frames that overtook others on a faster way wait for those, and how many.
 const HOLD: Duration = Duration::from_secs(3);
 const MAX_HELD: usize = 4096;
+const MAX_HELD_BYTES: usize = 32 << 20;
 const PLAIN_MUX: u8 = 0;
 const PLAIN_CTL: u8 = 1;
 
@@ -54,6 +53,7 @@ struct Direct {
 /// last over the old one may still be under way.
 struct Held {
     frames: BTreeMap<u64, (Via, Vec<u8>)>,
+    bytes: usize,
     since: Instant,
 }
 
@@ -138,6 +138,11 @@ struct Actor {
     nets_at: Instant,
     /// The way the last frame of the session came.
     last_via: HashMap<NodeId, Via>,
+    /// Set while this device is told over the relay where to connect, though the user just chose
+    /// Wi-Fi only for it.
+    last_word: Option<NodeId>,
+    /// Peers whose direct link failed while sending: connected again within a second.
+    lost: Vec<NodeId>,
     held: HashMap<NodeId, Held>,
 }
 
@@ -183,6 +188,8 @@ pub(super) async fn run(sh: Arc<Shared>, sessions: Sessions, mut cmd_rx: mpsc::R
         nets,
         nets_at: Instant::now(),
         last_via: HashMap::new(),
+        last_word: None,
+        lost: Vec::new(),
         held: HashMap::new(),
     };
     a.reconfigure();
@@ -251,7 +258,7 @@ impl Actor {
             .relay_url
             .filter(|_| !m.members().is_empty() || !m.removed().is_empty())
             .map(|u| (u, m.network_id()));
-        self.listen(m.members().is_empty());
+        self.listen(m.members().is_empty() && m.removed().is_empty());
         if want == self.current {
             return;
         }
@@ -289,13 +296,14 @@ impl Actor {
     /// chose Wi-Fi only.
     async fn send(&mut self, to: NodeId, frame: Vec<u8>) {
         if let Some(d) = self.direct.get(&to) {
-            let sent = tokio::time::timeout(DIRECT_STALL, d.link.send(frame)).await;
-            if !matches!(sent, Ok(Ok(()))) {
+            // Never waits: one device with bad Wi-Fi must not hold up the others.
+            if d.link.try_send(frame).is_err() {
                 self.lose_direct(&to);
+                self.lost.push(to);
             }
             return;
         }
-        if self.sh.lan.over(&to) == ConnectOver::Wifi {
+        if self.sh.lan.over(&to) == ConnectOver::Wifi && self.last_word != Some(to) {
             return;
         }
         if let Some(r) = &self.relay {
@@ -354,7 +362,15 @@ impl Actor {
                 self.look_at_nets().await;
                 self.tend_direct().await;
             }
-            Cmd::ConnectOver(peer) => self.on_connect_over(peer).await,
+            // Saved here: a frame encrypted before and dropped after would be a lost one.
+            Cmd::ConnectOver(peer, over, done) => {
+                let saved = self.sh.lan.set_over(peer, over);
+                let ok = saved.is_ok();
+                let _ = done.send(saved);
+                if ok {
+                    self.on_connect_over(peer).await;
+                }
+            }
             Cmd::Reset(peer, link) => {
                 if let (Some(l), Some(p)) = (&link, self.peers.get(&peer))
                     && !p.link.same_channel(l)
@@ -500,19 +516,20 @@ impl Actor {
     }
 
     async fn on_frame(&mut self, via: Via, from: NodeId, payload: Vec<u8>) {
-        if via == Via::Relay {
-            if self.sh.lan.over(&from) == ConnectOver::Wifi {
-                return; // the user chose not to use the relay for this device
-            }
-            let old = |d: &Direct| d.since.elapsed() > DIRECT_YOUNG;
-            if Sessions::is_dial(&payload) && self.direct.get(&from).is_some_and(old) {
-                self.forget_direct(&from);
-            }
+        if via == Via::Relay && self.sh.lan.over(&from) == ConnectOver::Wifi {
+            return; // the user chose not to use the relay for this device
         }
         let Some(payload) = self.hold(via, from, payload) else {
             return;
         };
+        let before = self.sessions.expects(&from);
         self.take_frame(via, from, payload).await;
+        // What is waited for still comes in: a slow relay takes its time.
+        if let Some(h) = self.held.get_mut(&from)
+            && self.sessions.expects(&from) != before
+        {
+            h.since = Instant::now();
+        }
         while let Some((via, payload)) = self.next_held(&from) {
             self.take_frame(via, from, payload).await;
         }
@@ -534,12 +551,19 @@ impl Actor {
         if !early {
             return Some(payload);
         }
+        // The number is readable for everybody on the way: a forged frame is not kept. During
+        // a handshake there is no key yet, but only the peer itself can send over a direct link.
+        if self.sessions.is_established(&from) && !self.sessions.authentic(&from, &payload) {
+            return None;
+        }
         let h = self.held.entry(from).or_insert_with(|| Held {
             frames: BTreeMap::new(),
+            bytes: 0,
             since: Instant::now(),
         });
+        h.bytes += payload.len();
         h.frames.insert(n, (via, payload));
-        if h.frames.len() > MAX_HELD {
+        if h.frames.len() > MAX_HELD || h.bytes > MAX_HELD_BYTES {
             eprintln!("octo: too many frames of a peer are out of order, resetting its session");
             self.drop_peer(&from);
         }
@@ -555,6 +579,7 @@ impl Actor {
             return None;
         }
         let frame = first.remove();
+        h.bytes = h.bytes.saturating_sub(frame.1.len());
         if h.frames.is_empty() {
             self.held.remove(from);
         } else {
@@ -586,7 +611,7 @@ impl Actor {
                 payload,
             } => {
                 // Also from a link that was replaced: what it still brings was sent before.
-                if self.sh.is_member(&from) && self.sh.lan.over(&from) != ConnectOver::Relay {
+                if self.sh.may_dial(&from) && self.sh.lan.over(&from) != ConnectOver::Relay {
                     self.on_frame(Via::Direct(link), from, payload).await;
                 }
             }
@@ -615,7 +640,7 @@ impl Actor {
             self.dialling.remove(&peer);
         }
         let may = self.sh.lan_on() && self.sh.lan.over(&peer) != ConnectOver::Relay;
-        if !may || !self.sh.is_member(&peer) {
+        if !may || !self.sh.may_dial(&peer) {
             return;
         }
         // Both devices may connect at the same time: each keeps the one the smaller id made.
@@ -634,7 +659,6 @@ impl Actor {
             since: Instant::now(),
         };
         self.direct.insert(peer, direct);
-        self.retry.remove(&peer);
         self.sh.lan.set_up(peer, true);
         // A session through the relay goes on over the direct link.
         if !self.sessions.is_established(&peer) {
@@ -662,8 +686,11 @@ impl Actor {
     }
 
     async fn on_connect_over(&mut self, peer: NodeId) {
-        // Whether it may connect directly, over the way it is still reached by.
+        // Whether it may connect directly, over the way it is still reached by: with Wi-Fi only
+        // this is the last thing the relay carries, as a phone cannot be connected to.
+        self.last_word = Some(peer);
         self.tell_lan(peer).await;
+        self.last_word = None;
         self.retry.remove(&peer);
         match self.sh.lan.over(&peer) {
             ConnectOver::Relay => self.forget_direct(&peer),
@@ -671,7 +698,11 @@ impl Actor {
             _ => {}
         }
         self.tend_direct().await;
-        self.reconnect(peer).await;
+        if self.sessions.is_established(&peer) {
+            start_ping(&self.sh, peer); // nothing changed for what is running
+        } else {
+            self.reconnect(peer).await;
+        }
     }
 
     async fn tell_lan(&mut self, peer: NodeId) {
@@ -722,18 +753,35 @@ impl Actor {
         self.sh.lan.keep(|p| m.get(p).is_some());
         let gone: Vec<NodeId> = self
             .direct
-            .keys()
-            .filter(|p| !on || m.get(p).is_none())
-            .copied()
+            .iter()
+            // A removed member gets a moment to be told.
+            .filter(|(p, d)| !on || m.get(p).is_none() && d.since.elapsed() > DIRECT_YOUNG)
+            .map(|(p, _)| *p)
             .collect();
         for p in gone {
             self.forget_direct(&p);
         }
+        for p in std::mem::take(&mut self.lost) {
+            self.reconnect(p).await;
+        }
         if !on {
             return;
         }
+        // A link that comes up and breaks at once does not start the waiting time over.
+        for (p, d) in &self.direct {
+            if d.since.elapsed() > DIRECT_YOUNG {
+                self.retry.remove(p);
+            }
+        }
         if self.nets_at.elapsed() > NETS_EVERY {
             self.look_at_nets().await;
+            // The address to listen on may have come only now.
+            if self.listener.is_none() {
+                self.listen(m.members().is_empty() && m.removed().is_empty());
+                if self.listener.is_some() {
+                    self.tell_lan_all().await;
+                }
+            }
         }
         for x in m.members() {
             let p = x.node_id;
@@ -748,10 +796,11 @@ impl Actor {
             match self.sh.lan.targets(&p, &self.nets) {
                 Err(why) => self.sh.lan.problem(p, why),
                 Ok(to) => {
-                    let wait = self
-                        .retry
-                        .get(&p)
-                        .map_or(DIRECT_RETRY, |r| (r.wait * 2).min(DIRECT_RETRY_MAX));
+                    let wait = match self.retry.get(&p) {
+                        _ if self.sh.lan.is_off(&p) => DIRECT_RETRY_MAX,
+                        Some(r) => (r.wait * 2).min(DIRECT_RETRY_MAX),
+                        None => DIRECT_RETRY,
+                    };
                     let at = Instant::now() + wait;
                     self.retry.insert(p, Retry { at, wait });
                     self.dialling.insert(p);
@@ -770,6 +819,12 @@ impl Actor {
         };
         match handled {
             Ok(Handled::Reply(f)) => {
+                // The device itself (a stranger's frame is refused above) starts over through
+                // the relay: it no longer has the direct link.
+                let old = |d: &Direct| d.since.elapsed() > DIRECT_YOUNG;
+                if via == Via::Relay && self.direct.get(&from).is_some_and(old) {
+                    self.forget_direct(&from);
+                }
                 self.held.remove(&from); // of the session before
                 self.last_via.insert(from, via);
                 self.reply(via, from, f).await;
@@ -777,6 +832,13 @@ impl Actor {
             }
             Ok(Handled::Established) => {
                 self.last_via.insert(from, via);
+                // Some of what waited for this may be of the session before.
+                if let Some(h) = self.held.get_mut(&from) {
+                    h.frames.retain(|_, f| self.sessions.authentic(&from, &f.1));
+                    h.bytes = h.frames.values().map(|f| f.1.len()).sum();
+                    h.since = Instant::now();
+                }
+                self.held.retain(|_, h| !h.frames.is_empty());
                 self.open_peer(from).await;
             }
             // Frames lost on the way (a relay that refused one as busy) leave holes in the
@@ -845,7 +907,12 @@ impl Actor {
             Some("store_hint") => self.sh.stores.wake.notify_one(),
             Some("lan") => {
                 if self.sh.lan.told(from, bytes) {
-                    self.retry.remove(&from); // tried within a second
+                    if self.sh.lan.is_off(&from) {
+                        let (at, wait) = (Instant::now() + DIRECT_RETRY_MAX, DIRECT_RETRY_MAX);
+                        self.retry.insert(from, Retry { at, wait });
+                    } else {
+                        self.retry.remove(&from); // tried within a second
+                    }
                 }
             }
             Some("master_key") => self.sh.on_master_message(&from, bytes),

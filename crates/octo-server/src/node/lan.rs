@@ -12,7 +12,10 @@ const MAX_ADDRS: usize = 8;
 /// Incoming connections that have not proven to be a member yet.
 const MAX_PENDING: usize = 32;
 /// Interfaces of containers and virtual machines: no other device is there.
-const VIRTUAL: [&str; 6] = ["docker", "br-", "veth", "virbr", "vmnet", "vboxnet"];
+const VIRTUAL: [&str; 12] = [
+    "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "podman", "cni", "lxcbr", "lxdbr",
+    "flannel", "cali",
+];
 
 /// Where a computer takes direct connections: every network it is in, though only callers with
 /// an address of a local network are let in.
@@ -35,6 +38,15 @@ struct Saved {
     told: bool,
     port: Option<u16>,
     addrs: Vec<Ipv4Addr>,
+    /// Where it took connections before it said that it does not (`port` is `None` then).
+    last_port: Option<u16>,
+}
+
+impl Saved {
+    /// It said that it takes no direct connections from this device.
+    fn off(&self) -> bool {
+        self.told && self.port.is_none()
+    }
 }
 
 /// What a device tells the others about itself (`{"t": "lan", ...}` over a session).
@@ -161,10 +173,19 @@ impl State {
         let port = t.port.filter(|p| *p >= 1024);
         let mut g = self.lock();
         let s = g.peers.entry(peer).or_default();
-        if s.told && s.port == port && s.addrs == addrs {
-            return false;
+        if port.is_none() {
+            if s.off() {
+                return false;
+            }
+            // Its address stays: with Wi-Fi only on its side it has no other way to say that
+            // it takes connections again.
+            (s.told, s.last_port, s.port) = (true, s.port, None);
+        } else {
+            if s.port == port && s.addrs == addrs {
+                return false;
+            }
+            (s.told, s.port, s.addrs) = (true, port, addrs);
         }
-        (s.told, s.port, s.addrs) = (true, port, addrs);
         if let Err(e) = self.save(&g) {
             eprintln!("octo: saving lan.json failed: {e}");
         }
@@ -195,7 +216,8 @@ impl State {
         if !s.told {
             return Err(WifiProblem::Unknown);
         }
-        let Some(port) = s.port else {
+        // One that takes no connections is still tried where it was, rarely (`is_off`).
+        let Some(port) = s.port.or(s.last_port) else {
             return Err(WifiProblem::OffThere);
         };
         let near: Vec<SocketAddr> = s
@@ -209,6 +231,11 @@ impl State {
             true => Err(WifiProblem::Elsewhere),
             false => Ok(near),
         }
+    }
+
+    /// Whether `peer` said that it takes no direct connections from this device.
+    pub(super) fn is_off(&self, peer: &NodeId) -> bool {
+        self.lock().peers.get(peer).is_some_and(Saved::off)
     }
 
     pub(super) fn problem(&self, peer: NodeId, p: WifiProblem) {
@@ -240,6 +267,7 @@ impl State {
             wifi_problem: match (wifi, on) {
                 (true, _) => None,
                 (_, false) => Some(WifiProblem::OffHere),
+                _ if s.off() => Some(WifiProblem::OffThere),
                 _ => g.problems.get(peer).copied(),
             },
             address: s.addrs.first().map(Ipv4Addr::to_string),
@@ -276,8 +304,11 @@ impl State {
                 Some(sh.spawn(take(sh.clone(), l, up)))
             }
             Err(e) => {
-                eprintln!("octo: cannot take connections on the local network: {e}");
-                (g.port, g.error) = (None, Some(e.to_string()));
+                let said = Some(e.to_string());
+                if g.error != said {
+                    eprintln!("octo: cannot take connections on the local network: {e}");
+                }
+                (g.port, g.error) = (None, said);
                 None
             }
         }
@@ -323,9 +354,9 @@ async fn take(sh: Arc<Shared>, l: tokio::net::TcpListener, up: mpsc::Sender<Dial
             let _slot = slot;
             let network = sh2.membership().network_id();
             let known = |k: &[u8; 32]| {
-                let m = sh2.membership();
-                m.get(&NodeId::from_pubkey(k))
-                    .is_some_and(|x| x.pubkey == *k)
+                let (m, id) = (sh2.membership(), NodeId::from_pubkey(k));
+                // Also a removed one: it is told so, and nothing else.
+                m.session_key(&id).as_ref() == Some(k) && sh2.lan.over(&id) != ConnectOver::Relay
             };
             if let Ok(c) = direct::accept(s, &sh2.key, &network, known, Timing::default()).await {
                 let _ = up.send(Dialled::Up(c, false)).await;
@@ -349,13 +380,15 @@ pub(super) async fn dial(
     if let Some(key) = key {
         for a in to {
             let own = sh.key.clone();
-            tries.spawn(async move {
-                direct::connect(a, &own, &key, &network, Timing::default()).await
-            });
+            tries.spawn(
+                async move { direct::begin(a, &own, &key, &network, Timing::default()).await },
+            );
         }
     }
     while let Some(r) = tries.join_next().await {
-        if let Ok(Ok(c)) = r {
+        if let Ok(Ok(mut c)) = r
+            && c.confirm().await.is_ok()
+        {
             let _ = up.send(Dialled::Up(c, true)).await;
             return;
         }
@@ -379,7 +412,9 @@ impl Nets {
             })
             .filter(|(ip, _)| st.usable(*ip))
             .collect();
-        v.sort();
+        // The network this device uses first of all: only so many addresses are told.
+        let main = main_address();
+        v.sort_by_key(|(ip, mask)| (Some(*ip) != main, *ip, *mask));
         Self(v)
     }
 
@@ -390,6 +425,25 @@ impl Nets {
     fn near(&self, a: Ipv4Addr) -> bool {
         self.0.iter().any(|(ip, mask)| *ip & *mask == a & *mask)
     }
+}
+
+/// The address this device goes out with. Nothing is sent: only the route is looked up.
+fn main_address() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// Whether other devices can use `a` as the address direct connections are taken at.
+pub fn can_listen(a: &SocketAddr) -> bool {
+    let ip = match a.ip() {
+        IpAddr::V4(ip) => ip.is_unspecified() || ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(_) => false,
+    };
+    ip && !(1..1024).contains(&a.port())
 }
 
 #[cfg(test)]
@@ -429,10 +483,45 @@ mod tests {
         let again = State::load(dir.path(), st.opts);
         assert_eq!(again.over(&p), ConnectOver::Wifi);
         assert_eq!(again.targets(&p, &nets).unwrap().len(), 2);
-        assert!(st.told(p, br#"{"t":"lan","port":22,"addrs":["192.168.1.20"]}"#));
-        assert_eq!(st.targets(&p, &nets), Err(WifiProblem::OffThere));
+        // Low ports are other services: never dialled, whoever asks.
+        let q = id();
+        assert!(st.told(q, br#"{"t":"lan","port":22,"addrs":["192.168.1.20"]}"#));
+        assert_eq!(st.targets(&q, &nets), Err(WifiProblem::OffThere));
         st.keep(|_| false);
         assert_eq!(st.targets(&p, &nets), Err(WifiProblem::Unknown));
+    }
+
+    #[test]
+    fn a_device_that_is_off_is_remembered_where_it_was() {
+        let (st, _d) = state("0.0.0.0:0");
+        let p = id();
+        let nets = Nets(vec![([192, 168, 1, 5].into(), [255, 255, 255, 0].into())]);
+        st.told(p, br#"{"t":"lan","port":7879,"addrs":["192.168.1.20"]}"#);
+        let off = br#"{"t":"lan","port":null,"addrs":[]}"#;
+        assert!(st.told(p, off) && !st.told(p, off) && st.is_off(&p));
+        st.problem(p, WifiProblem::NoAnswer);
+        let why = st.link(&p, false, true).wifi_problem;
+        assert_eq!(why, Some(WifiProblem::OffThere));
+        assert_eq!(
+            st.targets(&p, &nets).unwrap(),
+            ["192.168.1.20:7879".parse().unwrap()]
+        );
+        assert!(st.told(p, br#"{"t":"lan","port":7880,"addrs":["192.168.1.20"]}"#));
+        assert!(!st.is_off(&p));
+    }
+
+    #[test]
+    fn only_addresses_other_devices_accept_can_be_listened_on() {
+        for (a, ok) in [
+            ("0.0.0.0:7879", true),
+            ("127.0.0.1:0", true),
+            ("192.168.1.5:7879", true),
+            ("0.0.0.0:443", false),
+            ("100.101.1.2:7879", false),
+            ("[::]:7879", false),
+        ] {
+            assert_eq!(can_listen(&a.parse().unwrap()), ok, "{a}");
+        }
     }
 
     #[test]

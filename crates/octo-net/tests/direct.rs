@@ -1,5 +1,5 @@
 //! Direct links between two devices over TCP on loopback.
-use octo_net::direct::{DirectEvent, Timing, accept, connect};
+use octo_net::direct::{DirectEvent, Timing, accept, begin, connect};
 use octo_net::identity::{NodeId, NodeKey};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -126,6 +126,21 @@ async fn another_device_at_the_address_or_another_network_is_refused() {
         assert!(connect(addr, &a, &b.public(), &NET, quick()).await.is_err());
         assert!(server.await.unwrap().is_err());
     }
+}
+
+/// A device with two addresses is tried at both: only the connection that is used counts.
+#[tokio::test]
+async fn a_connection_that_is_not_confirmed_is_never_taken() {
+    let (a, b) = (NodeKey::generate(), NodeKey::generate());
+    let (l, addr) = listener().await;
+    let (known, b2) = (a.public(), b.clone());
+    let server = tokio::spawn(async move {
+        let (s, _) = l.accept().await.unwrap();
+        accept(s, &b2, &NET, |k| *k == known, quick()).await
+    });
+    let c = begin(addr, &a, &b.public(), &NET, quick()).await.unwrap();
+    drop(c);
+    assert!(server.await.unwrap().is_err());
 }
 
 /// A recorded first message proves nothing: no link comes up from it.

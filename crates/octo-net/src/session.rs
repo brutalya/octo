@@ -437,11 +437,6 @@ impl Sessions {
         }
     }
 
-    /// True for the message that asks for a new session.
-    pub fn is_dial(frame: &[u8]) -> bool {
-        matches!(frame, [WIRE_VERSION, K_HS1, ..])
-    }
-
     /// The number of the next data frame from `peer` when none is lost; `None` without a session.
     pub fn expects(&self, peer: &NodeId) -> Option<u64> {
         match self.slots.get(peer) {
@@ -449,6 +444,16 @@ impl Sessions {
             Some(Slot::Ready(_)) => Some(0),
             _ => None,
         }
+    }
+
+    /// Whether a data frame is really from `peer` and new; nothing changes in the session.
+    pub fn authentic(&self, peer: &NodeId, frame: &[u8]) -> bool {
+        let (Some(n), Some(Slot::Ready(r))) = (Self::number(frame), self.slots.get(peer)) else {
+            return false;
+        };
+        let ct = frame.get(10..).unwrap_or_default();
+        let mut pl = vec![0; ct.len()];
+        n != u64::MAX && r.recv.check(n) && r.t.read_message(n, ct, &mut pl).is_ok()
     }
 
     /// Whether a handshake to `peer` waits for its answer.

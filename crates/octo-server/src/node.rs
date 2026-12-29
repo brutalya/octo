@@ -16,7 +16,7 @@ mod transfers;
 mod tunnel_client;
 mod tunnel_server;
 
-pub use lan::{LAN_ADDR, LanOpts};
+pub use lan::{LAN_ADDR, LanOpts, can_listen};
 pub use transfers::{FetchRequest, TransferState, TransferView};
 
 use actor::run;
@@ -238,7 +238,7 @@ enum Cmd {
     /// Tell the online devices with access that what this device stores changed (`store_hint`).
     StoreHint,
     /// The user chose another way to reach the peer.
-    ConnectOver(NodeId),
+    ConnectOver(NodeId, ConnectOver, oneshot::Sender<std::io::Result<()>>),
     /// The UI is in front again: check the relay link now, reconnect without waiting.
     Wake,
 }
@@ -378,6 +378,11 @@ impl Shared {
         let mut set = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         while set.try_join_next().is_some() {} // reap finished tasks
         set.spawn(fut)
+    }
+
+    /// A member, or a removed one (which is only told that it is).
+    fn may_dial(&self, id: &NodeId) -> bool {
+        self.membership().session_key(id).is_some()
     }
 
     fn is_member(&self, id: &NodeId) -> bool {
@@ -907,12 +912,12 @@ impl Node {
         if !self.sh.is_member(&peer) {
             return Err(NodeError::UnknownNode);
         }
-        self.sh
-            .lan
-            .set_over(peer, over)
-            .map_err(|e| NodeError::Net(NetError::Io(e)))?;
-        let _ = self.sh.cmd.send(Cmd::ConnectOver(peer)).await;
-        Ok(())
+        let (done, saved) = oneshot::channel();
+        let _ = self.sh.cmd.send(Cmd::ConnectOver(peer, over, done)).await;
+        saved
+            .await
+            .map_err(|_| NodeError::Net(NetError::Closed))?
+            .map_err(|e| NodeError::Net(NetError::Io(e)))
     }
 
     pub fn lan(&self) -> LanView {

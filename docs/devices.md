@@ -138,11 +138,11 @@ A server that is no network device is listed in the sidebar as "SSH only", with 
 Devices on the same local network connect to each other over TCP and use the relay elsewhere. The session between them stays the same one: only the way its encrypted frames take changes.
 
 - A computer listens on port 7879 (another free one when it is taken) while it is in a network with other devices; a phone only connects. A headless node does neither unless started with `--lan-addr` or turned on.
-- Only callers with a private IPv4 address are let in, and only members get an answer: Noise `IK`, prologue `octo-direct-v1` and the network id. Anyone else sees the connection close without a byte.
+- Only callers with a private IPv4 address are let in, and only members get an answer: Noise `IK`, prologue `octo-direct-v1` and the network id. Anyone else sees the connection close without a byte; a recorded handshake of a member brings no link up.
 - Devices tell each other port and addresses over the session (`{"t": "lan", port, addrs}`), so they meet once through the relay first. The addresses are kept in `<data>/lan.json`. After a new address is assigned while the relay cannot be reached, the devices do not find each other until the relay works again.
-- Only private addresses are ever tried, and in automatic mode only those of a network this device is in. Tries are 2 to 60 s apart, and at once when the app is back in front or the network changes.
+- Only private addresses are ever tried, and in automatic mode only those of a network this device is in. A device that said it takes no connections is still tried at its last address once a minute. Tries are 2 to 60 s apart, and at once when the app is back in front or the network changes.
 - Going over to the direct way interrupts nothing: frames that overtake others are put in order. When it breaks (nothing heard for 7 s) the session starts over through the relay, as after any lost link.
-- The way can be chosen per device: automatic, Wi-Fi only or relay only. The choice is this device's own. With "relay only" the other device follows, as it gets no direct connection; with "Wi-Fi only" the relay is never used for that device, so it is offline when the direct way does not work. One device on "Wi-Fi only" and the other on "relay only" do not reach each other.
+- The way can be chosen per device: automatic, Wi-Fi only or relay only. The choice is this device's own. With "relay only" the other device follows, as it gets no direct connection; with "Wi-Fi only" the relay is not used for that device after one last encrypted message with this device's address, so it is offline when the direct way does not work. One device on "Wi-Fi only" and the other on "relay only" do not reach each other.
 
 | Route (local only) | |
 |---|---|
