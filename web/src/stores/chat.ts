@@ -37,6 +37,9 @@ const FOLLOW_EVERY_MS = 2000;
 const RECHECK_MS = 1000;
 /** A stream still open this long after its run ended is dead (lost in the background). */
 const DEAD_STREAM_MS = 1500;
+/** After a stop the device saves the partial reply when the run ends: asked this often, this many times. */
+const SETTLE_EVERY_MS = 250;
+const SETTLE_TRIES = 40;
 /** Abort reason of a stream given up for polling: not a stop by the user. */
 const DETACH = 'detach';
 /** The stream's own end said the tunnel to the device broke (not that the agent failed). */
@@ -151,17 +154,33 @@ export const useChatStore = create<ChatState>((set, get) => {
   const setApprovals = (threadId: string, f: (l: PendingApproval[]) => PendingApproval[]) =>
     set((s) => ({ approvals: { ...s.approvals, [threadId]: f(s.approvals[threadId] ?? []) } }));
 
-  /** Replace the local-N messages with the persisted ones, keeping a local error the server did not store. */
-  const refetch = async (threadId: string, live: () => boolean, failure: Message | null) => {
+  /**
+   * Replace the local-N messages with the persisted ones, keeping a local error the server did not
+   * store and the partial reply of a stopped run it has not stored yet.
+   */
+  const refetch = async (threadId: string, live: () => boolean, failure: Message | null, partial: Message | null = null) => {
     try {
       const fresh = await api.messages(threadId);
       if (live()) {
-        const merged =
-          failure && !fresh.some((m) => m.role === 'error' && m.content === failure.content) ? [...fresh, failure] : fresh;
+        const merged = [...fresh];
+        if (partial && fresh.at(-1)?.role !== 'assistant') merged.push(partial);
+        if (failure && !fresh.some((m) => m.role === 'error' && m.content === failure.content)) merged.push(failure);
         set((s) => ({ messages: { ...s.messages, [threadId]: merged } }));
       }
     } catch {
       // keep the local messages
+    }
+  };
+
+  /** After a stop: loads the history once more when the run has ended and its partial reply is saved (#140). */
+  const settle = async (threadId: string, live: () => boolean) => {
+    const sends = sendsOf(threadId);
+    // A send started meanwhile shows its turn and reloads the history when it ends.
+    const current = () => live() && sends === sendsOf(threadId);
+    for (let i = 0; i < SETTLE_TRIES && current(); i++) {
+      const state = await api.runState(threadId).catch(() => null);
+      if (state && !state.running) return refetch(threadId, current, null);
+      await new Promise((done) => setTimeout(done, SETTLE_EVERY_MS));
     }
   };
 
@@ -252,6 +271,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       /** Why the stream ended early while the run may go on: the run is then followed. */
       let broke: unknown = null;
       let failure: Message | null = null;
+      let partial: Message | null = null;
       const fail = (message: string) => {
         if (text) append(threadId, local(threadId, 'assistant', text));
         text = '';
@@ -314,6 +334,10 @@ export const useChatStore = create<ChatState>((set, get) => {
             append(threadId, local(threadId, 'assistant', text));
           }
         }
+        if (live() && cancelled() && text) {
+          partial = local(threadId, 'assistant', text);
+          append(threadId, partial);
+        }
       } finally {
         if (controllers.get(threadId) === ctrl) controllers.delete(threadId);
         if (halts.get(threadId) === halt) halts.delete(threadId);
@@ -323,7 +347,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         }
       }
       if (!live()) return true;
-      await refetch(threadId, live, failure);
+      await refetch(threadId, live, failure, partial);
+      if (cancelled()) void settle(threadId, live);
       await useThreadsStore.getState().load();
       return !rejected;
     },
@@ -375,6 +400,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
       if (!live()) return;
       await refetch(threadId, live, failure);
+      if (halt.signal.aborted) void settle(threadId, live);
       await useThreadsStore.getState().load();
     },
 

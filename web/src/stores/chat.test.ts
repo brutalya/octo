@@ -281,6 +281,83 @@ describe('chat store', () => {
     }
   });
 
+  it('keeps the partial reply after Stop until the device has saved it (#140)', async () => {
+    const prompt: Message = { id: 'm1', thread_id: 't1', role: 'user', content: 'hi', attachments: [], created_at: 1 };
+    const partial: Message = { id: 'm2', thread_id: 't1', role: 'assistant', content: 'Half a rep', attachments: [], created_at: 2 };
+    const enc = new TextEncoder();
+    let saved = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/messages') && init?.method === 'POST') {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode('data: {"type":"text_delta","text":"Half a rep"}\n\n'));
+            init.signal?.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')));
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/cancel')) return new Response(null, { status: 204 });
+      if (url.endsWith('/run')) return json({ running: !saved });
+      if (url.endsWith('/messages')) return json(saved ? [prompt, partial] : [prompt]);
+      return json([thread]);
+    }));
+    const p = useChatStore.getState().send('t1', 'hi');
+    await vi.waitFor(() => expect(useChatStore.getState().streaming['t1']?.text).toBe('Half a rep'));
+    // What the feed shows, at every change from the stop on.
+    const shown: boolean[] = [];
+    const off = useChatStore.subscribe((s) =>
+      shown.push(s.streaming['t1']?.text === 'Half a rep' || s.messages['t1'].some((m) => m.content === 'Half a rep')),
+    );
+    try {
+      await useChatStore.getState().stop('t1');
+      await p;
+      expect(useChatStore.getState().messages['t1'].map((m) => m.content)).toEqual(['hi', 'Half a rep']);
+      saved = true;
+      await vi.waitFor(() => expect(useChatStore.getState().messages['t1']).toEqual([prompt, partial]));
+    } finally {
+      off();
+    }
+    expect(shown).not.toContain(false);
+  });
+
+  it('a new message sent right after Stop is not wiped by the late reload', async () => {
+    const enc = new TextEncoder();
+    let posts = 0;
+    let running = true;
+    let runAsked = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/messages') && init?.method === 'POST') {
+        const text = ++posts === 1 ? 'first' : 'second';
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode(`data: {"type":"text_delta","text":"${text}"}\n\n`));
+            init.signal?.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')));
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/cancel')) return new Response(null, { status: 204 });
+      if (url.endsWith('/run')) {
+        runAsked++;
+        return json({ running });
+      }
+      if (url.endsWith('/messages')) return json([]);
+      return json([thread]);
+    }));
+    const p = useChatStore.getState().send('t1', 'one');
+    await vi.waitFor(() => expect(useChatStore.getState().streaming['t1']?.text).toBe('first'));
+    await useChatStore.getState().stop('t1');
+    await p;
+    await vi.waitFor(() => expect(runAsked).toBeGreaterThan(0));
+    const second = useChatStore.getState().send('t1', 'two');
+    await vi.waitFor(() => expect(useChatStore.getState().streaming['t1']?.text).toBe('second'));
+    running = false;
+    await new Promise((r) => setTimeout(r, 600));
+    expect(useChatStore.getState().messages['t1'].map((m) => m.content)).toContain('two');
+    await useChatStore.getState().stop('t1');
+    await second;
+  });
+
   it('load fetches messages for a thread', async () => {
     const m: Message = { id: 'm', thread_id: 't1', role: 'assistant', content: 'yo', attachments: [], created_at: 2 };
     vi.stubGlobal('fetch', vi.fn(async () => json([m])));
