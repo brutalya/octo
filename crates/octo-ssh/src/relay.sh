@@ -10,6 +10,7 @@ run="$HOME/.cache/octo-relay-install"
 dir="$HOME/octo-relay"
 file="$dir/docker-compose.yml"
 box=octo-relay
+volume=octo-relay-by-octo_relay-data
 
 unit_port() { sed -n 's/^ExecStart=.* --relay-addr 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$unit" 2>/dev/null | head -n 1; }
 
@@ -32,15 +33,40 @@ box_runs() { [ "$(docker inspect -f '{{.State.Running}}' "$box" 2>/dev/null)" = 
 works() {
   if in_docker; then box_runs; else p=$(unit_port) && [ -n "$p" ] && ours "$p"; fi
 }
-compose() { docker compose -f "$file" "$@"; }
+# A node beside it is no reason against a relay.
+other_node() { return 1; }
+
+# Runs `docker compose`; when this script is ended Docker is too, before anything is taken back.
+compose() {
+  echo "$ docker compose $*"
+  docker compose -f "$file" "$@" 2>&1 &
+  got=$!
+  trap 'kill $got 2>/dev/null; wait $got; exit 130' TERM HUP INT
+  wait $got
+  done=$?
+  trap - TERM HUP INT
+  return $done
+}
+
+# Whether something listens on port $1, on whatever address.
+held() {
+  h=$(printf ':%04X' "$1")
+  cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
+    awk -v h="$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }'
+}
+
 in_docker() { [ -f "$file" ] && [ "$(head -n 1 "$file")" = "$mark" ]; }
 domain_of() { sed -n 's#.*wss://\([a-z0-9.-]*\)/relay.*#\1#p' "$1" 2>/dev/null | head -n 1; }
 
 # Relays that Octo did not install: a container, or a process of any user.
 by_hand() {
-  c=$(docker ps --format '{{.Names}}|{{.Image}}' 2>/dev/null | grep -E '\|[^|]*octo-relay(:|@|$)' | cut -d '|' -f 1 | head -n 1)
+  # Also a stopped one: its name is taken.
+  c=$(docker ps -a --format '{{.Names}}|{{.Image}}|{{.State}}' 2>/dev/null | grep -E '^[^|]*\|[^|]*octo-relay(:[^|]*|@[^|]*)?\|' | head -n 1)
   if [ -n "$c" ]; then
-    echo "hand=$(docker exec "$c" octo-server --version 2>/dev/null | head -n 1)"
+    case "$c" in
+      *"|running") echo "hand=$(docker exec "${c%%|*}" octo-server --version 2>/dev/null | head -n 1)" ;;
+      *) echo "hand=" ;;
+    esac
     return
   fi
   for q in $(pgrep -x octo-server 2>/dev/null); do
@@ -56,12 +82,16 @@ look_more() {
     echo docker=1
     docker ps -a --format 'box={{.Names}}|{{.Image}}|{{.State}}|{{.Ports}}|{{.Networks}}' 2>/dev/null
   fi
-  { [ -n "$(listener 80)" ] || [ -n "$(listener 443)" ]; } && echo web=1
+  { held 80 || held 443; } && echo web=1
   if in_docker; then
     echo in_docker=1
     echo "domain=$(domain_of "$file")"
     box_runs && echo running=1
-    echo "tag=$(sed -n 's/^    image: .*octo-relay:\([0-9.]*\)$/\1/p' "$file" | head -n 1)"
+    # What runs, not what the file says: an update may have been cut off between the two.
+    t=$(docker inspect -f '{{.Config.Image}}' "$box" 2>/dev/null)
+    [ -n "$t" ] || t=$(sed -n 's/^    image: \(.*octo-relay:[0-9.]*\)$/\1/p' "$file" | head -n 1)
+    echo "tag=${t##*:}"
+    echo "network=$(sed -n 's/^    name: "\(.*\)"$/\1/p' "$file" | head -n 1)"
   elif [ -f "$unit" ]; then
     echo "domain=$(domain_of "$unit")"
   else
@@ -92,18 +122,19 @@ pull() {
   else
     [ -z "$(ls -A "$dir")" ] || fail "$dir is there already"
     : >"$run/made-compose"
-    : >"$run/made-data"
+    # The key of an earlier relay may be in it.
+    docker volume inspect "$volume" >/dev/null 2>&1 || : >"$run/made-data"
   fi
   printf '%s' "$text" >"$run/compose" && mv -f "$run/compose" "$file" || fail "cannot write $file"
   echo "wrote $file"
-  say docker compose -f "$file" pull -q 2>&1 || fail "the image cannot be downloaded"
+  compose pull -q || fail "the image cannot be downloaded"
   rm -f "$run/pid"
 }
 
 up() {
   at_work
   : >"$run/upped"
-  say docker compose -f "$file" up -d 2>&1 || fail "Docker did not start the relay"
+  compose up -d || fail "Docker did not start the relay"
   wait_box
   echo "the relay runs"
   rm -f "$run/pid"
@@ -113,12 +144,13 @@ take_back() {
   end_work
   if [ -e "$run/made-compose" ]; then
     if [ -e "$run/made-data" ]; then all=-v; else all=; fi
-    if [ -e "$run/upped" ]; then compose down $all 2>&1; fi
+    # With the file still there the relay can be removed later.
+    if [ -e "$run/upped" ]; then compose down $all || fail "Docker did not remove the relay"; fi
     rm -f "$file"
     rmdir "$dir" 2>/dev/null
   elif [ -e "$run/old-compose" ]; then
-    mv -f "$run/old-compose" "$file"
-    if [ -e "$run/upped" ]; then compose up -d 2>&1; fi
+    cp "$run/old-compose" "$file"
+    if [ -e "$run/upped" ]; then compose up -d || fail "Docker did not start the relay from before"; fi
   else
     service_back
   fi
@@ -133,7 +165,7 @@ compose_file() {
 
 restart_relay() {
   if in_docker; then
-    say docker compose -f "$file" up -d 2>&1 && say docker compose -f "$file" restart "$box" 2>&1 || fail "Docker did not start the relay"
+    compose up -d && compose restart "$box" || fail "Docker did not start the relay"
     wait_box
   else
     restart
@@ -159,7 +191,7 @@ log_relay() {
 # With its key: a relay installed later has another one.
 remove() {
   if in_docker; then
-    say docker compose -f "$file" down -v 2>&1 || fail "Docker did not remove the relay"
+    compose down -v || fail "Docker did not remove the relay"
     rm -f "$file"
     rmdir "$dir" 2>/dev/null
   else

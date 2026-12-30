@@ -69,9 +69,12 @@ stop() { if alive; then kill "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.05
 tag() { sed -n 's/.*image:.*octo-relay:\([0-9.]*\)$/\1/p' "$HOME/octo-relay/docker-compose.yml"; }
 case "$1 $2" in
   "info " | "compose version") exit 0 ;;
-  "ps -a") cat "$d/boxes" 2>/dev/null; exit 0 ;;
-  "ps --format") cat "$d/hand" 2>/dev/null; exit 0 ;;
-  "inspect -f") alive && echo true || echo false; exit 0 ;;
+  "ps -a") case "$*" in *box=*) cat "$d/boxes" ;; *) cat "$d/hand" ;; esac 2>/dev/null; exit 0 ;;
+  "inspect -f") case "$3" in
+      *Running*) alive && echo true || echo false ;;
+      *Image*) [ -f "$d/tag" ] && echo "ghcr.io/brutalya/octo-relay:$(cat "$d/tag")" ;;
+    esac; exit 0 ;;
+  "volume inspect") [ -d "$d/data" ]; exit ;;
   "exec by-hand") echo "octo-server 0.0.1"; exit 0 ;;
   "exec octo-relay") shift 2; alive || exit 1
     case "$*" in
@@ -83,15 +86,15 @@ case "$1 $2" in
     [ -f "$file" ] || { echo "no such file: $file"; exit 14; }
     case "$*" in
       "pull -q") [ -e "$d/no-image" ] && { echo "manifest unknown"; exit 1; }
-        [ -e "$b/slow" ] && { : >"$b/downloading"; sleep 30; }; exit 0 ;;
+        [ -e "$b/slow" ] && { echo $$ >"$d/pulling"; : >"$b/downloading"; exec sleep 30; }; exit 0 ;;
       "up -d") [ "$(tag)" = "$(cat "$d/bad-tag" 2>/dev/null)" ] && { echo "it does not run"; exit 1; }
         alive && [ "$(tag)" = "$(cat "$d/tag")" ] && exit 0
         stop; mkdir -p "$d/data"; tag >"$d/tag"
         setsid PROGRAM --relay-only --relay-addr 127.0.0.1:0 --relay-secret-file "$d/data/relay-secret" --relay-public-url wss://relay.example.com/relay >>"$d/log" 2>&1 </dev/null &
         echo $! >"$d/pid"; sleep 0.5; exit 0 ;;
       "restart octo-relay") exit 0 ;;
-      "down -v") stop; rm -rf "$d/data"; exit 0 ;;
-      "down") stop; exit 0 ;;
+      "down -v" | "down") [ -e "$d/stuck" ] && { echo "the daemon does not answer"; exit 1; }
+        stop; rm -f "$d/tag"; [ "$*" = down ] || rm -rf "$d/data"; exit 0 ;;
     esac ;;
 esac
 echo "unexpected: $*"; exit 64
@@ -1179,7 +1182,8 @@ async fn a_relay_in_docker_from_nothing_to_removed() {
     assert_eq!(
         s.relay().await,
         json!({"state": "ours", "version": v, "update": null, "domain": "relay.example.com",
-               "running": true, "used": false, "proxy": proxy, "docker": true, "https": false})
+               "running": true, "used": false, "proxy": proxy, "network": "npm_default",
+               "docker": true, "https": false})
     );
     let code = s.code().await;
     let key = code
@@ -1242,6 +1246,7 @@ async fn a_relay_as_a_service_beside_a_node() {
 
     println!("[Step 2/4] installed next to a node; neither takes the other for itself");
     assert_eq!(s.install("none").await.0["state"], "done");
+    std::fs::copy(s.fake("pid"), s.fake("others")).unwrap();
     let (end, run) = s.run(relay_in(false)).await;
     assert_eq!(end["state"], "done", "{run:#}");
     let r = s.relay().await;
@@ -1311,6 +1316,9 @@ async fn a_relay_that_does_not_get_there_leaves_nothing() {
     );
     s.no_relay();
     std::fs::remove_file(s.fake("slow")).unwrap();
+    let docker = std::fs::read_to_string(s.fake("docker/pulling")).unwrap();
+    let on = Path::new("/proc").join(docker.trim());
+    assert!(!on.exists(), "Docker goes on after the end");
 
     println!("[Step 4/4] a folder of the user is in the way: it is not touched");
     std::fs::create_dir(s.home.join("octo-relay")).unwrap();
@@ -1324,7 +1332,15 @@ async fn a_relay_that_does_not_get_there_leaves_nothing() {
 async fn a_relay_set_up_by_hand_is_shown_and_left_alone() {
     let s = site(None).await;
     s.with_docker("");
-    let hand = "by-hand|ghcr.io/brutalya/octo-relay:latest\n";
+    println!("[Step 1/2] a stopped one is there too: another would clash with it");
+    let hand = "octo-relay|ghcr.io/brutalya/octo-relay:latest|exited\n";
+    std::fs::write(s.fake("docker/hand"), hand).unwrap();
+    assert_eq!(
+        s.relay().await,
+        json!({"state": "by_hand", "version": null, "update": null})
+    );
+    println!("[Step 2/2] a running one tells its version");
+    let hand = "by-hand|ghcr.io/brutalya/octo-relay:latest|running\n";
     std::fs::write(s.fake("docker/hand"), hand).unwrap();
     assert_eq!(
         s.relay().await,
@@ -1384,6 +1400,7 @@ async fn a_late_clean_up_keeps_the_key_of_the_relay() {
     let c = std::fs::read_to_string(s.compose()).unwrap();
     let old = c.replace(octo_server::version(), "0.0.1");
     std::fs::write(s.compose(), old).unwrap();
+    std::fs::write(s.fake("docker/tag"), "0.0.1\n").unwrap();
     let (_, run) = s.run(json!({"kind": "relay_update"})).await;
     let said = std::fs::read_to_string(s.fake("calls")).unwrap();
     assert!(said.contains(" down"), "nothing was cleaned up: {run:#}");
@@ -1510,4 +1527,67 @@ async fn a_relay_on_a_real_server() {
     assert_eq!(sh(to).1, "308 https://relay.example.com/");
     removed().await;
     gone();
+}
+
+/// The same, and then the update does not start either: what it takes back is not the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_update_after_a_late_clean_up_keeps_the_key() {
+    let s = site(None).await;
+    s.with_docker("");
+    let v = octo_server::version();
+    assert_eq!(s.run(relay_in(true)).await.0["state"], "done");
+    let key = std::fs::read_to_string(s.fake("docker/data/relay-secret")).unwrap();
+    // What the clean-up leaves: the volume without the file.
+    let pid = std::fs::read_to_string(s.fake("docker/pid")).unwrap();
+    let _ = Command::new("kill").arg(pid.trim()).status();
+    std::fs::remove_dir_all(s.home.join("octo-relay")).unwrap();
+    std::fs::remove_file(s.fake("docker/tag")).unwrap();
+    std::fs::write(s.fake("docker/bad-tag"), v).unwrap();
+    let (end, run) = s.run(relay_in(true)).await;
+    assert_eq!(end["state"], "failed", "{run:#}");
+    assert_eq!(
+        std::fs::read_to_string(s.fake("docker/data/relay-secret")).ok(),
+        Some(key)
+    );
+}
+
+/// The connection was lost while an update downloaded: the old relay runs, and is said to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_was_cut_off_is_offered_again() {
+    let s = site(None).await;
+    s.with_docker("");
+    let v = octo_server::version();
+    assert_eq!(s.run(relay_in(true)).await.0["state"], "done");
+    std::fs::write(s.fake("docker/tag"), "0.0.1\n").unwrap();
+    let r = s.relay().await;
+    assert_eq!(
+        (&r["version"], &r["update"]),
+        (&json!("0.0.1"), &json!(v)),
+        "{r}"
+    );
+    let (end, run) = s.run(json!({"kind": "relay_update"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert_eq!(s.relay().await["version"], v);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_docker_does_not_take_back_is_not_said_to_be() {
+    let s = site(None).await;
+    s.with_docker("");
+    let v = octo_server::version();
+    std::fs::write(s.fake("docker/bad-tag"), v).unwrap();
+    std::fs::write(s.fake("docker/stuck"), "").unwrap();
+    let (end, run) = s.run(relay_in(true)).await;
+    assert_eq!(
+        (&end["state"], &end["undone"]),
+        (&json!("failed"), &json!(false)),
+        "{run:#}"
+    );
+    assert!(s.compose().exists(), "it can still be removed");
+    std::fs::remove_file(s.fake("docker/stuck")).unwrap();
+    assert_eq!(
+        s.run(json!({"kind": "relay_remove"})).await.0["state"],
+        "done"
+    );
+    s.no_relay();
 }

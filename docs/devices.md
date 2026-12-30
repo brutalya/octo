@@ -67,7 +67,7 @@ The device that connects also installs, updates and removes a relay there (`octo
 
 | Route | |
 |---|---|
-| `POST /api/ssh/hosts/{id}/relay` | `{secret?}`; `{state: "ok", relay}` or `{state: "failed", check}`. `relay.state`: `none` (`version`, `docker`, `https`: Octo can set it up, `proxy`: one that runs in Docker, `service`: `null` when not possible, else whether `linger` is needed), `impossible` (`why`), `ours` (`version`, `update`, `domain`, `running`, `used`: by this device's network, `docker`, `https`, `proxy`), `by_hand` (`version`, `update`) |
+| `POST /api/ssh/hosts/{id}/relay` | `{secret?}`; `{state: "ok", relay}` or `{state: "failed", check}`. `relay.state`: `none` (`version`, `docker`, `https`: Octo can set it up, `proxy`: one that runs in Docker, `service`: `null` when not possible, else whether `linger` is needed), `impossible` (`why`), `ours` (`version`, `update`, `domain`, `running`, `used`: by this device's network, `docker`, `https`, `proxy`, `network`: the Docker network it is in), `by_hand` (`version`, `update`) |
 | `POST /api/ssh/hosts/{id}/node/run` | The same runs, with `action.kind` `relay_install` (`domain`, `docker`, `https`, `linger`), `relay_update`, `relay_restart` (also starts), `relay_remove` |
 | `POST .../relay/check` | `{state: "checked", answers, error}`: whether this device gets through to it at `wss://<domain>/relay` with its key |
 | `POST .../relay/code` | `{state: "code", code}`, key included; asked for only when the user copies or uses it |

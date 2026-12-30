@@ -13,16 +13,24 @@ const code = 'font-mono text-xs break-all';
 
 /** What has to be set so that the relay answers at its address. */
 function Forward({ relay, host }: { relay: Ours; host: string }) {
-  const { proxy } = relay;
+  const { proxy, network } = relay;
   if (relay.https) return <>{relay.domain} must lead to this server, and ports 80 and 443 must be open. The certificate can take a minute.</>;
-  if (relay.docker && proxy && !proxy.network) return <>{proxy.name} cannot reach the relay: it needs a Docker network of its own. Give it one, then remove the relay and install it again.</>;
-  const named = relay.docker && proxy?.network;
+  // It has a loopback of its own.
+  if (!network && proxy) {
+    return (
+      <>
+        {proxy.name} runs in Docker and cannot reach the relay, which listens on <span className={code}>127.0.0.1:7443</span> of the server only.{' '}
+        {proxy.network ? 'Remove the relay and install it again in Docker: it then joins the network of the proxy.'
+          : 'Give the proxy a Docker network of its own, then remove the relay and install it again in Docker.'}
+      </>
+    );
+  }
   return (
     <div className="flex flex-col gap-2">
-      <span>{named ? `In ${proxy.name} add a proxy host:` : `In the web server on ${host} forward:`}</span>
+      <span>{network ? `In ${proxy?.name ?? `the proxy in the Docker network ${network}`} add a proxy host:` : `In the web server on ${host} forward:`}</span>
       <dl className="m-0 grid grid-cols-[7rem_1fr] gap-y-1">
         <dt className="text-slate-500">Domain</dt><dd className={`m-0 ${code}`}>{relay.domain}</dd>
-        <dt className="text-slate-500">Forward to</dt><dd className={`m-0 ${code}`}>{named ? 'http://octo-relay:7443' : 'http://127.0.0.1:7443'}</dd>
+        <dt className="text-slate-500">Forward to</dt><dd className={`m-0 ${code}`}>{network ? 'http://octo-relay:7443' : 'http://127.0.0.1:7443'}</dd>
         <dt className="text-slate-500">WebSockets</dt><dd className="m-0">on</dd>
         <dt className="text-slate-500">SSL</dt><dd className="m-0">on</dd>
       </dl>

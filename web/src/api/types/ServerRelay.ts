@@ -22,9 +22,14 @@ service: boolean | null, } | { "state": "impossible", why: string, } | { "state"
  */
 used: boolean, 
 /**
- * How a proxy in Docker reaches it; none: on loopback, or Octo set up HTTPS.
+ * A proxy in Docker that is there now.
  */
-proxy: RelayProxy | null, docker: boolean, 
+proxy: RelayProxy | null, 
+/**
+ * The Docker network the relay is in, where it is `octo-relay`; none: it listens on
+ * the server's loopback, or Octo set up HTTPS.
+ */
+network: string | null, docker: boolean, 
 /**
  * Octo set up HTTPS too.
  */

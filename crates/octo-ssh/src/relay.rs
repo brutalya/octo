@@ -220,6 +220,8 @@ pub struct RelayLook {
     /// Docker with Compose, which this user may use.
     pub docker: bool,
     pub proxy: Option<Proxy>,
+    /// The Docker network of a proxy that the relay of Octo is in.
+    pub network: Option<String>,
     /// Octo set up HTTPS for the relay that is there.
     pub caddy: bool,
     /// Something holds port 80 or 443.
@@ -267,6 +269,7 @@ fn parse_relay(out: &[String]) -> Option<RelayLook> {
         found,
         docker: yes("docker"),
         proxy: proxy(&boxes),
+        network: of("network").filter(|n| network_name(n)).map(String::from),
         caddy: boxes.iter().any(|c| c.name == CADDY),
         web: yes("web"),
         in_the_way: yes("in_the_way"),
@@ -572,6 +575,25 @@ mod tests {
             }
         );
         assert_eq!(seen("hand=\n").found, Found::ByHand { version: None });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_port_held_on_ipv6_is_held() {
+        let l = std::net::TcpListener::bind("[::]:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let held = || {
+            let text = format!(
+                "{}\n{}\nheld {port}",
+                include_str!("install.sh"),
+                crate::install::RELAY
+            );
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &text]).status().unwrap().success()
+        };
+        assert!(held());
+        drop(l);
+        assert!(!held());
     }
 
     #[test]

@@ -80,9 +80,10 @@ function Plan({ relay, name, onGo, onClose }: { relay: None; name: string; onGo:
           </ul>
           <span className="text-slate-500">SSH settings, users and the firewall stay as they are.</span>
         </div>
-        {(https || !docker || !proxy) && (
+        {(https || !docker || !proxy?.network) && (
           <div className="break-words rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
             {https ? <>{shown} must lead to this server, and ports 80 and 443 must be open.</>
+              : proxy ? <>{proxy.name} runs in Docker and will not reach the relay {docker ? 'until it is in a Docker network of its own' : 'as a service'}.</>
               : <>HTTPS needs a web server of yours on {name} that forwards {shown} to <span className={code}>127.0.0.1:7443</span>.</>}
           </div>
         )}
@@ -114,6 +115,8 @@ export function RelayCard({ d }: { d: SshDevice }) {
   const menu = useRef<HTMLButtonElement>(null);
   const work = useNodeRunsStore((s) => atWork(s.runs[host.id]));
   const lastRun = useNodeRunsStore((s) => s.runs[host.id]?.no);
+  /** The window of a run may have found the address to answer meanwhile. */
+  const shown = useNodeRunsStore((s) => s.shown === host.id);
   const devices = useNodesStore((s) => s.nodes.length);
   // What was there before a run says nothing about now.
   const state: State = seen.after === lastRun ? seen.state : { kind: 'loading' };
@@ -140,12 +143,12 @@ export function RelayCard({ d }: { d: SshDevice }) {
   }, [host.id, byKey]);
 
   useEffect(() => {
-    if (work) return;
+    if (work || shown) return;
     void look();
     return () => {
       latest.current += 1;
     };
-  }, [look, work, lastRun]);
+  }, [look, work, shown, lastRun]);
 
   const again = () => {
     setProblem(null);

@@ -2,6 +2,6 @@
 
 export type RelayProxy = { name: string, 
 /**
- * The Docker network it shares with the relay.
+ * The Docker network it is in, with names; a relay installed now joins it.
  */
 network: string | null, };

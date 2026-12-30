@@ -694,8 +694,11 @@ enum ServerRelay {
         running: bool,
         /// This device's network uses it.
         used: bool,
-        /// How a proxy in Docker reaches it; none: on loopback, or Octo set up HTTPS.
+        /// A proxy in Docker that is there now.
         proxy: Option<RelayProxy>,
+        /// The Docker network the relay is in, where it is `octo-relay`; none: it listens on
+        /// the server's loopback, or Octo set up HTTPS.
+        network: Option<String>,
         docker: bool,
         /// Octo set up HTTPS too.
         https: bool,
@@ -711,7 +714,7 @@ enum ServerRelay {
 #[ts(export)]
 struct RelayProxy {
     name: String,
-    /// The Docker network it shares with the relay.
+    /// The Docker network it is in, with names; a relay installed now joins it.
     network: Option<String>,
 }
 
@@ -752,6 +755,7 @@ impl Ctx {
                 domain: domain.clone(),
                 running: *running,
                 proxy,
+                network: f.network.clone(),
                 docker: *way == Way::Docker,
                 https: f.caddy,
             },

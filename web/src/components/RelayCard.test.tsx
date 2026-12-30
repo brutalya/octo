@@ -16,7 +16,7 @@ const npm = { name: 'Nginx Proxy Manager', network: 'npm_default' };
 const none = (o: Partial<Extract<ServerRelay, { state: 'none' }>> = {}): ServerRelay =>
   ({ state: 'none', version: '0.2.31', docker: true, https: true, proxy: null, service: false, ...o });
 const ours = (o: Partial<Extract<ServerRelay, { state: 'ours' }>> = {}): ServerRelay =>
-  ({ state: 'ours', version: '0.2.31', update: null, domain: 'relay.example.com', running: true, used: false, proxy: null, docker: true, https: false, ...o });
+  ({ state: 'ours', version: '0.2.31', update: null, domain: 'relay.example.com', running: true, used: false, proxy: null, network: null, docker: true, https: false, ...o });
 const CODE = 'wss://relay.example.com/relay?key=k3y';
 
 let relay: ServerRelay;
@@ -107,7 +107,7 @@ describe('installing a relay', () => {
     expect(actions()).toEqual([{ kind: 'relay_install', domain: 'relay.example.com', docker: true, https: false, linger: false }]);
 
     const dialog = await screen.findByRole('dialog', { name: 'Installing a relay on vps-2' });
-    relay = ours({ proxy: npm });
+    relay = ours({ proxy: npm, network: 'npm_default' });
     end({ state: 'done' });
     await within(dialog).findByText('Nothing answers at relay.example.com yet', undefined, { timeout: 4000 });
     expect(dialog).toHaveTextContent('http://octo-relay:7443');
@@ -175,6 +175,29 @@ describe('a relay that is there', () => {
     await press('How to connect it');
     const d = await screen.findByRole('dialog', { name: 'Connect the relay on vps-2' });
     expect(d).toHaveTextContent('http://127.0.0.1:7443');
+  });
+
+  it('does not send a proxy in Docker to an address it cannot reach', async () => {
+    relay = ours({ proxy: npm });
+    await open();
+    await press('How to connect it');
+    const d = await screen.findByRole('dialog', { name: 'Connect the relay on vps-2' });
+    await waitFor(() => expect(d).toHaveTextContent('Nginx Proxy Manager runs in Docker and cannot reach the relay'));
+    expect(d).not.toHaveTextContent('Forward to');
+  });
+
+  it('knows that the address answers once the window of the installation is closed', async () => {
+    await open();
+    await press('Install');
+    await userEvent.type(await screen.findByLabelText('Address'), 'relay.example.com{Enter}');
+    relay = ours();
+    end({ state: 'done' });
+    await screen.findByText('Nothing answers at relay.example.com yet', undefined, { timeout: 4000 });
+    answers = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await screen.findByText('relay.example.com answers');
+    await userEvent.keyboard('{Escape}');
+    await says('0.2.31 · relay.example.com · not used by this network');
   });
 
   it('copies the code without showing the key, and shows the log', async () => {
