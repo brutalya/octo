@@ -151,7 +151,7 @@ async fn lingering_process_is_cancelled_after_terminal_event() {
         .unwrap();
     let pid = h.pid.unwrap();
     let _ = &mut h;
-    let mut rx = cli_events(ProviderKind::Claude, h, reg.clone(), "k".into());
+    let mut rx = cli_events(ProviderKind::Claude, vec![], h, reg.clone(), "k".into());
     assert_eq!(rx.recv().await, Some(AgentEvent::Done));
     // channel closes after the 2 s grace, and the process is gone
     let closed = tokio::time::timeout(Duration::from_secs(6), rx.recv()).await;

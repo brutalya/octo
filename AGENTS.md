@@ -8,7 +8,7 @@ Source of truth: this file + `docs/`. The old project `tasktree` is reference on
 - Tests first: write the failing test, then the implementation. Never edit a test just to make code pass.
 - Small modules, boring code. Rust: tokio, axum, rusqlite (bundled), serde, thiserror/anyhow. No custom trait hierarchies, no heavy generics, no `unsafe`, no `unwrap()` outside tests.
 - One source of truth for config: `octo-core::config`. No env-var mode switching, no `cfg(test)` behaviour branches in production paths.
-- Every child process is owned by `ProcessRegistry`, spawned with `kill_on_drop`, cancellable, reaped. No fire-and-forget processes.
+- Every child process is owned by a `ProcessRegistry`, spawned with `kill_on_drop`, cancellable, reaped. No fire-and-forget processes. The one exception is the holder of a chat's agent (`octo-core::held`, `octo-holder`): it outlives Octo so that an update does not stop the agent, and it ends the agent itself when told to or when no Octo comes back for an hour.
 - Prompts go to CLIs via stdin, never argv.
 - Auto-approval flags only when the thread's approval mode is `auto`, explicitly chosen by the user; default is `confirm`.
 - Server binds `127.0.0.1` by default.

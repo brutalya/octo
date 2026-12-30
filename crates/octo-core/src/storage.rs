@@ -39,7 +39,7 @@ pub enum Space {
 }
 
 impl Space {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Space::Private => "private",
             Space::Public => "public",
@@ -66,7 +66,7 @@ pub enum Approval {
 }
 
 impl Approval {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Approval::Auto => "auto",
             Approval::Confirm => "confirm",
@@ -118,7 +118,7 @@ pub enum Role {
 }
 
 impl Role {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -519,6 +519,30 @@ impl Storage {
         content: &str,
     ) -> rusqlite::Result<Message> {
         self.add_message_with(thread_id, role, content, &[])
+    }
+
+    /// Stores the outcome of a run, once: nothing changes when a message has this id.
+    pub fn add_outcome(
+        &self,
+        id: &str,
+        thread_id: &str,
+        role: Role,
+        content: &str,
+    ) -> rusqlite::Result<()> {
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        let now = now_ms();
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO messages(id,thread_id,role,content,attachments,created_at) VALUES(?,?,?,?,NULL,?)",
+            params![id, thread_id, role.as_str(), content, now],
+        )?;
+        if added > 0 {
+            tx.execute(
+                "UPDATE threads SET updated_at=MAX(?, (SELECT MAX(updated_at)+1 FROM threads)) WHERE id=?",
+                params![now, thread_id],
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn add_message_with(

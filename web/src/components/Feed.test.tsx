@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { Feed } from './Feed';
 import { useChatStore } from '../stores/chat';
 import type { Message } from '../api/types';
@@ -16,6 +16,23 @@ beforeEach(() => {
 });
 
 describe('Feed', () => {
+  const stopped = msg({ id: 'm2', role: 'error', content: 'The agent stopped before it finished.' });
+
+  it('offers to go on when the agent was cut off', () => {
+    const send = vi.fn().mockResolvedValue(true);
+    useChatStore.setState({ messages: { t1: [msg({ id: 'm1', role: 'user', content: 'hi' }), stopped] }, send });
+    render(<Feed threadId="t1" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(send).toHaveBeenCalledWith('t1', expect.stringContaining('go on'));
+  });
+
+  it('does not offer it once the chat went on, nor for other errors', () => {
+    const other = msg({ id: 'm3', role: 'error', content: 'boom' });
+    useChatStore.setState({ messages: { t1: [stopped, other] } });
+    render(<Feed threadId="t1" />);
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+  });
+
   it('turns web addresses in a user message into links, keeping the rest as text', () => {
     useChatStore.setState({
       messages: {

@@ -117,9 +117,15 @@ type Verdict =
 /**
  * Asks the device about the thread's run until it ends. Waits while the page is hidden or
  * offline, so a client that is away never calls the device offline; a device counts as
- * unreachable only when two checks in a row get no answer.
+ * unreachable only when two checks in a row get no answer. `onText` gets the reply so far.
  */
-async function follow(threadId: string, halt: AbortSignal, live: () => boolean, checked = false): Promise<Verdict> {
+async function follow(
+  threadId: string,
+  halt: AbortSignal,
+  live: () => boolean,
+  onText: (text: string) => void,
+  checked = false,
+): Promise<Verdict> {
   // Just asked and still running: the next question waits its turn.
   if (checked) await sleep(FOLLOW_EVERY_MS, halt);
   let missed = false;
@@ -127,8 +133,11 @@ async function follow(threadId: string, halt: AbortSignal, live: () => boolean, 
     await awake(halt);
     if (halt.aborted || !live()) return { kind: 'stopped' };
     try {
-      const { running } = await api.runState(threadId);
+      const { running, text } = await api.runState(threadId);
       if (!running) return { kind: 'ended' };
+      if (text && live() && !halt.aborted) onText(text);
+      // A restarted device asks its open questions again, under new ids.
+      void useChatStore.getState().loadApprovals(threadId);
       missed = false;
       await sleep(FOLLOW_EVERY_MS, halt);
     } catch (e) {
@@ -304,7 +313,10 @@ export const useChatStore = create<ChatState>((set, get) => {
         if (live() && !cancelled()) {
           if (broke !== null) {
             // The stream is gone, not necessarily the run: it goes on on the device (#113).
-            const v = await follow(threadId, halt.signal, live);
+            const v = await follow(threadId, halt.signal, live, (t) => {
+              text = t;
+              setStreaming(threadId, { text, tool: null });
+            });
             if (v.kind === 'ended' || v.kind === 'stopped') {
               if (live() && text) append(threadId, local(threadId, 'assistant', text));
             } else if (v.kind === 'unreachable') {
@@ -354,30 +366,42 @@ export const useChatStore = create<ChatState>((set, get) => {
       const gen = nodeGeneration();
       const live = () => gen === nodeGeneration();
       let running: boolean;
+      let text: string;
       try {
-        running = (await api.runState(threadId)).running;
+        const s = await api.runState(threadId);
+        running = s.running;
+        text = s.text ?? '';
       } catch {
         return; // not reachable now: asked again on the next resume
       }
       if (!live() || halts.has(threadId) || controllers.has(threadId)) return;
+      const missed = lost.delete(threadId);
       if (!running) {
-        if (lost.delete(threadId)) await refetch(threadId, live, null);
+        if (missed) await refetch(threadId, live, null);
         return;
       }
-      lost.delete(threadId);
       const halt = new AbortController();
       halts.set(threadId, halt);
-      setStreaming(threadId, { text: '', tool: null });
+      // What was shown when the device was lost is a part of the reply that is followed now.
+      if (missed) await refetch(threadId, live, null);
+      if (!live() || halt.signal.aborted) {
+        if (halts.get(threadId) === halt) halts.delete(threadId);
+        return;
+      }
+      setStreaming(threadId, { text, tool: null });
       let failure: Message | null = null;
       try {
-        const v = await follow(threadId, halt.signal, live, true);
+        const v = await follow(threadId, halt.signal, live, (text) => setStreaming(threadId, { text, tool: null }), true);
         if (v.kind === 'unreachable' && live()) {
           lost.add(threadId);
           failure = local(threadId, 'error', unreachableText(v.error));
         }
       } finally {
         if (halts.get(threadId) === halt) halts.delete(threadId);
-        if (live()) setStreaming(threadId, undefined);
+        if (live()) {
+          setStreaming(threadId, undefined);
+          setApprovals(threadId, () => []);
+        }
       }
       if (!live()) return;
       await refetch(threadId, live, failure);

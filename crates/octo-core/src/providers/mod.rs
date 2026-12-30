@@ -454,7 +454,7 @@ async fn cli_output(
                     out.push('\n');
                 }
                 ProcEvent::Exit { .. } => return Some(out),
-                ProcEvent::Fault(_) => return None,
+                ProcEvent::Fault(_) | ProcEvent::Lost => return None,
             }
         }
         None

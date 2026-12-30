@@ -94,6 +94,24 @@ enum Command {
         #[arg(long)]
         allow_agents: bool,
     },
+    /// Hold one agent (started by the node itself).
+    #[command(hide = true)]
+    Hold { dir: PathBuf },
+}
+
+/// This program as the holder of the agents. `/proc/self/exe` is still this program after an
+/// update has replaced its file.
+fn holder() -> Option<octo_core::held::Program> {
+    let own = PathBuf::from("/proc/self/exe");
+    let program = if cfg!(target_os = "linux") && own.exists() {
+        own
+    } else {
+        std::env::current_exe().ok()?
+    };
+    Some(octo_core::held::Program {
+        program,
+        args: vec!["hold".into()],
+    })
 }
 
 #[derive(clap::Args)]
@@ -110,6 +128,7 @@ fn run(command: Command) -> Result<()> {
     use octo_server::local::{self, Local};
     let open = |n: LocalNode| Local::new(&n.addr, n.token_file.as_deref());
     match command {
+        Command::Hold { dir } => octo_holder::run(&dir)?,
         Command::Status { node } => println!("{}", local::status(&open(node)?)?),
         Command::Leave { node } => local::leave(&open(node)?)?,
         Command::Join {
@@ -292,6 +311,7 @@ async fn serve(mut args: Args) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(api_addr).await?;
     let mut config = Config::new(args.data_dir);
     config.local_api = Some(callback_addr(listener.local_addr()?));
+    config.holder = holder();
     if let Some(p) = args.claude_bin {
         config.claude_bin = p;
     }
@@ -307,6 +327,7 @@ async fn serve(mut args: Args) -> Result<()> {
     let web_built = web.is_some();
     let data_dir = config.data_dir.clone();
     let hub = Arc::new(Hub::new(config, &octo_server::node::node_id(&data_dir)?)?);
+    hub.take_over().await;
     let opts = octo_server::node::NodeOpts {
         lan: octo_server::node::LanOpts {
             bind: Some(args.lan_addr.unwrap_or(octo_server::node::LAN_ADDR)),
@@ -335,9 +356,20 @@ async fn serve(mut args: Args) -> Result<()> {
     if !web_built {
         println!("web UI not built: cd web && npm ci && npm run build");
     }
+    // At the signal the agents are ended while the open streams are drained: a stream that shows
+    // a reply ends with it.
+    let (agents, told) = (hub.clone(), stop_rx.clone());
+    let ending = tokio::spawn(async move {
+        stopped(told).await;
+        agents.end().await;
+    });
     let served = octo_server::serve(listener, app, stopped(stop_rx)).await;
-    // Stop accepting happened above; now end agent processes, then the relay listener.
-    hub.shutdown();
+    if served.is_err() {
+        ending.abort();
+        hub.end().await;
+    } else {
+        let _ = ending.await;
+    }
     if let Some(t) = relay_task {
         let _ = t.await;
     }

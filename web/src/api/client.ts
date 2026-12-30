@@ -499,8 +499,8 @@ export const api = {
   cancel: async (id: string): Promise<void> => {
     await request(`/threads/${id}/cancel`, { method: 'POST' });
   },
-  /** Whether a run is going on in the thread (it outlives a lost stream). */
-  runState: async (id: string): Promise<{ running: boolean }> => {
+  /** Whether a run is going on in the thread (it outlives a lost stream), and its reply so far. */
+  runState: async (id: string): Promise<{ running: boolean; text?: string | null }> => {
     const t = withTimeout(RUN_STATE_TIMEOUT_MS);
     try {
       return await (await request(`/threads/${id}/run`, t.init)).json();
