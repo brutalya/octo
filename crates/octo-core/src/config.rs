@@ -22,6 +22,9 @@ pub struct Config {
     /// Address the local API is actually bound to; Claude's approval prompts call back here
     /// (`/mcp/<run token>`). `None`: no callback, `confirm` stays non-interactive.
     pub local_api: Option<std::net::SocketAddr>,
+    /// Holds the agents, so that they go on while Octo is restarted (see `held`). `None`: they
+    /// end with this process.
+    pub holder: Option<crate::held::Program>,
     /// How long an approval request waits for a decision before it is denied.
     pub approval_timeout: std::time::Duration,
 }
@@ -55,6 +58,7 @@ impl Config {
             install_port: 7878,
             relay_port: 7443,
             local_api: None,
+            holder: None,
             approval_timeout: std::time::Duration::from_secs(600),
         }
     }

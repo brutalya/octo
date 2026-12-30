@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod error;
 pub mod files;
 pub mod fsutil;
+pub mod held;
 pub mod hub;
 mod ids;
 pub mod import;

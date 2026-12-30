@@ -1,12 +1,21 @@
+use crate::held::Entry;
 use crate::providers::{AgentEvent, ProviderKind, parse_line};
 use crate::registry::{ProcEvent, ProcessRegistry, RunHandle};
 use crate::storage::{Role, Storage};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-/// Cancel switch of one running thread.
+/// The error of a run whose agent was cut off: the UI offers to go on (`Feed.tsx`
+/// knows this text).
+pub const STOPPED: &str = "The agent stopped before it finished.";
+
+/// Switches of one running thread, and its reply so far.
 #[derive(Default)]
 pub struct RunCtl {
+    text: Mutex<String>,
+    left: watch::Sender<bool>,
+    held: std::sync::atomic::AtomicBool,
     cancelled: watch::Sender<bool>,
     ended: watch::Sender<bool>,
 }
@@ -26,6 +35,33 @@ impl RunCtl {
         let _ = self.cancelled.subscribe().wait_for(|c| *c).await;
     }
 
+    /// The run goes on without this Octo.
+    pub fn is_held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_held(&self) {
+        self.held.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// This Octo leaves the run to the next one: nothing more of it is stored here.
+    pub fn leave(&self) {
+        self.left.send_replace(true);
+    }
+
+    pub fn is_left(&self) -> bool {
+        *self.left.borrow()
+    }
+
+    fn text(&self) -> MutexGuard<'_, String> {
+        self.text.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The reply so far.
+    pub fn reply(&self) -> String {
+        self.text().clone()
+    }
+
     /// The run is over: its outcome is stored and its thread is free.
     pub fn end(&self) {
         self.ended.send_replace(true);
@@ -41,9 +77,11 @@ impl RunCtl {
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Turns the raw process output of a CLI provider into agent events. After a terminal
-/// event the process gets `EXIT_GRACE` to exit on its own, then `key` is cancelled.
+/// event the process gets `EXIT_GRACE` to exit on its own, then `key` is cancelled. `past` is
+/// what a held process said before this Octo came to it.
 pub fn cli_events(
     kind: ProviderKind,
+    past: Vec<Entry>,
     mut handle: RunHandle,
     registry: ProcessRegistry,
     key: String,
@@ -51,7 +89,22 @@ pub fn cli_events(
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut finished = false;
-        while let Some(ev) = handle.events.recv().await {
+        let mut past = past.into_iter();
+        loop {
+            let ev = match past.next() {
+                Some(Entry::Out(l)) => ProcEvent::Line(l),
+                Some(Entry::Note(text)) => {
+                    if tx.send(AgentEvent::TextDelta { text }).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Some(_) => continue,
+                None => match handle.events.recv().await {
+                    Some(ev) => ev,
+                    None => return,
+                },
+            };
             let events = match ev {
                 ProcEvent::Line(l) => parse_line(kind, &l),
                 ProcEvent::Exit { success, stderr } if !finished => {
@@ -71,7 +124,10 @@ pub fn cli_events(
                 }
                 ProcEvent::Exit { .. } => vec![],
                 ProcEvent::Fault(message) if !finished => vec![AgentEvent::Error { message }],
-                ProcEvent::Fault(_) => vec![],
+                ProcEvent::Lost if !finished => vec![AgentEvent::Error {
+                    message: STOPPED.into(),
+                }],
+                ProcEvent::Fault(_) | ProcEvent::Lost => vec![],
             };
             for e in events {
                 finished |= matches!(e, AgentEvent::Done | AgentEvent::Error { .. });
@@ -93,6 +149,7 @@ pub fn cli_events(
 
 /// Forwards events to the client and persists the outcome. A completion that races with
 /// a cancel is dropped: cancel never reports done, and the partial text is kept.
+/// Returns false when the run was left to the next Octo, which stores it instead.
 pub async fn drive(
     storage: &Storage,
     thread_id: &str,
@@ -100,14 +157,16 @@ pub async fn drive(
     mut session_saved: bool,
     mut events: mpsc::Receiver<AgentEvent>,
     out: &mpsc::Sender<AgentEvent>,
-) {
-    let mut text = String::new();
+) -> bool {
     let mut finished = false;
     // agy repeats a step's usage on each of its updates: written once per change
     let mut saved_use = None;
     while let Some(mut e) = events.recv().await {
         if finished {
             break;
+        }
+        if ctl.is_left() {
+            return false;
         }
         if matches!(e, AgentEvent::Done | AgentEvent::Error { .. }) && ctl.is_cancelled() {
             break;
@@ -119,7 +178,7 @@ pub async fn drive(
                     Err(err) => eprintln!("octo: cannot save session id: {err}"),
                 }
             }
-            AgentEvent::TextDelta { text: t } => text.push_str(t),
+            AgentEvent::TextDelta { text: t } => ctl.text().push_str(t),
             AgentEvent::Usage { used, limit } if saved_use != Some((*used, *limit)) => {
                 saved_use = Some((*used, *limit));
                 if let Err(err) = storage.set_context(thread_id, *used, *limit) {
@@ -128,12 +187,17 @@ pub async fn drive(
             }
             AgentEvent::Done => {
                 finished = true;
-                if let Err(err) = persist(storage, thread_id, Role::Assistant, &text) {
+                if let Err(err) = persist(storage, thread_id, Role::Assistant, &ctl.reply()) {
                     e = save_failed(&err);
                 }
             }
             AgentEvent::Error { message } => {
                 finished = true;
+                if message == STOPPED
+                    && let Err(err) = persist(storage, thread_id, Role::Assistant, &ctl.reply())
+                {
+                    eprintln!("octo: cannot save the reply so far: {err}");
+                }
                 if let Err(err) = persist(storage, thread_id, Role::Error, message) {
                     eprintln!("octo: cannot save error message: {err}");
                 }
@@ -142,10 +206,14 @@ pub async fn drive(
         }
         forward(ctl, out, e).await;
     }
-    if !finished && let Err(err) = persist(storage, thread_id, Role::Assistant, &text) {
+    if !finished && ctl.is_left() {
+        return false;
+    }
+    if !finished && let Err(err) = persist(storage, thread_id, Role::Assistant, &ctl.reply()) {
         // cancelled (or the source vanished): keep what was streamed so far
         forward(ctl, out, save_failed(&err)).await;
     }
+    true
 }
 
 /// A client that stopped reading must not hold up a cancelled run: what does not fit into

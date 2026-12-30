@@ -1,6 +1,9 @@
 use crate::error::CoreError;
+use crate::held::{self, Entry, Hold, Link, Wires};
 use crate::procgroup::{self, Group};
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +23,8 @@ pub enum ProcEvent {
     /// The registry killed the process: a stdout line over `Limits::max_line`, or a stdin
     /// write stuck past `Limits::write_timeout`. Nothing follows (no `Exit`).
     Fault(String),
+    /// A held process whose holder vanished: how it ended is not known. Nothing follows.
+    Lost,
 }
 
 /// Bounds of an interactive process (`spawn_interactive_with`).
@@ -45,7 +50,25 @@ pub struct RunHandle {
     pub events: mpsc::Receiver<ProcEvent>,
 }
 
-type Running = Arc<Mutex<HashMap<String, Option<oneshot::Sender<()>>>>>;
+/// The switches of one running process.
+#[derive(Default)]
+struct Slot {
+    cancel: Option<oneshot::Sender<()>>,
+    /// Only of a held process.
+    leave: Option<oneshot::Sender<()>>,
+    notes: Option<mpsc::UnboundedSender<String>>,
+}
+
+type Running = Arc<Mutex<HashMap<String, Slot>>>;
+
+/// A held process this Octo did not start, or started before it was restarted.
+pub struct Attached {
+    /// What was said and written so far.
+    pub past: Vec<Entry>,
+    /// What comes after it.
+    pub run: RunHandle,
+    pub stdin: mpsc::Sender<String>,
+}
 
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
@@ -193,16 +216,99 @@ impl ProcessRegistry {
         self.map().contains_key(key)
     }
 
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<oneshot::Sender<()>>>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns true if a run existed and was asked to stop.
     pub fn cancel(&self, key: &str) -> bool {
-        match self.map().get_mut(key).and_then(Option::take) {
+        match self.map().get_mut(key).and_then(|s| s.cancel.take()) {
             Some(tx) => tx.send(()).is_ok(),
             None => false,
         }
+    }
+
+    /// Adds text to the log of a held process, for the Octo that may take it over.
+    pub fn note(&self, key: &str, text: &str) {
+        if let Some(n) = self.map().get(key).and_then(|s| s.notes.as_ref()) {
+            let _ = n.send(text.to_string());
+        }
+    }
+
+    /// Lets go of a held process, which goes on. Its events end; nothing is killed.
+    pub fn leave(&self, key: &str) -> bool {
+        match self.map().get_mut(key).and_then(|s| s.leave.take()) {
+            Some(tx) => tx.send(()).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Starts a process that outlives this Octo (see `held`). `input`: written once, or `None`
+    /// for a stdin that stays open as in `spawn_interactive_with`.
+    pub async fn spawn_held(
+        &self,
+        key: &str,
+        cmd: Command,
+        input: Option<String>,
+        limits: Limits,
+        hold: &Hold<'_>,
+    ) -> Result<(RunHandle, mpsc::Sender<String>), CoreError> {
+        let place = self.place(key)?;
+        let (pid, link) = held::start(hold, &cmd, input, limits).await?;
+        Ok(place.follow(pid, link))
+    }
+
+    /// Connects to the held process of the run folder `dir`. When its holder is gone, what is
+    /// in its log is all there is, and the events tell how it ended.
+    pub async fn attach(
+        &self,
+        key: &str,
+        dir: &Path,
+        api: Option<SocketAddr>,
+    ) -> Result<Attached, CoreError> {
+        let place = self.place(key)?;
+        let live = async {
+            let mut link = Link::open(dir, api).await?;
+            let past = link.past().await?;
+            Ok::<_, std::io::Error>((link, past))
+        };
+        if let Ok((link, mut past)) = live.await {
+            if past.last().is_some_and(Entry::is_last) {
+                let last = past.pop();
+                return Ok(place.over(past, last));
+            }
+            let (run, stdin) = place.follow(None, link);
+            return Ok(Attached { past, run, stdin });
+        }
+        let mut past = held::read_log(dir).await;
+        let last = past.pop_if(|e| e.is_last());
+        Ok(place.over(past, last))
+    }
+
+    /// Takes `key`; it is free again when the place is dropped or its process has ended.
+    fn place(&self, key: &str) -> Result<Place, CoreError> {
+        let mut map = self.map();
+        if map.contains_key(key) {
+            return Err(CoreError::Busy);
+        }
+        let (cancel, cancelled) = oneshot::channel();
+        let (leave, left) = oneshot::channel();
+        let (notes, noted) = mpsc::unbounded_channel();
+        let slot = Slot {
+            cancel: Some(cancel),
+            leave: Some(leave),
+            notes: Some(notes),
+        };
+        map.insert(key.to_string(), slot);
+        Ok(Place {
+            taken: Taken {
+                registry: self.clone(),
+                key: key.to_string(),
+            },
+            cancel: cancelled,
+            leave: left,
+            notes: noted,
+        })
     }
 
     /// Writes `stdin` once, then closes it.
@@ -254,7 +360,11 @@ impl ProcessRegistry {
         let pid = child.id();
         let pgid = pid.and_then(Group::from_pid);
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
-        map.insert(key.to_string(), Some(cancel_tx));
+        let slot = Slot {
+            cancel: Some(cancel_tx),
+            ..Slot::default()
+        };
+        map.insert(key.to_string(), slot);
         drop(map);
 
         let stdin_pipe = child.stdin.take();
@@ -327,5 +437,65 @@ impl ProcessRegistry {
             registry.map().remove(&key);
         });
         Ok(RunHandle { pid, events: rx })
+    }
+}
+
+/// Frees the key when dropped.
+struct Taken {
+    registry: ProcessRegistry,
+    key: String,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.registry.map().remove(&self.key);
+    }
+}
+
+struct Place {
+    taken: Taken,
+    cancel: oneshot::Receiver<()>,
+    leave: oneshot::Receiver<()>,
+    notes: mpsc::UnboundedReceiver<String>,
+}
+
+impl Place {
+    fn follow(self, pid: Option<u32>, link: Link) -> (RunHandle, mpsc::Sender<String>) {
+        let (events, rx) = mpsc::channel(64);
+        let (stdin, input) = mpsc::channel(16);
+        let taken = self.taken;
+        let wires = Wires {
+            events: events.clone(),
+            input,
+            notes: self.notes,
+            cancel: self.cancel,
+            leave: self.leave,
+        };
+        tokio::spawn(async move {
+            held::follow(link, pid, wires).await;
+            // the key is free before the events end
+            drop(taken);
+            drop(events);
+        });
+        (RunHandle { pid, events: rx }, stdin)
+    }
+
+    /// The process has ended; `last` tells how, if it is known.
+    fn over(self, past: Vec<Entry>, last: Option<Entry>) -> Attached {
+        let (tx, events) = mpsc::channel(1);
+        let last = match last {
+            Some(Entry::Exit { success, stderr }) => Some(ProcEvent::Exit { success, stderr }),
+            Some(Entry::Fault(m)) => Some(ProcEvent::Fault(m)),
+            Some(Entry::Cancelled) => None,
+            _ => Some(ProcEvent::Lost),
+        };
+        if let Some(e) = last {
+            let _ = tx.try_send(e);
+        }
+        Attached {
+            past,
+            run: RunHandle { pid: None, events },
+            stdin: mpsc::channel(1).0,
+        }
     }
 }

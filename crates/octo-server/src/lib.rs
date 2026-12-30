@@ -800,7 +800,10 @@ async fn run_state(
     if h.thread_meta(&id)?.is_none() {
         return Err(CoreError::NotFound.into());
     }
-    Ok(Json(serde_json::json!({ "running": h.is_running(&id) })))
+    let text = h.reply_so_far(&id);
+    Ok(Json(
+        serde_json::json!({ "running": text.is_some(), "text": text }),
+    ))
 }
 
 async fn context_breakdown(

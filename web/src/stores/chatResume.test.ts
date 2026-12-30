@@ -235,6 +235,27 @@ describe('a remote run whose stream is lost (#113)', () => {
     expect(useChatStore.getState().streaming['t1']).toBeUndefined();
   });
 
+  it('a followed run shows its reply so far', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    device({
+      run: [
+        () => json({ running: true, text: 'one' }),
+        () => json({ running: true, text: 'one two' }),
+        () => json({ running: false, text: null }),
+      ],
+      stored: [prompt, reply],
+      stream: () => unreachable(),
+    });
+    useChatStore.setState({ messages: { t1: [prompt] } });
+    const p = useChatStore.getState().resume('t1');
+    await vi.waitFor(() => expect(useChatStore.getState().streaming['t1']?.text).toBe('one'));
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(useChatStore.getState().streaming['t1']?.text).toBe('one two');
+    await vi.advanceTimersByTimeAsync(2100);
+    await p;
+    expect(msgs()).toEqual([prompt, reply]);
+  });
+
   it('stop while following a run whose stream was lost cancels it and shows no error', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const s = openStream({ type: 'session', id: 's' });

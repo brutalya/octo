@@ -3803,6 +3803,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "octo-holder"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "nix",
+ "octo-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "octo-net"
 version = "0.1.0"
 dependencies = [
@@ -3843,9 +3856,11 @@ dependencies = [
  "mime_guess",
  "notify",
  "octo-core",
+ "octo-holder",
  "octo-net",
  "octo-ssh",
  "rand 0.10.3",
+ "reqwest",
  "rusqlite",
  "russh",
  "serde",

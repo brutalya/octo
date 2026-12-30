@@ -1,4 +1,4 @@
-use crate::acp_run::{self, AcpTurn};
+use crate::acp_run::AcpTurn;
 use crate::approvals::{ApprovalBroker, PendingApproval};
 use crate::attachments::{
     Loaded, MAX_ATTACHMENTS, MAX_READ_BYTES, MAX_TOTAL_BYTES, build_prompt, load, with_image_paths,
@@ -17,16 +17,20 @@ use crate::providers::{
     ollama, openrouter,
 };
 use crate::registry::ProcessRegistry;
-use crate::run::{RunCtl, cli_events, drive};
+use crate::run::{RunCtl, drive};
 use crate::settings::{Settings, SettingsPatch, SettingsView};
 use crate::storage::{
     Approval, AttachmentRef, Message, NewImport, Origin, Role, Space, Storage, Thread,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+mod takeover;
+use takeover::{Launched, RunDir};
 
 /// Upper bound on waiting for a cancelled run to end: longer than killing a process that
 /// ignores SIGTERM takes, shorter than a tunneled request may take.
@@ -46,6 +50,8 @@ pub struct Hub {
     http: reqwest::Client,
     /// One entry per running thread (CLI and HTTP providers alike).
     runs: Arc<Mutex<HashMap<String, Arc<RunCtl>>>>,
+    /// The next Octo is about to start: no new run starts here.
+    leaving: AtomicBool,
     approvals: ApprovalBroker,
     /// Approval endpoint secrets of runs that use it: token -> (thread, event injector).
     run_tokens: Arc<Mutex<HashMap<String, RunApproval>>>,
@@ -135,6 +141,7 @@ impl Hub {
             node_id: node_id.to_owned(),
             approvals: ApprovalBroker::new(config.approval_timeout),
             run_tokens: Arc::default(),
+            leaving: AtomicBool::new(false),
             runs: Arc::default(),
             import_lock: Mutex::new(()),
             files_move: Mutex::new(MoveStatus::default()),
@@ -719,6 +726,7 @@ impl Hub {
     ) -> Result<bool, CoreError> {
         let (thread, events) = self.lookup_token(token).ok_or(CoreError::NotFound)?;
         let (p, rx) = self.approvals.request(&thread, tool, input);
+        let run = thread.clone();
         // if the caller goes away while waiting, forget the request and tell the UIs
         let mut guard = DropGuard {
             broker: self.approvals.clone_handle(),
@@ -743,11 +751,9 @@ impl Hub {
             return Ok(false);
         };
         let word = if allow { "Allowed" } else { "Denied" };
-        let _ = events
-            .send(AgentEvent::TextDelta {
-                text: format!("\n\n> {word}: {}\n\n", p.summary),
-            })
-            .await;
+        let text = format!("\n\n> {word}: {}\n\n", p.summary);
+        self.registry.note(&run, &text);
+        let _ = events.send(AgentEvent::TextDelta { text }).await;
         Ok(allow)
     }
 
@@ -792,7 +798,12 @@ impl Hub {
                     events: tx,
                 },
             );
-        Some((format!("http://{addr}/mcp/{token}"), token, rx))
+        // the holder's own address: this Octo's may change while the agent works
+        let host = match self.config.holder {
+            Some(_) => crate::held::CALLBACK_HOST.to_string(),
+            None => addr.to_string(),
+        };
+        Some((format!("http://{host}/mcp/{token}"), token, rx))
     }
 
     /// `/context` of an idle Claude thread (empty before its first turn). Runs the CLI on the
@@ -860,6 +871,11 @@ impl Hub {
             return Err(crate::files::FilesError::Moving.into());
         }
         Ok(())
+    }
+
+    /// What the thread's running agent has replied so far; `None` when none runs.
+    pub fn reply_so_far(&self, id: &str) -> Option<String> {
+        self.run_ctl(id).map(|c| c.reply())
     }
 
     pub fn is_running(&self, id: &str) -> bool {
@@ -1088,6 +1104,10 @@ impl Hub {
             if runs.contains_key(id) {
                 return Err(CoreError::Busy);
             }
+            // looked at under this lock: `hand_over` counts the runs after it is set
+            if self.leaving.load(Ordering::SeqCst) {
+                return Err(CoreError::Invalid("Octo is about to restart"));
+            }
             runs.insert(id.to_string(), ctl.clone());
         }
         // a move frozen the folder just now: it counted runs before this one was added
@@ -1110,9 +1130,9 @@ impl Hub {
             &ctl,
             content,
             attachments,
-            approval.as_ref().map(|a| a.0.as_str()),
+            approval.as_ref().map(|a| (a.0.as_str(), a.1.as_str())),
         );
-        let events = match started {
+        let events = match started.await {
             Ok(rx) => rx,
             Err(e) => {
                 self.forget_run(id, approval.as_ref().map(|a| a.1.as_str()));
@@ -1120,24 +1140,45 @@ impl Hub {
                 return Err(e);
             }
         };
-        let token = approval.as_ref().map(|a| a.1.clone());
-        let events = match approval {
-            Some((_, _, injected)) => merge(events, injected),
+        let (token, injected) = match approval {
+            Some((_, token, injected)) => (Some(token), Some(injected)),
+            None => (None, None),
+        };
+        let (events, dir) = events;
+        Ok(self.watch(&thread, ctl, events, injected, RunEnd { token, dir }))
+    }
+
+    /// Stores what a started run brings and passes it on to the returned stream.
+    fn watch(
+        &self,
+        thread: &Thread,
+        ctl: Arc<RunCtl>,
+        events: mpsc::Receiver<AgentEvent>,
+        injected: Option<mpsc::Receiver<AgentEvent>>,
+        end: RunEnd,
+    ) -> mpsc::Receiver<AgentEvent> {
+        let events = match injected {
+            Some(injected) => merge(events, injected),
             None => events,
         };
-
+        if end.dir.is_some() {
+            ctl.set_held();
+        }
         let (out, rx) = mpsc::channel(64);
         let storage = self.storage.clone();
         let runs = self.runs.clone();
         let tokens = self.run_tokens.clone();
         let broker = self.approvals.clone_handle();
-        let id = id.to_string();
+        let id = thread.id.clone();
         let has_session = thread.external_session_id.is_some();
         tokio::spawn(async move {
-            drive(&storage, &id, &ctl, has_session, events, &out).await;
+            let stored = drive(&storage, &id, &ctl, has_session, events, &out).await;
+            if let Some(dir) = end.dir.filter(|_| stored) {
+                dir.remove();
+            }
             // release the thread before the client sees the stream end
             // no new requests can arrive once the token is gone; then deny the open ones
-            if let Some(t) = token {
+            if let Some(t) = end.token {
                 tokens.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
             }
             broker.cancel_thread(&id);
@@ -1145,7 +1186,7 @@ impl Hub {
             ctl.end();
             drop(out);
         });
-        Ok(rx)
+        rx
     }
 
     fn forget_run(&self, id: &str, token: Option<&str>) {
@@ -1164,7 +1205,7 @@ impl Hub {
     /// Validates, stores the user message, then spawns. Nothing stays stored when the
     /// spawn fails; a cancel that landed before the spawn is honoured right after it.
     #[allow(clippy::too_many_arguments)]
-    fn begin(
+    async fn begin(
         &self,
         thread: &Thread,
         settings: &Settings,
@@ -1175,17 +1216,23 @@ impl Hub {
         ctl: &Arc<RunCtl>,
         content: &str,
         attachments: &[AttachmentRef],
-        mcp_url: Option<&str>,
-    ) -> Result<mpsc::Receiver<AgentEvent>, CoreError> {
-        let plan = self.prepare(thread, settings, prompt, images, mcp_url)?;
+        approval: Option<(&str, &str)>,
+    ) -> Result<Launched, CoreError> {
+        let plan = self.prepare(thread, settings, prompt, images, approval.map(|a| a.0))?;
         let msg = self
             .storage
             .add_message_with(&thread.id, Role::User, content, attachments)?;
         let launched = self
             .storage
             .set_title_if_empty(&thread.id, content)
-            .map_err(CoreError::from)
-            .and_then(|()| self.launch(thread, plan, key, model, ctl));
+            .map_err(CoreError::from);
+        let launched = match launched {
+            Ok(()) => {
+                self.launch(thread, plan, key, model, ctl, approval.map(|a| a.1))
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         match launched {
             Ok(rx) => {
                 if ctl.is_cancelled() {
@@ -1314,33 +1361,26 @@ impl Hub {
     }
 
     /// Spawns the provider and returns its event source.
-    fn launch(
+    async fn launch(
         &self,
         thread: &Thread,
         plan: Plan,
         key: Option<String>,
         model: Option<String>,
         ctl: &Arc<RunCtl>,
-    ) -> Result<mpsc::Receiver<AgentEvent>, CoreError> {
+        token: Option<&str>,
+    ) -> Result<Launched, CoreError> {
         let kind = thread.provider;
         let (history, images, ollama_url) = match plan {
             Plan::Acp { command, turn } => {
-                return acp_run::start(
-                    &self.registry,
-                    self.approvals.clone_handle(),
-                    &thread.id,
-                    command,
-                    turn,
-                );
+                return self
+                    .launch_cli(thread, command, None, Some(turn), token)
+                    .await;
             }
             Plan::Cli(inv) => {
-                let handle = self.registry.spawn(&thread.id, inv.command, inv.stdin)?;
-                return Ok(cli_events(
-                    kind,
-                    handle,
-                    self.registry.clone(),
-                    thread.id.clone(),
-                ));
+                return self
+                    .launch_cli(thread, inv.command, Some(inv.stdin), None, token)
+                    .await;
             }
             Plan::Http {
                 history,
@@ -1396,7 +1436,7 @@ impl Hub {
                 () = ctl.cancelled() => {}
             }
         });
-        Ok(rx)
+        Ok((rx, None))
     }
 }
 
@@ -1509,6 +1549,13 @@ impl Drop for DropGuard {
             });
         }
     }
+}
+
+/// What is cleaned up when a run is over.
+struct RunEnd {
+    /// The run's approval secret.
+    token: Option<String>,
+    dir: Option<RunDir>,
 }
 
 struct RunApproval {

@@ -2,18 +2,20 @@
 //! over ACP. Tool permission requests go to the `ApprovalBroker` (UI card, timeout, cancel);
 //! anything not explicitly allowed is answered as rejected.
 use crate::approvals::ApprovalBroker;
-use crate::error::CoreError;
+use crate::held::Entry;
 use crate::providers::AgentEvent;
 use crate::providers::acp::{self, Incoming};
-use crate::registry::{Limits, ProcEvent, ProcessRegistry};
+use crate::registry::{Limits, ProcEvent, ProcessRegistry, RunHandle};
+use crate::run::STOPPED;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
-/// What one turn sends over the protocol.
+/// What one turn sends over the protocol. Kept with a held run, for the Octo that takes it over.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AcpTurn {
     pub prompt: String,
     /// The agy conversation to continue (`session/load`); a new one otherwise.
@@ -30,7 +32,7 @@ const REAP_WAIT: Duration = Duration::from_secs(5);
 
 /// One ACP message per line: a longer line (or an agent that stops reading its stdin)
 /// ends the run, which denies every open request.
-const LIMITS: Limits = Limits {
+pub const LIMITS: Limits = Limits {
     max_line: 4 * 1024 * 1024,
     write_timeout: Duration::from_secs(30),
 };
@@ -40,15 +42,25 @@ const SESSION: u64 = 2;
 const MODEL: u64 = 3;
 const PROMPT: u64 = 4;
 
-/// Spawns `cmd` (an `agy acp` command line) under `key` and runs the turn.
+/// What tells one message of ours from another: its id, and whether it is a request.
+fn message_key(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let id = v.get("id")?;
+    Some(format!("{} {id}", v.get("method").is_some()))
+}
+
+/// Runs the turn with a process of the registry (an `agy acp` command line) that runs under
+/// `key`. `past` is what was said before this Octo came to it: the turn is gone through again,
+/// without writing or asking again what was written or answered then.
 pub fn start(
     registry: &ProcessRegistry,
     broker: ApprovalBroker,
     key: &str,
-    cmd: Command,
+    past: Vec<Entry>,
+    handle: RunHandle,
+    stdin: mpsc::Sender<String>,
     turn: AcpTurn,
-) -> Result<mpsc::Receiver<AgentEvent>, CoreError> {
-    let (handle, stdin) = registry.spawn_interactive_with(key, cmd, LIMITS)?;
+) -> mpsc::Receiver<AgentEvent> {
     let (tx, rx) = mpsc::channel(64);
     let mut driver = Driver {
         broker,
@@ -59,12 +71,20 @@ pub fn start(
         session: None,
         prompting: false,
         pending: HashMap::new(),
+        registry: registry.clone(),
+        written: past
+            .iter()
+            .filter_map(|e| match e {
+                Entry::In(l) => message_key(l),
+                _ => None,
+            })
+            .collect(),
     };
     let registry = registry.clone();
     let key = key.to_string();
     tokio::spawn(async move {
         let mut events = handle.events;
-        let finished = driver.run(&mut events).await;
+        let finished = driver.run(past, &mut events).await;
         driver.forget_pending().await;
         // close stdin: agy ends; a process that does not is cancelled. The event stream
         // stays open until then, so the thread is not free while the process still runs.
@@ -83,7 +103,7 @@ pub fn start(
         let _ = tokio::time::timeout(REAP_WAIT, reaped).await;
         drop(out);
     });
-    Ok(rx)
+    rx
 }
 
 /// An open permission request of the agent.
@@ -104,6 +124,9 @@ struct Driver {
     prompting: bool,
     /// Broker approval id -> request.
     pending: HashMap<String, Open>,
+    registry: ProcessRegistry,
+    /// Keys of the messages an earlier Octo wrote, until the turn comes past them.
+    written: Vec<String>,
 }
 
 /// What the loop does after a step.
@@ -117,9 +140,21 @@ enum Step {
 
 impl Driver {
     /// Returns true if the turn ended with a terminal event.
-    async fn run(&mut self, events: &mut mpsc::Receiver<ProcEvent>) -> bool {
+    async fn run(&mut self, past: Vec<Entry>, events: &mut mpsc::Receiver<ProcEvent>) -> bool {
         let (decide_tx, mut decisions) = mpsc::channel::<(String, Option<bool>)>(16);
         self.write(acp::initialize(INIT)).await;
+        for e in past {
+            let step = match e {
+                Entry::Out(l) => self.on_line(&l, &decide_tx).await,
+                Entry::Note(text) => self.emit(AgentEvent::TextDelta { text }).await,
+                _ => Step::Continue,
+            };
+            match step {
+                Step::Continue => {}
+                Step::Finished => return true,
+                Step::Stop => return false,
+            }
+        }
         loop {
             let step = tokio::select! {
                 ev = events.recv() => match ev {
@@ -132,6 +167,9 @@ impl Driver {
                     Some(ProcEvent::Fault(m)) => {
                         let message = format!("agy was stopped: {m}");
                         self.finish(AgentEvent::Error { message }).await
+                    }
+                    Some(ProcEvent::Lost) => {
+                        self.finish(AgentEvent::Error { message: STOPPED.into() }).await
                     }
                     None => Step::Stop,
                 },
@@ -146,7 +184,25 @@ impl Driver {
         }
     }
 
-    async fn write(&self, line: String) {
+    /// Whether an earlier Octo wrote this message; true once per message.
+    fn was_written(&mut self, line: &str) -> bool {
+        if self.written.is_empty() {
+            return false;
+        }
+        let key = message_key(line);
+        match self.written.iter().position(|w| Some(w) == key.as_ref()) {
+            Some(i) => {
+                self.written.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn write(&mut self, line: String) {
+        if self.was_written(&line) {
+            return;
+        }
         if let Some(s) = &self.stdin {
             // a process that is gone shows up as Exit (or Fault) on the event side; a stuck
             // write is bounded by `LIMITS.write_timeout`, after which the queue is dropped
@@ -220,6 +276,9 @@ impl Driver {
         options: Value,
         decide: &mpsc::Sender<(String, Option<bool>)>,
     ) -> Step {
+        if self.was_written(&acp::permission_reply(&rpc_id, None)) {
+            return Step::Continue;
+        }
         let (p, rx) = self.broker.request_titled(&self.thread, tool, title, input);
         self.pending.insert(
             p.id.clone(),
@@ -261,10 +320,9 @@ impl Driver {
             return Step::Stop;
         }
         let word = if allowed { "Allowed" } else { "Denied" };
-        self.emit(AgentEvent::TextDelta {
-            text: format!("\n\n> {word}: {}\n\n", open.summary),
-        })
-        .await
+        let text = format!("\n\n> {word}: {}\n\n", open.summary);
+        self.registry.note(&self.thread, &text);
+        self.emit(AgentEvent::TextDelta { text }).await
     }
 
     async fn on_response(&mut self, id: u64, result: Result<Value, String>) -> Step {

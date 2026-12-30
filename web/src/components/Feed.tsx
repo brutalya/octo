@@ -8,6 +8,26 @@ import { Linkified } from './ExternalLink';
 const EMPTY: Message[] = [];
 const NO_APPROVALS: PendingApproval[] = [];
 
+/** The error of a run whose agent was cut off (`STOPPED` in octo-core's run.rs). */
+const STOPPED = 'The agent stopped before it finished.';
+const GO_ON = 'You were cut off before you finished. Check what is already done, then go on.';
+
+function StoppedRow({ threadId }: { threadId: string }) {
+  const send = useChatStore((s) => s.send);
+  return (
+    <div className="flex items-center gap-3 text-sm text-slate-400">
+      <span className="flex-1">{STOPPED}</span>
+      <button
+        type="button"
+        className="h-8 rounded-lg border border-slate-300 px-3.5 text-slate-700 hover:bg-slate-100 max-md:h-11"
+        onClick={() => void send(threadId, GO_ON)}
+      >
+        Continue
+      </button>
+    </div>
+  );
+}
+
 function Bubble({
   role,
   content,
@@ -113,9 +133,13 @@ export function Feed({ threadId }: { threadId: string }) {
       }}
     >
       <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-4 px-4 py-6">
-        {messages.map((m) => (
-          <Bubble key={m.id} role={m.role} content={m.content} attachments={m.attachments} />
-        ))}
+        {messages.map((m, i) =>
+          m.role === 'error' && m.content === STOPPED && i === messages.length - 1 && !streaming ? (
+            <StoppedRow key={m.id} threadId={threadId} />
+          ) : (
+            <Bubble key={m.id} role={m.role} content={m.content} attachments={m.attachments} />
+          ),
+        )}
         <div aria-live="polite">
           {streaming &&
             (streaming.text ? (
