@@ -854,3 +854,22 @@ async fn an_agent_ends_when_octo_is_closed_while_it_installs() {
     assert_eq!(p.runs().len(), 0);
     assert_eq!(o.hub.list_messages(&id).unwrap()[1].content, "one");
 }
+
+#[tokio::test]
+async fn an_agent_stopped_while_an_update_installs_ends_when_that_fails() {
+    let p = Place::new();
+    let o = p.octo().await;
+    let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+    let _events = o.send(&id, "hi").await;
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let u = octo_server::updates::Updates::new(o.hub.clone(), updater(go.clone()));
+    u.check().await;
+    assert!(u.start());
+    comes_to(&u, "installing").await;
+    o.hub.stop(&id).await;
+    assert!(o.hub.is_running(&id));
+    go.add_permits(1);
+    comes_to(&u, "failed").await;
+    until("the agent is stopped", || !o.hub.is_running(&id)).await;
+    assert_eq!(p.runs().len(), 0);
+}

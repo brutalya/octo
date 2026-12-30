@@ -71,6 +71,13 @@ impl RunDir {
 
 pub(super) type Launched = (mpsc::Receiver<crate::providers::AgentEvent>, Option<RunDir>);
 
+/// A run that was handed over to the next Octo.
+pub(super) struct Left {
+    pub(super) reply: String,
+    /// The user stopped it since: it ends if this Octo takes it back.
+    pub(super) stopped: bool,
+}
+
 impl Hub {
     /// Starts a CLI agent with a holder of its own, or as a child of this process when Octo has
     /// no holder. `input`: written once; `None` for an ACP turn.
@@ -242,7 +249,13 @@ impl Hub {
         }
         *self.left.lock().unwrap_or_else(|e| e.into_inner()) = runs
             .iter()
-            .map(|(id, ctl)| (id.clone(), ctl.reply()))
+            .map(|(id, ctl)| {
+                let left = Left {
+                    reply: ctl.reply(),
+                    stopped: false,
+                };
+                (id.clone(), left)
+            })
             .collect();
         for (id, ctl) in &runs {
             ctl.leave();
@@ -267,7 +280,10 @@ impl Hub {
     /// The next Octo did not come: runs start here again, and those left are taken back.
     pub async fn take_back(&self) {
         self.take_over().await;
-        self.left.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let left = std::mem::take(&mut *self.left.lock().unwrap_or_else(|e| e.into_inner()));
+        for (id, _) in left.iter().filter(|(_, l)| l.stopped) {
+            self.cancel(id);
+        }
         self.stay();
     }
 

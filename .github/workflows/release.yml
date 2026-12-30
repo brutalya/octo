@@ -223,6 +223,8 @@ jobs:
           jq '{version, platforms: (.platforms | map_values(.url))}' latest.json
           jq -e --arg v "${TAG#v}" --arg page "$PAGE" '
             (.version | ltrimstr("v")) == $v
+            # installed apps refuse an update whose signature does not name its version
+            and ([.platforms[] | .signature | @base64d | contains("\tversion:" + $v + "\n")] | all)
             and ([.platforms["windows-x86_64", "linux-x86_64", "linux-x86_64-deb"] | .signature != null and (.url | startswith($page))] | all)
           ' latest.json
       - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

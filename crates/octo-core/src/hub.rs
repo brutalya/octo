@@ -53,7 +53,7 @@ pub struct Hub {
     /// The next Octo is about to start: no new run starts here.
     leaving: AtomicBool,
     /// Runs handed over to it and what they had said: they still count as running here.
-    left: Mutex<HashMap<String, String>>,
+    left: Mutex<HashMap<String, takeover::Left>>,
     approvals: ApprovalBroker,
     /// Approval endpoint secrets of runs that use it: token -> (thread, event injector).
     run_tokens: Arc<Mutex<HashMap<String, RunApproval>>>,
@@ -880,7 +880,7 @@ impl Hub {
     pub fn reply_so_far(&self, id: &str) -> Option<String> {
         self.run_ctl(id).map(|c| c.reply()).or_else(|| {
             let left = self.left.lock().unwrap_or_else(|e| e.into_inner());
-            left.get(id).cloned()
+            left.get(id).map(|l| l.reply.clone())
         })
     }
 
@@ -900,6 +900,14 @@ impl Hub {
     pub fn cancel(&self, id: &str) {
         if let Some(ctl) = self.run_ctl(id) {
             ctl.cancel();
+        }
+        if let Some(l) = self
+            .left
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+        {
+            l.stopped = true;
         }
         self.approvals.cancel_thread(id);
         self.registry.cancel(id);
