@@ -142,7 +142,7 @@ jobs:
           sha=$(keytool -exportcert -keystore "$ks" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
           echo "certificate SHA-256: $sha"
           echo "WANT_CERT_SHA256=$sha" >> "$GITHUB_ENV"
-      # Without debug data, which made the library ten times larger. Symbol names stay for crash logs.
+      # Without debug data, which made the library four times larger. Symbol names stay for crash logs.
       - name: Build APK
         working-directory: crates/octo-desktop
         env:
