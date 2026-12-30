@@ -9,8 +9,6 @@ import type { Holder, Line, Reach, SharedEntry } from '../lib/shared';
 import { useTransfersStore } from './transfers';
 import type { FileEntry, Space } from '../api/types';
 
-const PREVIEW_MAX = 200_000;
-
 interface Preview {
   space: Space;
   path: string;
@@ -190,9 +188,7 @@ export const useFilesStore = create<FilesState>((set, get) => {
       setPreview({ space, path, text: '', imageUrl: URL.createObjectURL(b) });
       return;
     }
-    let text = await b.text();
-    if (text.length > PREVIEW_MAX) text = text.slice(0, PREVIEW_MAX) + '…';
-    setPreview({ space, path, text });
+    setPreview({ space, path, text: await b.text() });
   };
 
   /** Paths on their way to another app (a large Private file takes a while): a second tap waits. */
