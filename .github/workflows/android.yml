@@ -26,7 +26,7 @@ jobs:
           packages: platform-tools # the default also installs 'tools', which no longer exists
       - name: NDK
         run: |
-          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0" "build-tools;35.0.0"
           echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
@@ -153,6 +153,22 @@ jobs:
           got=$("$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
           echo "APK certificate SHA-256: $got"
           test "$got" = "$WANT_CERT_SHA256"
+      # Devices with 16 KB memory pages load only libraries aligned to them, both the segments
+      # inside a library and its place in the APK.
+      - name: Check 16 KB page alignment
+        run: |
+          apk=$(find crates/octo-desktop/gen/android/app/build/outputs/apk -name '*.apk' | head -n1)
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+          unzip -q "$apk" 'lib/*' -d "$RUNNER_TEMP/apk"
+          readelf=$(echo "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
+          bad=0
+          for so in $(find "$RUNNER_TEMP/apk/lib" -name '*.so'); do
+            aligns=$("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+            echo "$(basename "$so"):" $aligns
+            test -n "$aligns" || bad=1
+            for a in $aligns; do [ $((a % 16384)) -eq 0 ] || bad=1; done
+          done
+          exit $bad
       - uses: actions/upload-artifact@v4
         with:
           name: octo-android-apk
