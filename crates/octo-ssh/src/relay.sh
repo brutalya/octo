@@ -43,7 +43,12 @@ by_hand() {
   fi
   for q in $(pgrep -x octo-server 2>/dev/null); do
     tr '\0' ' ' <"/proc/$q/cmdline" 2>/dev/null | grep -qF -e --relay-only || continue
-    echo "hand=$("/proc/$q/exe" --version 2>/dev/null | head -n 1)"
+    # A program of another user is not run: the one signed in may be root.
+    if [ "$(stat -c %u "/proc/$q" 2>/dev/null)" = "$(id -u)" ]; then
+      echo "hand=$("/proc/$q/exe" --version 2>/dev/null | head -n 1)"
+    else
+      echo "hand="
+    fi
     return
   done
 }

@@ -1329,3 +1329,27 @@ async fn a_relay_set_up_by_hand_is_shown_and_left_alone() {
     }
     assert_eq!(s.relay().await["state"], "by_hand");
 }
+
+/// Anyone on the server can call a program `octo-server`. Under root, running it would hand root
+/// to whoever did. Another user cannot be had here, so `stat` says it is one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_program_of_another_user_is_not_run_to_learn_its_version() {
+    let s = site(None).await;
+    let mut other = Command::new(program())
+        .args(["--relay-only", "--relay-addr", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(s.fake("others"), format!("{}\n", other.id())).unwrap();
+    let own = s.relay().await;
+    let bin = s.home.parent().unwrap().join("bin");
+    exe(&bin.join("stat"), "#!/bin/sh\necho 4242\n");
+    let foreign = s.relay().await;
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(own["version"], octo_server::version());
+    assert_eq!(
+        foreign,
+        json!({"state": "by_hand", "version": null, "update": null})
+    );
+}
