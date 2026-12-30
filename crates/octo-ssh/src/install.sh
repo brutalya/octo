@@ -20,6 +20,9 @@ ctl="systemctl --user"
 fail() { echo "octo-fail: $*"; exit 1; }
 say() { echo "$ $*"; "$@"; }
 
+# The key of a relay is in its log.
+hide() { sed 's/key=[^ ]*/key=.../g'; }
+
 unit_port() { sed -n 's/^ExecStart=.* --addr 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$unit" 2>/dev/null | head -n 1; }
 main_pid() { $ctl show -p MainPID --value "$svc.service" 2>/dev/null; }
 
@@ -46,7 +49,7 @@ wait_ours() {
     # Longer than systemd waits before it starts a service again.
     if [ "$(main_pid)" = 0 ]; then gone=$((gone + 1)); else gone=0; fi
     if [ "$n" -gt 100 ] || [ "$gone" -gt 20 ]; then
-      journalctl --user -u "$svc" -n 20 --no-pager -o cat 2>/dev/null
+      journalctl --user -u "$svc" -n 20 --no-pager -o cat 2>/dev/null | hide
       fail "the service did not start"
     fi
     sleep 0.3
@@ -95,6 +98,9 @@ look() {
   echo octo-end
 }
 
+# What an earlier run left is in use.
+works() { p=$(unit_port) && [ -n "$p" ] && ours "$p"; }
+
 # When process $1 started: a number that is used again is told apart by it.
 born() { cut -d ' ' -f 22 "/proc/$1/stat" 2>/dev/null; }
 at_work() { echo "$$ $(born $$)" >"$run/pid"; }
@@ -115,8 +121,7 @@ begin() {
     end_work
     # The node may have been in use since: data is never taken back this late.
     rm -f "$run/made-data" "$run/made-linger"
-    p=$(unit_port)
-    if [ -n "$p" ] && ours "$p"; then rm -rf "$run"; else take_back; fi
+    if works; then rm -rf "$run"; else take_back; fi
   fi
   mkdir "$run" || fail "cannot write to $HOME/.cache"
   echo "$by" >"$run/by" || { rm -rf "$run"; fail "cannot write to $HOME/.cache"; }

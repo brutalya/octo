@@ -3,7 +3,10 @@
 //! Like the node (`install.rs`) it runs as the user who is signed in and leaves SSH settings,
 //! users and the firewall alone.
 
-use crate::install::numbers;
+use crate::Secret;
+use crate::install::{
+    DOWNLOAD, InstallError, Log, Look, QUICK, Server, numbers, parse, plan, version,
+};
 
 /// The port the relay listens on, on the server's loopback or in its container.
 pub const PORT: u16 = 7443;
@@ -63,6 +66,7 @@ pub fn compose(domain: &str, version: &str, front: &Front) -> Option<String> {
     }
     let mut c = format!(
         r#"{MARK}
+name: octo-relay-by-octo
 services:
   octo-relay:
 {IMAGE}{version}
@@ -179,6 +183,222 @@ pub fn proxy(all: &[Container]) -> Option<Proxy> {
         name,
         network: c.networks.iter().find(named).cloned(),
     })
+}
+
+/// What runs a relay that Octo installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    Docker,
+    Service,
+}
+
+/// A relay on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    None,
+    Ours {
+        way: Way,
+        version: Option<String>,
+        domain: String,
+        running: bool,
+    },
+    /// Set up by hand: Octo leaves it alone.
+    ByHand {
+        version: Option<String>,
+    },
+}
+
+/// What `look` found of a relay, next to what it says of the server itself.
+#[derive(Debug, Clone)]
+pub struct RelayLook {
+    pub server: Look,
+    pub found: Found,
+    /// Docker with Compose, which this user may use.
+    pub docker: bool,
+    pub proxy: Option<Proxy>,
+    /// Something holds port 80 or 443.
+    pub web: bool,
+    /// A folder is where the compose file would go.
+    in_the_way: bool,
+}
+
+fn parse_relay(out: &[String]) -> Option<RelayLook> {
+    let server = parse(out)?;
+    let of = |k: &str| {
+        let mut all = out.iter().filter_map(|l| l.split_once('='));
+        all.find(|(key, _)| *key == k).map(|(_, v)| v.trim())
+    };
+    let yes = |k: &str| of(k) == Some("1");
+    let domain = of("domain").and_then(address);
+    let tag = |v: &str| numbers(v).map(|_| v.to_owned());
+    let found = if yes("in_docker") {
+        Found::Ours {
+            way: Way::Docker,
+            version: of("tag").and_then(tag),
+            domain: domain.unwrap_or_default(),
+            running: server.running,
+        }
+    } else if server.unit {
+        Found::Ours {
+            way: Way::Service,
+            version: server.version.clone(),
+            domain: domain.unwrap_or_default(),
+            running: server.running,
+        }
+    } else if let Some(v) = of("hand") {
+        Found::ByHand {
+            version: version(v),
+        }
+    } else {
+        Found::None
+    };
+    let boxes: Vec<String> = out
+        .iter()
+        .filter_map(|l| l.strip_prefix("box=").map(String::from))
+        .collect();
+    Some(RelayLook {
+        found,
+        docker: yes("docker"),
+        proxy: proxy(&containers(&boxes)),
+        web: yes("web"),
+        in_the_way: yes("in_the_way"),
+        server,
+    })
+}
+
+/// The ways a relay can be installed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ways {
+    pub docker: bool,
+    /// Octo can also set up HTTPS: nothing holds its ports.
+    pub https: bool,
+    /// And whether the user's services must be allowed to run without a session.
+    pub service: Option<bool>,
+}
+
+/// How a relay can be installed there, or why it cannot.
+pub fn ways(l: &RelayLook) -> Result<Ways, &'static str> {
+    if l.server.os != "Linux" {
+        return Err("Octo can be installed over SSH on Linux only");
+    }
+    if l.server.busy {
+        return Err("The port the relay uses (7443) is taken on this server");
+    }
+    // The image is for this processor only.
+    let docker = l.docker && l.server.arch == "x86_64" && !l.in_the_way;
+    let service = plan(&l.server);
+    match (docker, service) {
+        (false, Err(why)) => Err(why),
+        (docker, service) => Ok(Ways {
+            docker,
+            https: docker && !l.web,
+            service: service.ok().map(|p| p.linger),
+        }),
+    }
+}
+
+impl RelayLook {
+    /// Where the relay in Docker is reached by the proxy that is there.
+    pub fn front(&self) -> Front {
+        match self.proxy.as_ref().and_then(|p| p.network.clone()) {
+            Some(n) => Front::Network(n),
+            None => Front::Loopback,
+        }
+    }
+}
+
+/// The calls of `relay.sh`, for a [`Server`] that is `of_relay`.
+impl Server {
+    pub async fn look_relay(&self, port: u16) -> Result<RelayLook, InstallError> {
+        let mut out = Vec::new();
+        let port = port.to_string();
+        let vars = [("port", port.as_str()), ("mark", MARK)];
+        let done = self.call("look", &vars, QUICK, &mut |l| out.push(l)).await;
+        match (parse_relay(&out), done) {
+            (Some(l), _) => Ok(l),
+            (None, Err(InstallError::Lost)) => Err(InstallError::Lost),
+            _ => Err(InstallError::Failed(
+                "Octo can be installed over SSH on Linux only".into(),
+            )),
+        }
+    }
+
+    /// Writes the compose file and downloads what it names.
+    pub async fn pull(&self, text: &str, log: Log<'_>) -> Result<(), InstallError> {
+        self.call("pull", &[("text", text), ("mark", MARK)], DOWNLOAD, log)
+            .await
+    }
+
+    pub async fn up(&self, log: Log<'_>) -> Result<(), InstallError> {
+        let port = PORT.to_string();
+        self.call("up", &[("port", &port), ("mark", MARK)], QUICK * 2, log)
+            .await
+    }
+
+    /// Like `service`, for the relay of this domain.
+    pub async fn relay_service(
+        &self,
+        port: u16,
+        domain: &str,
+        linger: bool,
+        log: Log<'_>,
+    ) -> Result<(), InstallError> {
+        let port = port.to_string();
+        let linger = if linger { "1" } else { "0" };
+        let vars = [
+            ("port", port.as_str()),
+            ("domain", domain),
+            ("linger", linger),
+        ];
+        self.call("service", &vars, QUICK * 2, log).await
+    }
+
+    /// The compose file as it is there.
+    pub async fn compose_file(&self) -> Result<String, InstallError> {
+        let mut out = Vec::new();
+        self.call("compose_file", &[("mark", MARK)], QUICK, &mut |l| {
+            out.push(l)
+        })
+        .await?;
+        let at = out.iter().position(|l| l == "octo-file");
+        let lines = at.map(|i| out.split_off(i + 1)).unwrap_or_default();
+        Ok(lines.join("\n") + "\n")
+    }
+
+    /// Also starts one that is stopped.
+    pub async fn restart_relay(&self, log: Log<'_>) -> Result<(), InstallError> {
+        let port = PORT.to_string();
+        let vars = [("port", port.as_str()), ("mark", MARK)];
+        self.call("restart_relay", &vars, QUICK * 2, log).await
+    }
+
+    pub async fn remove_relay(&self, log: Log<'_>) -> Result<(), InstallError> {
+        self.call("remove", &[("mark", MARK)], QUICK * 2, log).await
+    }
+
+    pub async fn log_relay(&self) -> Result<Vec<String>, InstallError> {
+        let mut out = Vec::new();
+        self.call("log_relay", &[("mark", MARK)], QUICK, &mut |l| out.push(l))
+            .await?;
+        Ok(out)
+    }
+
+    /// The relay code: what devices need to use the relay.
+    pub async fn relay_code(&self) -> Result<Secret, InstallError> {
+        let mut out = Vec::new();
+        self.call("code", &[("mark", MARK)], QUICK, &mut |l| out.push(l))
+            .await?;
+        let of = |k: &str| out.iter().find_map(|l| l.strip_prefix(k));
+        let key = of("key=").filter(|k| {
+            !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+        });
+        match (of("domain=").and_then(address), key) {
+            (Some(d), Some(k)) => Ok(Secret::new(format!("wss://{d}/relay?key={k}"))),
+            _ => Err(InstallError::Failed("the relay has no key yet".into())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,5 +527,75 @@ mod tests {
         assert_eq!(proxy(&stopped), None);
         assert_eq!(proxy(&ps("x|y|running|0.0.0.0:8443->443/tcp|n")), None);
         assert_eq!(proxy(&ps("x|y|running|0.0.0.0:1443->1443/tcp|n")), None);
+    }
+
+    fn seen(more: &str) -> RelayLook {
+        let base = "octo-look\nos=Linux\narch=x86_64\nservices=1\nfetch=1\nsum=1\nport=7443\n";
+        let all: Vec<String> = format!("{base}{more}octo-end")
+            .lines()
+            .map(String::from)
+            .collect();
+        parse_relay(&all).unwrap()
+    }
+
+    #[test]
+    fn relays_of_octo_and_others_are_told_apart() {
+        assert_eq!(seen("").found, Found::None);
+        let d = seen("docker=1\nin_docker=1\ndomain=relay.example.com\nrunning=1\ntag=0.2.30\n");
+        assert_eq!(
+            d.found,
+            Found::Ours {
+                way: Way::Docker,
+                version: Some("0.2.30".into()),
+                domain: "relay.example.com".into(),
+                running: true
+            }
+        );
+        let s = seen("unit=1\nversion=octo-server 0.2.31\ndomain=relay.example.com\n");
+        assert!(matches!(
+            s.found,
+            Found::Ours {
+                way: Way::Service,
+                running: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            seen("hand=octo-server 0.2.28\n").found,
+            Found::ByHand {
+                version: Some("0.2.28".into())
+            }
+        );
+        assert_eq!(seen("hand=\n").found, Found::ByHand { version: None });
+    }
+
+    #[test]
+    fn the_ways_depend_on_the_server() {
+        let w = |m: &str| ways(&seen(m)).unwrap();
+        assert_eq!(
+            w(""),
+            Ways {
+                docker: false,
+                https: false,
+                service: Some(true)
+            }
+        );
+        assert_eq!(
+            w("docker=1\nlinger=1\n"),
+            Ways {
+                docker: true,
+                https: true,
+                service: Some(false)
+            }
+        );
+        assert!(!w("docker=1\nweb=1\n").https, "someone holds the ports");
+        assert!(!w("docker=1\nin_the_way=1\n").docker);
+        let mut arm = seen("docker=1\n");
+        arm.server.arch = "aarch64".into();
+        assert!(!ways(&arm).unwrap().docker, "there is no image for it");
+        let mut plain = seen("docker=1\n");
+        plain.server.services = false;
+        assert_eq!(ways(&plain).unwrap().service, None, "Docker is enough");
+        assert!(ways(&seen("busy=1\n")).unwrap_err().contains("7443"));
     }
 }
