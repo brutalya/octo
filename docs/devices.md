@@ -4,7 +4,7 @@ Plan for the next stage. UI approved by the owner on 2026-12-20; mockups in [moc
 
 ## Model
 
-- A device is anything Octo can reach: a member of the network (through the relay), a server reached by SSH, or both.
+- A device is anything Octo can reach: a member of the network (directly on the local network, or through the relay), a server reached by SSH, or both.
 - Each device has a page with tabs. Which tabs exist depends on what the device can do:
 
   | Device | Tabs |
@@ -129,7 +129,7 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 
 "Add device" offers QR code and SSH. The QR code is the pairing code (relay address and one-time token); "Copy code" gives the same as text for a device without a camera. A new device scans it (phones and tablets; the picture never leaves the device) or takes it pasted, then both users compare the numbers. A device is known by its key: the code of the network it is in already is refused and adds nothing twice.
 
-Planned (#192): the same code also holds the address on the local network, so devices at home connect directly and use the relay elsewhere.
+The code holds no local address: pairing goes through the relay, and the devices then tell each other where to connect on the local network, see [Direct connections](#direct-connections).
 
 SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). When that device has keys in `~/.ssh`, the form starts on Key with the first of them; the list next to the path has the others. In the desktop app "Choose file" opens the native file dialog for a key of this device (`POST /api/settings/files/pick-key`, local only). A path can always be typed. Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
 
