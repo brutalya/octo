@@ -17,9 +17,9 @@ An update, a restart or a crash of Octo does not stop the agents of its chats. U
 
 ## When the agent ends
 - On its own, or when the chat is stopped (SIGTERM, 2 s, SIGKILL for its process group).
-- After an hour without any Octo.
-- With its holder on SIGTERM. The chat then shows "The agent stopped before it finished." with a button to go on; the same when the holder is gone.
+- After an hour without any Octo, or with its holder on SIGTERM. The chat then shows "The agent stopped before it finished." with a button to go on; the same when the holder is gone.
 
 ## Limits
 - systemd and Docker end every process of a service or container, holders included. A node installed over SSH therefore still stops its agents when its service restarts.
+- Windows: a running holder keeps the program's file in use, so `octo-server.exe` cannot be replaced until the agents have ended.
 - A holder keeps running the version that started it: fields and variants of the protocol are only added.

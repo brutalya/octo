@@ -356,9 +356,20 @@ async fn serve(mut args: Args) -> Result<()> {
     if !web_built {
         println!("web UI not built: cd web && npm ci && npm run build");
     }
+    // At the signal the agents are ended while the open streams are drained: a stream that shows
+    // a reply ends with it.
+    let (agents, told) = (hub.clone(), stop_rx.clone());
+    let ending = tokio::spawn(async move {
+        stopped(told).await;
+        agents.end().await;
+    });
     let served = octo_server::serve(listener, app, stopped(stop_rx)).await;
-    // Stop accepting happened above; now end agent processes, then the relay listener.
-    hub.end().await;
+    if served.is_err() {
+        ending.abort();
+        hub.end().await;
+    } else {
+        let _ = ending.await;
+    }
     if let Some(t) = relay_task {
         let _ = t.await;
     }

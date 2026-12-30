@@ -3,7 +3,7 @@ import { useChatStore } from './chat';
 import { useThreadsStore } from './threads';
 import { useNodesStore } from './nodes';
 import { setNodeBase } from '../api/client';
-import type { Message, NodeInfo, Thread } from '../api/types';
+import type { Message, NodeInfo, Thread, PendingApproval } from '../api/types';
 
 // #113: a client that loses the stream of a run on another device (app in the background)
 // must show the reply that finished there, and call the device offline only when it is.
@@ -45,6 +45,7 @@ interface Device {
   run: (() => Response)[];
   stored: Message[];
   stream: (signal?: AbortSignal | null) => Response;
+  approvals?: () => PendingApproval[];
 }
 
 function device(d: Device) {
@@ -57,7 +58,7 @@ function device(d: Device) {
     if (url === `${BASE}/run`) return d.run[Math.min(runCalls++, d.run.length - 1)]();
     if (url === `${BASE}/messages`) return json(d.stored);
     if (url === `${BASE}/cancel`) return new Response(null, { status: 204 });
-    if (url === `${BASE}/approvals`) return json([]);
+    if (url === `${BASE}/approvals`) return json(d.approvals?.() ?? []);
     return json([thread]);
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -233,6 +234,26 @@ describe('a remote run whose stream is lost (#113)', () => {
     await p;
     expect(msgs()).toEqual([prompt, reply]);
     expect(useChatStore.getState().streaming['t1']).toBeUndefined();
+  });
+
+  it('a question that a restarted device asks again replaces the old one', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ask = (id: string) => ({ id, tool: 'Bash', summary: 'Bash: ls', detail: '{}' });
+    const s = openStream({ type: 'approval', ...ask('old') });
+    device({
+      run: [() => json({ running: true }), () => json({ running: true }), () => json({ running: false })],
+      stored: [prompt, reply],
+      stream: s.response,
+      approvals: () => [ask('new')],
+    });
+    const ids = () => (useChatStore.getState().approvals['t1'] ?? []).map((a) => a.id);
+    const p = useChatStore.getState().send('t1', 'hi');
+    await vi.waitFor(() => expect(ids()).toEqual(['old']));
+    s.cut();
+    await vi.waitFor(() => expect(ids()).toEqual(['new']));
+    await vi.advanceTimersByTimeAsync(5000);
+    await p;
+    expect(ids()).toEqual([]);
   });
 
   it('a followed run shows its reply so far', async () => {

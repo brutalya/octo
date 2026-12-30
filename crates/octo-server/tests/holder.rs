@@ -571,6 +571,8 @@ async fn an_agent_does_not_wait_for_octo_for_ever() {
     assert!(alive(&pid));
     until("the agent is ended", || !alive(&pid)).await;
     assert!(holder.wait().unwrap().success());
+    let log = std::fs::read_to_string(p.dir.path().join("run/log.jsonl")).unwrap();
+    assert!(!log.contains("cancelled"), "it was cut off: {log}");
 }
 
 #[tokio::test]
@@ -587,4 +589,122 @@ async fn a_holder_that_is_told_to_end_takes_its_agent_with_it() {
     assert!(!alive(&pid));
     let log = std::fs::read_to_string(p.dir.path().join("run/log.jsonl")).unwrap();
     assert!(!log.contains("cancelled"), "it was cut off: {log}");
+}
+
+/// What the browser does when the page is reloaded right after a message was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_goes_away_at_once_leaves_a_run_that_ends() {
+    use tokio::io::AsyncWriteExt;
+    let p = Place::new();
+    go(&p);
+    let o = p.octo().await;
+    for wait in [0, 1, 2, 4, 6, 8, 12, 20] {
+        let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+        let addr = o.hub.config().local_api.unwrap();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = r#"{"content":"hi"}"#;
+        let head = format!(
+            "POST /api/threads/{id}/messages HTTP/1.1\r\nHost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        o.idle(&id).await;
+        let said = o.said(&id);
+        assert!(
+            said.is_empty() || said.len() == 2,
+            "after {wait} ms: {said:?}"
+        );
+    }
+    assert!(p.runs().is_empty());
+}
+
+/// Octo dies after the reply was stored and before the run was cleaned up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_is_stored_once_even_if_octo_dies_right_after() {
+    let p = Place::new();
+    let o = p.octo().await;
+    let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+    let mut rx = o.send(&id, "hi").await;
+    until_text(&mut rx, "one ").await;
+    let dir = p.runs().remove(0);
+    let copy = p.dir.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::copy(dir.join("run.json"), copy.join("run.json")).unwrap();
+    go(&p);
+    until_text(&mut rx, "two").await;
+    std::fs::copy(dir.join("log.jsonl"), copy.join("log.jsonl")).unwrap();
+    o.idle(&id).await;
+    std::fs::rename(&copy, &dir).unwrap();
+    let o = p.octo().await;
+    o.idle(&id).await;
+    let said = o.said(&id);
+    assert_eq!(
+        said.iter().filter(|m| m.0 == Role::Assistant).count(),
+        1,
+        "{said:?}"
+    );
+}
+
+/// The real server is told to end while a page streams a reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_told_to_end_does_not_wait_for_its_agents() {
+    let p = Place::new();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    let mut server = std::process::Command::new(SERVER)
+        .args(["--addr", &addr.to_string(), "--data-dir"])
+        .arg(p.dir.path().join("data"))
+        .arg("--claude-bin")
+        .arg(&p.claude)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the server starts", || {
+        std::net::TcpStream::connect(addr).is_ok()
+    })
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |s: String, b: serde_json::Value| {
+        http.post(format!("http://{addr}/api/threads{s}"))
+            .header("content-type", "application/json")
+            .body(b.to_string())
+            .send()
+    };
+    let body = serde_json::json!({"provider": "claude", "space": "public",
+        "approval": "auto", "cwd": p.work()});
+    let r = post(String::new(), body)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let t: serde_json::Value = serde_json::from_slice(&r).unwrap();
+    let id = t["id"].as_str().unwrap();
+    let hi = serde_json::json!({"content": "hi"});
+    let _stream = post(format!("/{id}/messages"), hi).await.unwrap();
+    until("the agent works", || p.work().join("runs").exists()).await;
+    let pid = agent_pid(&p);
+    let kill = std::process::Command::new("kill")
+        .arg(server.id().to_string())
+        .status();
+    assert!(kill.unwrap().success());
+    let mut ended = false;
+    for _ in 0..120 {
+        ended = server.try_wait().unwrap().is_some();
+        if ended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !ended {
+        server.kill().unwrap();
+        server.wait().unwrap();
+        go(&p);
+    }
+    assert!(ended, "still there after 6 s");
+    assert!(!alive(&pid));
 }

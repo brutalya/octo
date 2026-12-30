@@ -310,6 +310,21 @@ impl Link {
             .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))?
     }
 
+    /// `None` when the holder is gone for sure. No answer in time is an error, not that.
+    pub(crate) async fn find(dir: &Path, api: Option<SocketAddr>) -> std::io::Result<Option<Self>> {
+        const TRIES: u32 = 3;
+        let mut n = 0;
+        loop {
+            n += 1;
+            match Self::open(dir, api).await {
+                Ok(link) => return Ok(Some(link)),
+                Err(e) if e.kind() == ErrorKind::TimedOut && n < TRIES => {}
+                Err(e) if e.kind() == ErrorKind::TimedOut => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
     /// The entries from before this connection.
     pub(crate) async fn past(&mut self) -> std::io::Result<Vec<Entry>> {
         let mut all = Vec::new();
@@ -374,7 +389,13 @@ pub(crate) async fn follow(link: Link, pid: Option<u32>, mut w: Wires) {
     });
     let (mut takes_input, mut takes_notes) = (true, true);
     let (mut can_cancel, mut can_leave) = (true, true);
+    // Read but not passed on yet: a reader that is behind must not hold up what the agent is told.
+    let mut waits: Option<ProcEvent> = None;
+    let mut last = false;
     let end = loop {
+        if last && waits.is_none() {
+            break None;
+        }
         let order = tokio::select! {
             biased;
             r = &mut w.leave, if can_leave => match r {
@@ -394,23 +415,24 @@ pub(crate) async fn follow(link: Link, pid: Option<u32>, mut w: Wires) {
                 Some(i) => Order::In(i),
                 None => { takes_input = false; Order::CloseIn }
             },
-            e = entries.recv() => {
-                let Some(e) = e else {
-                    kill_agent(pid);
-                    let _ = w.events.send(ProcEvent::Lost).await;
-                    break None;
-                };
-                let last = e.is_last();
-                if let Some(e) = event(e) {
-                    // a cancel or a leave must not wait for a reader that stopped reading
-                    tokio::select! {
-                        biased;
-                        Ok(()) = &mut w.leave, if can_leave => break Some(Order::Leave),
-                        Ok(()) = &mut w.cancel, if can_cancel => break Some(Order::Cancel),
-                        r = w.events.send(e) => if r.is_err() { break Some(Order::Cancel) },
+            p = w.events.reserve(), if waits.is_some() => {
+                if let (Ok(p), Some(e)) = (p, waits.take()) {
+                    p.send(e);
+                }
+                continue;
+            }
+            e = entries.recv(), if waits.is_none() => {
+                match e {
+                    Some(e) => {
+                        last = e.is_last();
+                        waits = event(e);
+                    }
+                    None => {
+                        kill_agent(pid);
+                        last = true;
+                        waits = Some(ProcEvent::Lost);
                     }
                 }
-                if last { break None; }
                 continue;
             }
         };

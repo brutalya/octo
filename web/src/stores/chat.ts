@@ -136,6 +136,8 @@ async function follow(
       const { running, text } = await api.runState(threadId);
       if (!running) return { kind: 'ended' };
       if (text && live() && !halt.aborted) onText(text);
+      // A restarted device asks its open questions again, under new ids.
+      void useChatStore.getState().loadApprovals(threadId);
       missed = false;
       await sleep(FOLLOW_EVERY_MS, halt);
     } catch (e) {
@@ -373,13 +375,19 @@ export const useChatStore = create<ChatState>((set, get) => {
         return; // not reachable now: asked again on the next resume
       }
       if (!live() || halts.has(threadId) || controllers.has(threadId)) return;
+      const missed = lost.delete(threadId);
       if (!running) {
-        if (lost.delete(threadId)) await refetch(threadId, live, null);
+        if (missed) await refetch(threadId, live, null);
         return;
       }
-      lost.delete(threadId);
       const halt = new AbortController();
       halts.set(threadId, halt);
+      // What was shown when the device was lost is a part of the reply that is followed now.
+      if (missed) await refetch(threadId, live, null);
+      if (!live() || halt.signal.aborted) {
+        if (halts.get(threadId) === halt) halts.delete(threadId);
+        return;
+      }
       setStreaming(threadId, { text, tool: null });
       let failure: Message | null = null;
       try {
@@ -390,7 +398,10 @@ export const useChatStore = create<ChatState>((set, get) => {
         }
       } finally {
         if (halts.get(threadId) === halt) halts.delete(threadId);
-        if (live()) setStreaming(threadId, undefined);
+        if (live()) {
+          setStreaming(threadId, undefined);
+          setApprovals(threadId, () => []);
+        }
       }
       if (!live()) return;
       await refetch(threadId, live, failure);

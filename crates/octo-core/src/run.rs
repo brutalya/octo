@@ -49,6 +49,10 @@ impl RunCtl {
         self.left.send_replace(true);
     }
 
+    async fn left(&self) {
+        let _ = self.left.subscribe().wait_for(|l| *l).await;
+    }
+
     pub fn is_left(&self) -> bool {
         *self.left.borrow()
     }
@@ -151,14 +155,14 @@ pub fn cli_events(
 /// a cancel is dropped: cancel never reports done, and the partial text is kept.
 /// Returns false when the run was left to the next Octo, which stores it instead.
 pub async fn drive(
-    storage: &Storage,
-    thread_id: &str,
+    store: &Store<'_>,
     ctl: &RunCtl,
     mut session_saved: bool,
     mut events: mpsc::Receiver<AgentEvent>,
     out: &mpsc::Sender<AgentEvent>,
 ) -> bool {
     let mut finished = false;
+    let (storage, thread_id) = (store.storage, store.thread_id);
     // agy repeats a step's usage on each of its updates: written once per change
     let mut saved_use = None;
     while let Some(mut e) = events.recv().await {
@@ -166,7 +170,8 @@ pub async fn drive(
             break;
         }
         if ctl.is_left() {
-            return false;
+            // until the holder let go: an end of the events before that would stop the agent
+            continue;
         }
         if matches!(e, AgentEvent::Done | AgentEvent::Error { .. }) && ctl.is_cancelled() {
             break;
@@ -187,18 +192,18 @@ pub async fn drive(
             }
             AgentEvent::Done => {
                 finished = true;
-                if let Err(err) = persist(storage, thread_id, Role::Assistant, &ctl.reply()) {
+                if let Err(err) = store.persist(Role::Assistant, &ctl.reply()) {
                     e = save_failed(&err);
                 }
             }
             AgentEvent::Error { message } => {
                 finished = true;
                 if message == STOPPED
-                    && let Err(err) = persist(storage, thread_id, Role::Assistant, &ctl.reply())
+                    && let Err(err) = store.persist(Role::Assistant, &ctl.reply())
                 {
                     eprintln!("octo: cannot save the reply so far: {err}");
                 }
-                if let Err(err) = persist(storage, thread_id, Role::Error, message) {
+                if let Err(err) = store.persist(Role::Error, message) {
                     eprintln!("octo: cannot save error message: {err}");
                 }
             }
@@ -209,7 +214,7 @@ pub async fn drive(
     if !finished && ctl.is_left() {
         return false;
     }
-    if !finished && let Err(err) = persist(storage, thread_id, Role::Assistant, &ctl.reply()) {
+    if !finished && let Err(err) = store.persist(Role::Assistant, &ctl.reply()) {
         // cancelled (or the source vanished): keep what was streamed so far
         forward(ctl, out, save_failed(&err)).await;
     }
@@ -223,6 +228,7 @@ async fn forward(ctl: &RunCtl, out: &mpsc::Sender<AgentEvent>, e: AgentEvent) {
         biased;
         _ = out.send(e) => {}
         () = ctl.cancelled() => {}
+        () = ctl.left() => {}
     }
 }
 
@@ -232,10 +238,30 @@ fn save_failed(err: &rusqlite::Error) -> AgentEvent {
     }
 }
 
-fn persist(storage: &Storage, thread_id: &str, role: Role, content: &str) -> rusqlite::Result<()> {
-    let content = content.trim_end();
-    if !content.is_empty() {
-        storage.add_message(thread_id, role, content)?;
+/// Where a run's outcome goes.
+pub struct Store<'a> {
+    pub storage: &'a Storage,
+    pub thread_id: &'a str,
+    /// Of a held run: Octo may die between storing its outcome and forgetting the run, and the
+    /// next one goes through it again.
+    pub run_id: Option<&'a str>,
+}
+
+impl Store<'_> {
+    fn persist(&self, role: Role, content: &str) -> rusqlite::Result<()> {
+        let content = content.trim_end();
+        if content.is_empty() {
+            return Ok(());
+        }
+        match self.run_id {
+            Some(run) => {
+                let id = format!("{run}-{}", role.as_str());
+                self.storage.add_outcome(&id, self.thread_id, role, content)
+            }
+            None => self
+                .storage
+                .add_message(self.thread_id, role, content)
+                .map(drop),
+        }
     }
-    Ok(())
 }

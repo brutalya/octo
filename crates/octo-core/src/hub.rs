@@ -17,7 +17,7 @@ use crate::providers::{
     ollama, openrouter,
 };
 use crate::registry::ProcessRegistry;
-use crate::run::{RunCtl, drive};
+use crate::run::{RunCtl, Store, drive};
 use crate::settings::{Settings, SettingsPatch, SettingsView};
 use crate::storage::{
     Approval, AttachmentRef, Message, NewImport, Origin, Role, Space, Storage, Thread,
@@ -1071,7 +1071,8 @@ impl Hub {
         Ok(history::budget(h, budget))
     }
 
-    /// Starts a run; fails fast (policy, busy, spawn) before any event is produced.
+    /// Starts a run; fails fast (policy, busy, spawn) before any event is produced. The future
+    /// must be driven to its end: dropped half way it leaves the thread busy.
     pub async fn send_message(
         &self,
         id: &str,
@@ -1172,7 +1173,13 @@ impl Hub {
         let id = thread.id.clone();
         let has_session = thread.external_session_id.is_some();
         tokio::spawn(async move {
-            let stored = drive(&storage, &id, &ctl, has_session, events, &out).await;
+            let run_id = end.dir.as_ref().and_then(RunDir::id);
+            let store = Store {
+                storage: &storage,
+                thread_id: &id,
+                run_id: run_id.as_deref(),
+            };
+            let stored = drive(&store, &ctl, has_session, events, &out).await;
             if let Some(dir) = end.dir.filter(|_| stored) {
                 dir.remove();
             }

@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -48,6 +49,8 @@ struct Holder {
     log: Mutex<File>,
     written: watch::Sender<Written>,
     client: watch::Sender<Client>,
+    /// The agent was ended because no Octo came.
+    alone: AtomicBool,
     /// To the agent; `None` closes its stdin.
     input: mpsc::UnboundedSender<Option<String>>,
 }
@@ -84,7 +87,7 @@ async fn hold(dir: &Path) -> Result<()> {
     };
     said?;
     tokio::spawn(accept(holder.clone(), listener));
-    let alone = tokio::spawn(end_when_alone(holder.clone(), away));
+    tokio::spawn(end_when_alone(holder.clone(), away));
     tokio::select! {
         r = holder.record(events) => r?,
         // The computer shuts down: the log stays without its end, which tells that the agent
@@ -97,7 +100,7 @@ async fn hold(dir: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    if alone.is_finished() {
+    if holder.alone.load(SeqCst) {
         return Ok(());
     }
     let mut client = holder.client.subscribe();
@@ -156,6 +159,7 @@ async fn start(dir: &Path, mut spec: Spec) -> Result<(Option<u32>, Held)> {
         log: Mutex::new(log),
         written: watch::channel(Written::default()).0,
         client,
+        alone: AtomicBool::new(false),
         input,
     });
     if let Some(stdin) = stdin {
@@ -212,7 +216,8 @@ impl Holder {
                 return Err(e);
             }
         }
-        if !self.written.borrow().ended {
+        // without an end the log tells that the agent was cut off
+        if !self.written.borrow().ended && !self.alone.load(SeqCst) {
             self.write(&Entry::Cancelled)?;
         }
         Ok(())
@@ -336,6 +341,7 @@ async fn end_when_alone(holder: Arc<Holder>, away: Duration) {
             .await
             .is_err()
         {
+            holder.alone.store(true, SeqCst);
             holder.registry.cancel(AGENT);
             return;
         }

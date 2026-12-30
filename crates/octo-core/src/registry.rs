@@ -259,7 +259,8 @@ impl ProcessRegistry {
     }
 
     /// Connects to the held process of the run folder `dir`. When its holder is gone, what is
-    /// in its log is all there is, and the events tell how it ended.
+    /// in its log is all there is, and the events tell how it ended. An error when that cannot
+    /// be told: the agent may still work.
     pub async fn attach(
         &self,
         key: &str,
@@ -267,12 +268,11 @@ impl ProcessRegistry {
         api: Option<SocketAddr>,
     ) -> Result<Attached, CoreError> {
         let place = self.place(key)?;
-        let live = async {
-            let mut link = Link::open(dir, api).await?;
-            let past = link.past().await?;
-            Ok::<_, std::io::Error>((link, past))
+        let live = match Link::find(dir, api).await? {
+            Some(mut link) => link.past().await.ok().map(|past| (link, past)),
+            None => None,
         };
-        if let Ok((link, mut past)) = live.await {
+        if let Some((link, mut past)) = live {
             if past.last().is_some_and(Entry::is_last) {
                 let last = past.pop();
                 return Ok(place.over(past, last));

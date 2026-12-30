@@ -52,6 +52,11 @@ impl RunDir {
         Ok(dir)
     }
 
+    /// The same for every Octo that comes to this run.
+    pub(super) fn id(&self) -> Option<String> {
+        Some(self.0.file_name()?.to_str()?.to_string())
+    }
+
     fn record(&self) -> Option<Record> {
         serde_json::from_slice(&std::fs::read(self.0.join(RECORD)).ok()?).ok()
     }
@@ -210,6 +215,10 @@ impl Hub {
                 return Err(e);
             }
         };
+        if ctl.is_cancelled() {
+            // stopped while this Octo was not connected yet (`take_back`)
+            self.registry.cancel(&id);
+        }
         let events = self.events(&thread, run.past, run.run, run.stdin, record.turn);
         let end = RunEnd {
             token: record.token,
@@ -252,6 +261,9 @@ impl Hub {
 
     /// Ends every run and waits until their agents are gone and their replies are stored.
     pub async fn end(&self) {
+        // a device of the network may still ask for one
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let runs = self.all_runs();
         self.shutdown();
         settled(&runs).await;

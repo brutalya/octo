@@ -792,7 +792,7 @@ async fn cancel(State(h): State<Shared>, Path(id): Path<String>) -> StatusCode {
 }
 
 /// Whether a run is going on in the thread; it outlives the stream that started it, so a
-/// client that lost that stream asks here until the run ends.
+/// client that lost that stream asks here until the run ends. `text`: its reply so far.
 async fn run_state(
     State(h): State<Shared>,
     Path(id): Path<String>,
@@ -800,10 +800,12 @@ async fn run_state(
     if h.thread_meta(&id)?.is_none() {
         return Err(CoreError::NotFound.into());
     }
-    let text = h.reply_so_far(&id);
-    Ok(Json(
-        serde_json::json!({ "running": text.is_some(), "text": text }),
-    ))
+    let reply = h.reply_so_far(&id);
+    let mut state = serde_json::json!({ "running": reply.is_some() });
+    if let Some(text) = reply.filter(|t| !t.is_empty()) {
+        state["text"] = text.into();
+    }
+    Ok(Json(state))
 }
 
 async fn context_breakdown(
@@ -818,7 +820,11 @@ async fn send_message(
     Path(id): Path<String>,
     Json(b): Json<NewMessage>,
 ) -> ApiResult<impl IntoResponse> {
-    let rx = h.send_message(&id, &b.content, &b.attachments).await?;
+    // in a task of its own: a client that goes away must not leave a half started run
+    let start = async move { h.send_message(&id, &b.content, &b.attachments).await };
+    let rx = tokio::spawn(start)
+        .await
+        .map_err(|_| CoreError::Internal("task failed"))??;
     let stream = ReceiverStream::new(rx).map(|ev| {
         let data = serde_json::to_string(&ev).unwrap_or_default();
         Ok::<_, Infallible>(Event::default().event(ev.name()).data(data))
