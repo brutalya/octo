@@ -167,7 +167,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     } catch {
       // Keep the local messages; read again on the next resume.
-      if (live() && !lost.has(threadId)) lost.set(threadId, failure);
+      if (live() && sends === sendsOf(threadId) && !lost.has(threadId)) lost.set(threadId, failure);
     }
   };
 

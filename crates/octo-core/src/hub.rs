@@ -585,7 +585,12 @@ impl Hub {
         if t.origin != Origin::Imported || self.is_running(&t.id) {
             return Ok(());
         }
-        let Some(data) = read_source(&self.config, t.provider, ext) else {
+        let data = match t.provider {
+            ProviderKind::Claude => import::claude::read(&self.config.claude_projects_dir, ext),
+            ProviderKind::Antigravity => import::antigravity::read(&self.config.agy_dir, ext),
+            _ => None,
+        };
+        let Some(data) = data.filter(|d| !d.lossy) else {
             return Ok(());
         };
         if self.storage.sync_stamp(&t.id)?.as_deref() == Some(data.session.stamp.as_str()) {
@@ -1128,21 +1133,8 @@ impl Hub {
         let broker = self.approvals.clone_handle();
         let id = id.to_string();
         let has_session = thread.external_session_id.is_some();
-        let source = thread
-            .external_session_id
-            .filter(|_| thread.origin == Origin::Imported)
-            .map(|ext| (self.config.clone(), thread.provider, ext));
         tokio::spawn(async move {
-            let finished = drive(&storage, &id, &ctl, has_session, events, &out).await;
-            if let (false, Some((config, kind, ext))) = (finished, source) {
-                let (storage, id) = (storage.clone(), id.clone());
-                let kept = tokio::task::spawn_blocking(move || {
-                    keep_partial(&storage, &config, kind, &id, &ext)
-                });
-                if !matches!(kept.await, Ok(Ok(()))) {
-                    eprintln!("octo: cannot keep the partial reply of an imported thread");
-                }
-            }
+            drive(&storage, &id, &ctl, has_session, events, &out).await;
             // release the thread before the client sees the stream end
             // no new requests can arrive once the token is gone; then deny the open ones
             if let Some(t) = token {
@@ -1464,34 +1456,6 @@ async fn with_limit(
             break;
         }
     }
-}
-
-/// The CLI's session lacks the end of a reply that was cut off, and the next refresh would
-/// drop it: refreshes now and adds it. It stays until the session changes again.
-fn keep_partial(
-    storage: &Storage,
-    config: &Config,
-    kind: ProviderKind,
-    id: &str,
-    ext: &str,
-) -> rusqlite::Result<()> {
-    let Some(d) = read_source(config, kind, ext) else {
-        return Ok(());
-    };
-    if let Some(all) = import::cutoff::with_partial(&d.messages, &storage.list_messages(id)?) {
-        storage.replace_messages(id, &all, &d.session.stamp, d.session.updated_at)?;
-    }
-    Ok(())
-}
-
-/// The CLI's own copy of a session, unless it can only be read with losses.
-fn read_source(config: &Config, kind: ProviderKind, ext: &str) -> Option<SessionData> {
-    let data = match kind {
-        ProviderKind::Claude => import::claude::read(&config.claude_projects_dir, ext),
-        ProviderKind::Antigravity => import::antigravity::read(&config.agy_dir, ext),
-        _ => None,
-    };
-    data.filter(|d| !d.lossy)
 }
 
 /// Events of the process plus events injected by the approval endpoint, in arrival order.

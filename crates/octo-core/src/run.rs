@@ -92,8 +92,7 @@ pub fn cli_events(
 }
 
 /// Forwards events to the client and persists the outcome. A completion that races with
-/// a cancel is dropped: cancel never reports done, and the partial text is kept. Returns
-/// whether the turn finished (false: cut off).
+/// a cancel is dropped: cancel never reports done, and the partial text is kept.
 pub async fn drive(
     storage: &Storage,
     thread_id: &str,
@@ -101,7 +100,7 @@ pub async fn drive(
     mut session_saved: bool,
     mut events: mpsc::Receiver<AgentEvent>,
     out: &mpsc::Sender<AgentEvent>,
-) -> bool {
+) {
     let mut text = String::new();
     let mut finished = false;
     // agy repeats a step's usage on each of its updates: written once per change
@@ -147,7 +146,6 @@ pub async fn drive(
         // cancelled (or the source vanished): keep what was streamed so far
         forward(ctl, out, save_failed(&err)).await;
     }
-    finished
 }
 
 /// A client that stopped reading must not hold up a cancelled run: what does not fit into

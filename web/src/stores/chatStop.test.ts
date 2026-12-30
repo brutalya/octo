@@ -152,4 +152,30 @@ describe('the partial reply of a stopped run (#140)', () => {
     await chat().resume('t1');
     expect(shown()).toEqual(['one', 'Half a rep', expect.stringContaining(reason)]);
   });
+
+  it('an old reason does not come back below a later reply', async () => {
+    const reason = 'OpenRouter API key is not configured';
+    let failOld: () => void = () => {};
+    let posts = 0;
+    let reads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/messages') && init?.method === 'POST')
+        return ++posts === 1
+          ? new Response(JSON.stringify({ error: reason }), { status: 400, headers: { 'content-type': 'application/json' } })
+          : new Response('data: {"type":"done"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      if (url.endsWith('/run')) return json({ running: false });
+      if (url.endsWith('/messages')) {
+        if (++reads === 1) await new Promise<void>((_, no) => (failOld = () => no(new TypeError('Failed to fetch'))));
+        return json([PROMPT, REPLY]);
+      }
+      return json([]);
+    }));
+    const refused = chat().send('t1', 'one');
+    await vi.waitFor(() => expect(reads).toBe(1));
+    await chat().send('t1', 'one');
+    failOld();
+    await refused;
+    await chat().resume('t1');
+    expect(shown()).toEqual(['one', 'Half a rep']);
+  });
 });
