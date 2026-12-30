@@ -18,6 +18,8 @@ Images (built by `.github/workflows/docker.yml` on merges to `main` that change 
 
 The relay serves only `/relay` (WebSocket) and `/healthz` on port 7443 and sees no plaintext.
 
+Octo can install it on a server it reaches by SSH: open the server's page, card Relay, Install (see [devices.md](devices.md#relay-on-a-server)). The steps below set it up by hand.
+
 1. Log in to GHCR (packages are private unless made public in the package settings; use a personal access token with `read:packages`):
    `echo "$GHCR_PAT" | docker login ghcr.io -u <github-user> --password-stdin`
 2. Copy `deploy/relay/docker-compose.yml` to the server, replace `OWNER/REPO` in `image:` with the lowercase repository path and `relay.example.com` in `command:` with the relay's domain.
