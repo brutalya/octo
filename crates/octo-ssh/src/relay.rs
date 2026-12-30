@@ -57,6 +57,8 @@ fn network_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+/// The container that answers HTTPS when Octo set that up.
+const CADDY: &str = "octo-relay-caddy";
 const IMAGE: &str = "    image: ghcr.io/brutalya/octo-relay:";
 
 /// The `docker-compose.yml` of a relay; none when a part of it is not what it should be.
@@ -96,7 +98,7 @@ services:
                 r#"
   caddy:
     image: caddy:2-alpine
-    container_name: octo-relay-caddy
+    container_name: {CADDY}
     restart: unless-stopped
     command: ["caddy", "reverse-proxy", "--from", "{domain}", "--to", "octo-relay:{PORT}"]
     ports:
@@ -171,7 +173,9 @@ pub struct Proxy {
 }
 
 pub fn proxy(all: &[Container]) -> Option<Proxy> {
-    let holds = |c: &&Container| c.running && c.ports.split(", ").any(|p| p.contains(":443->"));
+    let holds = |c: &&Container| {
+        c.running && c.name != CADDY && c.ports.split(", ").any(|p| p.contains(":443->"))
+    };
     let c = all.iter().find(holds)?;
     let name = match c.image.contains("nginx-proxy-manager") {
         true => "Nginx Proxy Manager".into(),
@@ -216,6 +220,8 @@ pub struct RelayLook {
     /// Docker with Compose, which this user may use.
     pub docker: bool,
     pub proxy: Option<Proxy>,
+    /// Octo set up HTTPS for the relay that is there.
+    pub caddy: bool,
     /// Something holds port 80 or 443.
     pub web: bool,
     /// A folder is where the compose file would go.
@@ -256,10 +262,12 @@ fn parse_relay(out: &[String]) -> Option<RelayLook> {
         .iter()
         .filter_map(|l| l.strip_prefix("box=").map(String::from))
         .collect();
+    let boxes = containers(&boxes);
     Some(RelayLook {
         found,
         docker: yes("docker"),
-        proxy: proxy(&containers(&boxes)),
+        proxy: proxy(&boxes),
+        caddy: boxes.iter().any(|c| c.name == CADDY),
         web: yes("web"),
         in_the_way: yes("in_the_way"),
         server,
@@ -526,6 +534,8 @@ mod tests {
         let stopped = ps("web|nginx:1|exited|0.0.0.0:443->443/tcp|web_default");
         assert_eq!(proxy(&stopped), None);
         assert_eq!(proxy(&ps("x|y|running|0.0.0.0:8443->443/tcp|n")), None);
+        let own = "octo-relay-caddy|caddy:2-alpine|running|0.0.0.0:443->443/tcp|octo_default";
+        assert_eq!(proxy(&ps(own)), None, "it is part of the relay");
         assert_eq!(proxy(&ps("x|y|running|0.0.0.0:1443->1443/tcp|n")), None);
     }
 

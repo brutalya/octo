@@ -1159,6 +1159,7 @@ async fn a_relay_in_docker_from_nothing_to_removed() {
     let (end, run) = s.run(relay_in(true)).await;
     assert_eq!(end, json!({"state": "done"}), "{run:#}");
     assert_eq!(run["steps"], json!(["check", "download", "service"]));
+    assert_eq!(run["relay"], true);
     assert!(
         std::fs::read_to_string(s.compose())
             .unwrap()
@@ -1168,7 +1169,7 @@ async fn a_relay_in_docker_from_nothing_to_removed() {
     assert_eq!(
         s.relay().await,
         json!({"state": "ours", "version": v, "update": null, "domain": "relay.example.com",
-               "running": true, "used": false, "proxy": proxy, "docker": true})
+               "running": true, "used": false, "proxy": proxy, "docker": true, "https": false})
     );
     let code = s.code().await;
     let key = code

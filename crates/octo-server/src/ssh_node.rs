@@ -189,6 +189,8 @@ enum RunEnd {
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
 struct NodeRun {
+    /// It is about the relay there, not the node.
+    relay: bool,
     steps: Vec<NodeStep>,
     /// The step it is at, or ended at.
     at: usize,
@@ -216,6 +218,7 @@ struct Progress {
 }
 
 struct Run {
+    relay: bool,
     /// Its name on the server, `device:program:number`.
     by: String,
     progress: Mutex<Progress>,
@@ -223,11 +226,12 @@ struct Run {
 }
 
 impl Run {
-    fn new(steps: &[NodeStep], by: String) -> Self {
+    fn new(action: &Action, by: String) -> Self {
         Self {
+            relay: action.is_relay(),
             by,
             progress: Mutex::new(Progress {
-                steps: steps.to_vec(),
+                steps: action.steps().to_vec(),
                 at: 0,
                 log: Vec::new(),
                 dropped: 0,
@@ -281,6 +285,7 @@ impl Run {
         let p = self.progress();
         let skip = from.saturating_sub(p.dropped).min(p.log.len());
         NodeRun {
+            relay: self.relay,
             steps: p.steps.clone(),
             at: p.at,
             log: p.log[skip..].to_vec(),
@@ -548,7 +553,7 @@ async fn start(
         c.runs.instance,
         rand::random::<u32>()
     );
-    let run = Arc::new(Run::new(action.steps(), by));
+    let run = Arc::new(Run::new(&action, by));
     // `runs` is not held by its own task: it would never be dropped.
     let work = Work {
         c: Ctx {
@@ -692,6 +697,8 @@ enum ServerRelay {
         /// How a proxy in Docker reaches it; none: on loopback, or Octo set up HTTPS.
         proxy: Option<RelayProxy>,
         docker: bool,
+        /// Octo set up HTTPS too.
+        https: bool,
     },
     /// Set up by hand: Octo does not change it.
     ByHand {
@@ -746,6 +753,7 @@ impl Ctx {
                 running: *running,
                 proxy,
                 docker: *way == Way::Docker,
+                https: f.caddy,
             },
             Found::ByHand { version } => ServerRelay::ByHand {
                 version: version.clone(),
