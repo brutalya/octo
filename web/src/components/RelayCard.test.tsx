@@ -39,7 +39,7 @@ function api(url: string, method: string, body: Record<string, unknown>): Respon
   if (url === `${at}/relay/log`) return json(no ?? { state: 'log', lines: ['relay line'] });
   if (url === `${at}/node/run` && method === 'POST') {
     const kind = (body.action as { kind: string }).kind;
-    run = { relay: true, steps: kind === 'relay_install' || kind === 'relay_update' ? ['check', 'download', 'service'] : ['service'], at: 0, log: [], next: 0, cancellable: true, end: null };
+    run = { relay: kind.replace('relay_', '') as NodeRun['relay'], steps: kind === 'relay_install' || kind === 'relay_update' ? ['check', 'download', 'service'] : ['service'], at: 0, log: [], next: 0, cancellable: true, end: null };
     return json({ state: 'started', run });
   }
   if (url.startsWith(`${at}/node/run?from=`)) return run ? json(run) : json({ error: 'not found' }, 404);
@@ -184,6 +184,16 @@ describe('a relay that is there', () => {
     const d = await screen.findByRole('dialog', { name: 'Connect the relay on vps-2' });
     await waitFor(() => expect(d).toHaveTextContent('Nginx Proxy Manager runs in Docker and cannot reach the relay'));
     expect(d).not.toHaveTextContent('Forward to');
+  });
+
+  it('after a reload in the middle it is still an installation, with its last page', async () => {
+    run = { relay: 'install', steps: ['check', 'download', 'service'], at: 1, log: [], next: 0, cancellable: true, end: null };
+    await open();
+    await press('Show');
+    const d = await screen.findByRole('dialog', { name: 'Installing a relay on vps-2' });
+    relay = ours();
+    end({ state: 'done' });
+    await within(d).findByText('Nothing answers at relay.example.com yet', undefined, { timeout: 4000 });
   });
 
   it('knows that the address answers once the window of the installation is closed', async () => {

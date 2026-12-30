@@ -302,7 +302,7 @@ pub fn ways(l: &RelayLook) -> Result<Ways, &'static str> {
         (false, Err(why)) => Err(why),
         (docker, service) => Ok(Ways {
             docker,
-            https: docker && !l.web,
+            https: docker && !l.web && l.proxy.is_none(),
             service: service.ok().map(|p| p.linger),
         }),
     }
@@ -621,6 +621,8 @@ mod tests {
             }
         );
         assert!(!w("docker=1\nweb=1\n").https, "someone holds the ports");
+        let npm = "docker=1\nbox=npm|x|running|0.0.0.0:443->443/tcp|npm_default\n";
+        assert!(!w(npm).https, "however Docker holds them");
         assert!(!w("docker=1\nin_the_way=1\n").docker);
         let mut arm = seen("docker=1\n");
         arm.server.arch = "aarch64".into();

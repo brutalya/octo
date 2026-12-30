@@ -152,12 +152,14 @@ impl Action {
         }
     }
 
-    fn is_relay(&self) -> bool {
-        use Action::*;
-        matches!(
-            self,
-            RelayInstall { .. } | RelayUpdate | RelayRestart | RelayRemove
-        )
+    fn relay(&self) -> Option<RelayRun> {
+        match self {
+            Action::RelayInstall { .. } => Some(RelayRun::Install),
+            Action::RelayUpdate => Some(RelayRun::Update),
+            Action::RelayRestart => Some(RelayRun::Restart),
+            Action::RelayRemove => Some(RelayRun::Remove),
+            _ => None,
+        }
     }
 
     fn joins(&self) -> Option<(&str, PrivateLevel)> {
@@ -185,12 +187,23 @@ enum RunEnd {
     },
 }
 
+/// What a run does with the relay there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+enum RelayRun {
+    Install,
+    Update,
+    Restart,
+    Remove,
+}
+
 /// A run on a server, as far as it is.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
 struct NodeRun {
-    /// It is about the relay there, not the node.
-    relay: bool,
+    /// None: it is about the node.
+    relay: Option<RelayRun>,
     steps: Vec<NodeStep>,
     /// The step it is at, or ended at.
     at: usize,
@@ -218,7 +231,7 @@ struct Progress {
 }
 
 struct Run {
-    relay: bool,
+    relay: Option<RelayRun>,
     /// Its name on the server, `device:program:number`.
     by: String,
     progress: Mutex<Progress>,
@@ -228,7 +241,7 @@ struct Run {
 impl Run {
     fn new(action: &Action, by: String) -> Self {
         Self {
-            relay: action.is_relay(),
+            relay: action.relay(),
             by,
             progress: Mutex::new(Progress {
                 steps: action.steps().to_vec(),
@@ -563,7 +576,7 @@ async fn start(
         run: run.clone(),
         host: id.clone(),
         secret: b.secret,
-        relay: action.is_relay(),
+        relay: action.relay().is_some(),
         begun: c.runs.begun.clone(),
     };
     let server = if work.relay {

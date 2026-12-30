@@ -1164,7 +1164,7 @@ async fn a_relay_in_docker_from_nothing_to_removed() {
     let proxy = json!({"name": "Nginx Proxy Manager", "network": "npm_default"});
     assert_eq!(
         s.relay().await,
-        json!({"state": "none", "version": v, "docker": true, "https": true,
+        json!({"state": "none", "version": v, "docker": true, "https": false,
                "proxy": proxy, "service": true})
     );
 
@@ -1172,7 +1172,7 @@ async fn a_relay_in_docker_from_nothing_to_removed() {
     let (end, run) = s.run(relay_in(true)).await;
     assert_eq!(end, json!({"state": "done"}), "{run:#}");
     assert_eq!(run["steps"], json!(["check", "download", "service"]));
-    assert_eq!(run["relay"], true);
+    assert_eq!(run["relay"], "install");
     assert!(
         std::fs::read_to_string(s.compose())
             .unwrap()

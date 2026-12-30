@@ -13,8 +13,7 @@ type Kind = 'install' | 'update' | 'restart' | 'add' | 'uninstall' | 'relay_inst
 function kindOf(r: NodeRunState): Kind {
   if (r.action) return r.action.kind === 'move' ? 'add' : r.action.kind;
   const steps = r.run?.steps ?? [];
-  // Which of the two it is only this window's own action tells.
-  if (r.run?.relay) return steps.includes('download') ? 'relay_update' : 'relay_restart';
+  if (r.run?.relay) return `relay_${r.run.relay}`;
   if (steps.includes('download')) return steps.includes('network') ? 'install' : 'update';
   if (steps.includes('service')) return steps.includes('network') ? 'uninstall' : 'restart';
   return 'add';
