@@ -137,7 +137,7 @@ fn version(s: &str) -> Option<String> {
     numbers(v).map(|_| v.to_owned())
 }
 
-fn numbers(v: &str) -> Option<[u32; 3]> {
+pub(crate) fn numbers(v: &str) -> Option<[u32; 3]> {
     let mut p = v.split('.').map(|n| n.parse().ok());
     let v = [p.next()??, p.next()??, p.next()??];
     p.next().is_none().then_some(v)
