@@ -78,3 +78,5 @@ export type { RelayProxy } from './RelayProxy';
 export type { ServerRelay } from './ServerRelay';
 export type { ServerRelayLook } from './ServerRelayLook';
 export type { RelayRun } from './RelayRun';
+export type { UpdateState } from './UpdateState';
+export type { UpdateView } from './UpdateView';

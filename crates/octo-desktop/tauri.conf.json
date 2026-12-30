@@ -24,5 +24,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/brutalya/octo/releases/latest/download/latest.json"]
+    }
   }
 }

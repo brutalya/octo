@@ -5,7 +5,7 @@ import type {
   SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
   NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, RelayAnswer, ServerLook, ServerRelayLook,
   ConnectOver, LanView,
-  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
+  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen, UpdateView,
 } from './types';
 import type { FetchRequest, TransferView } from './transfers';
 
@@ -186,6 +186,16 @@ export const api = {
     } finally {
       t.done();
     }
+  },
+  /** Updates of this device's Octo; null when it does not update itself. */
+  update: async (): Promise<UpdateView | null> => {
+    const v = (await (await request('/update', undefined, true)).json()) as UpdateView | null;
+    return v?.update ? v : null;
+  },
+  checkUpdate: async (): Promise<UpdateView> => (await request('/update/check', { method: 'POST' }, true)).json(),
+  startUpdate: async (): Promise<UpdateView> => (await request('/update/start', { method: 'POST' }, true)).json(),
+  cancelUpdate: async (): Promise<void> => {
+    await request('/update/cancel', { method: 'POST' }, true);
   },
   patchSettings: async (patch: SettingsPatch): Promise<SettingsView> =>
     (await request('/settings', jsonInit('PATCH', patch), true)).json(),

@@ -248,6 +248,18 @@ impl Hub {
         true
     }
 
+    /// The provider of a reply that only this Octo can receive, if one comes now.
+    pub fn answers_here(&self) -> Option<crate::providers::ProviderKind> {
+        let runs = self.all_runs();
+        let (id, _) = runs.iter().find(|(_, ctl)| !ctl.is_held())?;
+        self.storage.get_thread(id).ok()?.map(|t| t.provider)
+    }
+
+    /// How many agents work now that would go on without this Octo.
+    pub fn agents_at_work(&self) -> usize {
+        self.all_runs().iter().filter(|(_, c)| c.is_held()).count()
+    }
+
     /// The next Octo did not come: runs start here again, and those left are taken back.
     pub async fn take_back(&self) {
         self.take_over().await;

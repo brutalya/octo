@@ -8,6 +8,7 @@ pub mod policy;
 mod ssh_api;
 mod ssh_node;
 mod tunnel;
+pub mod updates;
 mod windows_api;
 
 use axum::Json;
@@ -347,6 +348,8 @@ pub struct AppConfig {
     pub folders: NativeFolders,
     /// Web ports open for this device's tabs; the desktop app shows their pages.
     pub ports: Arc<LocalPorts>,
+    /// Updates of this program, when it can look for them.
+    pub updates: Option<Arc<updates::Updates>>,
 }
 
 /// The one router builder used by the binary, the desktop app and the tests.
@@ -359,6 +362,7 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         framed,
         folders,
         ports,
+        updates,
     } = cfg;
     let framed = framed && token.is_some();
     let mcp = Router::new()
@@ -394,7 +398,11 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
         None => local,
     };
     // not in `local`: member nodes never reach these through the tunnel
-    let api = api.merge(files_root).merge(windows).merge(local_ports);
+    let api = api
+        .merge(files_root)
+        .merge(windows)
+        .merge(local_ports)
+        .merge(updates::routes(updates));
     let api = match ssh_node {
         Some(r) => api.merge(r),
         None => api,

@@ -2,14 +2,19 @@
 
 mod app;
 mod folders;
+#[cfg(desktop)]
+pub mod holder;
 #[cfg(target_os = "android")]
 mod open_with;
 pub mod transfers;
+#[cfg(desktop)]
+mod updater;
 pub use app::run;
 pub use folders::saf_tree_path;
 
 use anyhow::{Context, Result};
 use octo_core::{Config, Hub};
+use octo_server::updates::{Updater, Updates};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -40,13 +45,14 @@ impl Server {
         format!("http://{}/", self.addr)
     }
 
-    /// Cancels running agents, then waits for axum's graceful shutdown.
+    /// Ends the running agents (not those handed over to the next Octo) while axum shuts down
+    /// gracefully.
     pub async fn shutdown(mut self) {
-        self.hub.shutdown();
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        match self.task.await {
+        let ((), served) = tokio::join!(self.hub.end(), self.task);
+        match served {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("octo: server stopped with an error: {e}"),
             Err(e) => eprintln!("octo: server task failed: {e}"),
@@ -116,14 +122,15 @@ pub fn open_detached(open: impl FnOnce() + Send + 'static) {
 /// Binds `127.0.0.1:0` and serves the API (token required, node service included) plus the
 /// built web UI.
 pub async fn start_server(config: Config, web: Option<octo_server::WebAssets>) -> Result<Server> {
-    start_server_with(config, web, Default::default()).await
+    start_server_with(config, web, Default::default(), None).await
 }
 
-/// [`start_server`] with the device's native folder picker and file manager.
+/// [`start_server`] with the device's native folder picker and file manager, and with updates.
 pub async fn start_server_with(
     mut config: Config,
     web: Option<octo_server::WebAssets>,
     folders: octo_server::NativeFolders,
+    updater: Option<Updater>,
 ) -> Result<Server> {
     let token = new_token();
     // Bind first: Claude's approval prompts call back to the address actually bound.
@@ -139,6 +146,12 @@ pub async fn start_server_with(
     let hub = Hub::new(config, &node_id)
         .with_context(|| format!("open data in {}", data_dir.display()))?;
     let hub = Arc::new(hub);
+    // Before the API answers: agents that went on while the app was updated.
+    hub.take_over().await;
+    let updates = updater.map(|u| Updates::new(hub.clone(), u));
+    if let Some(u) = &updates {
+        u.watch();
+    }
     let opts = octo_server::node::NodeOpts {
         lan: octo_server::node::LanOpts {
             // A phone connects to the others; nothing connects to it.
@@ -160,6 +173,7 @@ pub async fn start_server_with(
             framed: false,
             folders,
             ports: ports.clone(),
+            updates,
         },
     );
     let (stop, rx) = oneshot::channel::<()>();

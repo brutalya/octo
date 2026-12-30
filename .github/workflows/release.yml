@@ -96,14 +96,19 @@ jobs:
       - name: Build web
         working-directory: web
         run: npm ci && npm run build
-      - name: Updater artifacts (only when a signing key is configured)
+      - name: Build the holder of the agents (it goes into the bundle)
+        shell: bash
+        run: crates/octo-desktop/bundle-holder.sh
+      - name: Bundle settings (updater artifacts only when a signing key is configured)
         shell: bash
         run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$OCTO_UPDATER_PUBKEY" ]; then
-            echo 'TAURI_ARGS=--bundles ${{ matrix.bundles }} --config {"bundle":{"createUpdaterArtifacts":true}}' >> "$GITHUB_ENV"
-          else
-            echo 'TAURI_ARGS=--bundles ${{ matrix.bundles }}' >> "$GITHUB_ENV"
-          fi
+          signed=false
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$OCTO_UPDATER_PUBKEY" ]; then signed=true; fi
+          # One --config with JSON without spaces: tauri-action reads it too.
+          config=$(jq -c --argjson signed "$signed" \
+            '.bundle.createUpdaterArtifacts = $signed | .plugins.updater.pubkey = env.OCTO_UPDATER_PUBKEY' \
+            crates/octo-desktop/bundle.conf.json)
+          echo "TAURI_ARGS=--bundles ${{ matrix.bundles }} --config $config" >> "$GITHUB_ENV"
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}

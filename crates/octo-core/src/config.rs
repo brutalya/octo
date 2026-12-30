@@ -1,6 +1,14 @@
 use directories::{BaseDirs, ProjectDirs};
 use std::path::PathBuf;
 
+/// The page with the releases of Octo.
+pub fn releases_page() -> String {
+    format!(
+        "https://github.com/{}/releases",
+        option_env!("GITHUB_REPOSITORY").unwrap_or("brutalya/octo")
+    )
+}
+
 /// Single source of truth for configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -51,10 +59,7 @@ impl Config {
             claude_bin: "claude".into(),
             agy_bin: "agy".into(),
             openrouter_base: "https://openrouter.ai/api/v1".into(),
-            releases: format!(
-                "https://github.com/{}/releases/download",
-                option_env!("GITHUB_REPOSITORY").unwrap_or("brutalya/octo")
-            ),
+            releases: format!("{}/download", releases_page()),
             install_port: 7878,
             relay_port: 7443,
             local_api: None,
