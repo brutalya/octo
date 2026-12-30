@@ -153,15 +153,18 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   /** Replace the local-N messages with the persisted ones, keeping a local error the server did not store. */
   const refetch = async (threadId: string, live: () => boolean, failure: Message | null) => {
+    const sends = sendsOf(threadId);
     try {
       const fresh = await api.messages(threadId);
-      if (live()) {
+      // A send started meanwhile shows its turn and reloads the history when it ends.
+      if (live() && sends === sendsOf(threadId)) {
         const merged =
           failure && !fresh.some((m) => m.role === 'error' && m.content === failure.content) ? [...fresh, failure] : fresh;
         set((s) => ({ messages: { ...s.messages, [threadId]: merged } }));
       }
     } catch {
-      // keep the local messages
+      // Keep the local messages; without an error of their own they are read again on the next resume.
+      if (live() && !failure && sends === sendsOf(threadId)) lost.add(threadId);
     }
   };
 
@@ -302,8 +305,8 @@ export const useChatStore = create<ChatState>((set, get) => {
           if (broke !== null) {
             // The stream is gone, not necessarily the run: it goes on on the device (#113).
             const v = await follow(threadId, halt.signal, live);
-            if (v.kind === 'ended') {
-              if (text) append(threadId, local(threadId, 'assistant', text));
+            if (v.kind === 'ended' || v.kind === 'stopped') {
+              if (live() && text) append(threadId, local(threadId, 'assistant', text));
             } else if (v.kind === 'unreachable') {
               lost.add(threadId);
               fail(unreachableText(v.error));
@@ -313,6 +316,9 @@ export const useChatStore = create<ChatState>((set, get) => {
           } else if (sawDone && text) {
             append(threadId, local(threadId, 'assistant', text));
           }
+        } else if (live() && text) {
+          // Stopped: the text stays on screen until the stored reply is loaded.
+          append(threadId, local(threadId, 'assistant', text));
         }
       } finally {
         if (controllers.get(threadId) === ctrl) controllers.delete(threadId);

@@ -199,6 +199,49 @@ async fn concurrent_run_409_then_cancel() {
     assert!(!body.contains("event: done"));
 }
 
+/// A client reloads the thread as soon as the cancel is answered (#140).
+#[tokio::test]
+async fn cancel_answers_once_the_partial_reply_is_stored() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    let uri = format!("/api/threads/{id}/messages");
+    eprintln!("[Step 1/3] a run streams text and does not end");
+    let mut first = call(&app, "POST", &uri, Some(json!({"content": "PARTIAL"}))).await;
+    let mut body = String::new();
+    while !body.contains("event: text_delta") {
+        let frame = tokio::time::timeout(Duration::from_secs(5), first.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        body += &String::from_utf8_lossy(frame.data_ref().unwrap());
+    }
+    let rest = tokio::spawn(text(first));
+    eprintln!("[Step 2/3] cancel: the CLI ignores SIGTERM, so the run takes a while to end");
+    let c = call(&app, "POST", &format!("/api/threads/{id}/cancel"), None).await;
+    assert_eq!(c.status(), StatusCode::NO_CONTENT);
+    eprintln!("[Step 3/3] at once: the run is over, its text is stored, a new one may start");
+    let r = call(&app, "GET", &format!("/api/threads/{id}/run"), None).await;
+    assert_eq!(json_of(r).await, json!({"running": false}));
+    let m = json_of(call(&app, "GET", &uri, None).await).await;
+    assert_eq!(m.as_array().unwrap().len(), 2, "{m}");
+    assert_eq!(m[1]["role"], "assistant");
+    assert!(!rest.await.unwrap().contains("event: done"));
+    let next = call(&app, "POST", &uri, Some(json!({"content": "x"}))).await;
+    assert_eq!(next.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cancel_without_a_run_answers_at_once() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    for id in [id.as_str(), "nope"] {
+        let uri = format!("/api/threads/{id}/cancel");
+        let c = tokio::time::timeout(Duration::from_secs(1), call(&app, "POST", &uri, None));
+        assert_eq!(c.await.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+}
+
 #[tokio::test]
 async fn run_state_follows_the_run() {
     let (app, _d) = app();

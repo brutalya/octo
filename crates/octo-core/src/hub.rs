@@ -28,6 +28,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Upper bound on waiting for a cancelled run to end: longer than killing a process that
+/// ignores SIGTERM takes, shorter than a tunneled request may take.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
 /// Known context windows per (provider, url, model).
 type ContextLimits = Arc<Mutex<HashMap<(ProviderKind, String, String), u64>>>;
 
@@ -865,18 +869,33 @@ impl Hub {
             .contains_key(id)
     }
 
+    /// Asks the thread's run to end and does not wait for it.
     pub fn cancel(&self, id: &str) {
-        let ctl = self
-            .runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned();
-        if let Some(ctl) = ctl {
+        if let Some(ctl) = self.run_ctl(id) {
             ctl.cancel();
         }
         self.approvals.cancel_thread(id);
         self.registry.cancel(id);
+    }
+
+    /// Cancels the thread's run and returns once it is over and its partial reply is
+    /// stored, so a client that reads the thread next sees it. Gives up after `STOP_WAIT`.
+    pub async fn stop(&self, id: &str) {
+        let ctl = self.run_ctl(id);
+        self.cancel(id);
+        if let Some(ctl) = ctl
+            && tokio::time::timeout(STOP_WAIT, ctl.ended()).await.is_err()
+        {
+            eprintln!("octo: a cancelled run did not end in time");
+        }
+    }
+
+    fn run_ctl(&self, id: &str) -> Option<Arc<RunCtl>> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     /// Cancels every running thread; their processes are killed and reaped.
@@ -1077,6 +1096,7 @@ impl Hub {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
+            ctl.end();
             return Err(e);
         }
         let approval = self.mint_approval(&thread);
@@ -1096,6 +1116,7 @@ impl Hub {
             Ok(rx) => rx,
             Err(e) => {
                 self.forget_run(id, approval.as_ref().map(|a| a.1.as_str()));
+                ctl.end();
                 return Err(e);
             }
         };
@@ -1121,6 +1142,7 @@ impl Hub {
             }
             broker.cancel_thread(&id);
             runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            ctl.end();
             drop(out);
         });
         Ok(rx)

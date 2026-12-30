@@ -785,8 +785,9 @@ where
         .map_err(ApiError::from)
 }
 
+/// Answers once the run is over: a client reads the thread next, partial reply included.
 async fn cancel(State(h): State<Shared>, Path(id): Path<String>) -> StatusCode {
-    h.cancel(&id);
+    h.stop(&id).await;
     StatusCode::NO_CONTENT
 }
 
