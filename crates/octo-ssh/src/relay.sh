@@ -43,12 +43,8 @@ by_hand() {
   fi
   for q in $(pgrep -x octo-server 2>/dev/null); do
     tr '\0' ' ' <"/proc/$q/cmdline" 2>/dev/null | grep -qF -e --relay-only || continue
-    # A program of another user is not run: the one signed in may be root.
-    if [ "$(stat -c %u "/proc/$q" 2>/dev/null)" = "$(id -u)" ]; then
-      echo "hand=$("/proc/$q/exe" --version 2>/dev/null | head -n 1)"
-    else
-      echo "hand="
-    fi
+    # Not asked for its version: that would run the program of whoever started it.
+    echo "hand="
     return
   done
 }
@@ -94,6 +90,7 @@ pull() {
   else
     [ -z "$(ls -A "$dir")" ] || fail "$dir is there already"
     : >"$run/made-compose"
+    : >"$run/made-data"
   fi
   printf '%s' "$text" >"$run/compose" && mv -f "$run/compose" "$file" || fail "cannot write $file"
   echo "wrote $file"
@@ -113,7 +110,8 @@ up() {
 take_back() {
   end_work
   if [ -e "$run/made-compose" ]; then
-    if [ -e "$run/upped" ]; then compose down -v 2>&1; fi
+    if [ -e "$run/made-data" ]; then all=-v; else all=; fi
+    if [ -e "$run/upped" ]; then compose down $all 2>&1; fi
     rm -f "$file"
     rmdir "$dir" 2>/dev/null
   elif [ -e "$run/old-compose" ]; then

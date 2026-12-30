@@ -77,7 +77,7 @@ The device that connects also installs, updates and removes a relay there (`octo
 - HTTPS in front of it: a proxy that runs in Docker and holds port 443 is found, and the relay joins its network (forward to `http://octo-relay:7443`). Without one the relay listens on `127.0.0.1:7443`. When ports 80 and 443 are free Octo can start Caddy next to the relay, which gets the certificate.
 - Service: `~/.local/share/octo-relay` (program and key), `octo-relay.service` of the user, on `127.0.0.1:7443`. It needs what a node needs and a web server of the user for HTTPS.
 - A failed or cancelled run is taken back; `~/.cache/octo-relay-install` notes what it changed. A failed update brings the version before back. The key and the settings survive an update.
-- A relay set up by hand (a container of the relay image, or an `octo-server --relay-only` process) is shown with its version and not changed.
+- A relay set up by hand (a container of the relay image, or an `octo-server --relay-only` process) is shown and not changed. The version is known only for a container: a program found running is never run to ask it.
 - Removing deletes the relay and its key: the relay code stops working for good.
 - The version is read over SSH. The relay itself tells it to nobody.
 

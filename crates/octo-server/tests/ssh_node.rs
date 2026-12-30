@@ -91,6 +91,7 @@ case "$1 $2" in
         echo $! >"$d/pid"; sleep 0.5; exit 0 ;;
       "restart octo-relay") exit 0 ;;
       "down -v") stop; rm -rf "$d/data"; exit 0 ;;
+      "down") stop; exit 0 ;;
     esac ;;
 esac
 echo "unexpected: $*"; exit 64
@@ -1330,10 +1331,10 @@ async fn a_relay_set_up_by_hand_is_shown_and_left_alone() {
     assert_eq!(s.relay().await["state"], "by_hand");
 }
 
-/// Anyone on the server can call a program `octo-server`. Under root, running it would hand root
-/// to whoever did. Another user cannot be had here, so `stat` says it is one's.
+/// Anyone on the server, in a container too, can call a program `octo-server`: running it would
+/// hand the rights of the one signed in, perhaps root, to whoever did.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_program_of_another_user_is_not_run_to_learn_its_version() {
+async fn a_program_found_running_is_not_run_to_learn_its_version() {
     let s = site(None).await;
     let mut other = Command::new(program())
         .args(["--relay-only", "--relay-addr", "127.0.0.1:0"])
@@ -1341,15 +1342,42 @@ async fn the_program_of_another_user_is_not_run_to_learn_its_version() {
         .spawn()
         .unwrap();
     std::fs::write(s.fake("others"), format!("{}\n", other.id())).unwrap();
-    let own = s.relay().await;
-    let bin = s.home.parent().unwrap().join("bin");
-    exe(&bin.join("stat"), "#!/bin/sh\necho 4242\n");
-    let foreign = s.relay().await;
+    let seen = s.relay().await;
     other.kill().unwrap();
     other.wait().unwrap();
-    assert_eq!(own["version"], octo_server::version());
     assert_eq!(
-        foreign,
+        seen,
         json!({"state": "by_hand", "version": null, "update": null})
+    );
+}
+
+/// The end of an installation was lost, the relay was used and is stopped now: what cleans up
+/// before the next run does not delete its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_clean_up_keeps_the_key_of_the_relay() {
+    let s = site(None).await;
+    s.with_docker("");
+    assert_eq!(s.run(relay_in(true)).await.0["state"], "done");
+    let key = std::fs::read_to_string(s.fake("docker/data/relay-secret")).unwrap();
+    let run = s.home.join(".cache/octo-relay-install");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("by"), "gone:before:1").unwrap();
+    for f in ["made-compose", "made-data", "upped"] {
+        std::fs::write(run.join(f), "").unwrap();
+    }
+    let old = Command::new("touch")
+        .args(["-d", "1 hour ago"])
+        .arg(&run)
+        .status();
+    assert!(old.unwrap().success());
+    let pid = std::fs::read_to_string(s.fake("docker/pid")).unwrap();
+    let _ = Command::new("kill").arg(pid.trim()).status();
+    let c = std::fs::read_to_string(s.compose()).unwrap();
+    let old = c.replace(octo_server::version(), "0.0.1");
+    std::fs::write(s.compose(), old).unwrap();
+    s.run(json!({"kind": "relay_update"})).await;
+    assert_eq!(
+        std::fs::read_to_string(s.fake("docker/data/relay-secret")).ok(),
+        Some(key)
     );
 }
