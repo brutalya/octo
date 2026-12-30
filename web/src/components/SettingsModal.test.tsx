@@ -216,7 +216,7 @@ describe('SettingsModal load states', () => {
     const { rerender } = render(<SettingsModal onClose={() => {}} />);
     const nav = await screen.findByRole('navigation', { name: 'Settings sections' });
     expect(within(nav).queryByRole('link', { name: 'Updates' })).toBeNull();
-    act(() => useUpdateStore.setState({ view: { version: '1.0.0', agents: 0, update: { state: 'current' } } }));
+    act(() => useUpdateStore.setState({ view: { version: '1.0.0', agents: 0, terminals: 0, update: { state: 'current' } } }));
     rerender(<SettingsModal onClose={() => {}} />);
     const link = within(nav).getByRole('link', { name: 'Updates' });
     expect(screen.getByRole('heading', { name: 'Octo 1.0.0' })).toBeInTheDocument();

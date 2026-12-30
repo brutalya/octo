@@ -113,7 +113,7 @@ describe('Sidebar on one device', () => {
 
   it('tells of a new version next to Settings', async () => {
     const view = (state: 'current' | 'available') => ({
-      version: '1.0.0', agents: 0,
+      version: '1.0.0', agents: 0, terminals: 0,
       update: state === 'current' ? { state } : { state, next: '9.9.9', page: '', can_install: true },
     });
     render(<Sidebar />);

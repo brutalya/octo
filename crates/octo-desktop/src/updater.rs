@@ -4,7 +4,7 @@ use octo_server::updates::{Release, Updater};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::utils::config::BundleType;
-use tauri_plugin_updater::{Error, Update, UpdaterExt};
+use tauri_plugin_updater::{Error, Update, Updater as Plugin, UpdaterExt};
 
 /// The public key that updates are signed for. A build without it does not look for updates.
 pub fn pubkey() -> Option<&'static str> {
@@ -37,6 +37,23 @@ fn can_install() -> bool {
     }
 }
 
+fn build(app: &tauri::AppHandle) -> tauri_plugin_updater::Result<Plugin> {
+    let latest = format!(
+        "{}/latest/download/latest.json",
+        octo_core::config::releases_page()
+    );
+    // The plugin's own hook hides the window and lets go of the single-instance lock before the
+    // Windows installer starts: if that failed, Octo would go on without both. Windows itself
+    // lets go of them when the process ends.
+    let mut b = app.updater_builder().on_before_exit(|| {});
+    // a trial build may have its own
+    let own = app.config().plugins.0.get("updater");
+    if own.is_none_or(|c| c.get("endpoints").is_none()) {
+        b = b.endpoints(vec![latest.parse()?])?;
+    }
+    b.build()
+}
+
 #[derive(Default)]
 struct Found {
     update: Option<Update>,
@@ -51,7 +68,7 @@ pub fn updater(app: &tauri::AppHandle) -> Updater {
         check: Arc::new(move || {
             let (app, found) = (check_app.clone(), checked.clone());
             Box::pin(async move {
-                let look = async { app.updater()?.check().await };
+                let look = async { build(&app)?.check().await };
                 let update = tokio::time::timeout(CHECK, look)
                     .await
                     .map_err(|_| "no connection".to_string())?
@@ -93,7 +110,7 @@ pub fn updater(app: &tauri::AppHandle) -> Updater {
             })
         }),
         install: Arc::new(move || {
-            let (app, found) = (install_app.clone(), ready.clone());
+            let found = ready.clone();
             Box::pin(async move {
                 let (update, package) = {
                     let mut f = found.lock().unwrap_or_else(|e| e.into_inner());
@@ -103,14 +120,13 @@ pub fn updater(app: &tauri::AppHandle) -> Updater {
                     return Err("there is no update".into());
                 };
                 // It may wait for the user's password. On Windows it ends this process.
-                tokio::task::spawn_blocking(move || {
-                    update.install(package).map_err(|e| reason(&e))?;
-                    app.restart()
-                })
-                .await
-                .map_err(|e| e.to_string())?
+                tokio::task::spawn_blocking(move || update.install(package))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| reason(&e))
             })
         }),
+        restart: Arc::new(move || install_app.request_restart()),
         can_install: can_install(),
     }
 }

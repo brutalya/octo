@@ -28,8 +28,7 @@
   "plugins": {
     "updater": {
       "pubkey": "",
-      "requireSignedVersion": true,
-      "endpoints": ["https://github.com/brutalya/octo/releases/latest/download/latest.json"]
+      "requireSignedVersion": true
     }
   }
 }

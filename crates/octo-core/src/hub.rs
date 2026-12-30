@@ -52,6 +52,8 @@ pub struct Hub {
     runs: Arc<Mutex<HashMap<String, Arc<RunCtl>>>>,
     /// The next Octo is about to start: no new run starts here.
     leaving: AtomicBool,
+    /// Runs handed over to it and what they had said: they still count as running here.
+    left: Mutex<HashMap<String, String>>,
     approvals: ApprovalBroker,
     /// Approval endpoint secrets of runs that use it: token -> (thread, event injector).
     run_tokens: Arc<Mutex<HashMap<String, RunApproval>>>,
@@ -142,6 +144,7 @@ impl Hub {
             approvals: ApprovalBroker::new(config.approval_timeout),
             run_tokens: Arc::default(),
             leaving: AtomicBool::new(false),
+            left: Mutex::default(),
             runs: Arc::default(),
             import_lock: Mutex::new(()),
             files_move: Mutex::new(MoveStatus::default()),
@@ -875,7 +878,10 @@ impl Hub {
 
     /// What the thread's running agent has replied so far; `None` when none runs.
     pub fn reply_so_far(&self, id: &str) -> Option<String> {
-        self.run_ctl(id).map(|c| c.reply())
+        self.run_ctl(id).map(|c| c.reply()).or_else(|| {
+            let left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+            left.get(id).cloned()
+        })
     }
 
     pub fn is_running(&self, id: &str) -> bool {
@@ -883,6 +889,11 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(id)
+            || self
+                .left
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(id)
     }
 
     /// Asks the thread's run to end and does not wait for it.

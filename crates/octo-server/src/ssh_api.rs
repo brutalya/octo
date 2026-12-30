@@ -160,8 +160,11 @@ fn outcome(e: PortError) -> ApiResult<CheckResult> {
     }
 }
 
-pub(crate) fn routes(ports: Arc<SshPorts>) -> Router {
-    Router::new()
+/// The routes, and how many terminals are open.
+pub(crate) fn routes(ports: Arc<SshPorts>) -> (Router, impl Fn() -> usize + Send + Sync + 'static) {
+    let terminals = Arc::<Terminals>::default();
+    let open = terminals.clone();
+    let routes = Router::new()
         .route("/ssh/hosts", get(list).post(add))
         .route("/ssh/hosts/{id}", patch(change).delete(remove))
         .route("/ssh/hosts/{id}/check", post(check))
@@ -185,9 +188,11 @@ pub(crate) fn routes(ports: Arc<SshPorts>) -> Router {
         .with_state(Ctx {
             store: ports.store.clone(),
             checks: Arc::new(Semaphore::new(MAX_CHECKS)),
-            terminals: Arc::default(),
+            terminals,
             ports,
-        })
+        });
+    let count = move || open.list().iter().filter(|t| t.ended.is_none()).count();
+    (routes, count)
 }
 
 impl From<StoreError> for ApiError {

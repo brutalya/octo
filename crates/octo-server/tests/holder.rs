@@ -729,6 +729,7 @@ fn updater(go: Arc<tokio::sync::Semaphore>) -> octo_server::updates::Updater {
                 Err("no permission".into())
             })
         }),
+        restart: Arc::new(|| {}),
         can_install: true,
     }
 }
@@ -750,6 +751,10 @@ async fn an_agent_works_on_while_an_update_is_tried() {
     let o = p.octo().await;
     let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
     let _events = o.send(&id, "hi").await;
+    until("the agent speaks", || {
+        o.hub.reply_so_far(&id).as_deref() == Some("one ")
+    })
+    .await;
     let go = Arc::new(tokio::sync::Semaphore::new(0));
     let u = octo_server::updates::Updates::new(o.hub.clone(), updater(go.clone()));
     u.check().await;
@@ -758,6 +763,9 @@ async fn an_agent_works_on_while_an_update_is_tried() {
     comes_to(&u, "installing").await;
     // left to the next Octo, which would find it here
     assert_eq!(p.runs().len(), 1);
+    // for the pages it still runs, with what it said
+    assert!(o.hub.is_running(&id));
+    assert_eq!(o.hub.reply_so_far(&id).as_deref(), Some("one "));
     go.add_permits(1);
     assert_eq!(comes_to(&u, "failed").await["agents"], 1);
     std::fs::write(p.work().join("go"), "").unwrap();
@@ -816,4 +824,33 @@ async fn an_update_waits_for_a_reply_that_only_this_octo_can_receive() {
     comes_to(&u, "failed").await;
     let said = hub.list_messages(&id).unwrap();
     assert_eq!(said.last().unwrap().content, "one two");
+}
+
+#[tokio::test]
+async fn an_agent_ends_when_octo_is_closed_while_it_installs() {
+    let p = Place::new();
+    let o = p.octo().await;
+    let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+    let _events = o.send(&id, "hi").await;
+    until("the agent speaks", || {
+        o.hub.reply_so_far(&id).as_deref() == Some("one ")
+    })
+    .await;
+    // the password is asked for, and never given
+    let u = octo_server::updates::Updates::new(
+        o.hub.clone(),
+        updater(Arc::new(tokio::sync::Semaphore::new(0))),
+    );
+    u.check().await;
+    assert!(u.start());
+    comes_to(&u, "installing").await;
+    u.close().await;
+    o.hub.end().await;
+    let pid = std::fs::read_to_string(p.work().join("pid")).unwrap();
+    until("the agent is gone", || {
+        !Path::new(&format!("/proc/{}", pid.trim())).exists() || cfg!(not(target_os = "linux"))
+    })
+    .await;
+    assert_eq!(p.runs().len(), 0);
+    assert_eq!(o.hub.list_messages(&id).unwrap()[1].content, "one");
 }

@@ -27,7 +27,7 @@ function Line({ version, update: u }: UpdateView) {
     case 'downloading':
       return `Downloading ${u.next}${u.done ? ` · ${mb(u.done)}${u.total ? ` of ${mb(u.total)}` : ''} MB` : ''}`;
     case 'waiting':
-      return `${u.next} is ready · waits for an answer from ${PROVIDER_NAMES[u.provider]}`;
+      return `${u.next} is ready · waits for ${u.provider ? `an answer from ${PROVIDER_NAMES[u.provider]}` : 'the work on a server'}`;
     case 'installing':
       return `Installing ${u.next}`;
     case 'failed':
@@ -41,7 +41,7 @@ export function Updates() {
   const { check, start, cancel } = useUpdateStore.getState();
   const [asking, setAsking] = useState(false);
   if (!view) return null;
-  const { update: u, agents } = view;
+  const { update: u, agents, terminals } = view;
   const next = 'next' in u ? u.next : null;
   const ask = () => {
     // The number of agents of this moment, not of the last minute.
@@ -70,6 +70,7 @@ export function Updates() {
         <Dialog title={`Update Octo to ${next}?`} onClose={() => setAsking(false)}>
           <ul className={list}>
             {agents > 0 && <li>{agents === 1 ? '1 agent is at work here and keeps working' : `${agents} agents are at work here and keep working`}</li>}
+            {terminals > 0 && <li>{terminals === 1 ? '1 terminal is open and will be closed' : `${terminals} terminals are open and will be closed`}</li>}
             <li>Octo closes, installs the update and opens again</li>
             <li>Chats, files and settings stay</li>
           </ul>

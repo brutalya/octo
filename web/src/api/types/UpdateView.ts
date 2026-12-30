@@ -5,4 +5,8 @@ export type UpdateView = { version: string,
 /**
  * Agents at work now; they go on during an update.
  */
-agents: number, update: UpdateState, };
+agents: number, 
+/**
+ * Open terminals of servers; they are closed by an update.
+ */
+terminals: number, update: UpdateState, };

@@ -240,6 +240,10 @@ impl Hub {
             self.stay();
             return false;
         }
+        *self.left.lock().unwrap_or_else(|e| e.into_inner()) = runs
+            .iter()
+            .map(|(id, ctl)| (id.clone(), ctl.reply()))
+            .collect();
         for (id, ctl) in &runs {
             ctl.leave();
             self.registry.leave(id);
@@ -263,6 +267,7 @@ impl Hub {
     /// The next Octo did not come: runs start here again, and those left are taken back.
     pub async fn take_back(&self) {
         self.take_over().await;
+        self.left.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.stay();
     }
 

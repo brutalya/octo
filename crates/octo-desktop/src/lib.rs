@@ -36,6 +36,7 @@ pub struct Server {
     pub node: Arc<octo_server::node::Node>,
     /// Web ports open in tabs: their pages may load inside the app's page.
     pub ports: Arc<octo_server::LocalPorts>,
+    updates: Option<Arc<Updates>>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -51,7 +52,13 @@ impl Server {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        let ((), served) = tokio::join!(self.hub.end(), self.task);
+        let end = async {
+            if let Some(u) = &self.updates {
+                u.close().await;
+            }
+            self.hub.end().await;
+        };
+        let ((), served) = tokio::join!(end, self.task);
         match served {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("octo: server stopped with an error: {e}"),
@@ -173,7 +180,7 @@ pub async fn start_server_with(
             framed: false,
             folders,
             ports: ports.clone(),
-            updates,
+            updates: updates.clone(),
         },
     );
     let (stop, rx) = oneshot::channel::<()>();
@@ -186,6 +193,7 @@ pub async fn start_server_with(
         hub,
         node,
         ports,
+        updates,
         stop: Some(stop),
         task,
     })

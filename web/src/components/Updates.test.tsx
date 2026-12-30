@@ -6,7 +6,7 @@ import { useUpdateStore } from '../stores/update';
 import type { UpdateState, UpdateView } from '../api/types';
 
 const available: UpdateState = { state: 'available', next: '9.9.9', page: 'https://example.com/v9.9.9', can_install: true };
-const view = (update: UpdateState, agents = 0): UpdateView => ({ version: '1.0.0', agents, update });
+const view = (update: UpdateState, agents = 0, terminals = 0): UpdateView => ({ version: '1.0.0', agents, terminals, update });
 let served: UpdateView | null;
 let f: ReturnType<typeof vi.fn>;
 const posted = () => f.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'POST').map((c) => c[0]);
@@ -36,6 +36,7 @@ describe('Updates', () => {
     [{ ...available, can_install: false }, '9.9.9 is out · Download: this copy of Octo cannot update itself', null],
     [{ state: 'downloading', next: '9.9.9', done: 4_100_000, total: 9_500_000 }, 'Downloading 9.9.9 · 4.1 of 9.5 MB', 'Cancel'],
     [{ state: 'waiting', next: '9.9.9', provider: 'ollama' }, '9.9.9 is ready · waits for an answer from Ollama', 'Cancel'],
+    [{ state: 'waiting', next: '9.9.9', provider: null }, '9.9.9 is ready · waits for the work on a server', 'Cancel'],
     [{ state: 'installing', next: '9.9.9' }, 'Installing 9.9.9', null],
     [{ state: 'failed', next: null, error: 'no connection' }, 'Cannot check: no connection', 'Retry'],
     [{ state: 'failed', next: '9.9.9', error: 'the download is damaged' }, '9.9.9 was not installed: the download is damaged. 1.0.0 is unchanged.', 'Try again'],
@@ -49,10 +50,11 @@ describe('Updates', () => {
   it('asks first, says how many agents keep working, then starts', async () => {
     show(available);
     // two agents began after the page was read last
-    served = view(available, 2);
+    served = view(available, 2, 1);
     await userEvent.click(screen.getByRole('button', { name: 'Update to 9.9.9' }));
     expect(screen.getByRole('dialog', { name: 'Update Octo to 9.9.9?' })).toBeInTheDocument();
     expect(await screen.findByText('2 agents are at work here and keep working')).toBeInTheDocument();
+    expect(screen.getByText('1 terminal is open and will be closed')).toBeInTheDocument();
     expect(posted()).toEqual([]);
     served = view({ state: 'downloading', next: '9.9.9', done: 0, total: null }, 2);
     await userEvent.click(screen.getByRole('button', { name: 'Update' }));

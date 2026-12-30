@@ -67,6 +67,8 @@ jobs:
     if: needs.version.outputs.release == 'true'
     strategy:
       fail-fast: false
+      # One after the other: each adds its platform to the latest.json of the release.
+      max-parallel: 1
       matrix:
         include:
           - os: windows-latest
@@ -210,6 +212,19 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.version.outputs.tag }}
     steps:
+      - name: Every platform is in latest.json (installed apps update from it)
+        if: vars.OCTO_UPDATER_PUBKEY != ''
+        env:
+          RELEASE_ID: ${{ needs.version.outputs.release_id }}
+          PAGE: https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[] | select(.name == "latest.json") | .id')
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > latest.json
+          jq '{version, platforms: (.platforms | map_values(.url))}' latest.json
+          jq -e --arg v "${TAG#v}" --arg page "$PAGE" '
+            (.version | ltrimstr("v")) == $v
+            and ([.platforms["windows-x86_64", "linux-x86_64", "linux-x86_64-deb"] | .signature != null and (.url | startswith($page))] | all)
+          ' latest.json
       - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
       # Tags created with GITHUB_TOKEN trigger no workflows; start the versioned Docker build.
       - run: gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

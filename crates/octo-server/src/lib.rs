@@ -373,10 +373,14 @@ pub fn app(hub: Shared, cfg: AppConfig) -> Router {
     // SSH hosts are used by this device and, through the tunnel, by callers allowed `RemoteShell`
     let ssh_ports = Arc::new(ssh_api::SshPorts::new(hub.data_dir()));
     let local_ports = local_ports::routes(ports, ssh_ports.clone(), node.clone());
-    let ssh = ssh_api::routes(ssh_ports.clone());
-    let ssh_node = node
+    let (ssh, terminals) = ssh_api::routes(ssh_ports.clone());
+    let (ssh_node, on_server) = node
         .clone()
-        .map(|n| ssh_node::routes(hub.clone(), n, ssh_ports.clone()));
+        .map(|n| ssh_node::routes(hub.clone(), n, ssh_ports.clone()))
+        .unzip();
+    if let Some(u) = &updates {
+        u.mind(terminals, move || on_server.as_ref().is_some_and(|f| f()));
+    }
     let local = local_api(hub).merge(ssh);
     let api = match node {
         Some(n) => {

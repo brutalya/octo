@@ -56,6 +56,7 @@ impl Fake {
                 i.installed.fetch_add(1, SeqCst);
                 Box::pin(async { Err("no permission".to_string()) })
             }),
+            restart: Arc::new(|| {}),
             can_install: self.can_install,
         }
     }
@@ -206,6 +207,10 @@ async fn a_failed_check_says_why_and_an_old_copy_only_tells() {
     *f.found.lock().unwrap() = found;
     let (_, v) = o.call("POST", "/api/update/check").await;
     assert_eq!(v["update"]["can_install"], false);
+    // offline later: what was found is still shown
+    *f.found.lock().unwrap() = Err("no connection".into());
+    let (_, v) = o.call("POST", "/api/update/check").await;
+    assert_eq!(v["update"]["state"], "available");
     assert_eq!(
         o.call("POST", "/api/update/start").await.0,
         StatusCode::CONFLICT
