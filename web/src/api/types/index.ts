@@ -73,3 +73,8 @@ export type { Carrier } from './Carrier';
 export type { WifiProblem } from './WifiProblem';
 export type { LinkView } from './LinkView';
 export type { LanView } from './LanView';
+export type { RelayAnswer } from './RelayAnswer';
+export type { RelayProxy } from './RelayProxy';
+export type { ServerRelay } from './ServerRelay';
+export type { ServerRelayLook } from './ServerRelayLook';
+export type { RelayRun } from './RelayRun';

@@ -13,6 +13,8 @@ pub struct Config {
     pub releases: String,
     /// The port a node installed over SSH listens on, on its server's loopback.
     pub install_port: u16,
+    /// The same for a relay that runs there as a service.
+    pub relay_port: u16,
     /// Claude Code session storage (`<home>/.claude/projects`).
     pub claude_projects_dir: PathBuf,
     /// Antigravity CLI storage (`<home>/.gemini/antigravity-cli`).
@@ -51,6 +53,7 @@ impl Config {
                 option_env!("GITHUB_REPOSITORY").unwrap_or("brutalya/octo")
             ),
             install_port: 7878,
+            relay_port: 7443,
             local_api: None,
             approval_timeout: std::time::Duration::from_secs(600),
         }

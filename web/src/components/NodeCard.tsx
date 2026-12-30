@@ -6,7 +6,7 @@ import { Output } from './NodeRun';
 import { SecretDialog } from './SecretDialog';
 import { SshForm } from './SshForm';
 import { api, type NodeAction } from '../api/client';
-import { btn, card } from '../lib/cardStyles';
+import { btn, card, main } from '../lib/cardStyles';
 import { errMsg } from '../lib/format';
 import { failure, type NotSignedIn } from '../lib/sshFailure';
 import { btn as dialogBtn, primary } from '../lib/styles';
@@ -23,7 +23,6 @@ type State = { kind: 'loading' } | { kind: 'found'; node: ServerNode } | NotSign
 type Seen = { state: State; after?: number };
 type Joining = Extract<NodeAction, { name: string }>['kind'];
 
-const main = 'flex h-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500 px-3.5 text-sm font-semibold text-slate-50 hover:bg-indigo-400 max-md:h-11';
 const item = 'flex h-10 items-center rounded-lg px-3 text-left text-sm max-md:h-11';
 const code = 'font-mono text-xs';
 
@@ -97,7 +96,7 @@ function Plan({ what, node, name, onGo, onClose }: {
 }
 
 /** `button`: gets the focus back when the menu, or what it opened, closes. */
-function Menu({ button, items }: { button: RefObject<HTMLButtonElement | null>; items: { label: string; danger?: boolean; run: () => void }[] }) {
+export function Menu({ label, button, items }: { label: string; button: RefObject<HTMLButtonElement | null>; items: { label: string; danger?: boolean; run: () => void }[] }) {
   const ref = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const close = useCallback(() => {
@@ -107,11 +106,11 @@ function Menu({ button, items }: { button: RefObject<HTMLButtonElement | null>; 
   useClickOutside(ref, open, close);
   return (
     <div ref={ref} className="relative">
-      <button ref={button} aria-label="Node actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 max-md:h-11 max-md:w-11">
+      <button ref={button} aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 max-md:h-11 max-md:w-11">
         <MoreHorizontal size={16} />
       </button>
       {open && (
-        <div role="menu" aria-label="Node actions" className="absolute right-0 top-full z-20 mt-1 flex w-52 flex-col rounded-xl border border-slate-200 bg-white p-1 shadow-lg">
+        <div role="menu" aria-label={label} className="absolute right-0 top-full z-20 mt-1 flex w-52 flex-col rounded-xl border border-slate-200 bg-white p-1 shadow-lg">
           {items.map((i) => (
             <button
               key={i.label}
@@ -299,6 +298,7 @@ export function NodeCard({ d, member }: { d: SshDevice; member?: NodeInfo }) {
         {joins === 'other' && <button onClick={() => setOpen('move')} className={btn}>Move to this network</button>}
         {has.state === 'running' && <button disabled={opening} onClick={() => void openPage()} className={`${btn} disabled:opacity-40`}>Open page</button>}
         <Menu
+          label="Node actions"
           button={menu}
           items={[
             ...(has.state === 'running' ? [{ label: 'Restart', run: () => run({ kind: 'restart' }) }] : []),

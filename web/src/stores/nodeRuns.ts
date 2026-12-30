@@ -13,6 +13,8 @@ export interface NodeRunState {
   d: SshDevice;
   /** Absent for one that this window did not start. */
   action?: NodeAction;
+  /** Given for it, for what is asked right after it. */
+  secret?: string;
   /** It did not start: why. */
   problem: NotSignedIn | null;
   /** Null until the server is reached. */
@@ -112,7 +114,7 @@ export const useNodeRunsStore = create<NodeRunsState>((set, get) => {
         set({ shown: id });
         return null;
       }
-      const fresh: NodeRunState = { d, action, problem: null, run: null, log: [], no: ++last, cancelling: false };
+      const fresh: NodeRunState = { d, action, secret, problem: null, run: null, log: [], no: ++last, cancelling: false };
       put(id, fresh);
       set({ shown: id });
       let run: NodeRun;

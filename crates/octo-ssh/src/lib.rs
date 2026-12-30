@@ -10,6 +10,7 @@ pub mod install;
 pub mod keys;
 mod listening;
 pub mod ports;
+pub mod relay;
 pub mod store;
 pub mod terminal;
 

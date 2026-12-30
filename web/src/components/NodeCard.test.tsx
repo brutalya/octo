@@ -58,7 +58,7 @@ function api(url: string, method: string, body: Record<string, unknown>): Respon
   if (url === `${at}/run` && method === 'POST') {
     const no = failed(body.secret);
     if (no) return json(no);
-    run = { steps: STEPS[(body.action as { kind: string }).kind], at: 0, log: [], next: 0, cancellable: true, end: null };
+    run = { relay: null, steps: STEPS[(body.action as { kind: string }).kind], at: 0, log: [], next: 0, cancellable: true, end: null };
     return json({ state: 'started', run });
   }
   if (url === `${at}/run/cancel`) {
@@ -192,7 +192,7 @@ describe('the Octo node of a server', () => {
 
   it('a run goes on when its window is closed, and a reload finds it again', async () => {
     node = HERE;
-    run = { steps: STEPS.update, at: 1, log: [], next: 0, cancellable: true, end: null };
+    run = { relay: null, steps: STEPS.update, at: 1, log: [], next: 0, cancellable: true, end: null };
     log = ['downloading'];
     await open();
     await says('Octo is at work on this server');
@@ -477,7 +477,7 @@ describe('the Octo node of a server', () => {
     await screen.findByText('Done', undefined, { timeout: 3000 });
     await userEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: 'Close' })[1]);
     await says('0.2.29');
-    run = { steps: STEPS.update, at: 1, log: [], next: 0, cancellable: true, end: null };
+    run = { relay: null, steps: STEPS.update, at: 1, log: [], next: 0, cancellable: true, end: null };
     const real = f.getMockImplementation() as (u: string, i?: RequestInit) => Promise<Response>;
     f.mockImplementation(async (u: string, i?: RequestInit) =>
       u === '/api/ssh/hosts/h1/node/run' && i?.method === 'POST' ? json({ error: 'Octo is already at work on this server' }, 409) : real(u, i));

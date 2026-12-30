@@ -61,6 +61,28 @@ The device that connects installs, updates and removes the node (`octo-ssh/src/i
 
 In the UI: the card "Octo node" on the page of a server that this device itself connects to, also when it is a network device. It says what is on the server and offers the next thing to do (Install, Start, Update, Add or Move to this network). "Open page" shows the node's own web UI in a port tab, signed in; the token is kept in memory only, so "Open in browser" is not offered there (it would stay in the browser's history). Every load by the tab asks the server for the token again, which gives it only while the node itself holds the port. The menu has Restart, Show log, Check for updates and Remove node. The plan with the Private level (Stores copies unless changed) comes before anything runs. The progress window can be closed: the run goes on and "Show" opens it again, also after a reload. A password that is not saved is asked for once per page and kept in memory only. Removing a device from the network offers to uninstall its node too.
 
+### Relay on a server
+
+The device that connects also installs, updates and removes a relay there (`octo-ssh/src/relay.sh` on top of `install.sh`). Local only, like the node. The node and the relay on one server are independent: each has its own program, service and version.
+
+| Route | |
+|---|---|
+| `POST /api/ssh/hosts/{id}/relay` | `{secret?}`; `{state: "ok", relay}` or `{state: "failed", check}`. `relay.state`: `none` (`version`, `docker`, `https`: Octo can set it up, `proxy`: one that runs in Docker, `service`: `null` when not possible, else whether `linger` is needed), `impossible` (`why`), `ours` (`version`, `update`, `domain`, `running`, `used`: by this device's network, `docker`, `https`, `proxy`, `network`: the Docker network it is in), `by_hand` (`version`, `update`) |
+| `POST /api/ssh/hosts/{id}/node/run` | The same runs, the run's `relay` is what it does with the relay, `null` for the node; `action.kind` `relay_install` (`domain`, `docker`, `https`, `linger`), `relay_update`, `relay_restart` (also starts), `relay_remove` |
+| `POST .../relay/check` | `{state: "checked", answers, error}`: whether this device gets through to it at `wss://<domain>/relay` with its key |
+| `POST .../relay/code` | `{state: "code", code}`, key included; asked for only when the user copies or uses it |
+| `POST .../relay/log` | The end of its log, with keys left out |
+
+- Docker: offered with Docker Compose that the user may use, on x86_64 (the image has no other). Octo writes `~/octo-relay/docker-compose.yml` with the version of the installing device; the key is in a volume. The first line marks the file as Octo's; a folder or a file without it is not touched. There is no updater: the relay changes only by "Update".
+- HTTPS in front of it: a proxy that runs in Docker and holds port 443 is found, and the relay joins its network (forward to `http://octo-relay:7443`). Without one the relay listens on `127.0.0.1:7443`. When ports 80 and 443 are free Octo can start Caddy next to the relay, which gets the certificate.
+- Service: `~/.local/share/octo-relay` (program and key), `octo-relay.service` of the user, on `127.0.0.1:7443`. It needs what a node needs and a web server of the user for HTTPS.
+- A failed or cancelled run is taken back; `~/.cache/octo-relay-install` notes what it changed. A failed update brings the version before back. The key and the settings survive an update.
+- A relay set up by hand (a container of the relay image, or an `octo-server --relay-only` process) is shown and not changed. The version is known only for a container: a program found running is never run to ask it.
+- Removing deletes the relay and its key: the relay code stops working for good.
+- The version is read over SSH. The relay itself tells it to nobody.
+
+In the UI: the card "Relay" under "Octo node". After an installation the window checks the address: it says what to set in the proxy while nothing answers, and gives the relay code when something does.
+
 ### SSH hosts: store and API
 
 Crate `octo-ssh` (client: `russh`). Hosts are kept in `<data>/ssh.json` (0600) of the device that connects. A saved password is sealed with the at-rest key (`keys/private.key`) and bound to the entry's id, user, host and port, so it opens for no other server. Changing the host or port drops the trusted key and the saved password; changing the user drops the saved password.
@@ -164,6 +186,7 @@ Devices on the same local network connect to each other over TCP and use the rel
 | | #188 | Terminal tabs |
 | | #189 | Web port tabs |
 | 3. Node over SSH | #191 | Install, update, remove the node; headless release binaries |
+| 3. Relay over SSH | #220 | Install, update, remove a relay: Docker or a service |
 | | #114 | Desktop app updater (same "Update to x.y.z" pattern) |
 | 4. Same Wi-Fi | #192 | QR code; direct connection on the local network, relay elsewhere |
 

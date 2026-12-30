@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { RemoveButton, Row } from './Card';
 import { NodeCard } from './NodeCard';
+import { RelayCard } from './RelayCard';
 import { SshForm } from './SshForm';
 import { btn, card } from '../lib/cardStyles';
 import { formatAddress, shortKey } from '../lib/sshAddress';
@@ -58,6 +59,7 @@ export function SshPage({ d, tab }: { d: SshDevice; tab: DeviceTab }) {
       {() => (
         <>
           {d.from.is_self && <NodeCard key={`node ${signInKey(d)}`} d={d} />}
+          {d.from.is_self && <RelayCard key={`relay ${signInKey(d)}`} d={d} />}
           <section aria-label="Connection" className={card}>
             <h2 className="font-semibold text-slate-800">Connection</h2>
             <Row label="Relay">no</Row>

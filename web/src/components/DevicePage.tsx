@@ -16,6 +16,7 @@ import { btn, card } from '../lib/cardStyles';
 import { SshAccess } from './SshPage';
 import { ConnectOverRow, OwnWifiRow, WifiRow } from './Wifi';
 import { NodeCard } from './NodeCard';
+import { RelayCard } from './RelayCard';
 import { DeviceTabs } from './DeviceTabs';
 import { WebPorts } from './WebPorts';
 import { formatAddress } from '../lib/sshAddress';
@@ -132,6 +133,7 @@ function Overview({ n, way, own }: { n: NodeInfo; way?: SshDevice; own?: SshDevi
         </section>
       )}
       {own && <NodeCard key={`node ${own.key} ${signInKey(own)}`} d={own} member={n} />}
+      {own && <RelayCard key={`relay ${own.key} ${signInKey(own)}`} d={own} />}
       <section aria-label="Connection" className={card}>
         <h2 className="font-semibold text-slate-800">Connection</h2>
         {n.link && <ConnectOverRow n={n} link={n.link} />}
