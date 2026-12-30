@@ -78,7 +78,10 @@ jobs:
           export OCTO_TEST_SSH=octo-e2e@127.0.0.1 OCTO_TEST_SSH_KEY="$RUNNER_TEMP/e2e"
           OCTO_TEST_SSH_HOST_KEY=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d ' ' -f 2)
           export OCTO_TEST_SSH_HOST_KEY
-          cargo test -p octo-server --test ssh_node -- --ignored --nocapture on_a_real_server
+          cargo test -p octo-server --test ssh_node -- --ignored --nocapture --exact on_a_real_server
+          # And a relay there, as a service and in Docker.
+          sudo usermod -aG docker octo-e2e
+          cargo test -p octo-server --test ssh_node -- --ignored --nocapture --exact a_relay_on_a_real_server
 
   # Windows: tests only (fmt/clippy are platform-independent and run on Linux). The desktop
   # crate is compiled for Windows by release.yml.

@@ -159,6 +159,7 @@ struct Site {
     host: String,
     home: PathBuf,
     port: u16,
+    relay_port: u16,
     _server: ssh::TestServer,
     _dir: tempfile::TempDir,
 }
@@ -188,7 +189,7 @@ fn own_port() -> u16 {
 }
 
 /// This device: its routes, its node and the port nodes it installs listen on.
-async fn this_device(dir: &Path, sum: Option<&str>) -> (Router, Arc<Node>, u16) {
+async fn this_device(dir: &Path, sum: Option<&str>) -> (Router, Arc<Node>, [u16; 2]) {
     let port = own_port();
     let data = dir.join("device");
     let mut cfg = Config::new(Some(data.clone()));
@@ -196,7 +197,8 @@ async fn this_device(dir: &Path, sum: Option<&str>) -> (Router, Arc<Node>, u16) 
     cfg.agy_bin = "no-such-agy".into();
     cfg.releases = release(sum).await;
     cfg.install_port = port;
-    cfg.relay_port = own_port();
+    let relay_port = own_port();
+    cfg.relay_port = relay_port;
     std::fs::create_dir_all(&data).unwrap();
     let id = octo_server::node::node_id(&data).unwrap();
     let hub = Arc::new(Hub::new(cfg, &id).unwrap());
@@ -208,7 +210,7 @@ async fn this_device(dir: &Path, sum: Option<&str>) -> (Router, Arc<Node>, u16) 
             ..Default::default()
         },
     );
-    (app, node, port)
+    (app, node, [port, relay_port])
 }
 
 /// This device in a network, and a server it knows by SSH.
@@ -236,7 +238,7 @@ async fn site(sum: Option<&str>) -> Site {
         "#!/bin/sh\ncat \"$HOME/.fake/others\" 2>/dev/null\n",
     );
 
-    let (app, node, port) = this_device(dir.path(), sum).await;
+    let (app, node, [port, relay_port]) = this_device(dir.path(), sum).await;
     let exec = ssh::Exec::Live {
         home: home.clone(),
         path: bin,
@@ -248,6 +250,7 @@ async fn site(sum: Option<&str>) -> Site {
         host: String::new(),
         home,
         port,
+        relay_port,
         _dir: dir,
         _server: server,
     };
@@ -1018,11 +1021,8 @@ async fn runs_do_not_get_in_the_way_of_each_other() {
     assert!(old.try_wait().unwrap().is_some(), "its process still runs");
 }
 
-/// The same on a real server: `sshd` and systemd. CI makes a user for it and runs this with
-/// `OCTO_TEST_SSH=user@host`, `OCTO_TEST_SSH_KEY` and `OCTO_TEST_SSH_HOST_KEY` (fingerprint).
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a server"]
-async fn on_a_real_server() {
+/// The server CI gives, instead of the one made here.
+async fn real_site() -> Site {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
     let to = var("OCTO_TEST_SSH");
     let (user, host) = to.split_once('@').unwrap();
@@ -1035,6 +1035,15 @@ async fn on_a_real_server() {
     let (st, h) = s.call("POST", "/api/ssh/hosts", new).await;
     assert_eq!(st, StatusCode::CREATED, "{h}");
     s.host = h["id"].as_str().unwrap().to_owned();
+    s
+}
+
+/// The same on a real server: `sshd` and systemd. CI makes a user for it and runs this with
+/// `OCTO_TEST_SSH=user@host`, `OCTO_TEST_SSH_KEY` and `OCTO_TEST_SSH_HOST_KEY` (fingerprint).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn on_a_real_server() {
+    let s = real_site().await;
     let look = s.look().await;
     assert_eq!(
         (&look["state"], &look["linger"]),
@@ -1382,4 +1391,123 @@ async fn a_late_clean_up_keeps_the_key_of_the_relay() {
         std::fs::read_to_string(s.fake("docker/data/relay-secret")).ok(),
         Some(key)
     );
+}
+
+/// The relay on the same real server, whose user may use Docker: the images of this version and
+/// of the one before are downloaded.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_relay_on_a_real_server() {
+    let s = real_site().await;
+    let v = octo_server::version();
+    let sh = |c: &str| {
+        let o = Command::new("sh").args(["-c", c]).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+        (
+            o.status.success(),
+            out,
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    // The key is asked for at the port itself: the domain leads nowhere.
+    let lets_in = async |port: u16| {
+        let code = s.code().await;
+        let key = code.split_once("?key=").unwrap().1.to_owned();
+        for (key, is) in [(key.as_str(), true), ("wrong", false)] {
+            let url = format!("ws://127.0.0.1:{port}/relay?key={key}");
+            let (_, c) = s
+                .call("POST", "/api/relay/check", json!({"relay_url": url}))
+                .await;
+            assert_eq!(c["ok"], is, "{c}");
+        }
+        code
+    };
+    let gone = || {
+        let (_, left, _) = sh(
+            "docker ps -a --format '{{.Names}}' | grep octo-relay; docker volume ls -q | grep octo-relay",
+        );
+        assert_eq!(left, "");
+    };
+    let removed = async || {
+        let (end, run) = s.run(json!({"kind": "relay_remove"})).await;
+        assert_eq!(end["state"], "done", "{run:#}");
+        assert_eq!(s.relay().await["state"], "none");
+    };
+
+    println!("[Step 1/5] as a service");
+    let r = s.relay().await;
+    assert_eq!(
+        (&r["state"], &r["docker"]),
+        (&json!("none"), &json!(true)),
+        "{r}"
+    );
+    let (end, run) = s.run(relay_in(false)).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    lets_in(s.relay_port).await;
+    removed().await;
+
+    if !sh(&format!(
+        "docker manifest inspect ghcr.io/brutalya/octo-relay:{v}"
+    ))
+    .0
+    {
+        println!("there is no image of {v} yet: Docker is not tried");
+        return;
+    }
+    println!("[Step 2/5] in Docker, behind a web server of the user");
+    let (end, run) = s.run(relay_in(true)).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    let code = lets_in(7443).await;
+
+    println!("[Step 3/5] updated from an older version, with the same key");
+    let user = std::env::var("OCTO_TEST_SSH").unwrap();
+    let user = user.split_once('@').unwrap().0.to_owned();
+    let (ok, _, e) = sh(&format!(
+        "sudo sed -i 's/octo-relay:{v}/octo-relay:0.2.29/' ~{user}/octo-relay/docker-compose.yml"
+    ));
+    assert!(ok, "{e}");
+    let (end, run) = s.run(json!({"kind": "relay_restart"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    let ran = "docker exec octo-relay octo-server --version";
+    assert_eq!(sh(ran).1, "octo-server 0.2.29");
+    assert_eq!(s.relay().await["update"], v);
+    let (end, run) = s.run(json!({"kind": "relay_update"})).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    assert_eq!(sh(ran).1, format!("octo-server {v}"));
+    assert_eq!(lets_in(7443).await, code);
+    removed().await;
+    gone();
+
+    println!("[Step 4/5] a proxy in Docker reaches it by its name");
+    let (ok, _, e) = sh(
+        "docker network create e2e_net && docker run -d --name e2e-web --network e2e_net -p 443:443 nginx:alpine",
+    );
+    assert!(ok, "{e}");
+    let r = s.relay().await;
+    assert_eq!(
+        (&r["proxy"], &r["https"]),
+        (
+            &json!({"name": "e2e-web", "network": "e2e_net"}),
+            &json!(false)
+        )
+    );
+    let (end, run) = s.run(relay_in(true)).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    let (_, answer, e) = sh("docker exec e2e-web wget -qO- http://octo-relay:7443/healthz");
+    assert_eq!(answer, "ok", "{e}");
+    removed().await;
+    sh("docker rm -f e2e-web; docker network rm e2e_net");
+    gone();
+
+    println!("[Step 5/5] with HTTPS by Octo: Caddy answers for the domain");
+    let mut a = relay_in(true);
+    a["https"] = json!(true);
+    let (end, run) = s.run(a).await;
+    assert_eq!(end["state"], "done", "{run:#}");
+    let r = s.relay().await;
+    assert_eq!((&r["https"], &r["proxy"]), (&json!(true), &Value::Null));
+    let to = "curl -s --retry 10 --retry-all-errors -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: relay.example.com' http://127.0.0.1/";
+    assert_eq!(sh(to).1, "308 https://relay.example.com/");
+    removed().await;
+    gone();
 }
