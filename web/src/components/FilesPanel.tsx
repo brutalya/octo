@@ -497,7 +497,10 @@ export function FilesPanel({
 /** Height of a line of the preview (`text-sm`), for the scroll bar before a block is laid out. */
 const LINE_PX = 20;
 
-/** A text of any length: blocks out of view are not laid out, so a long file opens at once. */
+/**
+ * A text of any length: blocks out of view are not laid out, so a long file opens at once.
+ * A block clips what is wider than it, so the parent must break long words.
+ */
 function PreviewText({ text }: { text: string }) {
   const blocks = useMemo(() => textBlocks(text), [text]);
   return blocks.map((b, i) => (
@@ -542,7 +545,7 @@ function PreviewDialog() {
         {preview.imageUrl ? (
           <img src={preview.imageUrl} alt={preview.path} className="min-h-0 flex-1 object-contain p-3" />
         ) : (
-          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap p-3 font-mono text-sm text-slate-700">
+          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] p-3 font-mono text-sm text-slate-700">
             <PreviewText text={preview.text} />
           </pre>
         )}
