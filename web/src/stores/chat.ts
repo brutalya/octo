@@ -53,11 +53,8 @@ const halts = new Map<string, AbortController>();
 const stopping = new WeakSet<AbortController>();
 /** Open streams being checked against their run after a resume. */
 const watching = new WeakSet<AbortController>();
-/**
- * Threads whose reply was lost to an unreachable device, fetched again on resume, each with
- * the local error to keep then (null: the error only said that the device was unreachable).
- */
-const lost = new Map<string, Message | null>();
+/** Threads whose reply was lost to an unreachable device; fetched again on resume. */
+const lost = new Set<string>();
 let localId = 0;
 
 function local(
@@ -166,8 +163,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         set((s) => ({ messages: { ...s.messages, [threadId]: merged } }));
       }
     } catch {
-      // Keep the local messages; read again on the next resume.
-      if (live() && sends === sendsOf(threadId) && !lost.has(threadId)) lost.set(threadId, failure);
+      // Keep the local messages; without an error of their own they are read again on the next resume.
+      if (live() && !failure && sends === sendsOf(threadId)) lost.add(threadId);
     }
   };
 
@@ -308,10 +305,10 @@ export const useChatStore = create<ChatState>((set, get) => {
           if (broke !== null) {
             // The stream is gone, not necessarily the run: it goes on on the device (#113).
             const v = await follow(threadId, halt.signal, live);
-            if (v.kind === 'ended') {
-              if (text) append(threadId, local(threadId, 'assistant', text));
+            if (v.kind === 'ended' || v.kind === 'stopped') {
+              if (live() && text) append(threadId, local(threadId, 'assistant', text));
             } else if (v.kind === 'unreachable') {
-              lost.set(threadId, null);
+              lost.add(threadId);
               fail(unreachableText(v.error));
             } else if (v.kind === 'unknown') {
               fail(friendlyError(broke));
@@ -364,8 +361,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
       if (!live() || halts.has(threadId) || controllers.has(threadId)) return;
       if (!running) {
-        const kept = lost.get(threadId);
-        if (lost.delete(threadId)) await refetch(threadId, live, kept ?? null);
+        if (lost.delete(threadId)) await refetch(threadId, live, null);
         return;
       }
       lost.delete(threadId);
@@ -376,7 +372,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       try {
         const v = await follow(threadId, halt.signal, live, true);
         if (v.kind === 'unreachable' && live()) {
-          lost.set(threadId, null);
+          lost.add(threadId);
           failure = local(threadId, 'error', unreachableText(v.error));
         }
       } finally {

@@ -28,6 +28,8 @@ function device() {
     /** Whether the stream closes with the run, before the cancel is answered (#108). */
     closesFirst: false,
     text: 'Half a rep',
+    /** Drops the stream; the run goes on. */
+    cut: () => close(),
   };
   let close = () => {};
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -150,7 +152,7 @@ describe('the partial reply of a stopped run (#140)', () => {
     expect(shown()).toEqual([expect.stringContaining(reason)]);
     gone = false;
     await chat().resume('t1');
-    expect(shown()).toEqual(['one', 'Half a rep', expect.stringContaining(reason)]);
+    expect(shown()).toEqual([expect.stringContaining(reason)]);
   });
 
   it('an old reason does not come back below a later reply', async () => {
@@ -176,6 +178,19 @@ describe('the partial reply of a stopped run (#140)', () => {
     failOld();
     await refused;
     await chat().resume('t1');
+    expect(shown()).toEqual(['one', 'Half a rep']);
+  });
+
+  it('stays when the stream was lost before and the device does not answer', async () => {
+    const d = device();
+    const sent = chat().send('t1', 'one');
+    await streams('Half a rep');
+    d.cut();
+    await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([u]) => String(u).endsWith('/run'))).toBe(true));
+    await new Promise((r) => setTimeout(r, 20)); // the answer is in, the next question waits its turn
+    d.gone = true;
+    await chat().stop('t1');
+    await sent;
     expect(shown()).toEqual(['one', 'Half a rep']);
   });
 });
