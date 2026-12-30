@@ -72,6 +72,13 @@ describe('FilesPanel', () => {
     expect(screen.getByText('hello body')).toBeInTheDocument();
   });
 
+  it('shows a long text to its end (#149)', () => {
+    const text = `${'some line of a log\n'.repeat(20_000)}the end`;
+    useFilesStore.setState({ preview: { space: 'public', path: 'a.log', text } });
+    render(<FilesPanel />);
+    expect(screen.getByRole('dialog').querySelector('pre')?.textContent === text).toBe(true);
+  });
+
   it('shows an image preview without a text block', () => {
     useFilesStore.setState({ preview: { space: 'private', path: 'x.png', text: '', imageUrl: 'blob:abc' } });
     render(<FilesPanel />);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { FolderPlus, Loader2, Lock, PanelRightClose, PanelRightOpen, Upload, X } from 'lucide-react';
 import { useFilesStore, type DeviceLink } from '../stores/files';
 import { useThreadsStore } from '../stores/threads';
@@ -11,6 +11,7 @@ import type { Reach, SharedEntry } from '../lib/shared';
 import { attachDisableReason, baseName, chatDevice, mergedSpaceEntries } from '../lib/spaceTree';
 import { api, ApiError } from '../api/client';
 import { errMsg } from '../lib/format';
+import { textBlocks } from '../lib/textBlocks';
 import type { AttachmentRef, SettingsView, Space } from '../api/types';
 import { useBack } from '../lib/back';
 
@@ -493,6 +494,19 @@ export function FilesPanel({
   );
 }
 
+/** Height of a line of the preview (`text-sm`), for the scroll bar before a block is laid out. */
+const LINE_PX = 20;
+
+/** A text of any length: blocks out of view are not laid out, so a long file opens at once. */
+function PreviewText({ text }: { text: string }) {
+  const blocks = useMemo(() => textBlocks(text), [text]);
+  return blocks.map((b, i) => (
+    <span key={i} className="block" style={{ contentVisibility: 'auto', containIntrinsicHeight: `auto ${b.lines * LINE_PX}px` }}>
+      {b.text}
+    </span>
+  ));
+}
+
 /** The open file over the page, big enough to read; Escape or a click outside closes it. */
 function PreviewDialog() {
   const preview = useFilesStore((s) => s.preview);
@@ -528,7 +542,9 @@ function PreviewDialog() {
         {preview.imageUrl ? (
           <img src={preview.imageUrl} alt={preview.path} className="min-h-0 flex-1 object-contain p-3" />
         ) : (
-          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap p-3 font-mono text-sm text-slate-700">{preview.text}</pre>
+          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap p-3 font-mono text-sm text-slate-700">
+            <PreviewText text={preview.text} />
+          </pre>
         )}
       </div>
     </div>

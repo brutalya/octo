@@ -119,6 +119,14 @@ describe('files store', () => {
     expect(call(f)[1].method).toBe('POST');
   });
 
+  it('open loads the whole text of a long file (#149)', async () => {
+    const text = Array.from({ length: 12_000 }, (_, i) => `line ${i} of a long device log, with some more words`).join('\n');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(text, { status: 200 })));
+    await useFilesStore.getState().open('public', 'device.log');
+    expect(text.length).toBeGreaterThan(500_000);
+    expect(useFilesStore.getState().preview?.text === text).toBe(true);
+  });
+
   it('open loads text preview', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('hello')));
     await useFilesStore.getState().open('public', 'docs/a.md');
@@ -147,14 +155,6 @@ describe('files store', () => {
     await useFilesStore.getState().upload('public', '', [new File(['x'], 'a')]);
     expect(useFilesStore.getState().entries.public).toEqual(entries);
     expect(useFilesStore.getState().error).toBe('no');
-  });
-
-  it('preview is capped with a single ellipsis', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('a'.repeat(300_000), { status: 200 })));
-    await useFilesStore.getState().open('public', 'big.txt');
-    const text = useFilesStore.getState().preview?.text ?? '';
-    expect(text.length).toBe(200_000 + 1);
-    expect(text.endsWith('a…')).toBe(true);
   });
 
   it('open on an image fetches a blob and previews it via an object URL', async () => {
