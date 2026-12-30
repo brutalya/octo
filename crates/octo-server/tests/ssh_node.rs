@@ -1375,7 +1375,9 @@ async fn a_late_clean_up_keeps_the_key_of_the_relay() {
     let c = std::fs::read_to_string(s.compose()).unwrap();
     let old = c.replace(octo_server::version(), "0.0.1");
     std::fs::write(s.compose(), old).unwrap();
-    s.run(json!({"kind": "relay_update"})).await;
+    let (_, run) = s.run(json!({"kind": "relay_update"})).await;
+    let said = std::fs::read_to_string(s.fake("calls")).unwrap();
+    assert!(said.contains(" down"), "nothing was cleaned up: {run:#}");
     assert_eq!(
         std::fs::read_to_string(s.fake("docker/data/relay-secret")).ok(),
         Some(key)

@@ -1,6 +1,8 @@
 # The relay, on top of install.sh: read after it, with names of its own. As a service it has its
 # own program and key in $data; in Docker everything is in $dir and in volumes of the project.
 svc=octo-relay
+# First line of a compose file that Octo may change; relay.rs writes it.
+mark='# Written by Octo. Update and remove the relay in Octo.'
 data="$HOME/.local/share/octo-relay"
 bin="$data/octo-server"
 unit="$units/$svc.service"

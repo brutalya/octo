@@ -320,7 +320,7 @@ impl Server {
     pub async fn look_relay(&self, port: u16) -> Result<RelayLook, InstallError> {
         let mut out = Vec::new();
         let port = port.to_string();
-        let vars = [("port", port.as_str()), ("mark", MARK)];
+        let vars = [("port", port.as_str())];
         let done = self.call("look", &vars, QUICK, &mut |l| out.push(l)).await;
         match (parse_relay(&out), done) {
             (Some(l), _) => Ok(l),
@@ -333,14 +333,12 @@ impl Server {
 
     /// Writes the compose file and downloads what it names.
     pub async fn pull(&self, text: &str, log: Log<'_>) -> Result<(), InstallError> {
-        self.call("pull", &[("text", text), ("mark", MARK)], DOWNLOAD, log)
-            .await
+        self.call("pull", &[("text", text)], DOWNLOAD, log).await
     }
 
     pub async fn up(&self, log: Log<'_>) -> Result<(), InstallError> {
         let port = PORT.to_string();
-        self.call("up", &[("port", &port), ("mark", MARK)], QUICK * 2, log)
-            .await
+        self.call("up", &[("port", &port)], QUICK * 2, log).await
     }
 
     /// Like `service`, for the relay of this domain.
@@ -364,10 +362,8 @@ impl Server {
     /// The compose file as it is there.
     pub async fn compose_file(&self) -> Result<String, InstallError> {
         let mut out = Vec::new();
-        self.call("compose_file", &[("mark", MARK)], QUICK, &mut |l| {
-            out.push(l)
-        })
-        .await?;
+        self.call("compose_file", &[], QUICK, &mut |l| out.push(l))
+            .await?;
         let at = out.iter().position(|l| l == "octo-file");
         let lines = at.map(|i| out.split_off(i + 1)).unwrap_or_default();
         Ok(lines.join("\n") + "\n")
@@ -376,17 +372,17 @@ impl Server {
     /// Also starts one that is stopped.
     pub async fn restart_relay(&self, log: Log<'_>) -> Result<(), InstallError> {
         let port = PORT.to_string();
-        let vars = [("port", port.as_str()), ("mark", MARK)];
+        let vars = [("port", port.as_str())];
         self.call("restart_relay", &vars, QUICK * 2, log).await
     }
 
     pub async fn remove_relay(&self, log: Log<'_>) -> Result<(), InstallError> {
-        self.call("remove", &[("mark", MARK)], QUICK * 2, log).await
+        self.call("remove", &[], QUICK * 2, log).await
     }
 
     pub async fn log_relay(&self) -> Result<Vec<String>, InstallError> {
         let mut out = Vec::new();
-        self.call("log_relay", &[("mark", MARK)], QUICK, &mut |l| out.push(l))
+        self.call("log_relay", &[], QUICK, &mut |l| out.push(l))
             .await?;
         Ok(out)
     }
@@ -394,8 +390,7 @@ impl Server {
     /// The relay code: what devices need to use the relay.
     pub async fn relay_code(&self) -> Result<Secret, InstallError> {
         let mut out = Vec::new();
-        self.call("code", &[("mark", MARK)], QUICK, &mut |l| out.push(l))
-            .await?;
+        self.call("code", &[], QUICK, &mut |l| out.push(l)).await?;
         let of = |k: &str| out.iter().find_map(|l| l.strip_prefix(k));
         let key = of("key=").filter(|k| {
             !k.is_empty()
@@ -577,6 +572,11 @@ mod tests {
             }
         );
         assert_eq!(seen("hand=\n").found, Found::ByHand { version: None });
+    }
+
+    #[test]
+    fn the_script_knows_the_mark_of_the_file() {
+        assert!(crate::install::RELAY.contains(&format!("\nmark='{MARK}'\n")));
     }
 
     #[test]
