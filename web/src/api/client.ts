@@ -3,7 +3,7 @@ import type {
   ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
   SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
-  NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, ServerLook,
+  NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, RelayAnswer, ServerLook, ServerRelayLook,
   ConnectOver, LanView,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
 } from './types';
@@ -21,7 +21,9 @@ const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.to
 export type NodeAction =
   | { kind: 'install'; name: string; private: PrivateLevel; linger: boolean }
   | { kind: 'add' | 'move'; name: string; private: PrivateLevel }
-  | { kind: 'update' | 'restart' | 'uninstall' };
+  | { kind: 'update' | 'restart' | 'uninstall' }
+  | { kind: 'relay_install'; domain: string; docker: boolean; https: boolean; linger: boolean }
+  | { kind: 'relay_update' | 'relay_restart' | 'relay_remove' };
 
 export interface TerminalSize { cols: number; rows: number }
 
@@ -260,6 +262,12 @@ export const api = {
   nodeRunCancel: async (host: string): Promise<void> => {
     await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run/cancel`, { method: 'POST' });
   },
+  /** The relay on a server; as for its node, this device only. */
+  serverRelay: async (host: string, secret?: string): Promise<ServerRelayLook> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/relay`, jsonInit('POST', { secret }))).json(),
+  /** `code` holds the relay's key. `check`: whether this device reaches it at its address. */
+  serverRelayAsk: async (host: string, what: 'log' | 'code' | 'check', secret?: string): Promise<RelayAnswer> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/relay/${what}`, jsonInit('POST', { secret }))).json(),
   /** The ports a server listens on; `secret` as for a check. */
   sshPorts: async (via: string | null, host: string, secret?: string): Promise<PortList> =>
     (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(host)}/ports`, jsonInit('POST', { secret }))).json(),

@@ -1,17 +1,20 @@
 import { useEffect, useRef } from 'react';
 import { Check, X } from 'lucide-react';
 import { Dialog } from './Dialog';
+import { RelayReach } from './RelayReach';
 import { SecretDialog } from './SecretDialog';
 import { Spinner } from './Spinner';
 import { btn, primary } from '../lib/styles';
 import { useNodeRunsStore, type NodeRunState } from '../stores/nodeRuns';
 import type { NodeStep, RunEnd } from '../api/types';
 
-type Kind = 'install' | 'update' | 'restart' | 'add' | 'uninstall';
+type Kind = 'install' | 'update' | 'restart' | 'add' | 'uninstall' | 'relay_install' | 'relay_update' | 'relay_restart' | 'relay_remove';
 
 function kindOf(r: NodeRunState): Kind {
   if (r.action) return r.action.kind === 'move' ? 'add' : r.action.kind;
   const steps = r.run?.steps ?? [];
+  // Which of the two it is only this window's own action tells.
+  if (r.run?.relay) return steps.includes('download') ? 'relay_update' : 'relay_restart';
   if (steps.includes('download')) return steps.includes('network') ? 'install' : 'update';
   if (steps.includes('service')) return steps.includes('network') ? 'uninstall' : 'restart';
   return 'add';
@@ -24,12 +27,19 @@ function titleOf(kind: Kind, name: string): string {
     case 'restart': return `Starting the node on ${name}`;
     case 'add': return `Adding ${name} to this network`;
     case 'uninstall': return `Removing the node from ${name}`;
+    case 'relay_install': return `Installing a relay on ${name}`;
+    case 'relay_update': return `Updating the relay on ${name}`;
+    case 'relay_restart': return `Starting the relay on ${name}`;
+    case 'relay_remove': return `Removing the relay from ${name}`;
   }
 }
 
 /** A step before, during and after it. */
 function wordsOf(step: NodeStep, kind: Kind): [string, string, string] {
   const off = kind === 'uninstall';
+  if (kind.startsWith('relay_') && step === 'download') return ['Download the relay', 'Downloading the relay', 'Downloaded the relay'];
+  if (kind === 'relay_remove') return ['Remove the relay', 'Removing the relay', 'Removed the relay'];
+  if (kind.startsWith('relay_') && step === 'service') return ['Start the relay', 'Starting the relay', 'Started the relay'];
   switch (step) {
     case 'check': return ['Check the system', 'Checking the system', 'Checked the system'];
     case 'download': return ['Download octo-server', 'Downloading octo-server', 'Downloaded octo-server'];
@@ -113,10 +123,12 @@ export function NodeRunDialog() {
   }
   const kind = kindOf(r);
   const end = run?.end ?? null;
+  const reach = kind === 'relay_install' && end?.state === 'done';
   return (
     <Dialog title={titleOf(kind, d.host.name)} onClose={close}>
       {problem ? <p role="alert" className="m-0 break-words text-sm text-red-500">{problem.problem}</p> : <Steps r={r} kind={kind} />}
-      {r.log.length > 0 && <Output label="Output" lines={r.log} />}
+      {r.log.length > 0 && !reach && <Output label="Output" lines={r.log} />}
+      {reach ? <RelayReach d={d} secret={r.secret} onClose={close} /> : <>
       {end && <p role={end.state === 'failed' ? 'alert' : 'status'} className={`m-0 break-words text-sm ${end.state === 'failed' ? 'text-red-500' : 'text-slate-800'}`}>{endLine(end)}</p>}
       <div className="flex items-center justify-end gap-2">
         {problem || end ? (
@@ -130,6 +142,7 @@ export function NodeRunDialog() {
           run?.cancellable && <button onClick={() => void cancel(d.host.id)} className={btn}>Cancel</button>
         )}
       </div>
+      </>}
     </Dialog>
   );
 }

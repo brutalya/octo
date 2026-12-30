@@ -5,7 +5,11 @@ import type { RunEnd } from "./RunEnd";
 /**
  * A run on a server, as far as it is.
  */
-export type NodeRun = { steps: Array<NodeStep>, 
+export type NodeRun = { 
+/**
+ * It is about the relay there, not the node.
+ */
+relay: boolean, steps: Array<NodeStep>, 
 /**
  * The step it is at, or ended at.
  */

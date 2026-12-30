@@ -79,6 +79,7 @@ function ssh(prefix: string, path: string, method: string, body: Record<string, 
   }
   if (act === 'ports') return json({ state: 'ok', ports: [] });
   if (act === 'node') return json({ state: 'ok', system: 'Ubuntu', node: { state: 'none', version: '0.2.29', linger: false } });
+  if (act === 'relay') return json({ state: 'ok', relay: { state: 'impossible', why: 'not here' } });
   if (act?.startsWith('node/')) return json({ error: 'not found' }, 404);
   if (method === 'DELETE') {
     kept[prefix] = list.filter((x) => x !== h);
