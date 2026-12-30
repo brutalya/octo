@@ -82,7 +82,7 @@ function Plan({ relay, name, onGo, onClose }: { relay: None; name: string; onGo:
         </div>
         {(https || !docker || !proxy?.network) && (
           <div className="break-words rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
-            {https ? <>{shown} must lead to this server, and ports 80 and 443 must be open.</>
+            {https ? <>{domain.trim() || 'The address'} must lead to this server, and ports 80 and 443 must be open.</>
               : proxy ? <>{proxy.name} runs in Docker and will not reach the relay {docker ? 'until it is in a Docker network of its own' : 'as a service'}.</>
               : <>HTTPS needs a web server of yours on {name} that forwards {shown} to <span className={code}>127.0.0.1:7443</span>.</>}
           </div>
