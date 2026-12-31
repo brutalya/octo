@@ -1,6 +1,6 @@
 # Agent core: one mechanism for chats, Inbox and modules
 
-Draft. Nothing here is built. "Agreed" marks what the owner has accepted; everything else is a proposal.
+Accepted by the owner on 2026-12-31. Nothing here is built yet. UI needs approved mockups before it is built.
 
 ## Goal
 
@@ -21,8 +21,8 @@ A chat is a series of runs with the user as the source. A child agent is a run w
 
 ## Two protocols
 
-- **Octo to agent:** ACP (agreed). Antigravity uses it in `confirm` mode. Claude Code keeps its stream-json link behind the same internal interface, as it has no ACP of its own. OpenCode and Hermes come later over ACP.
-- **Agent to Octo:** actions are served over the existing MCP endpoint (agreed). The direct API gets the same actions as plain tool calls through a small loop in core.
+- **Octo to agent:** ACP. Antigravity uses it in `confirm` mode. Claude Code keeps its stream-json link behind the same internal interface, as it has no ACP of its own. OpenCode and Hermes come later over ACP.
+- **Agent to Octo:** actions are served over the existing MCP endpoint. The direct API gets the same actions as plain tool calls through a small loop in core.
 
 Handlers do not know which way a call came.
 
@@ -53,16 +53,16 @@ Actions: `agent_start`, `agent_send`, `agent_wait`, `agent_read`, `agent_stop`.
 
 Web pages, mail, receipts, documents and transcripts can contain instructions meant for the model. This cannot be filtered out reliably, so a deceived run must be able to do little.
 
-1. **Isolated run.** Whoever reads outside content has no terminal, no files, no other agents (agreed for the browser; the same rule for Inbox items). It knows only its task. It has the browser, or the `record` actions of its set, never both.
+1. **Isolated run.** Whoever reads outside content has no terminal, no files, no other agents (browser runs and Inbox items alike). It knows only its task. It has the browser, or the `record` actions of its set, never both.
 2. **Strict result.** Fields by a schema. Code checks what can be checked: the link was opened, the quote is on the page or in the document.
 3. **Checking model** without actions compares the result with the task. An extra filter, not a guarantee.
-4. **Marked result.** After a run receives an untrusted result, its terminal commands and anything that sends data need approval, also in `auto` (agreed).
+4. **Marked result.** After a run receives an untrusted result, its terminal commands and anything that sends data need approval, also in `auto`.
 
 Point 4 needs Octo to decide each permission request itself: in a chat with web access the agent runs in its asking mode, and Octo allows until the mark is set. To verify first: the user's own allow rules in Claude Code or Antigravity may skip the question.
 
 ## Browser
 
-- A run of its own in its own window (agreed). The profile is clean and temporary by default. The Octo profile with the user's sign-ins is an explicit choice and serves one run at a time.
+- A run of its own in its own window. The profile is clean and temporary by default. The Octo profile with the user's sign-ins is an explicit choice and serves one run at a time.
 - The agent works from screenshots, scrolling and clicks; the page structure helps it to aim.
 - The picture is shown live, also on the phone. The user can take control and give it back.
 - Password and card fields are refused as far as they can be recognised. The user completes purchases.
@@ -103,9 +103,9 @@ Checks of the design:
 
 ## Private
 
-- Until CLI agents can be cut off from the network, Private uses only the direct API at a local address (agreed). A local model does not make a CLI agent local: it still has a terminal.
+- Until CLI agents can be cut off from the network, Private uses only the direct API at a local address. A local model does not make a CLI agent local: it still has a terminal.
 - `is_local` becomes a property of the connection.
-- A Private run may start a cloud agent only through `export`: the user sees and approves the exact text each time (agreed). The child is Public, its answer returns into Private.
+- A Private run may start a cloud agent only through `export`: the user sees and approves the exact text each time. The child is Public, its answer returns into Private.
 - Ollama and OpenRouter as separate providers go after the direct API works, so Private always has a provider.
 
 ## What changes in the code
@@ -118,18 +118,15 @@ Checks of the design:
 
 ## Order
 
-1. Actions, sets, calls, policy; Claude and Antigravity start each other.
-2. Browser.
-3. Direct API with actions; Ollama and OpenRouter removed.
-4. Modules and the Inbox, with one module first.
-5. OpenCode and Hermes over ACP.
-6. CLI agents with a local model in Private.
-
-Steps 1 and 3 are what the Inbox needs. The browser can come after it without changes to the core.
+1. Actions, sets, runs, calls and the policy; the direct API with actions.
+2. The Inbox with one module, products: small, and it tests changing existing records.
+3. Claude and Antigravity start each other.
+4. Browser.
+5. Ollama and OpenRouter removed, once the direct API has replaced them.
+6. More modules; OpenCode and Hermes over ACP.
+7. CLI agents with a local model in Private.
 
 ## Open
 
-- Which module is first: products is the smallest that tests changing records.
 - Whether a rejection comment can become a lasting rule of the set.
 - Which device handles the Inbox, and what happens while it is off.
-- UI: mockups before any of it is built.
