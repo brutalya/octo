@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { SettingsModal } from './SettingsModal';
+import { useThreadsStore } from '../stores/threads';
 
 const home = { id: 'a1', name: 'Home', url: 'http://127.0.0.1:11434/v1', key: 'sk-...1234', model: 'qwen3', is_local: true };
 const base = { ollama_url: 'http://127.0.0.1:11434', openrouter_api_key: null, history_char_budget: 24000, node_name: 'Home', suggested_name: 'devbox' };
@@ -23,6 +24,9 @@ beforeEach(() => {
       return json({ ...base, apis });
     }
     if (url === '/api/settings') return json({ ...base, apis });
+    if (url === '/api/providers') {
+      return json(apis.map((a) => ({ kind: 'api', installed: true, version: null, is_local: a.is_local, connection: { id: a.id, name: a.name, model: a.model } })));
+    }
     if (url === '/api/network') return json({ joined: false, name: null, relay_host: null, devices: 1 });
     return json({}, 404);
   }));
@@ -50,6 +54,19 @@ describe('APIs in Settings', () => {
     expect(await screen.findByRole('button', { name: /New one/ })).toBeInTheDocument();
     expect(sent).toEqual([{ url: '/api/settings/apis', method: 'POST', body: { name: 'New one', url: 'https://api.example.com/v1', key: 'sk-1', model: 'big' } }]);
     expect(screen.queryByRole('form')).toBeNull();
+  });
+
+  it('a saved or removed API is at once in or out of the assistants for a new chat', async () => {
+    useThreadsStore.setState({ providers: [] });
+    const names = () => useThreadsStore.getState().providers.map((p) => p.connection?.name);
+    render(<SettingsModal onClose={() => {}} />);
+    await userEvent.click(await screen.findByRole('button', { name: /Home/ }));
+    await userEvent.click(button('Save'));
+    await waitFor(() => expect(names()).toEqual(['Home', 'New one']));
+    await userEvent.click(button(/Home/));
+    await userEvent.click(button('Remove'));
+    await userEvent.click(button('Remove for good'));
+    await waitFor(() => expect(names()).toEqual([]));
   });
 
   it('tests without saving, and an untouched key is not sent', async () => {

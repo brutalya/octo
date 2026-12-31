@@ -1445,7 +1445,8 @@ impl Hub {
     }
 }
 
-/// The context window of an HTTP provider's model. An API's is cached once known; Ollama's is the window the model is loaded with, which can change between loads.
+/// The context window of an HTTP provider's model. An API's is cached once known; Ollama's is
+/// the window the model is loaded with, which can change between loads.
 async fn context_limit(
     cache: ContextLimits,
     http: reqwest::Client,

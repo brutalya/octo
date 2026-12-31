@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft } from 'lucide-react';
 import { api } from '../api/client';
 import { Apis } from './Apis';
+import { clearModelCache } from './ModelPicker';
 import { Network } from './Network';
 import { Files } from './Files';
 import { errMsg } from '../lib/format';
 import type { UIEvent } from 'react';
 import type { ProviderKind, SettingsView, SettingsPatch } from '../api/types';
+import { useThreadsStore } from '../stores/threads';
 import { useBack } from '../lib/back';
 
 type Result = { ok: true; count: number } | { ok: false; error: string };
@@ -121,6 +123,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const apisSaved = (s: SettingsView) => {
+    setSettings(s);
+    // new chats and the model lists of open ones follow at once
+    clearModelCache();
+    void useThreadsStore.getState().loadProviders();
+  };
+
   const run = async (patch: SettingsPatch, kind: ProviderKind): Promise<Result> => {
     try {
       if (Object.keys(patch).length) setSettings(await api.patchSettings(patch));
@@ -195,7 +204,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     return r;
                   }}
                 />
-                <Apis apis={settings.apis ?? []} onSaved={setSettings} />
+                <Apis apis={settings.apis ?? []} onSaved={apisSaved} />
               </>
             )}
             {!settings && !error && (
