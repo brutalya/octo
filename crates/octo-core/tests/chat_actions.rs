@@ -127,13 +127,21 @@ async fn asked(rx: &mut Receiver<AgentEvent>) -> String {
     panic!("nothing was asked");
 }
 
+fn usual() -> Value {
+    json!({"products": {"find": "auto", "add": "ask", "change": "ask"}})
+}
+
+fn tools(v: Value) -> Tools {
+    serde_json::from_value(v).unwrap()
+}
+
 const ADD: &str = r#"{"name": "Milk", "state": "to buy"}"#;
 
 #[tokio::test]
 async fn an_auto_action_runs_and_its_result_goes_back() {
     let e = env(
         &[call("c1", "products_add", ADD), text("Added.")],
-        json!({"products": {"add": "auto"}}),
+        json!({"products": {"find": "auto", "add": "auto", "change": "auto"}}),
     )
     .await;
     let evs = rest(&mut e.send().await).await;
@@ -174,11 +182,7 @@ async fn an_auto_action_runs_and_its_result_goes_back() {
 #[tokio::test]
 async fn adding_asks_first_and_a_refusal_changes_nothing() {
     for allow in [true, false] {
-        let e = env(
-            &[call("c1", "products_add", ADD), text("ok")],
-            json!({"products": {}}),
-        )
-        .await;
+        let e = env(&[call("c1", "products_add", ADD), text("ok")], usual()).await;
         let mut rx = e.send().await;
         let ask = asked(&mut rx).await;
         assert_eq!(e.hub.pending_approvals(&e.id).len(), 1);
@@ -206,7 +210,7 @@ async fn adding_asks_first_and_a_refusal_changes_nothing() {
 async fn an_action_that_is_off_is_not_offered_and_not_done() {
     let e = env(
         &[call("c1", "products_add", ADD), text("ok")],
-        json!({"products": {"add": "off"}}),
+        json!({"products": {"find": "auto", "add": "off"}}),
     )
     .await;
     rest(&mut e.send().await).await;
@@ -218,14 +222,12 @@ async fn an_action_that_is_off_is_not_offered_and_not_done() {
 
 #[tokio::test]
 async fn turned_off_while_it_waits_it_is_not_done() {
-    let e = env(
-        &[call("c1", "products_add", ADD), text("ok")],
-        json!({"products": {}}),
-    )
-    .await;
+    let e = env(&[call("c1", "products_add", ADD), text("ok")], usual()).await;
     let mut rx = e.send().await;
     let ask = asked(&mut rx).await;
-    e.hub.set_tools(&e.id, &Tools::default()).unwrap();
+    e.hub
+        .set_tools(&e.id, &tools(json!({"products": {"add": "off"}})))
+        .unwrap();
     e.hub.resolve_approval(&e.id, &ask, true).unwrap();
     rest(&mut rx).await;
     assert_eq!(e.hub.calls(&e.id).unwrap()[0].decision, Decision::Refused);
@@ -239,7 +241,7 @@ async fn bad_input_goes_back_to_the_model_without_asking() {
             call("c2", "products_add", r#"{"name": 5}"#),
             text("sorry"),
         ],
-        json!({"products": {}}),
+        usual(),
     )
     .await;
     let evs = rest(&mut e.send().await).await;
@@ -250,7 +252,7 @@ async fn bad_input_goes_back_to_the_model_without_asking() {
 
 #[tokio::test]
 async fn a_model_that_never_stops_calling_is_stopped() {
-    let e = env(&[], json!({"products": {}})).await;
+    let e = env(&[], usual()).await;
     let evs = rest(&mut e.send().await).await;
     assert!(matches!(evs.last(), Some(AgentEvent::Error { message }) if message.contains("steps")));
     assert!(e.model.seen.lock().unwrap().len() <= 30);
@@ -258,7 +260,7 @@ async fn a_model_that_never_stops_calling_is_stopped() {
 
 #[tokio::test]
 async fn stop_while_it_asks_leaves_nothing_open_and_nothing_done() {
-    let e = env(&[call("c1", "products_add", ADD)], json!({"products": {}})).await;
+    let e = env(&[call("c1", "products_add", ADD)], usual()).await;
     let mut rx = e.send().await;
     asked(&mut rx).await;
     e.hub.cancel(&e.id);
@@ -319,4 +321,111 @@ async fn tools_are_kept_with_the_chat_and_checked() {
         e.hub.set_tools(&c.id, &on),
         Err(CoreError::Invalid(_))
     ));
+}
+
+#[tokio::test]
+async fn a_change_of_one_mode_leaves_the_others() {
+    let e = env(&[], usual()).await;
+    let change = |v: Value| {
+        let t = e.hub.set_tools(&e.id, &tools(v)).unwrap();
+        serde_json::to_value(&t.tools).unwrap()
+    };
+    assert_eq!(
+        change(json!({"products": {"add": "off"}})),
+        json!({"products": {"find": "auto", "change": "ask"}})
+    );
+    assert_eq!(
+        change(json!({"products": {"find": "off", "change": "off"}})),
+        json!({})
+    );
+}
+
+/// Some servers give every call the index 0.
+#[tokio::test]
+async fn calls_are_told_apart_by_their_ids_and_thoughts_go_back_with_them() {
+    let piece = |id: &str, name: &str| {
+        let args = json!({"name": name}).to_string();
+        json!({"choices": [{"delta": {"reasoning_content": "hm ", "tool_calls": [{
+            "index": 0, "id": id, "extra_content": {"sign": id},
+            "function": {"name": "products_add", "arguments": args}}]}}]})
+    };
+    let two = sse(&[
+        piece("a", "Milk"),
+        piece("b", "Bread"),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ]);
+    let e = env(&[two, text("ok")], json!({"products": {"add": "auto"}})).await;
+    rest(&mut e.send().await).await;
+    let names: Vec<_> = e
+        .hub
+        .calls(&e.id)
+        .unwrap()
+        .iter()
+        .map(|c| c.input["name"].clone())
+        .collect();
+    assert_eq!(names, ["Milk", "Bread"]);
+    let m = e.seen(1)["messages"].clone();
+    let asked = &m[m.as_array().unwrap().len() - 3];
+    assert_eq!(asked["reasoning_content"], "hm hm ");
+    assert_eq!(asked["tool_calls"][1]["extra_content"]["sign"], "b");
+}
+
+#[tokio::test]
+async fn the_next_turn_knows_what_was_done_even_if_the_last_one_broke_off() {
+    let broken = "data: {\"error\": {\"message\": \"overloaded\"}}\n\n".to_string();
+    let e = env(
+        &[call("c1", "products_add", ADD), broken, text("ok")],
+        json!({"products": {"add": "auto"}}),
+    )
+    .await;
+    let evs = rest(&mut e.send().await).await;
+    assert!(matches!(evs.last(), Some(AgentEvent::Error { .. })));
+    while e.hub.is_running(&e.id) {
+        tokio::task::yield_now().await;
+    }
+    rest(&mut e.send().await).await;
+    let system = |i: usize| {
+        e.seen(i)["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(!system(0).contains("Already done"));
+    assert!(system(2).contains("Already done") && system(2).contains("Milk"));
+}
+
+#[tokio::test]
+async fn the_user_is_asked_about_a_record_by_its_name() {
+    let e = env(&[], usual()).await;
+    e.hub
+        .files()
+        .write(
+            Space::Private,
+            "Products/records/one.json",
+            br#"{"name": "Milk"}"#,
+        )
+        .unwrap();
+    let change = r#"{"id": "one", "state": "at home"}"#;
+    let gone = r#"{"id": "two", "state": "at home"}"#;
+    e.model.answers.lock().unwrap().extend([
+        call("c1", "products_change", gone),
+        call("c2", "products_change", change),
+        text("ok"),
+    ]);
+    let mut rx = e.send().await;
+    let ask = asked(&mut rx).await;
+    assert!(
+        e.last_result(1).contains("no record"),
+        "asked about nothing"
+    );
+    let p = e.hub.pending_approvals(&e.id).remove(0);
+    assert!(p.summary.contains("Milk") && p.summary.contains("at home"));
+    e.hub.resolve_approval(&e.id, &ask, true).unwrap();
+    rest(&mut rx).await;
+    let data = e
+        .hub
+        .files()
+        .read(Space::Private, "Products/records/one.json")
+        .unwrap();
+    assert!(String::from_utf8(data).unwrap().contains("at home"));
 }

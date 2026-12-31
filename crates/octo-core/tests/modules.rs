@@ -1,5 +1,6 @@
 //! Modules: a folder of records in the space the user picked, and the actions on them.
 use octo_core::files::Files;
+use octo_core::files::engine::Net;
 use octo_core::modules::{Effect, Module, ModuleError, PRODUCTS};
 use octo_core::policy::ModelReader;
 use octo_core::providers::ProviderKind;
@@ -204,4 +205,82 @@ fn describes_its_actions_for_a_model() {
         json!(["to buy", "at home"])
     );
     assert_eq!(a[2].input["required"], json!(["id"]));
+}
+
+#[test]
+fn finds_words_in_any_order_and_names_in_any_case() {
+    let (f, _d) = files();
+    let m = Module::open(&f, Space::Private, &PRODUCTS).unwrap();
+    private(
+        &m,
+        &f,
+        "products_add",
+        json!({"name": "Milk, oat", "unit": "l"}),
+    )
+    .unwrap();
+    let total = |q: Value| private(&m, &f, "products_find", q).unwrap()["total"].clone();
+    assert_eq!(total(json!({"text": "oat milk"})), 1);
+    assert_eq!(total(json!({"text": "milk L"})), 1);
+    assert_eq!(total(json!({"text": "oat bread"})), 0);
+    assert_eq!(total(json!({"name": "milk, OAT"})), 1);
+}
+
+#[test]
+fn a_long_answer_is_cut_and_says_how_many_there_are() {
+    let (f, _d) = files();
+    let m = Module::open(&f, Space::Private, &PRODUCTS).unwrap();
+    for i in 0..120 {
+        let name = format!("Product number {i} with a rather long name for the list");
+        private(&m, &f, "products_add", json!({"name": name})).unwrap();
+    }
+    let found = private(&m, &f, "products_find", json!({})).unwrap();
+    assert_eq!(found["total"], 120);
+    assert!(found["records"].as_array().unwrap().len() > 20);
+    assert!(found.to_string().len() < 9_000);
+}
+
+/// The second copy of a record that two devices changed apart from each other.
+#[test]
+fn a_conflict_copy_can_be_changed_too() {
+    let (f, _d) = files();
+    let m = Module::open(&f, Space::Private, &PRODUCTS).unwrap();
+    let copy = "Products/records/3f (Laptop 2.0).json";
+    f.write(Space::Private, copy, br#"{"name": "Milk"}"#)
+        .unwrap();
+    let id = private(&m, &f, "products_find", json!({})).unwrap()["records"][0]["id"].clone();
+    private(&m, &f, "products_change", json!({"id": id, "amount": 2})).unwrap();
+    assert!(
+        String::from_utf8(f.read(Space::Private, copy).unwrap())
+            .unwrap()
+            .contains("2")
+    );
+}
+
+/// Without auto-sync a device has the list, but not what the others put there.
+#[test]
+fn works_next_to_records_that_only_another_device_has() {
+    let ((a, _da), d) = (files(), tempfile::tempdir().unwrap());
+    let b = Files::open(d.path(), "other").unwrap();
+    let net = || Net {
+        members: ["node".to_string(), "other".to_string()].into(),
+        online: ["node".to_string(), "other".to_string()].into(),
+        storage: Default::default(),
+        period_ms: 1 << 32,
+    };
+    let (pa, pb) = (a.private().unwrap(), b.private().unwrap());
+    pa.set_net(net());
+    pb.set_net(net());
+    let m = Module::open(&a, Space::Private, &PRODUCTS).unwrap();
+    private(&m, &a, "products_add", json!({"name": "Milk"})).unwrap();
+    pb.merge(pa.since(&Default::default()).unwrap(), &|| true)
+        .unwrap();
+    assert!(b.list(Space::Private).unwrap().is_empty());
+
+    let m = Module::open(&b, Space::Private, &PRODUCTS).unwrap();
+    private(&m, &b, "products_add", json!({"name": "Bread"})).unwrap();
+    let found = private(&m, &b, "products_find", json!({})).unwrap();
+    assert_eq!(
+        (&found["total"], &found["elsewhere"]),
+        (&json!(1), &json!(1))
+    );
 }

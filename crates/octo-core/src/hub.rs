@@ -513,6 +513,12 @@ impl Hub {
         Ok(self.storage.list_threads()?)
     }
 
+    /// Whether the model of a chat may do actions here.
+    pub fn has_tools(&self, id: &str) -> Result<bool, CoreError> {
+        let t = self.storage.get_thread(id)?;
+        Ok(t.is_some_and(|t| !t.tools.is_empty()))
+    }
+
     /// Space and provider of a thread, `None` if it does not exist.
     pub fn thread_meta(&self, id: &str) -> Result<Option<(Space, ProviderKind)>, CoreError> {
         Ok(self.storage.get_thread(id)?.map(|t| (t.space, t.provider)))
@@ -576,14 +582,15 @@ impl Hub {
         self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
     }
 
-    /// Which modules the chat may use and how its actions are decided; applies to the next call.
+    /// Changes the modes of actions the chat may use, the named ones only; applies to the next
+    /// call.
     pub fn set_tools(&self, id: &str, tools: &Tools) -> Result<Thread, CoreError> {
         tools.check()?;
         let thread = self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
         if thread.provider != ProviderKind::Api && !tools.is_empty() {
             return Err(CoreError::Invalid("this assistant cannot use tools yet"));
         }
-        self.storage.set_tools(id, tools)?;
+        self.storage.merge_tools(id, tools)?;
         self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
     }
 
@@ -1438,6 +1445,7 @@ impl Hub {
             Plan::Http { history, images } => (history, images),
         };
         let actions = self.open_actions(thread, &at.url).await?;
+        let budget = self.settings_snapshot().history_char_budget;
         let (tx, rx) = mpsc::channel(64);
         let http = self.http_for(&at.url).clone();
         let ctl = ctl.clone();
@@ -1456,7 +1464,8 @@ impl Hub {
                 if kind == ProviderKind::Ollama {
                     ollama::stream_chat(&http, &at.url, &model, &history, &images, &inner_tx).await
                 } else if let Some(a) = &actions {
-                    tool_loop::run(&http, &at, &model, &history, &images, a, &inner_tx).await
+                    let body = openrouter::body(&model, &history, &images);
+                    tool_loop::run(&http, &at, body, a, budget, &inner_tx).await
                 } else {
                     openrouter::stream_chat(&http, &at, &model, &history, &images, &inner_tx).await
                 }

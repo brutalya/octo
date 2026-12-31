@@ -2,6 +2,6 @@
 import type { Mode } from "./Mode";
 
 /**
- * The modules a chat may use, and for each the actions whose mode is not the default one.
+ * By module, the actions a chat may use and their modes. What is not named is off.
  */
 export type Tools = { [key in string]: { [key in string]: Mode } };

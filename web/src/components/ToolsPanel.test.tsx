@@ -50,24 +50,14 @@ const mode = (action: string, name: string) =>
   within(screen.getByRole('group', { name: `Products ${action}` })).getByRole('button', { name });
 
 describe('tools of a chat', () => {
-  it('are off until picked, and off again when all are', async () => {
+  it('are off until picked; only the picked mode is sent', async () => {
     render(<Chat />);
     await userEvent.click(screen.getByRole('button', { name: 'Tools' }));
     for (const a of ['find', 'add', 'change']) expect(mode(a, 'Off')).toHaveAttribute('aria-pressed', 'true');
     await userEvent.click(mode('add', 'Ask'));
-    expect(sent).toEqual([{ tools: { products: { find: 'off', add: 'ask', change: 'off' } } }]);
+    expect(sent).toEqual([{ tools: { products: { add: 'ask' } } }]);
     await waitFor(() => expect(mode('add', 'Ask')).toHaveAttribute('aria-pressed', 'true'));
-    await userEvent.click(mode('add', 'Off'));
-    expect(sent[1]).toEqual({ tools: {} });
-  });
-
-  it('shows the usual mode of an action that has none set', async () => {
-    useThreadsStore.setState({ threads: [thread({ tools: { products: { add: 'auto' } } })] });
-    render(<Chat />);
-    await userEvent.click(screen.getByRole('button', { name: 'Tools' }));
-    expect(mode('find', 'Auto')).toHaveAttribute('aria-pressed', 'true');
-    expect(mode('add', 'Auto')).toHaveAttribute('aria-pressed', 'true');
-    expect(mode('change', 'Ask')).toHaveAttribute('aria-pressed', 'true');
+    expect(mode('find', 'Off')).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('are only there for a chat on an API, which has no other approval mode', () => {

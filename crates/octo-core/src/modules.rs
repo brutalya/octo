@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::sync::Mutex;
 
-/// Records one `_find` returns at most; `total` says how many there are.
-const MAX_FOUND: usize = 100;
+/// Size of the records one `_find` returns at most, as JSON: they share the model's context with
+/// the chat. `total` says how many there are.
+const MAX_FOUND: usize = 8_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModuleError {
@@ -25,7 +26,7 @@ pub enum ModuleError {
     Files(#[from] FilesError),
 }
 
-/// What an action does; decides its default mode.
+/// What an action does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     Read,
@@ -91,8 +92,8 @@ enum Kind {
     Choice,
 }
 
-/// What `_find` looks for: words in any field, and exact values of fields.
-type Query<'a> = (String, Vec<(&'a String, &'a Value)>);
+/// What `_find` looks for: words in any field, and values of fields.
+type Query<'a> = (Vec<String>, Vec<(&'a String, &'a Value)>);
 
 pub struct Module {
     space: Space,
@@ -172,7 +173,11 @@ fn read_or_create(
     start: &str,
 ) -> Result<Vec<u8>, FilesError> {
     match files.write_new_from(space, path, &mut start.as_bytes()) {
-        Ok(_) | Err(FilesError::Exists) => files.read(space, path),
+        Ok(_) | Err(FilesError::Exists) => match files.read(space, path) {
+            // only another device has it: as Octo brings it, rather than no module at all
+            Err(FilesError::NotHere | FilesError::NotFound) => Ok(start.into()),
+            r => r,
+        },
         Err(e) => Err(e),
     }
 }
@@ -227,7 +232,8 @@ impl Module {
             effect,
         };
         let required = d.fields.iter().filter(|f| f.required);
-        let text = json!({"type": "string", "description": "Words to look for in any field"});
+        let text =
+            json!({"type": "string", "description": "Words that must all occur in the record"});
         let id = json!({"type": "string", "description": "The record's id"});
         vec![
             action(
@@ -310,22 +316,22 @@ impl Module {
 
     /// The words and the exact values to look for.
     fn query<'a>(&self, given: &'a Map<String, Value>) -> Result<Query<'a>, ModuleError> {
-        let mut text = String::new();
+        let mut words = vec![];
         let mut exact = vec![];
         for (k, v) in given.iter().filter(|(_, v)| !v.is_null()) {
             if k == "text" {
                 let t = v.as_str().ok_or_else(|| input("`text` must be a text"))?;
-                text = t.trim().to_lowercase();
+                words = t.split_whitespace().map(str::to_lowercase).collect();
             } else {
                 self.definition.field(k)?.check(v)?;
                 exact.push((k, v));
             }
         }
-        Ok((text, exact))
+        Ok((words, exact))
     }
 
     fn find(&self, files: &Files, given: &Map<String, Value>) -> Result<Value, ModuleError> {
-        let (text, exact) = self.query(given)?;
+        let (words, exact) = self.query(given)?;
         let dir = self.records_dir();
         let (mut found, mut unreadable) = (vec![], 0);
         for e in files.list(self.space)? {
@@ -346,11 +352,13 @@ impl Module {
                 unreadable += 1;
                 continue;
             };
-            let has_text = text.is_empty()
-                || r.values().any(|v| match v {
-                    Value::String(s) => s.to_lowercase().contains(&text),
-                    v => v.as_f64().is_some_and(|n| text.parse() == Ok(n)),
-                });
+            let has = |w: &String| {
+                r.values().any(|v| match v {
+                    Value::String(s) => s.to_lowercase().contains(w),
+                    v => v.as_f64().is_some_and(|n| w.parse() == Ok(n)),
+                })
+            };
+            let has_text = words.iter().all(has);
             if has_text
                 && exact
                     .iter()
@@ -361,10 +369,23 @@ impl Module {
         }
         found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         let total = found.len();
-        let records: Vec<_> = found.into_iter().take(MAX_FOUND).map(|(_, r)| r).collect();
+        let mut size = 0;
+        let fits = |r: &Value| {
+            size += r.to_string().len();
+            size <= MAX_FOUND
+        };
+        let records: Vec<_> = found.into_iter().map(|(_, r)| r).take_while(fits).collect();
         let mut out = json!({"total": total, "records": records});
         if unreadable > 0 {
             out["unreadable"] = json!(unreadable);
+        }
+        let all = files.on(self.space, false, |s| s.list())?;
+        let elsewhere = all
+            .iter()
+            .filter(|l| !l.here && l.kind == FileKind::File && l.path.starts_with(&dir));
+        let elsewhere = elsewhere.count();
+        if elsewhere > 0 {
+            out["elsewhere"] = json!(elsewhere);
         }
         Ok(out)
     }
@@ -376,17 +397,50 @@ impl Module {
         Ok(with_id(&id, r))
     }
 
+    fn record(&self, files: &Files, id: &str) -> Result<Map<String, Value>, ModuleError> {
+        let data = match files.read(self.space, &self.path(id)) {
+            Ok(d) => d,
+            Err(FilesError::NotFound | FilesError::Path(_)) => return Err(ModuleError::NoRecord),
+            Err(FilesError::NotHere) => {
+                return Err(input("only another device of the user has this record"));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        serde_json::from_slice(&data)
+            .map_err(|_| input("this record is damaged and cannot be changed"))
+    }
+
+    /// What a call would do, as the user is asked about it: a change names the record by its
+    /// first field, not by an id nobody knows.
+    pub fn shown(
+        &self,
+        files: &Files,
+        reader: &ModelReader,
+        action: &str,
+        given: &Value,
+    ) -> Result<Value, ModuleError> {
+        check_model_read(reader, self.space)?;
+        self.check(action, given)?;
+        let (verb, fields) = self.asked(action, given)?;
+        if verb != "change" {
+            return Ok(given.clone());
+        }
+        let (id, fields) = split_id(fields)?;
+        let old = self.record(files, &id)?;
+        self.merged(old.clone(), &fields)?;
+        let first = self
+            .definition
+            .fields
+            .first()
+            .and_then(|f| old.get(&f.name));
+        Ok(json!({"record": first, "change": fields}))
+    }
+
     fn change(&self, files: &Files, given: &Map<String, Value>) -> Result<Value, ModuleError> {
         let (id, given) = split_id(given)?;
         let path = self.path(&id);
         let _one = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-        let old = match files.read(self.space, &path) {
-            Ok(d) => d,
-            Err(FilesError::NotFound) => return Err(ModuleError::NoRecord),
-            Err(e) => return Err(e.into()),
-        };
-        let old = serde_json::from_slice(&old)
-            .map_err(|_| input("this record is damaged and cannot be changed"))?;
+        let old = self.record(files, &id)?;
         let r = self.merged(old, &given)?;
         files.write(self.space, &path, &bytes(&r))?;
         Ok(with_id(&id, r))
@@ -427,19 +481,20 @@ impl Module {
 /// The record a change is for, and the fields it gives.
 fn split_id(given: &Map<String, Value>) -> Result<(String, Map<String, Value>), ModuleError> {
     let mut given = given.clone();
-    // ids are ours: anything else could name another file
-    let id = given
-        .remove("id")
-        .as_ref()
-        .and_then(Value::as_str)
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        .ok_or_else(|| input("`id` must be the id of a record"))?;
-    Ok((id.to_string(), given))
+    // the name of a file in the records folder, not always ours: a copy that was changed on two
+    // devices is named after one of them
+    match given.remove("id") {
+        Some(Value::String(id)) if !id.is_empty() && !id.contains(['/', '\\']) => Ok((id, given)),
+        _ => Err(input("`id` must be the id of a record")),
+    }
 }
 
-/// Numbers by value (`2` is `2.0`), all else as it is.
+/// Numbers by value (`2` is `2.0`), texts whatever their case.
 fn same(a: &Value, b: &Value) -> bool {
-    a == b || a.as_f64().is_some_and(|x| b.as_f64() == Some(x))
+    let text = |v: &Value| v.as_str().map(|s| s.trim().to_lowercase());
+    a == b
+        || text(a).is_some_and(|x| text(b) == Some(x))
+        || a.as_f64().is_some_and(|x| b.as_f64() == Some(x))
 }
 
 fn with_id(id: &str, mut r: Map<String, Value>) -> Value {

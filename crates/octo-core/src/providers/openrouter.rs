@@ -5,7 +5,7 @@ use super::{
 };
 use crate::apis::Endpoint;
 use crate::error::CoreError;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -135,11 +135,17 @@ pub(crate) struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// What else the server sent with it (Gemini: a signature) and wants back.
+    pub extra: Map<String, Value>,
 }
 
 /// The calls of an answer, put together from its pieces.
 #[derive(Debug, Default)]
-pub(crate) struct Calls(Vec<(Option<u64>, ToolCall)>);
+pub(crate) struct Calls {
+    list: Vec<(Option<u64>, ToolCall)>,
+    /// The model's thoughts: DeepSeek wants them back together with the calls.
+    pub reasoning: String,
+}
 
 impl Calls {
     fn take(&mut self, line: &str) {
@@ -149,25 +155,34 @@ impl Calls {
         let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
             return;
         };
-        let pieces = v["choices"][0]["delta"]["tool_calls"].as_array();
-        for p in pieces.into_iter().flatten() {
-            let index = p["index"].as_u64();
-            let id = p["id"].as_str().filter(|i| !i.is_empty());
-            // some servers number nothing: then an id begins a new call
-            let known = match index {
-                Some(_) => self.0.iter().position(|(i, _)| *i == index),
-                None if id.is_none() => self.0.len().checked_sub(1),
-                None => None,
+        let delta = &v["choices"][0]["delta"];
+        if let Some(r) = delta["reasoning_content"].as_str() {
+            self.reasoning.push_str(r);
+        }
+        let pieces = delta["tool_calls"].as_array();
+        for p in pieces.into_iter().flatten().filter_map(Value::as_object) {
+            let index = p.get("index").and_then(Value::as_u64);
+            let id = p.get("id").and_then(Value::as_str);
+            let id = id.filter(|i| !i.is_empty());
+            // some servers number nothing, or every call 0: another id is another call
+            let same = |(i, c): &(Option<u64>, ToolCall)| {
+                *i == index && id.is_none_or(|id| c.id.is_empty() || c.id == id)
             };
+            let known = self.list.iter().rposition(same);
             let at = known.unwrap_or_else(|| {
-                self.0.push((index, ToolCall::default()));
-                self.0.len() - 1
+                self.list.push((index, ToolCall::default()));
+                self.list.len() - 1
             });
-            let c = &mut self.0[at].1;
+            let c = &mut self.list[at].1;
             if let Some(id) = id {
                 c.id = id.into();
             }
-            let f = &p["function"];
+            for (k, v) in p {
+                if !["index", "id", "type", "function"].contains(&k.as_str()) {
+                    c.extra.insert(k.clone(), v.clone());
+                }
+            }
+            let f = p.get("function").unwrap_or(&Value::Null);
             if let Some(n) = f["name"].as_str().filter(|n| !n.is_empty()) {
                 c.name = n.into();
             }
@@ -180,7 +195,7 @@ impl Calls {
     }
 
     pub(crate) fn finish(self) -> Vec<ToolCall> {
-        let calls = self.0.into_iter().map(|(_, c)| c);
+        let calls = self.list.into_iter().map(|(_, c)| c);
         calls
             .enumerate()
             .map(|(i, mut c)| {

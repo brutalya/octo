@@ -75,6 +75,12 @@ fn is_cli(p: ProviderKind) -> bool {
     !p.is_http()
 }
 
+/// Whether a request sends a message to a chat.
+pub fn is_send(method: &str, path: &str) -> bool {
+    let seg = segments(path);
+    method == "POST" && seg.first() == Some(&"threads") && seg.get(2) == Some(&"messages")
+}
+
 /// What a tunneled request does here, as the actions [`authorize`] decides on.
 pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
     let seg = segments(req.path);
@@ -88,7 +94,7 @@ pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
         Action::ChangePublic
     }];
     let cli_thread = req.thread_provider.is_some_and(is_cli);
-    let sends = req.method == "POST" && seg.get(2) == Some(&"messages");
+    let sends = is_send(req.method, req.path);
     let patches = req.method == "PATCH";
     let approvals = seg.get(2) == Some(&"approvals");
     // runs the agent CLI on the thread's session

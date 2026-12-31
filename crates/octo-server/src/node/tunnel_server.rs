@@ -71,11 +71,15 @@ pub(super) async fn dispatch(
         Caller::Local => access::Caller::LOCAL,
         Caller::Member { access } => {
             // Fail closed: if the thread cannot be looked up, nothing is decided from a guess.
-            let meta = match policy::thread_id(&head.uri) {
+            let (meta, tools) = match policy::thread_id(&head.uri) {
                 Some(id) => {
                     let hub = sh.hub.clone();
                     let id = id.to_owned();
-                    match tokio::task::spawn_blocking(move || hub.thread_meta(&id)).await {
+                    match tokio::task::spawn_blocking(move || {
+                        Ok::<_, octo_core::CoreError>((hub.thread_meta(&id)?, hub.has_tools(&id)?))
+                    })
+                    .await
+                    {
                         Ok(Ok(m)) => m,
                         Ok(Err(e)) => {
                             eprintln!("octo: thread lookup failed: {e}");
@@ -87,15 +91,17 @@ pub(super) async fn dispatch(
                         }
                     }
                 }
-                None => None,
+                None => (None, false),
             };
+            // a message to a chat with tools makes its model act here
+            let acts = tools && policy::is_send(&head.method, &head.uri);
             let req = TunnelReq {
                 method: &head.method,
                 path: &head.uri,
                 thread_space: meta.map(|m| m.0),
                 thread_provider: meta.map(|m| m.1),
                 body_private: policy::body_touches_private(&bytes),
-                body_agents: policy::body_agent_fields(&bytes),
+                body_agents: acts || policy::body_agent_fields(&bytes),
             };
             if !policy::tunnel_allows_caller(access, &req) {
                 return reply(StatusCode::FORBIDDEN, "not permitted through the tunnel");

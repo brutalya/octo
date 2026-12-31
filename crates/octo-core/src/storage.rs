@@ -525,11 +525,16 @@ impl Storage {
         )? > 0)
     }
 
-    pub fn set_tools(&self, id: &str, tools: &Tools) -> rusqlite::Result<bool> {
-        let json = serde_json::to_string(tools)
+    /// See [`Tools::merge`]; one step, so changes from two devices are both kept.
+    pub fn merge_tools(&self, id: &str, change: &Tools) -> rusqlite::Result<()> {
+        let c = self.conn();
+        let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE id=?");
+        let mut tools = c.query_row(&sql, [id], thread_row)?.tools;
+        tools.merge(change);
+        let json = serde_json::to_string(&tools)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let sql = "UPDATE threads SET tools=? WHERE id=?";
-        Ok(self.conn().execute(sql, params![json, id])? > 0)
+        c.execute("UPDATE threads SET tools=? WHERE id=?", params![json, id])?;
+        Ok(())
     }
 
     /// Stores a call; without a `result` until [`Self::end_call`]. Returns its id.

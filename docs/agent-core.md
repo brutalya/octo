@@ -41,11 +41,12 @@ Modes: Ask, Auto, Off. A rejection may carry a comment, which goes back to the m
 
 Built, for chats on a direct API:
 
-- `PATCH /api/threads/{id} {tools}` sets the modules a chat may use, with the modes that differ from the default: `{"products": {"add": "auto"}}`. A module that is not named is off. Through the tunnel it needs the `agents` permission.
+- `PATCH /api/threads/{id} {tools}` changes modes by module and action: `{"products": {"add": "auto"}}`. Actions not named keep theirs; everything is off at first. Through the tunnel this needs the `agents` permission, and so does a message to a chat with tools.
 - `GET /api/threads/{id}/calls` lists the calls: `action`, `input`, `decision` (`auto`, `allowed`, `denied`, `refused`), `result`. Calls go with their chat.
 - The mode is looked up at each call, and again after the user allowed it. Input that does not fit goes back to the model without asking the user.
 - Requests use the approvals of [approvals.md](approvals.md). A turn makes at most 25 requests to the model.
-- Only the text of an answer is part of the next turns; a model looks records up again.
+- Of earlier turns the model gets the texts and its latest 20 changes; it looks records up again.
+- `_find` returns at most 8000 characters of records, and says how many match in `total` and how many records only other devices have in `elsewhere`.
 
 Every call is checked in one policy function in core: the run's space, its set, the effect, isolation. The UI only shows the outcome.
 
