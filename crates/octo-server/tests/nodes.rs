@@ -755,13 +755,8 @@ async fn a_message_to_a_chat_with_tools_needs_the_agents_permission() {
         format!("/api/nodes/{id_b}/threads/{id}"),
     );
     let tools = json!({"tools": {"products": {"add": "auto"}}});
-    let send = || {
-        a.req(
-            "POST",
-            &format!("{there}/messages"),
-            Some(json!({"content": "milk"})),
-        )
-    };
+    let to = format!("{there}/messages");
+    let send = || a.call("POST", &to, Some(json!({"content": "milk"})));
 
     let (s, _) = a.json("PATCH", &there, Some(tools.clone())).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
