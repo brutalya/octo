@@ -7,21 +7,26 @@ import { useViewStore } from '../stores/view';
 import { useNodesStore } from '../stores/nodes';
 import { useDevicesStore } from '../stores/devices';
 import type { ModelInfo, ProviderKind, ProviderStatus, SessionSummary, Space } from '../api/types';
+import { isHttp } from '../lib/provider';
 import { useBack } from '../lib/back';
 import { moveTo } from '../lib/screens';
 
-const MODEL_PROVIDERS: ProviderKind[] = ['ollama', 'openrouter'];
 
 const LABEL: Record<ProviderKind, string> = {
   claude: 'Claude Code',
   antigravity: 'Antigravity',
   ollama: 'Ollama',
   openrouter: 'OpenRouter',
+  api: 'API',
 };
 
+/** An assistant in the list: a device has one of a kind, but any number of APIs. */
+const keyOf = (p: ProviderStatus): string => p.connection?.id ?? p.kind;
+
 function describe(p: ProviderStatus, node: string): string {
-  if (!MODEL_PROVIDERS.includes(p.kind)) return `Agent · runs on ${node}`;
-  return p.is_local ? 'Local model' : 'Cloud model';
+  if (!isHttp(p.kind)) return `Agent · runs on ${node}`;
+  const where = p.is_local ? 'Local model' : 'Cloud model';
+  return p.connection ? `${where} · ${p.connection.model}` : where;
 }
 
 function SearchList({
@@ -135,9 +140,10 @@ function SessionList({
 const sectionTitle = 'text-xs font-semibold text-slate-500';
 
 function Choice({
-  name, checked, disabled, onChange, title, detail, icon,
+  name, value, checked, disabled, onChange, title, detail, icon,
 }: {
   name: string;
+  value: string;
   checked: boolean;
   disabled?: boolean;
   onChange: () => void;
@@ -145,7 +151,7 @@ function Choice({
   detail: string;
   icon?: ReactNode;
 }) {
-  const id = `${name}-${title.replace(/\W+/g, '-')}`;
+  const id = `${name}-${value}`;
   return (
     <label
       className={`flex gap-2.5 rounded-xl border p-3 ${
@@ -209,22 +215,24 @@ function Body({ onClose }: { onClose: () => void }) {
   }, [device, elsewhere, remoteId]);
   const remote = elsewhere ? (fetched?.device === device ? fetched.list : []) : all;
   const providers = remote.filter((p) => p.installed);
-  const [chosen, setKind] = useState<ProviderKind | null>(providers[0]?.kind ?? null);
+  const [chosen, setChosen] = useState<string | null>(null);
   // A device may lack the chosen assistant: its first one is used instead.
-  const kind = providers.some((p) => p.kind === chosen) ? chosen : (providers[0]?.kind ?? null);
+  const current = providers.find((p) => keyOf(p) === chosen) ?? providers[0];
+  const kind = current?.kind ?? null;
+  const connection = current?.connection;
   const [space, setSpace] = useState<Space>('public');
   const [ask, setAsk] = useState(true);
   const [model, setModel] = useState<string | null>(null);
   const [sessions, setSessions] = useState(false);
 
-  const current = providers.find((p) => p.kind === kind);
-  const needsModel = kind !== null && MODEL_PROVIDERS.includes(kind);
-  const isAgent = kind !== null && !needsModel;
+  // an API brings its own model
+  const needsModel = kind === 'ollama' || kind === 'openrouter';
+  const isAgent = kind !== null && !isHttp(kind);
   const canPrivate = current?.is_local ?? false;
   const chosenSpace: Space = canPrivate ? space : 'public';
 
-  const pick = (k: ProviderKind) => {
-    setKind(k);
+  const pick = (p: ProviderStatus) => {
+    setChosen(keyOf(p));
     setModel(null);
     setSessions(false);
   };
@@ -240,7 +248,7 @@ function Body({ onClose }: { onClose: () => void }) {
     moveTo(() => {
       goThere();
       useViewStore.getState().closePage();
-      return useThreadsStore.getState().create(kind, chosenSpace, ask ? 'confirm' : 'auto', model ?? undefined);
+      return useThreadsStore.getState().create(kind, chosenSpace, ask ? 'confirm' : 'auto', model ?? undefined, ...(connection ? [connection.id] : []));
     });
   };
 
@@ -298,11 +306,12 @@ function Body({ onClose }: { onClose: () => void }) {
         <div role="radiogroup" aria-label="Assistant" className="grid grid-cols-2 gap-2 max-md:grid-cols-1">
           {providers.map((p) => (
             <Choice
-              key={p.kind}
+              key={keyOf(p)}
               name="assistant"
-              checked={kind === p.kind}
-              onChange={() => pick(p.kind)}
-              title={LABEL[p.kind]}
+              value={keyOf(p)}
+              checked={p === current}
+              onChange={() => pick(p)}
+              title={p.connection?.name ?? LABEL[p.kind]}
               detail={describe(p, node)}
               icon={p.is_local ? <Lock size={13} className="text-violet-300" aria-hidden="true" /> : undefined}
             />
@@ -316,6 +325,7 @@ function Body({ onClose }: { onClose: () => void }) {
         <div role="radiogroup" aria-label="Space" className="grid grid-cols-2 gap-2 max-md:grid-cols-1">
           <Choice
             name="space"
+            value="private"
             checked={chosenSpace === 'private'}
             disabled={!canPrivate}
             onChange={() => setSpace('private')}
@@ -325,6 +335,7 @@ function Body({ onClose }: { onClose: () => void }) {
           />
           <Choice
             name="space"
+            value="public"
             checked={chosenSpace === 'public'}
             onChange={() => setSpace('public')}
             title="Public"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft } from 'lucide-react';
 import { api } from '../api/client';
+import { Apis } from './Apis';
 import { Network } from './Network';
 import { Files } from './Files';
 import { errMsg } from '../lib/format';
@@ -168,12 +169,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       <div data-testid="settings-body" onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-10 px-8 py-8 max-md:px-4 max-md:py-5">
           <section aria-labelledby="settings-models" className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1">
-              <h2 id="settings-models" className="text-xl font-semibold text-slate-800">
-                Models
-              </h2>
-              <p className="text-sm text-slate-500">Local models through Ollama, cloud models through OpenRouter.</p>
-            </div>
+            <h2 id="settings-models" className="text-xl font-semibold text-slate-800">
+              Models
+            </h2>
             {settings && (
               <>
                 <Section
@@ -197,6 +195,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     return r;
                   }}
                 />
+                <Apis apis={settings.apis ?? []} onSaved={setSettings} />
               </>
             )}
             {!settings && !error && (

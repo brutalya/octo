@@ -724,3 +724,41 @@ async fn context_breakdown_of_a_claude_thread() {
     let r = call(&app, "GET", "/api/threads/nope/context", None).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn apis_are_saved_checked_and_removed() {
+    let (app, _d) = app();
+    let api = json!({"name": "Home", "url": "http://127.0.0.1:1/v1", "key": "sk-secret-key-ABCD1234", "model": "qwen3"});
+    let r = call(&app, "POST", "/api/settings/apis", Some(api.clone())).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = json_of(r).await;
+    assert_eq!(v["apis"][0]["key"], "sk-...1234");
+    assert_eq!(v["apis"][0]["is_local"], true);
+    let id = v["apis"][0]["id"].as_str().unwrap().to_string();
+
+    let new =
+        |connection: &str| json!({"provider": "api", "space": "private", "connection": connection});
+    let r = call(&app, "POST", "/api/threads", Some(new(&id))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let t = json_of(r).await;
+    assert_eq!(
+        (&t["model"], &t["connection"]),
+        (&json!("qwen3"), &json!(id))
+    );
+    let r = call(&app, "POST", "/api/threads", Some(new("nope"))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // nothing listens there
+    let r = call(&app, "POST", "/api/settings/apis/check", Some(api)).await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(json_of(r).await["error"], "cannot reach Home");
+    let models = format!("/api/providers/api/models?connection={id}");
+    let r = call(&app, "GET", &models, None).await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+
+    let one = format!("/api/settings/apis/{id}");
+    let r = call(&app, "DELETE", &one, None).await;
+    assert_eq!(json_of(r).await["apis"], json!([]));
+    let r = call(&app, "DELETE", &one, None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}

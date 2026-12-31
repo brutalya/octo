@@ -39,7 +39,7 @@ interface ThreadsState {
   openMenu: (open: boolean) => void;
   load: () => Promise<void>;
   loadProviders: () => Promise<void>;
-  create: (provider: ProviderKind, space: Space, approval: Approval, model?: string) => Promise<void>;
+  create: (provider: ProviderKind, space: Space, approval: Approval, model?: string, connection?: string) => Promise<void>;
   importSession: (kind: ProviderKind, externalId: string) => Promise<void>;
   setApproval: (id: string, approval: Approval) => Promise<void>;
   setModel: (id: string, model: string | null, effort: Effort | null) => Promise<void>;
@@ -110,9 +110,9 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
         const all = await api.providers();
         if (live()) set({ providers: all.filter((p) => p.installed) });
       }),
-    create: (provider, space, approval, model) =>
+    create: (provider, space, approval, model, connection) =>
       once(async (live) => {
-        const t = await api.createThread(provider, space, approval, model);
+        const t = await api.createThread(provider, space, approval, model, connection);
         if (!live()) return;
         added.push(t);
         set({ threads: [t, ...get().threads], activeId: t.id, error: null });

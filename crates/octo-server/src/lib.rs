@@ -21,6 +21,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use node::{Node, NodeError};
+use octo_core::apis::ApiInput;
 use octo_core::files::{Files, FilesError};
 use octo_core::providers::{Effort, ProviderKind};
 use octo_core::settings::SettingsPatch;
@@ -271,6 +272,8 @@ struct NewThread {
     space: Space,
     #[serde(default)]
     approval: Approval,
+    /// Which API, for the provider `api`.
+    connection: Option<String>,
     model: Option<String>,
     cwd: Option<String>,
 }
@@ -631,6 +634,9 @@ fn local_api(hub: Shared) -> Router {
         .route("/import/{kind}/sessions", get(import_sessions))
         .route("/import/{kind}", post(import_session))
         .route("/settings", get(get_settings).patch(patch_settings))
+        .route("/settings/apis", post(save_api))
+        .route("/settings/apis/check", post(check_api))
+        .route("/settings/apis/{id}", axum::routing::delete(remove_api))
         // This device asking itself; through the tunnel the node answers for the member.
         .route(
             "/access",
@@ -710,6 +716,10 @@ async fn create_thread(
     State(h): State<Shared>,
     Json(b): Json<NewThread>,
 ) -> ApiResult<impl IntoResponse> {
+    if let (ProviderKind::Api, Some(c)) = (b.provider, &b.connection) {
+        let t = h.create_api_thread(b.space, b.approval, c, b.model.as_deref())?;
+        return Ok(Json(t));
+    }
     Ok(Json(h.create_thread_in(
         b.provider,
         b.space,
@@ -832,11 +842,42 @@ async fn send_message(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+#[derive(Deserialize)]
+struct ModelsOf {
+    /// Which API, for the provider `api`.
+    connection: Option<String>,
+}
+
 async fn models(
     State(h): State<Shared>,
     Path(kind): Path<ProviderKind>,
+    Query(q): Query<ModelsOf>,
 ) -> ApiResult<impl IntoResponse> {
-    Ok(Json(h.models(kind).await?))
+    Ok(Json(match (kind, q.connection) {
+        (ProviderKind::Api, Some(c)) => h.api_models(&c).await?,
+        _ => h.models(kind).await?,
+    }))
+}
+
+async fn save_api(
+    State(h): State<Shared>,
+    Json(b): Json<ApiInput>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(blocking(move || h.save_api(b)).await?))
+}
+
+async fn remove_api(
+    State(h): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(blocking(move || h.remove_api(&id)).await?))
+}
+
+async fn check_api(
+    State(h): State<Shared>,
+    Json(b): Json<ApiInput>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(h.check_api(b).await?))
 }
 
 async fn get_settings(State(h): State<Shared>) -> impl IntoResponse {

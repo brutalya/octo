@@ -5,6 +5,7 @@ import { useThreadsStore } from '../stores/threads';
 import { useViewStore } from '../stores/view';
 import { usePinsStore } from '../stores/pins';
 import { useDeviceChats } from '../lib/deviceChats';
+import { answers } from '../lib/provider';
 import { shortCwd } from '../lib/format';
 import type { NodeInfo, ProviderKind, SessionSummary, Thread } from '../api/types';
 import { useBack } from '../lib/back';
@@ -164,7 +165,7 @@ export function AllChats({
               </span>
               <span className="truncate text-xs text-slate-400">
                 {where}
-                {t.provider}
+                {answers(t)}
                 {t.cwd ? ` · ${shortCwd(t.cwd)}` : ''}
               </span>
             </span>

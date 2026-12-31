@@ -1,6 +1,6 @@
 # Agent core: one mechanism for chats, Inbox and modules
 
-Accepted by the owner on 2026-12-31. Nothing here is built yet. UI needs approved mockups before it is built.
+Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API, without actions.
 
 ## Goal
 
@@ -72,6 +72,8 @@ Point 4 needs Octo to decide each permission request itself: in a chat with web 
 
 An item goes: input, rule, model, calls, records.
 
+- The user picks one device and one connection that handle it. While the device is off, items wait.
+- Any connection can be picked, also a cloud one like Claude. The Inbox has a space like a chat: a cloud connection makes it Public, and it is then given only items that arrive after that and Public modules. Private items stay with a local connection.
 - Obvious inputs are placed by a rule without a model.
 - Otherwise the handler makes an isolated run. It gets short descriptions of the modules, chooses, and calls their actions. Where to save is a call like any other: it can be confirmed, rejected with a comment and run again.
 - The item keeps its runs and calls, so its page shows what was understood and what was done.
@@ -128,5 +130,4 @@ Checks of the design:
 
 ## Open
 
-- Whether a rejection comment can become a lasting rule of the set.
-- Which device handles the Inbox, and what happens while it is off.
+- Whether a rejection comment can become a lasting rule of the set. At first it only runs the item again.
