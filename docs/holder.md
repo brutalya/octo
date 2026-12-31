@@ -10,7 +10,7 @@ An update, a restart or a crash of Octo does not stop the agents of its chats. U
 - The command line, the first input and the answers reach the holder over its stdin and the connection, never through its arguments.
 
 ## When Octo ends
-- `Hub::hand_over`: lets the agents go on and starts no new runs. Refused while a reply from Ollama or OpenRouter comes, since only this Octo can receive it. `Hub::take_back` undoes it.
+- `Hub::hand_over`: lets the agents go on and starts no new runs. Refused while a reply from Ollama, OpenRouter or another API comes, since only this Octo can receive it. `Hub::take_back` undoes it.
 - `Hub::take_over`: at start, before the API answers. Finds the runs of the last Octo, also those that ended meanwhile.
 - `Hub::end` (Ctrl-C, SIGTERM): stops the agents and stores what they said.
 - Octo killed: the agents go on, the next start takes them over.

@@ -1,7 +1,9 @@
+//! Client of an OpenAI-compatible API: OpenRouter and the APIs of the settings.
 use super::lines::{Pumped, pump};
 use super::{
     AgentEvent, ChatMessage, ImageData, ModelInfo, b64, chat_body, join_url, last_message,
 };
+use crate::apis::Endpoint;
 use crate::error::CoreError;
 use serde_json::Value;
 use std::time::Duration;
@@ -77,21 +79,20 @@ pub fn error_message(status: u16, body: &str) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
-pub async fn models(
+pub(crate) async fn models(
     http: &reqwest::Client,
-    base: &str,
-    key: Option<&str>,
+    at: &Endpoint,
 ) -> Result<Vec<ModelInfo>, CoreError> {
     let mut req = http
-        .get(join_url(base, "/models"))
+        .get(join_url(&at.url, "/models"))
         .timeout(Duration::from_secs(15));
-    if let Some(k) = key {
+    if let Some(k) = &at.key {
         req = req.bearer_auth(k);
     }
     let resp = req
         .send()
         .await
-        .map_err(|_| CoreError::Upstream("cannot reach OpenRouter".into()))?;
+        .map_err(|_| CoreError::Upstream(format!("cannot reach {}", at.name)))?;
     let ok = resp.status().is_success();
     let code = resp.status().as_u16();
     let body = resp
@@ -100,6 +101,13 @@ pub async fn models(
         .map_err(|e| CoreError::Upstream(e.without_url().to_string()))?;
     if !ok {
         return Err(CoreError::Upstream(error_message(code, &body)));
+    }
+    let list = serde_json::from_str::<Value>(&body).is_ok_and(|v| v["data"].is_array());
+    if !list {
+        return Err(CoreError::Upstream(format!(
+            "{} sent no list of models; is the address complete (often it ends in /v1)?",
+            at.name
+        )));
     }
     Ok(parse_models(&body))
 }
@@ -122,25 +130,24 @@ pub fn body(model: &str, history: &[ChatMessage], images: &[ImageData]) -> Value
 }
 
 /// Streams a chat turn. Always ends with `Done` or `Error` unless the receiver is gone.
-pub async fn stream_chat(
+pub(crate) async fn stream_chat(
     http: &reqwest::Client,
-    base: &str,
-    key: &str,
+    at: &Endpoint,
     model: &str,
     history: &[ChatMessage],
     images: &[ImageData],
     tx: &mpsc::Sender<AgentEvent>,
 ) {
-    let sent = http
-        .post(join_url(base, "/chat/completions"))
-        .bearer_auth(key)
-        .json(&body(model, history, images))
-        .send()
-        .await;
-    let resp = match sent {
+    let mut req = http
+        .post(join_url(&at.url, "/chat/completions"))
+        .json(&body(model, history, images));
+    if let Some(k) = &at.key {
+        req = req.bearer_auth(k);
+    }
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(_) => {
-            let message = "cannot reach OpenRouter".to_string();
+            let message = format!("cannot reach {}", at.name);
             let _ = tx.send(AgentEvent::Error { message }).await;
             return;
         }

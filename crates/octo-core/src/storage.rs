@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE threads ADD COLUMN effort TEXT;",
     "ALTER TABLE threads ADD COLUMN context_used INTEGER;
      ALTER TABLE threads ADD COLUMN context_limit INTEGER;",
+    "ALTER TABLE threads ADD COLUMN connection TEXT;",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -143,6 +144,10 @@ pub struct Thread {
     pub provider: ProviderKind,
     pub space: Space,
     pub approval: Approval,
+    /// The API this chat uses (`ApiConnection::id`); only for `ProviderKind::Api`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub connection: Option<String>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub cwd: Option<String>,
@@ -237,7 +242,7 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort,context_used,context_limit";
+const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort,context_used,context_limit,connection";
 
 /// A non-negative INTEGER column; a negative value is a corrupt row.
 fn count_column(r: &Row, i: usize) -> rusqlite::Result<Option<u64>> {
@@ -271,6 +276,7 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         origin: column(r, 10, "origin", Origin::parse)?,
         effort: optional_column(r, 11, "effort", Effort::parse)?,
         context: used.map(|used| ContextUse { used, limit }),
+        connection: r.get(14)?,
     })
 }
 
@@ -345,6 +351,29 @@ impl Storage {
         model: Option<&str>,
         cwd: Option<&str>,
     ) -> rusqlite::Result<Thread> {
+        self.create_thread(provider, space, approval, None, model, cwd)
+    }
+
+    pub fn create_api_thread(
+        &self,
+        space: Space,
+        approval: Approval,
+        connection: &str,
+        model: &str,
+    ) -> rusqlite::Result<Thread> {
+        let (api, model) = (Some(connection), Some(model));
+        self.create_thread(ProviderKind::Api, space, approval, api, model, None)
+    }
+
+    fn create_thread(
+        &self,
+        provider: ProviderKind,
+        space: Space,
+        approval: Approval,
+        connection: Option<&str>,
+        model: Option<&str>,
+        cwd: Option<&str>,
+    ) -> rusqlite::Result<Thread> {
         let now = now_ms();
         let t = Thread {
             id: new_id(),
@@ -352,6 +381,7 @@ impl Storage {
             provider,
             space,
             approval,
+            connection: connection.map(str::to_string),
             model: model.map(str::to_string),
             effort: None,
             cwd: cwd.map(str::to_string),
@@ -362,8 +392,8 @@ impl Storage {
             updated_at: now,
         };
         self.conn().execute(
-            "INSERT INTO threads(id,title,provider,space,approval,model,cwd,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            params![t.id, t.title, provider.as_str(), space.as_str(), approval.as_str(), t.model, t.cwd, now, now],
+            "INSERT INTO threads(id,title,provider,space,approval,connection,model,cwd,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![t.id, t.title, provider.as_str(), space.as_str(), approval.as_str(), t.connection, t.model, t.cwd, now, now],
         )?;
         Ok(t)
     }

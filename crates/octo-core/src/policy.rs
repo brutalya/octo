@@ -31,14 +31,15 @@ pub struct ModelReader<'a> {
     /// Space of the chat.
     pub space: Space,
     pub provider: ProviderKind,
-    pub ollama_url: &'a str,
+    /// Address of the chat's HTTP provider.
+    pub url: &'a str,
 }
 
 /// May this model read files of `space`? Every read of Private for a model asks here; finer
 /// rules belong here too.
 pub fn check_model_read(reader: &ModelReader, space: Space) -> Result<(), PolicyError> {
     check_attachment(reader.space, space)?;
-    check_thread(space, reader.provider, reader.ollama_url)
+    check_thread(space, reader.provider, reader.url)
 }
 
 /// True if `url` points at this device or the local network: `localhost`, a loopback
@@ -69,14 +70,10 @@ fn local_v4(ip: std::net::Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || ip.is_link_local()
 }
 
-/// Like `check_provider`, and Ollama counts as local only if its URL is.
-pub fn check_thread(
-    space: Space,
-    provider: ProviderKind,
-    ollama_url: &str,
-) -> Result<(), PolicyError> {
+/// Like `check_provider`, and a provider reached over HTTP counts as local only if its `url` is.
+pub fn check_thread(space: Space, provider: ProviderKind, url: &str) -> Result<(), PolicyError> {
     check_provider(space, provider)?;
-    if space == Space::Private && provider == ProviderKind::Ollama && !is_local_url(ollama_url) {
+    if space == Space::Private && provider.is_http() && !is_local_url(url) {
         return Err(PolicyError::PrivateNonLocal);
     }
     Ok(())
