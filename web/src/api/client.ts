@@ -182,10 +182,11 @@ export const api = {
   /** `connection`: which API, for the provider `api`. */
   models: async (kind: ProviderKind, connection?: string | null): Promise<ModelInfo[]> =>
     (await request(`/providers/${kind}/models${connection ? `?connection=${connection}` : ''}`)).json(),
-  saveApi: async (a: ApiInput): Promise<SettingsView> => (await request('/settings/apis', jsonInit('POST', a))).json(),
-  removeApi: async (id: string): Promise<SettingsView> => (await request(`/settings/apis/${id}`, { method: 'DELETE' })).json(),
+  // like all settings: of this device, also while another one is open
+  saveApi: async (a: ApiInput): Promise<SettingsView> => (await request('/settings/apis', jsonInit('POST', a), true)).json(),
+  removeApi: async (id: string): Promise<SettingsView> => (await request(`/settings/apis/${id}`, { method: 'DELETE' }, true)).json(),
   /** The models at an address, saved or not. */
-  checkApi: async (a: ApiInput): Promise<ModelInfo[]> => (await request('/settings/apis/check', jsonInit('POST', a))).json(),
+  checkApi: async (a: ApiInput): Promise<ModelInfo[]> => (await request('/settings/apis/check', jsonInit('POST', a), true)).json(),
   settings: async (): Promise<SettingsView> => {
     const t = withTimeout(SETTINGS_TIMEOUT_MS);
     try {

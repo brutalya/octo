@@ -111,6 +111,11 @@ impl Settings {
                 "the address must start with http:// or https://",
             ));
         }
+        if url.contains(['?', '#']) {
+            return Err(CoreError::Invalid(
+                "the address must end with its path, without ? or #",
+            ));
+        }
         let key = match input.key.as_deref().map(str::trim) {
             Some(k) if k.chars().any(|c| !c.is_ascii_graphic()) => {
                 return Err(CoreError::Invalid(

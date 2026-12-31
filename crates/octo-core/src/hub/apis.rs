@@ -46,6 +46,11 @@ impl Hub {
         change(&mut next)?;
         next.save(&self.config.settings_path())?;
         *s = next;
+        // asked anew: the server may have been changed too
+        self.context_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(s.view_with(&self.node_id, &self.files.public_dir()))
     }
 

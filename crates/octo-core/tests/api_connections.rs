@@ -358,3 +358,113 @@ async fn every_connection_is_an_assistant() {
     assert!(list[0].is_local && !list[1].is_local);
     assert!(list.iter().all(|p| p.installed));
 }
+
+/// A server whose `/models` answers `body` (`None`: never) and counts how often it is asked.
+async fn with_models(body: Option<&'static str>) -> (String, Seen, Arc<Mutex<usize>>) {
+    let (seen, asked) = (Seen::default(), Arc::new(Mutex::new(0)));
+    let count = asked.clone();
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(move || async move {
+                *count.lock().unwrap() += 1;
+                match body {
+                    Some(b) => b,
+                    None => std::future::pending().await,
+                }
+            }),
+        )
+        .route("/v1/chat/completions", post(chat))
+        .with_state(seen.clone());
+    (serve(app).await + "/v1", seen, asked)
+}
+
+async fn idle(hub: &Hub, id: &str) {
+    for _ in 0..300 {
+        if !hub.is_running(id) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("run did not finish");
+}
+
+#[tokio::test]
+async fn an_unknown_window_is_asked_for_once_and_never_holds_a_reply() {
+    for body in [Some(r#"{"data": [{"id": "qwen3"}]}"#), None] {
+        let (url, _, asked) = with_models(body).await;
+        let (hub, _d) = hub();
+        let api = add(&hub, &url, None);
+        let t = start(&hub, Space::Private, &api).unwrap();
+        let at = std::time::Instant::now();
+        for _ in 0..2 {
+            let evs = say(&hub, &t.id, "hello").await;
+            assert!(evs.contains(&AgentEvent::Usage {
+                used: 8,
+                limit: None
+            }));
+            assert_eq!(evs.last(), Some(&AgentEvent::Done));
+            idle(&hub, &t.id).await;
+        }
+        assert!(at.elapsed() < std::time::Duration::from_secs(6), "{body:?}");
+        assert_eq!(*asked.lock().unwrap(), 1, "{body:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_a_model_list_is_no_success() {
+    for body in ["<html></html>", "{}", r#"{"error": "no such page"}"#] {
+        let (url, _, _) = with_models(Some(body)).await;
+        let (hub, _d) = hub();
+        let e = hub.check_api(input(&url, None)).await.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Home model sent no list of models; is the address complete (often it ends in /v1)?"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_address_with_a_query_or_fragment_is_refused() {
+    let (hub, _d) = hub();
+    for url in [
+        "https://a.example.com/v1?key=x",
+        "https://a.example.com/v1#x",
+    ] {
+        assert!(matches!(
+            hub.save_api(input(url, None)),
+            Err(CoreError::Invalid(_))
+        ));
+    }
+}
+
+/// Strict chat templates refuse two user messages in a row or a history that starts with the
+/// assistant.
+#[tokio::test]
+async fn roles_alternate_after_a_failed_turn_and_after_trimming() {
+    let (url, seen) = fake_api().await;
+    let (hub, _d) = hub();
+    let api = add(&hub, "http://127.0.0.1:1/v1", None);
+    let t = start(&hub, Space::Private, &api).unwrap();
+    say(&hub, &t.id, "one").await;
+    idle(&hub, &t.id).await;
+    hub.save_api(ApiInput {
+        id: Some(api),
+        ..input(&url, None)
+    })
+    .unwrap();
+    say(&hub, &t.id, "two").await;
+    idle(&hub, &t.id).await;
+    let messages = |n: usize| seen.lock().unwrap()[n].1["messages"].clone();
+    assert_eq!(
+        messages(0),
+        json!([{"role": "user", "content": "one\n\ntwo"}])
+    );
+    hub.update_settings(octo_core::settings::SettingsPatch {
+        history_char_budget: Some(8),
+        ..Default::default()
+    })
+    .unwrap();
+    say(&hub, &t.id, "three").await;
+    assert_eq!(messages(1), json!([{"role": "user", "content": "three"}]));
+}

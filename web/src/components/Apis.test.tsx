@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { SettingsModal } from './SettingsModal';
 import { useThreadsStore } from '../stores/threads';
+import { setNodeBase } from '../api/client';
 
 const home = { id: 'a1', name: 'Home', url: 'http://127.0.0.1:11434/v1', key: 'sk-...1234', model: 'qwen3', is_local: true };
 const base = { ollama_url: 'http://127.0.0.1:11434', openrouter_api_key: null, history_char_budget: 24000, node_name: 'Home', suggested_name: 'devbox' };
@@ -80,6 +81,42 @@ describe('APIs in Settings', () => {
     checked = () => json({ error: 'bad key' }, 502);
     await userEvent.click(button('Test'));
     expect(await screen.findByRole('alert')).toHaveTextContent('bad key');
+  });
+
+  it('a key typed and cleared again is untouched', async () => {
+    render(<SettingsModal onClose={() => {}} />);
+    await userEvent.click(await screen.findByRole('button', { name: /Home/ }));
+    await userEvent.type(field('Key'), 'x');
+    await userEvent.clear(field('Key'));
+    await userEvent.click(button('Save'));
+    expect(sent[0].body).not.toHaveProperty('key');
+  });
+
+  it('another address needs the key again, and the form shows it', async () => {
+    render(<SettingsModal onClose={() => {}} />);
+    await userEvent.click(await screen.findByRole('button', { name: /Home/ }));
+    expect(field('Key')).toHaveAttribute('placeholder', 'sk-...1234');
+    await userEvent.type(field('Address'), '/');
+    expect(field('Key')).toHaveAttribute('placeholder', 'sk-...1234');
+    await userEvent.type(field('Address'), 'x');
+    expect(field('Key')).toHaveAttribute('placeholder', 'Enter the key again');
+  });
+
+  it('stays on this device while another one is open', async () => {
+    setNodeBase('other');
+    try {
+      render(<SettingsModal onClose={() => {}} />);
+      await userEvent.click(await screen.findByRole('button', { name: /Home/ }));
+      await userEvent.click(button('Test'));
+      await screen.findByText('2 models');
+      await userEvent.click(button('Save'));
+      await userEvent.click(await screen.findByRole('button', { name: /Home/ }));
+      await userEvent.click(button('Remove'));
+      await userEvent.click(button('Remove for good'));
+      await waitFor(() => expect(sent.map((x) => x.url)).toEqual(['/api/settings/apis/check', '/api/settings/apis', '/api/settings/apis/a1']));
+    } finally {
+      setNodeBase(null);
+    }
   });
 
   it('removes one after a second click', async () => {

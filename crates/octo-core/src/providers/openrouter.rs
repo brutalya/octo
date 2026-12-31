@@ -102,6 +102,13 @@ pub(crate) async fn models(
     if !ok {
         return Err(CoreError::Upstream(error_message(code, &body)));
     }
+    let list = serde_json::from_str::<Value>(&body).is_ok_and(|v| v["data"].is_array());
+    if !list {
+        return Err(CoreError::Upstream(format!(
+            "{} sent no list of models; is the address complete (often it ends in /v1)?",
+            at.name
+        )));
+    }
     Ok(parse_models(&body))
 }
 

@@ -34,14 +34,16 @@ function Field({ label, value, placeholder, type = 'text', onChange }: {
 function ApiForm({ old, onSaved, onClose }: { old?: ApiView; onSaved: (s: SettingsView) => void; onClose: () => void }) {
   const [name, setName] = useState(old?.name ?? '');
   const [url, setUrl] = useState(old?.url ?? '');
-  const [key, setKey] = useState<string | null>(null);
+  const [key, setKey] = useState('');
   const [model, setModel] = useState(old?.model ?? '');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [removing, setRemoving] = useState(false);
 
-  // a key that was not touched is the stored one
-  const input: ApiInput = { id: old?.id, name, url, key: key ?? undefined, model };
+  // an empty key field means the stored key, which belongs to its address
+  const input: ApiInput = { id: old?.id, name, url, key: key || undefined, model };
+  const moved = old && url.trim().replace(/\/+$/, '') !== old.url;
+  const keyHint = !old?.key ? 'Optional' : moved ? 'Enter the key again' : old.key;
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
     setResult(null);
@@ -73,7 +75,7 @@ function ApiForm({ old, onSaved, onClose }: { old?: ApiView; onSaved: (s: Settin
       <div className="grid grid-cols-2 gap-3 max-md:grid-cols-1">
         <Field label="Name" value={name} onChange={setName} />
         <Field label="Address" value={url} placeholder="http://127.0.0.1:11434/v1" onChange={setUrl} />
-        <Field label="Key" type="password" value={key ?? ''} placeholder={old?.key ?? 'Optional'} onChange={setKey} />
+        <Field label="Key" type="password" value={key} placeholder={keyHint} onChange={setKey} />
         <Field label="Model" value={model} onChange={setModel} />
       </div>
       {result && (

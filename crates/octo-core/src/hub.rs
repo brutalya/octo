@@ -39,7 +39,7 @@ use takeover::{Launched, RunDir};
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// Known context windows per (provider, url, model).
-type ContextLimits = Arc<Mutex<HashMap<(ProviderKind, String, String), u64>>>;
+type ContextLimits = Arc<Mutex<HashMap<(ProviderKind, String, String), Option<u64>>>>;
 
 /// Application facade used by the HTTP server (and later embedded in Tauri).
 pub struct Hub {
@@ -1067,13 +1067,13 @@ impl Hub {
 
     fn history(
         &self,
-        id: &str,
+        thread: &Thread,
         prompt: String,
         budget: usize,
     ) -> Result<Vec<ChatMessage>, CoreError> {
         let mut h: Vec<ChatMessage> = self
             .storage
-            .list_messages(id)?
+            .list_messages(&thread.id)?
             .into_iter()
             .filter_map(|m| {
                 let role = match m.role {
@@ -1091,6 +1091,10 @@ impl Hub {
             role: "user",
             content: prompt,
         });
+        if thread.provider == ProviderKind::Api {
+            let h = history::budget(history::merge_roles(h), budget);
+            return Ok(history::from_user(h));
+        }
         Ok(history::budget(h, budget))
     }
 
@@ -1293,7 +1297,7 @@ impl Hub {
     ) -> Result<Plan, CoreError> {
         let kind = thread.provider;
         if kind.is_http() {
-            let h = self.history(&thread.id, prompt.to_string(), settings.history_char_budget)?;
+            let h = self.history(thread, prompt.to_string(), settings.history_char_budget)?;
             return Ok(Plan::Http { history: h, images });
         }
         let cwd: PathBuf = thread
@@ -1463,20 +1467,29 @@ async fn context_limit(
         .unwrap_or_else(|e| e.into_inner())
         .get(&cache_key)
     {
-        return Some(*n);
+        return *n;
     }
     let (_, _, model) = &cache_key;
-    let found = openrouter::models(&http, &at)
-        .await
-        .ok()?
+    let list = openrouter::models(&http, &at);
+    let found = if kind == ProviderKind::Api {
+        // many report no window or no models at all: the reply waits for that once, and briefly
+        tokio::time::timeout(Duration::from_secs(2), list)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    } else {
+        list.await.ok()?
+    };
+    let found = found
         .into_iter()
         .find(|m| &m.id == model)
-        .and_then(|m| m.context)?;
+        .and_then(|m| m.context);
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(cache_key, found);
-    Some(found)
+    found
 }
 
 /// Forwards events, filling in a usage report's missing limit from `lookup`.
