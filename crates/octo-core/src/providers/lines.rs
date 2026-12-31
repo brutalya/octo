@@ -89,7 +89,7 @@ pub enum Pumped {
 /// Reads a streaming HTTP body line by line, forwarding parsed events.
 pub async fn pump(
     resp: reqwest::Response,
-    parse: fn(&str) -> Vec<AgentEvent>,
+    parse: impl FnMut(&str) -> Vec<AgentEvent>,
     complete: fn(&str) -> bool,
     tx: &mpsc::Sender<AgentEvent>,
 ) -> Pumped {
@@ -99,7 +99,7 @@ pub async fn pump(
 /// `pump` with a configurable per-chunk idle timeout.
 pub async fn pump_with(
     resp: reqwest::Response,
-    parse: fn(&str) -> Vec<AgentEvent>,
+    mut parse: impl FnMut(&str) -> Vec<AgentEvent>,
     complete: fn(&str) -> bool,
     idle: Duration,
     tx: &mpsc::Sender<AgentEvent>,
@@ -123,13 +123,13 @@ pub async fn pump_with(
             return fail(tx, "stream line too long".into()).await;
         }
         saw_complete |= lines.iter().any(|l| complete(l));
-        if forward(&lines, parse, tx).await {
+        if forward(&lines, &mut parse, tx).await {
             return Pumped::Terminal;
         }
     }
     let rest: Vec<String> = buf.finish().into_iter().collect();
     saw_complete |= rest.iter().any(|l| complete(l));
-    if forward(&rest, parse, tx).await {
+    if forward(&rest, &mut parse, tx).await {
         return Pumped::Terminal;
     }
     Pumped::Eof {
@@ -144,7 +144,7 @@ async fn fail(tx: &mpsc::Sender<AgentEvent>, message: String) -> Pumped {
 
 async fn forward(
     lines: &[String],
-    parse: fn(&str) -> Vec<AgentEvent>,
+    parse: &mut impl FnMut(&str) -> Vec<AgentEvent>,
     tx: &mpsc::Sender<AgentEvent>,
 ) -> bool {
     for line in lines {

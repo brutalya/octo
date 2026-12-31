@@ -287,7 +287,7 @@ export function App() {
             </div>
           )}
         </div>
-        {active && chatShown && (
+        {active && chatShown && active.provider !== 'api' && (
           <button
             aria-label={`Tool approval: ${active.approval === 'auto' ? 'Auto' : 'Ask'}`}
             onClick={() => void useThreadsStore.getState().setApproval(active.id, active.approval === 'auto' ? 'confirm' : 'auto')}

@@ -1,7 +1,9 @@
+use crate::actions::{Call, Decision, Tools};
 use crate::fsutil::now_ms;
 use crate::providers::{Effort, ProviderKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 use ts_rs::TS;
@@ -29,6 +31,13 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE threads ADD COLUMN context_used INTEGER;
      ALTER TABLE threads ADD COLUMN context_limit INTEGER;",
     "ALTER TABLE threads ADD COLUMN connection TEXT;",
+    "ALTER TABLE threads ADD COLUMN tools TEXT;
+     CREATE TABLE calls(
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        action TEXT NOT NULL, input TEXT NOT NULL, decision TEXT NOT NULL, result TEXT,
+        created_at INTEGER NOT NULL);
+     CREATE INDEX calls_thread ON calls(thread_id);",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -148,6 +157,10 @@ pub struct Thread {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub connection: Option<String>,
+    /// What the model may use in this chat; left out when nothing.
+    #[serde(skip_serializing_if = "Tools::is_empty")]
+    #[ts(as = "Option<Tools>", optional)]
+    pub tools: Tools,
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub cwd: Option<String>,
@@ -234,6 +247,12 @@ fn optional_column<T>(
         .transpose()
 }
 
+fn json_column<T: serde::de::DeserializeOwned>(idx: usize, v: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(v).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 fn sql_count(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -242,7 +261,7 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort,context_used,context_limit,connection";
+const THREAD_COLS: &str = "id,title,provider,space,external_session_id,created_at,updated_at,approval,model,cwd,origin,effort,context_used,context_limit,connection,tools";
 
 /// A non-negative INTEGER column; a negative value is a corrupt row.
 fn count_column(r: &Row, i: usize) -> rusqlite::Result<Option<u64>> {
@@ -277,6 +296,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         effort: optional_column(r, 11, "effort", Effort::parse)?,
         context: used.map(|used| ContextUse { used, limit }),
         connection: r.get(14)?,
+        tools: match r.get::<_, Option<String>>(15)? {
+            Some(t) => json_column(15, &t)?,
+            None => Tools::default(),
+        },
     })
 }
 
@@ -382,6 +405,7 @@ impl Storage {
             space,
             approval,
             connection: connection.map(str::to_string),
+            tools: Tools::default(),
             model: model.map(str::to_string),
             effort: None,
             cwd: cwd.map(str::to_string),
@@ -499,6 +523,62 @@ impl Storage {
             "UPDATE threads SET approval=? WHERE id=?",
             params![approval.as_str(), id],
         )? > 0)
+    }
+
+    /// See [`Tools::merge`]; one step, so changes from two devices are both kept.
+    pub fn merge_tools(&self, id: &str, change: &Tools) -> rusqlite::Result<()> {
+        let c = self.conn();
+        let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE id=?");
+        let mut tools = c.query_row(&sql, [id], thread_row)?.tools;
+        tools.merge(change);
+        let json = serde_json::to_string(&tools)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        c.execute("UPDATE threads SET tools=? WHERE id=?", params![json, id])?;
+        Ok(())
+    }
+
+    /// Stores a call; without a `result` until [`Self::end_call`]. Returns its id.
+    pub fn add_call(
+        &self,
+        thread: &str,
+        action: &str,
+        input: &Value,
+        decision: Decision,
+        result: Option<&Value>,
+    ) -> rusqlite::Result<String> {
+        let id = new_id();
+        self.conn().execute(
+            "INSERT INTO calls(id,thread_id,action,input,decision,result,created_at) VALUES(?,?,?,?,?,?,?)",
+            params![id, thread, action, input.to_string(), decision.as_str(), result.map(Value::to_string), now_ms()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn end_call(&self, id: &str, result: &Value) -> rusqlite::Result<()> {
+        let sql = "UPDATE calls SET result=? WHERE id=?";
+        self.conn().execute(sql, params![result.to_string(), id])?;
+        Ok(())
+    }
+
+    pub fn list_calls(&self, thread: &str) -> rusqlite::Result<Vec<Call>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id,action,input,decision,result,created_at FROM calls WHERE thread_id=? ORDER BY rowid",
+        )?;
+        st.query_map([thread], |r| {
+            Ok(Call {
+                id: r.get(0)?,
+                action: r.get(1)?,
+                input: json_column(2, &r.get::<_, String>(2)?)?,
+                decision: column(r, 3, "decision", Decision::parse)?,
+                result: r
+                    .get::<_, Option<String>>(4)?
+                    .map(|v| json_column(4, &v))
+                    .transpose()?,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect()
     }
 
     /// `None` model: the CLI's own default.

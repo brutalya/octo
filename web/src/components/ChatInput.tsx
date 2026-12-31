@@ -1,5 +1,5 @@
 import { useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react';
-import { ArrowUp, Folder, Paperclip, Square, X } from 'lucide-react';
+import { ArrowUp, Folder, Paperclip, SlidersHorizontal, Square, X } from 'lucide-react';
 import { api, currentNodeId } from '../api/client';
 import { useFilesStore } from '../stores/files';
 import { DRAG_TYPE } from './FileTree';
@@ -7,6 +7,7 @@ import { sameAttachment, useAttachStore } from '../stores/attach';
 import { attachDir, pastedName, uniqueName } from '../lib/files';
 import { ModelPicker } from './ModelPicker';
 import { ContextPill } from './ContextPill';
+import { ToolsPanel } from './ToolsPanel';
 import type { AttachmentRef, Space, Thread } from '../api/types';
 
 interface Props {
@@ -27,6 +28,8 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
   const [value, setValue] = useState('');
   const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
   const [showPicked, setShowPicked] = useState(false);
+  const [showTools, setShowTools] = useState(false);
+  const hasTools = thread?.provider === 'api';
   const fromFiles = useAttachStore((s) => s.fromFiles);
   const fileInput = useRef<HTMLInputElement>(null);
   // Picked in Files for a chat of this space (another space's picks wait for their own chat).
@@ -194,6 +197,7 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
           ))}
         </ul>
       )}
+      {hasTools && showTools && <ToolsPanel thread={thread} />}
       <div className="flex flex-col rounded-2xl border border-slate-200 bg-white p-1.5 focus-within:border-indigo-300">
         <textarea
           value={value}
@@ -229,6 +233,17 @@ export function ChatInput({ space, thread, title, streaming, disabled, placehold
             </>
           )}
           {thread && <ModelPicker thread={thread} />}
+          {hasTools && (
+            <button
+              type="button"
+              aria-expanded={showTools}
+              onClick={() => setShowTools((v) => !v)}
+              className={`flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-sm hover:bg-slate-100 max-md:h-11 ${showTools ? 'text-indigo-500' : 'text-slate-500'}`}
+            >
+              <SlidersHorizontal size={14} />
+              Tools
+            </button>
+          )}
           {thread && <ContextPill thread={thread} />}
           <span className="flex-1" />
           {streaming ? (

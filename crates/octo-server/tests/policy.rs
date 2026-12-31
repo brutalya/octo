@@ -471,3 +471,9 @@ fn a_raw_stream_names_a_server_and_a_port() {
     // Opening ports for tabs is each device's own business.
     assert!(!path_allowed("/api/windows/ports"));
 }
+
+#[test]
+fn choosing_the_tools_of_a_chat_steers_an_agent() {
+    assert!(body_agent_fields(br#"{"tools": {"products": {}}}"#));
+    assert!(!body_agent_fields(br#"{"tools": null}"#));
+}

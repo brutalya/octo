@@ -75,6 +75,12 @@ fn is_cli(p: ProviderKind) -> bool {
     !p.is_http()
 }
 
+/// Whether a request sends a message to a chat.
+pub fn is_send(method: &str, path: &str) -> bool {
+    let seg = segments(path);
+    method == "POST" && seg.first() == Some(&"threads") && seg.get(2) == Some(&"messages")
+}
+
 /// What a tunneled request does here, as the actions [`authorize`] decides on.
 pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
     let seg = segments(req.path);
@@ -88,7 +94,7 @@ pub fn tunnel_actions(req: &TunnelReq) -> Vec<Action> {
         Action::ChangePublic
     }];
     let cli_thread = req.thread_provider.is_some_and(is_cli);
-    let sends = req.method == "POST" && seg.get(2) == Some(&"messages");
+    let sends = is_send(req.method, req.path);
     let patches = req.method == "PATCH";
     let approvals = seg.get(2) == Some(&"approvals");
     // runs the agent CLI on the thread's session
@@ -123,8 +129,8 @@ pub fn tunnel_allows(trust: Trust, agents: bool, req: &TunnelReq) -> bool {
     tunnel_allows_caller(Caller::from_trust(trust, agents), req)
 }
 
-/// True if a JSON body picks a CLI provider (`claude`, `antigravity`) or sets `approval` or
-/// `cwd` (any non-null value): things that run or steer a local agent.
+/// True if a JSON body picks a CLI provider (`claude`, `antigravity`) or sets `approval`,
+/// `tools` or `cwd` (any non-null value): things that run or steer a local agent.
 pub fn body_agent_fields(body: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -134,7 +140,7 @@ pub fn body_agent_fields(body: &[u8]) -> bool {
         v.get("provider").and_then(Value::as_str),
         Some("claude" | "antigravity")
     );
-    cli || set("approval") || set("cwd")
+    cli || set("approval") || set("cwd") || set("tools")
 }
 
 /// Id of the thread a path addresses (`/api/threads/{id}[/...]`).

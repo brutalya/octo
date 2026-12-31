@@ -1,6 +1,6 @@
 # Agent core: one mechanism for chats, Inbox and modules
 
-Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API, without actions.
+Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API with actions, calls and the products module; Tools in a chat sets its modes.
 
 ## Goal
 
@@ -38,6 +38,15 @@ Effects decide the default mode and what isolation allows:
 | `export` | send anything from Private out | Ask, always; cannot be changed |
 
 Modes: Ask, Auto, Off. A rejection may carry a comment, which goes back to the model as the call's result.
+
+Built, for chats on a direct API:
+
+- `PATCH /api/threads/{id} {tools}` changes modes by module and action: `{"products": {"add": "auto"}}`. Actions not named keep theirs; everything is off at first. Through the tunnel this needs the `agents` permission, and so does a message to a chat with tools.
+- `GET /api/threads/{id}/calls` lists the calls: `action`, `input`, `decision` (`auto`, `allowed`, `denied`, `refused`), `result`. Calls go with their chat.
+- The mode is looked up at each call, and again after the user allowed it. Input that does not fit goes back to the model without asking the user.
+- Requests use the approvals of [approvals.md](approvals.md). A turn makes at most 25 requests to the model.
+- Of earlier turns the model gets the texts and its latest 20 changes; it looks records up again.
+- `_find` returns at most 8000 characters of records, and says how many match in `total` and how many records only other devices have in `elsewhere`.
 
 Every call is checked in one policy function in core: the run's space, its set, the effect, isolation. The UI only shows the outcome.
 
@@ -83,7 +92,7 @@ An item goes: input, rule, model, calls, records.
 
 ```
 <module>/
-  module.json    name, space, collections and their fields
+  module.json    name, collection and its fields
   instructions.md
   panel/         optional
   records/       one file per record
@@ -91,7 +100,7 @@ An item goes: input, rule, model, calls, records.
 
 - Core creates `<collection>_add`, `_find`, `_change` from the fields. A module without code works.
 - Records are files in Public or Private and follow [the file rules](files.md) unchanged: versions, sync and deletion come from there. A search index is derived and can be rebuilt at any time.
-- The space belongs to the module. A Private module is open only to local connections.
+- A module is a folder in the space the user picks: Private or Public works the same way, each space with a folder of its own. Nothing is moved between them. A folder in Private is open only to local connections.
 - Code counts and draws; a model never computes totals.
 - Panels read records and call actions through the same policy as models.
 
@@ -100,7 +109,7 @@ Checks of the design:
 | Module | Fields | What it tests |
 |---|---|---|
 | Finance | date, amount, currency, shop, category, source | Private, exact numbers, a receipt with many lines |
-| Products | name, amount, unit, state (to buy, at home) | Changing existing records; a browser search started from a record |
+| Products | name, amount, unit, state (to buy, at home) | Private; changing existing records; a browser search started from a record |
 | Ideas | text, tags, source | Public, free text, no strict fields |
 
 ## Private

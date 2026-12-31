@@ -5,7 +5,7 @@ use super::{
 };
 use crate::apis::Endpoint;
 use crate::error::CoreError;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -129,6 +129,85 @@ pub fn body(model: &str, history: &[ChatMessage], images: &[ImageData]) -> Value
     body
 }
 
+/// A call the model makes.
+#[derive(Debug, Default)]
+pub(crate) struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+    /// What else the server sent with it (Gemini: a signature) and wants back.
+    pub extra: Map<String, Value>,
+}
+
+/// The calls of an answer, put together from its pieces.
+#[derive(Debug, Default)]
+pub(crate) struct Calls {
+    list: Vec<(Option<u64>, ToolCall)>,
+    /// The model's thoughts: DeepSeek wants them back together with the calls.
+    pub reasoning: String,
+}
+
+impl Calls {
+    fn take(&mut self, line: &str) {
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let delta = &v["choices"][0]["delta"];
+        if let Some(r) = delta["reasoning_content"].as_str() {
+            self.reasoning.push_str(r);
+        }
+        let pieces = delta["tool_calls"].as_array();
+        for p in pieces.into_iter().flatten().filter_map(Value::as_object) {
+            let index = p.get("index").and_then(Value::as_u64);
+            let id = p.get("id").and_then(Value::as_str);
+            let id = id.filter(|i| !i.is_empty());
+            // some servers number nothing, or every call 0: another id is another call
+            let same = |(i, c): &(Option<u64>, ToolCall)| {
+                *i == index && id.is_none_or(|id| c.id.is_empty() || c.id == id)
+            };
+            let known = self.list.iter().rposition(same);
+            let at = known.unwrap_or_else(|| {
+                self.list.push((index, ToolCall::default()));
+                self.list.len() - 1
+            });
+            let c = &mut self.list[at].1;
+            if let Some(id) = id {
+                c.id = id.into();
+            }
+            for (k, v) in p {
+                if !["index", "id", "type", "function"].contains(&k.as_str()) {
+                    c.extra.insert(k.clone(), v.clone());
+                }
+            }
+            let f = p.get("function").unwrap_or(&Value::Null);
+            if let Some(n) = f["name"].as_str().filter(|n| !n.is_empty()) {
+                c.name = n.into();
+            }
+            match &f["arguments"] {
+                Value::String(a) => c.arguments.push_str(a),
+                Value::Object(o) => c.arguments = Value::Object(o.clone()).to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<ToolCall> {
+        let calls = self.list.into_iter().map(|(_, c)| c);
+        calls
+            .enumerate()
+            .map(|(i, mut c)| {
+                if c.id.is_empty() {
+                    c.id = format!("call_{i}");
+                }
+                c
+            })
+            .collect()
+    }
+}
+
 /// Streams a chat turn. Always ends with `Done` or `Error` unless the receiver is gone.
 pub(crate) async fn stream_chat(
     http: &reqwest::Client,
@@ -138,9 +217,19 @@ pub(crate) async fn stream_chat(
     images: &[ImageData],
     tx: &mpsc::Sender<AgentEvent>,
 ) {
-    let mut req = http
-        .post(join_url(&at.url, "/chat/completions"))
-        .json(&body(model, history, images));
+    let body = body(model, history, images);
+    stream(http, at, &body, &mut Calls::default(), tx).await;
+}
+
+/// One request with its answer; the calls in it go to `calls`. Ends like [`stream_chat`].
+pub(crate) async fn stream(
+    http: &reqwest::Client,
+    at: &Endpoint,
+    body: &Value,
+    calls: &mut Calls,
+    tx: &mpsc::Sender<AgentEvent>,
+) {
+    let mut req = http.post(join_url(&at.url, "/chat/completions")).json(body);
     if let Some(k) = &at.key {
         req = req.bearer_auth(k);
     }
@@ -161,7 +250,11 @@ pub(crate) async fn stream_chat(
     }
     // Some gateways close the stream without [DONE]; that is complete only after a
     // finish_reason, otherwise the connection was cut.
-    match pump(resp, parse_line, is_finish, tx).await {
+    let parse = |l: &str| {
+        calls.take(l);
+        parse_line(l)
+    };
+    match pump(resp, parse, is_finish, tx).await {
         Pumped::Terminal => {}
         Pumped::Eof { complete: true } => {
             let _ = tx.send(AgentEvent::Done).await;
