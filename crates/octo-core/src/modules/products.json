@@ -1,0 +1,10 @@
+{
+  "name": "Products",
+  "collection": "products",
+  "fields": [
+    { "name": "name", "kind": "text", "required": true },
+    { "name": "amount", "kind": "number" },
+    { "name": "unit", "kind": "text" },
+    { "name": "state", "kind": "choice", "values": ["to buy", "at home"] }
+  ]
+}

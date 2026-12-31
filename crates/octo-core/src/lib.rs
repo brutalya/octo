@@ -11,6 +11,7 @@ pub mod held;
 pub mod hub;
 mod ids;
 pub mod import;
+pub mod modules;
 pub mod nodes;
 pub mod policy;
 mod procgroup;
