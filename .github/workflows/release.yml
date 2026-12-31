@@ -75,10 +75,8 @@ jobs:
             bundles: appimage,deb
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      OCTO_UPDATER_PUBKEY: ${{ vars.OCTO_UPDATER_PUBKEY }}
+    # TAURI_SIGNING_PRIVATE_KEY, its _PASSWORD and OCTO_UPDATER_PUBKEY are left out until the app
+    # has a `plugins.updater` config: without it the bundler fails, and the app would not start.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -96,14 +94,6 @@ jobs:
       - name: Build web
         working-directory: web
         run: npm ci && npm run build
-      - name: Updater artifacts (only when a signing key is configured)
-        shell: bash
-        run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$OCTO_UPDATER_PUBKEY" ]; then
-            echo 'TAURI_ARGS=--bundles ${{ matrix.bundles }} --config {"bundle":{"createUpdaterArtifacts":true}}' >> "$GITHUB_ENV"
-          else
-            echo 'TAURI_ARGS=--bundles ${{ matrix.bundles }}' >> "$GITHUB_ENV"
-          fi
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -111,8 +101,8 @@ jobs:
           projectPath: crates/octo-desktop
           releaseId: ${{ needs.version.outputs.release_id }}
           tagName: ${{ needs.version.outputs.tag }}
-          includeUpdaterJson: true
-          args: ${{ env.TAURI_ARGS }}
+          includeUpdaterJson: false
+          args: --bundles ${{ matrix.bundles }}
 
   # Headless octo-server for servers: static, so it runs on any distribution. Each binary comes
   # with a .sha256 file that an installer checks.
