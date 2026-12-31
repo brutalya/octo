@@ -21,6 +21,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use node::{Node, NodeError};
+use octo_core::actions::Tools;
 use octo_core::apis::ApiInput;
 use octo_core::files::{Files, FilesError};
 use octo_core::providers::{Effort, ProviderKind};
@@ -285,6 +286,7 @@ struct PatchThread {
     #[serde(default, deserialize_with = "present")]
     model: Option<Option<String>>,
     effort: Option<Effort>,
+    tools: Option<Tools>,
 }
 
 /// Tells a field sent as `null` from a missing one.
@@ -628,6 +630,7 @@ fn local_api(hub: Shared) -> Router {
         .route("/threads/{id}/cancel", post(cancel))
         .route("/threads/{id}/run", get(run_state))
         .route("/threads/{id}/context", get(context_breakdown))
+        .route("/threads/{id}/calls", get(list_calls))
         .route("/threads/{id}/approvals", get(list_approvals))
         .route("/threads/{id}/approvals/{aid}", post(decide_approval))
         .route("/providers/{kind}/models", get(models))
@@ -743,6 +746,9 @@ async fn patch_thread(
     if let Some(a) = b.approval {
         thread = Some(h.set_approval(&id, a)?);
     }
+    if let Some(t) = &b.tools {
+        thread = Some(h.set_tools(&id, t)?);
+    }
     Ok(Json(thread.ok_or(CoreError::Invalid("nothing to change"))?))
 }
 
@@ -757,6 +763,13 @@ async fn list_messages(
 ) -> ApiResult<impl IntoResponse> {
     // may re-read the CLI's session file
     Ok(Json(blocking(move || h.list_messages(&id)).await?))
+}
+
+async fn list_calls(
+    State(h): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(blocking(move || h.calls(&id)).await?))
 }
 
 async fn import_sessions(

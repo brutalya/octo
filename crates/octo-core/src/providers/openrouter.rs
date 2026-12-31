@@ -129,6 +129,70 @@ pub fn body(model: &str, history: &[ChatMessage], images: &[ImageData]) -> Value
     body
 }
 
+/// A call the model makes.
+#[derive(Debug, Default)]
+pub(crate) struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// The calls of an answer, put together from its pieces.
+#[derive(Debug, Default)]
+pub(crate) struct Calls(Vec<(Option<u64>, ToolCall)>);
+
+impl Calls {
+    fn take(&mut self, line: &str) {
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let pieces = v["choices"][0]["delta"]["tool_calls"].as_array();
+        for p in pieces.into_iter().flatten() {
+            let index = p["index"].as_u64();
+            let id = p["id"].as_str().filter(|i| !i.is_empty());
+            // some servers number nothing: then an id begins a new call
+            let known = match index {
+                Some(_) => self.0.iter().position(|(i, _)| *i == index),
+                None if id.is_none() => self.0.len().checked_sub(1),
+                None => None,
+            };
+            let at = known.unwrap_or_else(|| {
+                self.0.push((index, ToolCall::default()));
+                self.0.len() - 1
+            });
+            let c = &mut self.0[at].1;
+            if let Some(id) = id {
+                c.id = id.into();
+            }
+            let f = &p["function"];
+            if let Some(n) = f["name"].as_str().filter(|n| !n.is_empty()) {
+                c.name = n.into();
+            }
+            match &f["arguments"] {
+                Value::String(a) => c.arguments.push_str(a),
+                Value::Object(o) => c.arguments = Value::Object(o.clone()).to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<ToolCall> {
+        let calls = self.0.into_iter().map(|(_, c)| c);
+        calls
+            .enumerate()
+            .map(|(i, mut c)| {
+                if c.id.is_empty() {
+                    c.id = format!("call_{i}");
+                }
+                c
+            })
+            .collect()
+    }
+}
+
 /// Streams a chat turn. Always ends with `Done` or `Error` unless the receiver is gone.
 pub(crate) async fn stream_chat(
     http: &reqwest::Client,
@@ -138,9 +202,19 @@ pub(crate) async fn stream_chat(
     images: &[ImageData],
     tx: &mpsc::Sender<AgentEvent>,
 ) {
-    let mut req = http
-        .post(join_url(&at.url, "/chat/completions"))
-        .json(&body(model, history, images));
+    let body = body(model, history, images);
+    stream(http, at, &body, &mut Calls::default(), tx).await;
+}
+
+/// One request with its answer; the calls in it go to `calls`. Ends like [`stream_chat`].
+pub(crate) async fn stream(
+    http: &reqwest::Client,
+    at: &Endpoint,
+    body: &Value,
+    calls: &mut Calls,
+    tx: &mpsc::Sender<AgentEvent>,
+) {
+    let mut req = http.post(join_url(&at.url, "/chat/completions")).json(body);
     if let Some(k) = &at.key {
         req = req.bearer_auth(k);
     }
@@ -161,7 +235,11 @@ pub(crate) async fn stream_chat(
     }
     // Some gateways close the stream without [DONE]; that is complete only after a
     // finish_reason, otherwise the connection was cut.
-    match pump(resp, parse_line, is_finish, tx).await {
+    let parse = |l: &str| {
+        calls.take(l);
+        parse_line(l)
+    };
+    match pump(resp, parse, is_finish, tx).await {
         Pumped::Terminal => {}
         Pumped::Eof { complete: true } => {
             let _ = tx.send(AgentEvent::Done).await;

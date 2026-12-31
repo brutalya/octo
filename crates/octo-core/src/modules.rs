@@ -36,6 +36,8 @@ pub enum Effect {
 #[derive(Debug, Clone)]
 pub struct Action {
     pub name: String,
+    /// Its name within the module, one of [`VERBS`].
+    pub verb: &'static str,
     pub description: String,
     /// JSON schema of the input.
     pub input: Value,
@@ -44,12 +46,19 @@ pub struct Action {
 
 /// A module Octo brings along: what its folder starts with.
 pub struct Template {
+    /// Names the module in a chat's settings.
+    pub key: &'static str,
     pub folder: &'static str,
     definition: &'static str,
     instructions: &'static str,
 }
 
+pub const VERBS: [&str; 3] = ["find", "add", "change"];
+
+pub const BUILT_IN: [&Template; 1] = [&PRODUCTS];
+
 pub const PRODUCTS: Template = Template {
+    key: "products",
     folder: "Products",
     definition: include_str!("modules/products.json"),
     instructions: include_str!("modules/products.md"),
@@ -82,14 +91,18 @@ enum Kind {
     Choice,
 }
 
+/// What `_find` looks for: words in any field, and exact values of fields.
+type Query<'a> = (String, Vec<(&'a String, &'a Value)>);
+
 pub struct Module {
     space: Space,
     folder: &'static str,
     definition: Definition,
     instructions: String,
-    /// Held while a record is read and written back.
-    change: Mutex<()>,
 }
+
+/// Held while a record is read and written back, whichever chat does it.
+static CHANGE: Mutex<()> = Mutex::new(());
 
 fn input(message: impl Into<String>) -> ModuleError {
     ModuleError::Input(message.into())
@@ -176,7 +189,6 @@ impl Module {
             folder: t.folder,
             definition,
             instructions: String::from_utf8_lossy(&instructions).into_owned(),
-            change: Mutex::new(()),
         })
     }
 
@@ -207,8 +219,9 @@ impl Module {
                 "additionalProperties": false,
             })
         };
-        let action = |verb: &str, description: String, input, effect| Action {
+        let action = |verb: &'static str, description: String, input, effect| Action {
             name: format!("{}_{verb}", d.collection),
+            verb,
             description,
             input,
             effect,
@@ -250,18 +263,41 @@ impl Module {
         given: &Value,
     ) -> Result<Value, ModuleError> {
         check_model_read(reader, self.space)?;
+        let (verb, given) = self.asked(action, given)?;
+        match verb {
+            "find" => self.find(files, given),
+            "add" => self.add(files, given),
+            _ => self.change(files, given),
+        }
+    }
+
+    /// Whether the input of a call fits, before anybody is asked about it.
+    pub fn check(&self, action: &str, given: &Value) -> Result<(), ModuleError> {
+        let (verb, given) = self.asked(action, given)?;
+        match verb {
+            "find" => self.query(given).map(drop),
+            "add" => self.merged(Map::new(), given).map(drop),
+            _ => {
+                let (_, fields) = split_id(given)?;
+                self.filled(Map::new(), &fields).map(drop)
+            }
+        }
+    }
+
+    fn asked<'a>(
+        &self,
+        action: &str,
+        given: &'a Value,
+    ) -> Result<(&'static str, &'a Map<String, Value>), ModuleError> {
         let verb = action
             .strip_prefix(self.definition.collection.as_str())
-            .and_then(|v| v.strip_prefix('_'));
+            .and_then(|v| v.strip_prefix('_'))
+            .and_then(|v| VERBS.into_iter().find(|x| *x == v))
+            .ok_or_else(|| input(format!("there is no action `{action}`")))?;
         let given = given
             .as_object()
             .ok_or_else(|| input("the input must be an object"))?;
-        match verb {
-            Some("find") => self.find(files, given),
-            Some("add") => self.add(files, given),
-            Some("change") => self.change(files, given),
-            _ => Err(input(format!("there is no action `{action}`"))),
-        }
+        Ok((verb, given))
     }
 
     fn records_dir(&self) -> String {
@@ -272,7 +308,8 @@ impl Module {
         format!("{}{id}.json", self.records_dir())
     }
 
-    fn find(&self, files: &Files, given: &Map<String, Value>) -> Result<Value, ModuleError> {
+    /// The words and the exact values to look for.
+    fn query<'a>(&self, given: &'a Map<String, Value>) -> Result<Query<'a>, ModuleError> {
         let mut text = String::new();
         let mut exact = vec![];
         for (k, v) in given.iter().filter(|(_, v)| !v.is_null()) {
@@ -284,6 +321,11 @@ impl Module {
                 exact.push((k, v));
             }
         }
+        Ok((text, exact))
+    }
+
+    fn find(&self, files: &Files, given: &Map<String, Value>) -> Result<Value, ModuleError> {
+        let (text, exact) = self.query(given)?;
         let dir = self.records_dir();
         let (mut found, mut unreadable) = (vec![], 0);
         for e in files.list(self.space)? {
@@ -335,17 +377,9 @@ impl Module {
     }
 
     fn change(&self, files: &Files, given: &Map<String, Value>) -> Result<Value, ModuleError> {
-        let mut given = given.clone();
-        let id = given.remove("id");
-        // ids are ours: anything else could name another file
-        let id = id
-            .as_ref()
-            .and_then(Value::as_str)
-            .and_then(|s| uuid::Uuid::parse_str(s).ok())
-            .ok_or_else(|| input("`id` must be the id of a record"))?
-            .to_string();
+        let (id, given) = split_id(given)?;
         let path = self.path(&id);
-        let _one = self.change.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         let old = match files.read(self.space, &path) {
             Ok(d) => d,
             Err(FilesError::NotFound) => return Err(ModuleError::NoRecord),
@@ -361,6 +395,19 @@ impl Module {
     /// `old` with the given fields, checked. Fields of `old` that the module no longer has stay.
     fn merged(
         &self,
+        old: Map<String, Value>,
+        given: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, ModuleError> {
+        let r = self.filled(old, given)?;
+        let missing = |f: &&Field| f.required && !r.contains_key(&f.name);
+        if let Some(f) = self.definition.fields.iter().find(missing) {
+            return Err(input(format!("`{}` is required", f.name)));
+        }
+        Ok(r)
+    }
+
+    fn filled(
+        &self,
         mut old: Map<String, Value>,
         given: &Map<String, Value>,
     ) -> Result<Map<String, Value>, ModuleError> {
@@ -373,12 +420,21 @@ impl Module {
                 old.insert(k.clone(), v.clone());
             }
         }
-        let missing = |f: &&Field| f.required && !old.contains_key(&f.name);
-        if let Some(f) = self.definition.fields.iter().find(missing) {
-            return Err(input(format!("`{}` is required", f.name)));
-        }
         Ok(old)
     }
+}
+
+/// The record a change is for, and the fields it gives.
+fn split_id(given: &Map<String, Value>) -> Result<(String, Map<String, Value>), ModuleError> {
+    let mut given = given.clone();
+    // ids are ours: anything else could name another file
+    let id = given
+        .remove("id")
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .ok_or_else(|| input("`id` must be the id of a record"))?;
+    Ok((id.to_string(), given))
 }
 
 /// Numbers by value (`2` is `2.0`), all else as it is.

@@ -1,6 +1,6 @@
 # Agent core: one mechanism for chats, Inbox and modules
 
-Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API, without actions; in core only, the records of the products module.
+Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API with actions, calls and the products module, without their UI.
 
 ## Goal
 
@@ -38,6 +38,14 @@ Effects decide the default mode and what isolation allows:
 | `export` | send anything from Private out | Ask, always; cannot be changed |
 
 Modes: Ask, Auto, Off. A rejection may carry a comment, which goes back to the model as the call's result.
+
+Built, for chats on a direct API:
+
+- `PATCH /api/threads/{id} {tools}` sets the modules a chat may use, with the modes that differ from the default: `{"products": {"add": "auto"}}`. A module that is not named is off. Through the tunnel it needs the `agents` permission.
+- `GET /api/threads/{id}/calls` lists the calls: `action`, `input`, `decision` (`auto`, `allowed`, `denied`, `refused`), `result`. Calls go with their chat.
+- The mode is looked up at each call, and again after the user allowed it. Input that does not fit goes back to the model without asking the user.
+- Requests use the approvals of [approvals.md](approvals.md). A turn makes at most 25 requests to the model.
+- Only the text of an answer is part of the next turns; a model looks records up again.
 
 Every call is checked in one policy function in core: the run's space, its set, the effect, isolation. The UI only shows the outcome.
 

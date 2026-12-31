@@ -1,4 +1,5 @@
 use crate::acp_run::AcpTurn;
+use crate::actions::{Actions, Call, Tools};
 use crate::apis::Endpoint;
 use crate::approvals::{ApprovalBroker, PendingApproval};
 use crate::attachments::{
@@ -10,6 +11,7 @@ use crate::files::Files;
 use crate::files::public::PublicFiles;
 use crate::files::root::{self, MoveState, MoveStatus, RootCheck, RootError};
 use crate::import::{self, SessionData, SessionSummary};
+use crate::modules::ModuleError;
 use crate::policy::PolicyError;
 use crate::policy::{ModelReader, check_attachment, check_thread, is_local_url};
 use crate::providers::{
@@ -23,6 +25,7 @@ use crate::settings::{Settings, SettingsPatch, SettingsView};
 use crate::storage::{
     Approval, AttachmentRef, Message, NewImport, Origin, Role, Space, Storage, Thread,
 };
+use crate::tool_loop;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -573,6 +576,23 @@ impl Hub {
         self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
     }
 
+    /// Which modules the chat may use and how its actions are decided; applies to the next call.
+    pub fn set_tools(&self, id: &str, tools: &Tools) -> Result<Thread, CoreError> {
+        tools.check()?;
+        let thread = self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
+        if thread.provider != ProviderKind::Api && !tools.is_empty() {
+            return Err(CoreError::Invalid("this assistant cannot use tools yet"));
+        }
+        self.storage.set_tools(id, tools)?;
+        self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
+    }
+
+    /// What the model did in this chat, oldest first.
+    pub fn calls(&self, id: &str) -> Result<Vec<Call>, CoreError> {
+        self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
+        Ok(self.storage.list_calls(id)?)
+    }
+
     /// Model for the next turns; the conversation goes on in the same session.
     pub fn set_model(
         &self,
@@ -749,33 +769,14 @@ impl Hub {
     ) -> Result<bool, CoreError> {
         let (thread, events) = self.lookup_token(token).ok_or(CoreError::NotFound)?;
         let (p, rx) = self.approvals.request(&thread, tool, input);
-        let run = thread.clone();
-        // if the caller goes away while waiting, forget the request and tell the UIs
-        let mut guard = DropGuard {
-            broker: self.approvals.clone_handle(),
-            thread,
-            id: p.id.clone(),
-            events: events.clone(),
-            armed: true,
-        };
-        let _ = events
-            .send(AgentEvent::Approval {
-                id: p.id.clone(),
-                tool: p.tool,
-                summary: p.summary.clone(),
-                detail: p.detail,
-            })
-            .await;
-        let decision = rx.await.ok();
-        guard.armed = false;
-        let _ = events.send(AgentEvent::ApprovalDone { id: p.id }).await;
+        let summary = p.summary.clone();
         // ended without a decision (Stop, run end): not allowed, but not a deny either
-        let Some(allow) = decision else {
+        let Some(allow) = self.approvals.ask(&thread, (p, rx), &events).await else {
             return Ok(false);
         };
         let word = if allow { "Allowed" } else { "Denied" };
-        let text = format!("\n\n> {word}: {}\n\n", p.summary);
-        self.registry.note(&run, &text);
+        let text = format!("\n\n> {word}: {summary}\n\n");
+        self.registry.note(&thread, &text);
         let _ = events.send(AgentEvent::TextDelta { text }).await;
         Ok(allow)
     }
@@ -1394,6 +1395,24 @@ impl Hub {
         })
     }
 
+    /// The actions of a run; `None` when the chat has no tools.
+    async fn open_actions(&self, thread: &Thread, url: &str) -> Result<Option<Actions>, CoreError> {
+        if thread.provider != ProviderKind::Api || thread.tools.is_empty() {
+            return Ok(None);
+        }
+        let (files, storage) = (self.files.clone(), self.storage.clone());
+        let broker = self.approvals.clone_handle();
+        let (thread, url) = (thread.clone(), url.to_string());
+        tokio::task::spawn_blocking(move || Actions::open(files, storage, broker, thread, url))
+            .await
+            .map_err(|_| CoreError::Internal("cannot open the modules"))?
+            .map(Some)
+            .map_err(|e| match e {
+                ModuleError::Files(e) => e.into(),
+                e => CoreError::Upstream(e.to_string()),
+            })
+    }
+
     /// Spawns the provider and returns its event source.
     async fn launch(
         &self,
@@ -1418,6 +1437,7 @@ impl Hub {
             }
             Plan::Http { history, images } => (history, images),
         };
+        let actions = self.open_actions(thread, &at.url).await?;
         let (tx, rx) = mpsc::channel(64);
         let http = self.http_for(&at.url).clone();
         let ctl = ctl.clone();
@@ -1435,6 +1455,8 @@ impl Hub {
             let run = async move {
                 if kind == ProviderKind::Ollama {
                     ollama::stream_chat(&http, &at.url, &model, &history, &images, &inner_tx).await
+                } else if let Some(a) = &actions {
+                    tool_loop::run(&http, &at, &model, &history, &images, a, &inner_tx).await
                 } else {
                     openrouter::stream_chat(&http, &at, &model, &history, &images, &inner_tx).await
                 }
@@ -1546,25 +1568,6 @@ struct Thaw(Arc<Files>);
 impl Drop for Thaw {
     fn drop(&mut self) {
         self.0.set_public_moving(false);
-    }
-}
-
-struct DropGuard {
-    broker: ApprovalBroker,
-    thread: String,
-    id: String,
-    events: mpsc::Sender<AgentEvent>,
-    armed: bool,
-}
-
-impl Drop for DropGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.broker.forget(&self.thread, &self.id);
-            let _ = self.events.try_send(AgentEvent::ApprovalDone {
-                id: self.id.clone(),
-            });
-        }
     }
 }
 

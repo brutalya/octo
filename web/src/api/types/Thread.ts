@@ -5,12 +5,17 @@ import type { Effort } from "./Effort";
 import type { Origin } from "./Origin";
 import type { ProviderKind } from "./ProviderKind";
 import type { Space } from "./Space";
+import type { Tools } from "./Tools";
 
 export type Thread = { id: string, title: string, provider: ProviderKind, space: Space, approval: Approval, 
 /**
  * The API this chat uses (`ApiConnection::id`); only for `ProviderKind::Api`.
  */
-connection?: string, model: string | null, effort: Effort | null, cwd: string | null, origin: Origin, 
+connection?: string, 
+/**
+ * What the model may use in this chat; left out when nothing.
+ */
+tools?: Tools, model: string | null, effort: Effort | null, cwd: string | null, origin: Origin, 
 /**
  * Context use after the last turn; `None` until a provider reported it.
  */

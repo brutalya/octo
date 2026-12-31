@@ -123,8 +123,8 @@ pub fn tunnel_allows(trust: Trust, agents: bool, req: &TunnelReq) -> bool {
     tunnel_allows_caller(Caller::from_trust(trust, agents), req)
 }
 
-/// True if a JSON body picks a CLI provider (`claude`, `antigravity`) or sets `approval` or
-/// `cwd` (any non-null value): things that run or steer a local agent.
+/// True if a JSON body picks a CLI provider (`claude`, `antigravity`) or sets `approval`,
+/// `tools` or `cwd` (any non-null value): things that run or steer a local agent.
 pub fn body_agent_fields(body: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -134,7 +134,7 @@ pub fn body_agent_fields(body: &[u8]) -> bool {
         v.get("provider").and_then(Value::as_str),
         Some("claude" | "antigravity")
     );
-    cli || set("approval") || set("cwd")
+    cli || set("approval") || set("cwd") || set("tools")
 }
 
 /// Id of the thread a path addresses (`/api/threads/{id}[/...]`).
