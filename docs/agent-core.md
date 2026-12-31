@@ -1,6 +1,6 @@
 # Agent core: one mechanism for chats, Inbox and modules
 
-Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API with actions, calls and the products module, without their UI.
+Accepted by the owner on 2026-12-31, with the mockups of the first two steps. Built so far: the direct API with actions, calls and the products module; Tools in a chat sets its modes.
 
 ## Goal
 

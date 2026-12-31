@@ -81,3 +81,5 @@ export type { RelayProxy } from './RelayProxy';
 export type { ServerRelay } from './ServerRelay';
 export type { ServerRelayLook } from './ServerRelayLook';
 export type { RelayRun } from './RelayRun';
+export type { Mode } from './Mode';
+export type { Tools } from './Tools';

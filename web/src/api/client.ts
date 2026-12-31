@@ -3,7 +3,7 @@ import type {
   ApiInput,
   ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
-  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
+  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread, Tools,
   NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, RelayAnswer, ServerLook, ServerRelayLook,
   ConnectOver, LanView,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
@@ -497,6 +497,8 @@ export const api = {
   },
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { approval }))).json(),
+  setTools: async (id: string, tools: Tools): Promise<Thread> =>
+    (await request(`/threads/${id}`, jsonInit('PATCH', { tools }))).json(),
   /** null model: the CLI's own default. */
   setModel: async (id: string, model: string | null, effort: Effort | null): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { model, effort }))).json(),
