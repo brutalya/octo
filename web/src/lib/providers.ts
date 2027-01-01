@@ -5,4 +5,5 @@ export const PROVIDER_NAMES: Record<ProviderKind, string> = {
   antigravity: 'Antigravity',
   ollama: 'Ollama',
   openrouter: 'OpenRouter',
+  api: 'API',
 };

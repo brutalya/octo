@@ -377,4 +377,11 @@ describe('App loading', () => {
     });
     expect(resume).toHaveBeenCalledWith('a');
   });
+
+  it('phone: a chat on an API has no such switch, its actions have their own', () => {
+    mockWidth(375);
+    useThreadsStore.setState({ threads: useThreadsStore.getState().threads.map((t) => ({ ...t, provider: 'api' as const })) });
+    render(<App />);
+    expect(screen.queryByRole('button', { name: /Tool approval/ })).toBeNull();
+  });
 });

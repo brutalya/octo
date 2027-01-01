@@ -20,7 +20,7 @@ fn migrations_set_version_and_are_idempotent() {
     .unwrap();
     drop(s);
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 6);
+    assert_eq!(s.user_version().unwrap(), 8);
     assert_eq!(s.list_threads().unwrap().len(), 1);
 }
 
@@ -178,7 +178,7 @@ fn migration_2_keeps_old_threads_as_confirm() {
         .unwrap();
     }
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 6);
+    assert_eq!(s.user_version().unwrap(), 8);
     assert_eq!(
         s.get_thread("x").unwrap().unwrap().approval,
         Approval::Confirm
@@ -256,7 +256,7 @@ fn migrates_a_version_2_database() {
         .unwrap();
     }
     let s = Storage::open(&path).unwrap();
-    assert_eq!(s.user_version().unwrap(), 6);
+    assert_eq!(s.user_version().unwrap(), 8);
     assert_eq!(s.get_thread("t").unwrap().unwrap().model, None);
     assert!(s.list_messages("t").unwrap()[0].attachments.is_empty());
 }

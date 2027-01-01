@@ -1,4 +1,6 @@
 use crate::acp_run::AcpTurn;
+use crate::actions::{Actions, Call, Tools};
+use crate::apis::Endpoint;
 use crate::approvals::{ApprovalBroker, PendingApproval};
 use crate::attachments::{
     Loaded, MAX_ATTACHMENTS, MAX_READ_BYTES, MAX_TOTAL_BYTES, build_prompt, load, with_image_paths,
@@ -9,8 +11,9 @@ use crate::files::Files;
 use crate::files::public::PublicFiles;
 use crate::files::root::{self, MoveState, MoveStatus, RootCheck, RootError};
 use crate::import::{self, SessionData, SessionSummary};
+use crate::modules::ModuleError;
 use crate::policy::PolicyError;
-use crate::policy::{ModelReader, check_attachment, check_thread};
+use crate::policy::{ModelReader, check_attachment, check_thread, is_local_url};
 use crate::providers::{
     AgentEvent, AgyAcpDirs, ChatMessage, CliExtra, Effort, ImageData, Invocation, ModelInfo,
     ProviderKind, ProviderStatus, acp, antigravity, build_invocation, cli_models, detect, history,
@@ -22,6 +25,7 @@ use crate::settings::{Settings, SettingsPatch, SettingsView};
 use crate::storage::{
     Approval, AttachmentRef, Message, NewImport, Origin, Role, Space, Storage, Thread,
 };
+use crate::tool_loop;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +33,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod apis;
 mod takeover;
 use takeover::{Launched, RunDir};
 
@@ -37,7 +42,7 @@ use takeover::{Launched, RunDir};
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// Known context windows per (provider, url, model).
-type ContextLimits = Arc<Mutex<HashMap<(ProviderKind, String, String), u64>>>;
+type ContextLimits = Arc<Mutex<HashMap<(ProviderKind, String, String), Option<u64>>>>;
 
 /// Application facade used by the HTTP server (and later embedded in Tauri).
 pub struct Hub {
@@ -48,6 +53,8 @@ pub struct Hub {
     settings: RwLock<Settings>,
     net: tokio::sync::watch::Sender<crate::settings::NetSettings>,
     http: reqwest::Client,
+    /// For models at a local address: no proxy and no redirect can take a chat elsewhere.
+    local_http: reqwest::Client,
     /// One entry per running thread (CLI and HTTP providers alike).
     runs: Arc<Mutex<HashMap<String, Arc<RunCtl>>>>,
     /// The next Octo is about to start: no new run starts here.
@@ -66,7 +73,7 @@ pub struct Hub {
     files_root_lock: Mutex<()>,
     /// Ollama vision capability per (url, model), for the process lifetime.
     vision: Mutex<HashMap<(String, String), bool>>,
-    /// OpenRouter context windows per (provider, url, model), for the process lifetime.
+    /// Context windows of API models per (provider, url, model), for the process lifetime.
     context_limits: ContextLimits,
     /// Model lists of the CLI agents that have to be asked (agy), with when they were read.
     cli_models: Mutex<HashMap<ProviderKind, (std::time::Instant, Vec<ModelInfo>)>>,
@@ -83,8 +90,15 @@ struct CachedBreakdown {
 }
 
 /// Trusts the system's certificates; a minimal server may have none, then the built-in ones.
-fn http_client() -> reqwest::Result<reqwest::Client> {
-    let builder = || reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+fn http_client(local: bool) -> reqwest::Result<reqwest::Client> {
+    let builder = || {
+        let b = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+        if local {
+            b.no_proxy().redirect(reqwest::redirect::Policy::none())
+        } else {
+            b
+        }
+    };
     builder().build().or_else(|_| {
         let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
             .iter()
@@ -127,7 +141,9 @@ impl Hub {
             None => PublicFiles::open(&public)?,
         };
         let files = Files::open_with_public(&config.data_dir, public, node_id);
-        let http = http_client().map_err(|_| CoreError::Internal("cannot build http client"))?;
+        let client =
+            |local| http_client(local).map_err(|_| CoreError::Internal("cannot build http client"));
+        let (http, local_http) = (client(false)?, client(true)?);
         Ok(Self {
             config: config.clone(),
             storage,
@@ -136,6 +152,7 @@ impl Hub {
             net: tokio::sync::watch::channel(settings.net()).0,
             settings: RwLock::new(settings),
             http,
+            local_http,
             vision: Mutex::new(HashMap::new()),
             cli_models: Mutex::new(HashMap::new()),
             breakdowns: Mutex::new(HashMap::new()),
@@ -444,11 +461,20 @@ impl Hub {
 
     pub async fn providers(&self) -> Vec<ProviderStatus> {
         let settings = self.settings_snapshot();
-        futures_util::future::join_all(
-            ProviderKind::ALL
-                .map(|k| detect(k, &self.config, &settings, &self.http, &self.registry)),
+        let http = self.http_for(&settings.ollama_url);
+        let mut all = futures_util::future::join_all(
+            ProviderKind::BUILT_IN
+                .map(|k| detect(k, &self.config, &settings, http, &self.registry)),
         )
-        .await
+        .await;
+        all.extend(settings.apis.iter().map(|a| ProviderStatus {
+            kind: ProviderKind::Api,
+            installed: true,
+            version: None,
+            is_local: is_local_url(&a.url),
+            connection: Some(a.as_ref()),
+        }));
+        all
     }
 
     /// Models a provider offers. A CLI's list is kept for a while: asking agy takes seconds.
@@ -475,22 +501,25 @@ impl Hub {
             return Ok(m);
         }
         let s = self.settings_snapshot();
-        match kind {
-            ProviderKind::Ollama => ollama::models(&self.http, &s.ollama_url).await,
-            ProviderKind::OpenRouter => {
-                openrouter::models(
-                    &self.http,
-                    &self.config.openrouter_base,
-                    s.openrouter_api_key.as_deref(),
-                )
-                .await
-            }
-            ProviderKind::Claude | ProviderKind::Antigravity => Ok(vec![]),
+        if kind == ProviderKind::Api {
+            return Err(CoreError::Invalid("which API?"));
         }
+        let at = s.endpoint(kind, None, &self.config.openrouter_base)?;
+        let http = self.http_for(&at.url);
+        if kind == ProviderKind::Ollama {
+            return ollama::models(http, &at.url).await;
+        }
+        openrouter::models(http, &at).await
     }
 
     pub fn list_threads(&self) -> Result<Vec<Thread>, CoreError> {
         Ok(self.storage.list_threads()?)
+    }
+
+    /// Whether the model of a chat may do actions here.
+    pub fn has_tools(&self, id: &str) -> Result<bool, CoreError> {
+        let t = self.storage.get_thread(id)?;
+        Ok(t.is_some_and(|t| !t.tools.is_empty()))
     }
 
     /// Space and provider of a thread, `None` if it does not exist.
@@ -507,6 +536,9 @@ impl Hub {
         model: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<Thread, CoreError> {
+        if provider == ProviderKind::Api {
+            return Err(CoreError::Invalid("which API?"));
+        }
         check_thread(space, provider, &self.settings_snapshot().ollama_url)?;
         let model = model.map(str::trim).filter(|m| !m.is_empty());
         check_model(provider, model, None)?;
@@ -551,6 +583,24 @@ impl Hub {
             return Err(CoreError::NotFound);
         }
         self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
+    }
+
+    /// Changes the modes of actions the chat may use, the named ones only; applies to the next
+    /// call.
+    pub fn set_tools(&self, id: &str, tools: &Tools) -> Result<Thread, CoreError> {
+        tools.check()?;
+        let thread = self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
+        if thread.provider != ProviderKind::Api && !tools.is_empty() {
+            return Err(CoreError::Invalid("this assistant cannot use tools yet"));
+        }
+        self.storage.merge_tools(id, tools)?;
+        self.storage.get_thread(id)?.ok_or(CoreError::NotFound)
+    }
+
+    /// What the model did in this chat, oldest first.
+    pub fn calls(&self, id: &str) -> Result<Vec<Call>, CoreError> {
+        self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
+        Ok(self.storage.list_calls(id)?)
     }
 
     /// Model for the next turns; the conversation goes on in the same session.
@@ -729,33 +779,14 @@ impl Hub {
     ) -> Result<bool, CoreError> {
         let (thread, events) = self.lookup_token(token).ok_or(CoreError::NotFound)?;
         let (p, rx) = self.approvals.request(&thread, tool, input);
-        let run = thread.clone();
-        // if the caller goes away while waiting, forget the request and tell the UIs
-        let mut guard = DropGuard {
-            broker: self.approvals.clone_handle(),
-            thread,
-            id: p.id.clone(),
-            events: events.clone(),
-            armed: true,
-        };
-        let _ = events
-            .send(AgentEvent::Approval {
-                id: p.id.clone(),
-                tool: p.tool,
-                summary: p.summary.clone(),
-                detail: p.detail,
-            })
-            .await;
-        let decision = rx.await.ok();
-        guard.armed = false;
-        let _ = events.send(AgentEvent::ApprovalDone { id: p.id }).await;
+        let summary = p.summary.clone();
         // ended without a decision (Stop, run end): not allowed, but not a deny either
-        let Some(allow) = decision else {
+        let Some(allow) = self.approvals.ask(&thread, (p, rx), &events).await else {
             return Ok(false);
         };
         let word = if allow { "Allowed" } else { "Denied" };
-        let text = format!("\n\n> {word}: {}\n\n", p.summary);
-        self.registry.note(&run, &text);
+        let text = format!("\n\n> {word}: {summary}\n\n");
+        self.registry.note(&thread, &text);
         let _ = events.send(AgentEvent::TextDelta { text }).await;
         Ok(allow)
     }
@@ -952,7 +983,7 @@ impl Hub {
     async fn prompt_with_attachments(
         &self,
         thread: &Thread,
-        settings: &Settings,
+        at: &Endpoint,
         content: &str,
         attachments: &[AttachmentRef],
     ) -> Result<(String, Vec<ImageData>), CoreError> {
@@ -967,7 +998,7 @@ impl Hub {
         let store = self.files.clone();
         let refs = attachments.to_vec();
         let (chat, provider) = (thread.space, thread.provider);
-        let url = settings.ollama_url.clone();
+        let url = at.url.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let mut out = vec![];
             let mut total = 0usize;
@@ -989,7 +1020,7 @@ impl Hub {
                 let reader = ModelReader {
                     space: chat,
                     provider,
-                    ollama_url: &url,
+                    url: &url,
                 };
                 let data = store.read_for_model(&reader, a.space, &a.path)?;
                 out.push((a.path.clone(), a.space, load(&a.path, &data)?));
@@ -1015,7 +1046,7 @@ impl Hub {
             }
         }
         if !images.is_empty() && thread.provider == ProviderKind::Ollama {
-            self.require_vision(settings, thread).await?;
+            self.require_vision(&at.url, thread).await?;
         }
         let mut prompt = build_prompt(content, &files);
         if thread.provider.is_http() {
@@ -1026,12 +1057,12 @@ impl Hub {
     }
 
     /// 415 unless the Ollama model has the `vision` capability (checked once per model).
-    async fn require_vision(&self, settings: &Settings, thread: &Thread) -> Result<(), CoreError> {
+    async fn require_vision(&self, url: &str, thread: &Thread) -> Result<(), CoreError> {
         let model = thread
             .model
             .clone()
             .ok_or(CoreError::Invalid("model is required"))?;
-        let key = (settings.ollama_url.clone(), model.clone());
+        let key = (url.to_string(), model.clone());
         let cached = self
             .vision
             .lock()
@@ -1041,7 +1072,7 @@ impl Hub {
         let ok = match cached {
             Some(v) => v,
             None => {
-                let v = ollama::has_vision(&self.http, &settings.ollama_url, &model).await?;
+                let v = ollama::has_vision(self.http_for(url), url, &model).await?;
                 // only positive answers are cached: a model may be pulled or updated later
                 if v {
                     self.vision
@@ -1063,13 +1094,13 @@ impl Hub {
 
     fn history(
         &self,
-        id: &str,
+        thread: &Thread,
         prompt: String,
         budget: usize,
     ) -> Result<Vec<ChatMessage>, CoreError> {
         let mut h: Vec<ChatMessage> = self
             .storage
-            .list_messages(id)?
+            .list_messages(&thread.id)?
             .into_iter()
             .filter_map(|m| {
                 let role = match m.role {
@@ -1087,6 +1118,10 @@ impl Hub {
             role: "user",
             content: prompt,
         });
+        if thread.provider == ProviderKind::Api {
+            let h = history::budget(history::merge_roles(h), budget);
+            return Ok(history::from_user(h));
+        }
         Ok(history::budget(h, budget))
     }
 
@@ -1104,17 +1139,21 @@ impl Hub {
         }
         let thread = self.storage.get_thread(id)?.ok_or(CoreError::NotFound)?;
         let settings = self.settings_snapshot();
-        check_thread(thread.space, thread.provider, &settings.ollama_url)?;
+        let at = settings.endpoint(
+            thread.provider,
+            thread.connection.as_deref(),
+            &self.config.openrouter_base,
+        )?;
+        check_thread(thread.space, thread.provider, &at.url)?;
         let model = thread.model.clone();
         if thread.provider.is_http() && model.is_none() {
             return Err(CoreError::Invalid("model is required"));
         }
-        let key = settings.openrouter_api_key.clone();
-        if thread.provider == ProviderKind::OpenRouter && key.is_none() {
+        if thread.provider == ProviderKind::OpenRouter && at.key.is_none() {
             return Err(CoreError::Invalid("OpenRouter API key is not configured"));
         }
         let (prompt, images) = self
-            .prompt_with_attachments(&thread, &settings, content, attachments)
+            .prompt_with_attachments(&thread, &at, content, attachments)
             .await?;
 
         self.public_still(&thread)?;
@@ -1145,7 +1184,7 @@ impl Hub {
             &settings,
             &prompt,
             images,
-            key,
+            at,
             model,
             &ctl,
             content,
@@ -1237,7 +1276,7 @@ impl Hub {
         settings: &Settings,
         prompt: &str,
         images: Vec<ImageData>,
-        key: Option<String>,
+        at: Endpoint,
         model: Option<String>,
         ctl: &Arc<RunCtl>,
         content: &str,
@@ -1254,7 +1293,7 @@ impl Hub {
             .map_err(CoreError::from);
         let launched = match launched {
             Ok(()) => {
-                self.launch(thread, plan, key, model, ctl, approval.map(|a| a.1))
+                self.launch(thread, plan, at, model, ctl, approval.map(|a| a.1))
                     .await
             }
             Err(e) => Err(e),
@@ -1285,12 +1324,8 @@ impl Hub {
     ) -> Result<Plan, CoreError> {
         let kind = thread.provider;
         if kind.is_http() {
-            let h = self.history(&thread.id, prompt.to_string(), settings.history_char_budget)?;
-            return Ok(Plan::Http {
-                history: h,
-                images,
-                ollama_url: settings.ollama_url.clone(),
-            });
+            let h = self.history(thread, prompt.to_string(), settings.history_char_budget)?;
+            return Ok(Plan::Http { history: h, images });
         }
         let cwd: PathBuf = thread
             .cwd
@@ -1386,18 +1421,36 @@ impl Hub {
         })
     }
 
+    /// The actions of a run; `None` when the chat has no tools.
+    async fn open_actions(&self, thread: &Thread, url: &str) -> Result<Option<Actions>, CoreError> {
+        if thread.provider != ProviderKind::Api || thread.tools.is_empty() {
+            return Ok(None);
+        }
+        let (files, storage) = (self.files.clone(), self.storage.clone());
+        let broker = self.approvals.clone_handle();
+        let (thread, url) = (thread.clone(), url.to_string());
+        tokio::task::spawn_blocking(move || Actions::open(files, storage, broker, thread, url))
+            .await
+            .map_err(|_| CoreError::Internal("cannot open the modules"))?
+            .map(Some)
+            .map_err(|e| match e {
+                ModuleError::Files(e) => e.into(),
+                e => CoreError::Upstream(e.to_string()),
+            })
+    }
+
     /// Spawns the provider and returns its event source.
     async fn launch(
         &self,
         thread: &Thread,
         plan: Plan,
-        key: Option<String>,
+        at: Endpoint,
         model: Option<String>,
         ctl: &Arc<RunCtl>,
         token: Option<&str>,
     ) -> Result<Launched, CoreError> {
         let kind = thread.provider;
-        let (history, images, ollama_url) = match plan {
+        let (history, images) = match plan {
             Plan::Acp { command, turn } => {
                 return self
                     .launch_cli(thread, command, None, Some(turn), token)
@@ -1408,52 +1461,32 @@ impl Hub {
                     .launch_cli(thread, inv.command, Some(inv.stdin), None, token)
                     .await;
             }
-            Plan::Http {
-                history,
-                images,
-                ollama_url,
-            } => (history, images, ollama_url),
+            Plan::Http { history, images } => (history, images),
         };
+        let actions = self.open_actions(thread, &at.url).await?;
+        let budget = self.settings_snapshot().history_char_budget;
         let (tx, rx) = mpsc::channel(64);
-        let http = self.http.clone();
+        let http = self.http_for(&at.url).clone();
         let ctl = ctl.clone();
         let model = model.unwrap_or_default();
-        let or_base = self.config.openrouter_base.clone();
-        let base = match kind {
-            ProviderKind::OpenRouter => or_base.clone(),
-            _ => ollama_url.clone(),
-        };
         // asked only when the turn reports usage, then cached
         let lookup = context_limit(
             self.context_limits.clone(),
             http.clone(),
             kind,
-            base,
-            key.clone(),
+            at.clone(),
             model.clone(),
         );
         tokio::spawn(async move {
             let (inner_tx, inner_rx) = mpsc::channel(64);
             let run = async move {
-                match kind {
-                    ProviderKind::OpenRouter => {
-                        let key = key.unwrap_or_default();
-                        openrouter::stream_chat(
-                            &http, &or_base, &key, &model, &history, &images, &inner_tx,
-                        )
-                        .await
-                    }
-                    _ => {
-                        ollama::stream_chat(
-                            &http,
-                            &ollama_url,
-                            &model,
-                            &history,
-                            &images,
-                            &inner_tx,
-                        )
-                        .await
-                    }
+                if kind == ProviderKind::Ollama {
+                    ollama::stream_chat(&http, &at.url, &model, &history, &images, &inner_tx).await
+                } else if let Some(a) = &actions {
+                    let body = openrouter::body(&model, &history, &images);
+                    tool_loop::run(&http, &at, body, a, budget, &inner_tx).await
+                } else {
+                    openrouter::stream_chat(&http, &at, &model, &history, &images, &inner_tx).await
                 }
             };
             let forward = with_limit(inner_rx, lookup, &tx);
@@ -1466,39 +1499,47 @@ impl Hub {
     }
 }
 
-/// The context window of an HTTP provider's model. OpenRouter's is cached once
-/// known; Ollama's is the window the model is loaded with, which can change between loads.
+/// The context window of an HTTP provider's model. An API's is cached once known; Ollama's is
+/// the window the model is loaded with, which can change between loads.
 async fn context_limit(
     cache: ContextLimits,
     http: reqwest::Client,
     kind: ProviderKind,
-    base: String,
-    key: Option<String>,
+    at: Endpoint,
     model: String,
 ) -> Option<u64> {
-    if kind != ProviderKind::OpenRouter {
-        return ollama::context_length(&http, &base, &model).await;
+    if kind == ProviderKind::Ollama {
+        return ollama::context_length(&http, &at.url, &model).await;
     }
-    let cache_key = (kind, base, model);
+    let cache_key = (kind, at.url.clone(), model);
     if let Some(n) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&cache_key)
     {
-        return Some(*n);
+        return *n;
     }
-    let (_, base, model) = &cache_key;
-    let found = openrouter::models(&http, base, key.as_deref())
-        .await
-        .ok()?
+    let (_, _, model) = &cache_key;
+    let list = openrouter::models(&http, &at);
+    let found = if kind == ProviderKind::Api {
+        // many report no window or no models at all: the reply waits for that once, and briefly
+        tokio::time::timeout(Duration::from_secs(2), list)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    } else {
+        list.await.ok()?
+    };
+    let found = found
         .into_iter()
         .find(|m| &m.id == model)
-        .and_then(|m| m.context)?;
+        .and_then(|m| m.context);
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(cache_key, found);
-    Some(found)
+    found
 }
 
 /// Forwards events, filling in a usage report's missing limit from `lookup`.
@@ -1558,25 +1599,6 @@ impl Drop for Thaw {
     }
 }
 
-struct DropGuard {
-    broker: ApprovalBroker,
-    thread: String,
-    id: String,
-    events: mpsc::Sender<AgentEvent>,
-    armed: bool,
-}
-
-impl Drop for DropGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.broker.forget(&self.thread, &self.id);
-            let _ = self.events.try_send(AgentEvent::ApprovalDone {
-                id: self.id.clone(),
-            });
-        }
-    }
-}
-
 /// What is cleaned up when a run is over.
 struct RunEnd {
     /// The run's approval secret.
@@ -1619,7 +1641,6 @@ enum Plan {
     Http {
         history: Vec<ChatMessage>,
         images: Vec<ImageData>,
-        ollama_url: String,
     },
 }
 

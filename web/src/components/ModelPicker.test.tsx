@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, within, waitFor } from '@testing-library/react';
+import { act, render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ModelPicker, clearModelCache } from './ModelPicker';
 import { useThreadsStore } from '../stores/threads';
@@ -127,5 +127,13 @@ describe('ModelPicker', () => {
     await userEvent.click(chip());
     expect(option(/Opus/)).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/models'))).toHaveLength(1);
+  });
+
+  it('a picker on screen asks again when the lists are dropped', async () => {
+    render(<ModelPicker thread={thread()} />);
+    await userEvent.click(chip());
+    await waitFor(() => expect(option(/Opus/)).toBeInTheDocument());
+    act(() => clearModelCache());
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/models'))).toHaveLength(2));
   });
 });

@@ -13,7 +13,7 @@ An update, a restart or a crash of Octo does not stop the agents of its chats. U
 `octo-holder` is in the bundle, next to the app. At start the app copies it to `<data dir>/holder/octo-agents-<hash>` and uses the copy: Windows cannot replace a running program, and the files of an AppImage are gone when it is closed. Copies of other versions are removed when they are not in use. A build without `octo-holder` next to it (`cargo tauri dev`) ends its agents with the app; `cargo build -p octo-holder` puts it there.
 
 ## When Octo ends
-- `Hub::hand_over`: lets the agents go on and starts no new runs. Refused while a reply from Ollama or OpenRouter comes, since only this Octo can receive it. `Hub::take_back` undoes it.
+- `Hub::hand_over`: lets the agents go on and starts no new runs. Refused while a reply from Ollama, OpenRouter or another API comes, since only this Octo can receive it. `Hub::take_back` undoes it.
 - `Hub::take_over`: at start, before the API answers. Finds the runs of the last Octo, also those that ended meanwhile.
 - `Hub::end` (Ctrl-C, SIGTERM, the desktop app is closed): stops the agents and stores what they said.
 - Octo killed: the agents go on, the next start takes them over.

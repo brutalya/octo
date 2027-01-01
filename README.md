@@ -1,6 +1,6 @@
 # Octo
 
-AI interaction hub: Claude Code / agy CLI, Ollama, OpenRouter. Private / Public spaces.
+AI interaction hub: Claude Code / agy CLI, Ollama, OpenRouter, any OpenAI-compatible API. Private / Public spaces.
 
 ## Download
 
@@ -21,6 +21,7 @@ Android: copy the APK to the phone, allow installing from unknown sources for yo
 - Rust (rustup): https://rustup.rs
 - Node 22+
 - Optional: Claude Code (`claude`), `agy` CLI, Ollama. The CLIs are found in PATH or `~/.local/bin`; otherwise pass `--claude-bin` / `--agy-bin` to `octo-server`.
+- Optional: OpenAI-compatible APIs (llama.cpp, LM Studio, vLLM, Ollama's `/v1`, cloud ones), added in Settings > Models: name, address, key, model. The model gets the chat and nothing else, plus what is turned on under Tools in the chat: Products, records in the folder `Products` of the chat's space, with Ask, Auto or Off for each action. Private chats may use one only at `localhost` or a local IP address; Octo goes there without a proxy and follows no redirects. What such a server passes on by itself Octo cannot see.
 
 ## Run (dev)
 

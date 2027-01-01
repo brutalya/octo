@@ -741,6 +741,32 @@ async fn private_policy_enforced_on_target() {
     assert_eq!(v.as_array().unwrap().len(), 0);
 }
 
+/// Who may not run agents here must not make a model act here either.
+#[tokio::test]
+async fn a_message_to_a_chat_with_tools_needs_the_agents_permission() {
+    let (a, b, id_b) = paired(None, None).await;
+    let api = json!({"name": "Home", "url": "http://127.0.0.1:1/v1", "model": "qwen3"});
+    let (_, v) = b.json("POST", "/api/settings/apis", Some(api)).await;
+    let new = json!({"provider": "api", "space": "public", "connection": v["apis"][0]["id"]});
+    let (_, t) = b.json("POST", "/api/threads", Some(new)).await;
+    let id = t["id"].as_str().unwrap();
+    let (here, there) = (
+        format!("/api/threads/{id}"),
+        format!("/api/nodes/{id_b}/threads/{id}"),
+    );
+    let tools = json!({"tools": {"products": {"add": "auto"}}});
+    let to = format!("{there}/messages");
+    let send = || a.call("POST", &to, Some(json!({"content": "milk"})));
+
+    let (s, _) = a.json("PATCH", &there, Some(tools.clone())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = b.json("PATCH", &here, Some(tools)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(send().await.status(), StatusCode::FORBIDDEN);
+    allow_agents(&b, &a).await;
+    assert_eq!(send().await.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn forwarding_to_self_is_local_and_not_reforwardable() {
     let (a, _b, _) = paired(None, None).await;

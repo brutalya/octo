@@ -1,24 +1,30 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { create } from 'zustand';
 import { Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { api, currentNodeId } from '../api/client';
 import { useThreadsStore } from '../stores/threads';
 import { useClickOutside } from '../lib/useClickOutside';
+import { isHttp } from '../lib/provider';
 import { useIsPhone } from '../lib/viewport';
 import type { Effort, ModelInfo, ProviderKind, Thread } from '../api/types';
 
 const EFFORT_LABEL: Record<Effort, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' };
 const ALL_EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-const isHttp = (k: ProviderKind) => k === 'ollama' || k === 'openrouter';
 
 /** Model lists per device and provider, for the page's lifetime (asking agy takes seconds). */
 const cache = new Map<string, Promise<ModelInfo[]>>();
-export const clearModelCache = () => cache.clear();
+const useCacheVersion = create(() => 0);
+/** Also makes the pickers on screen ask again. */
+export const clearModelCache = () => {
+  cache.clear();
+  useCacheVersion.setState((n) => n + 1, true);
+};
 
-function loadModels(kind: ProviderKind): Promise<ModelInfo[]> {
-  const key = `${currentNodeId() ?? ''}:${kind}`;
+function loadModels(kind: ProviderKind, connection?: string): Promise<ModelInfo[]> {
+  const key = `${currentNodeId() ?? ''}:${kind}:${connection ?? ''}`;
   let p = cache.get(key);
   if (!p) {
-    p = api.models(kind).catch(() => {
+    p = api.models(kind, connection).catch(() => {
       cache.delete(key);
       return [];
     });
@@ -51,6 +57,7 @@ function rowsFor(thread: Thread, models: ModelInfo[]): Row[] {
 export function ModelPicker({ thread }: { thread: Thread }) {
   const setModel = useThreadsStore((s) => s.setModel);
   const phone = useIsPhone();
+  const version = useCacheVersion();
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [open, setOpen] = useState(false);
   /** The row whose efforts are shown (undefined: none). */
@@ -59,11 +66,11 @@ export function ModelPicker({ thread }: { thread: Thread }) {
 
   useEffect(() => {
     let live = true;
-    void loadModels(thread.provider).then((m) => live && setModels(m));
+    void loadModels(thread.provider, thread.connection).then((m) => live && setModels(m));
     return () => {
       live = false;
     };
-  }, [thread.provider]);
+  }, [thread.provider, thread.connection, version]);
 
   const close = useCallback(() => {
     setOpen(false);

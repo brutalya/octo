@@ -1,8 +1,9 @@
 import { readAgentEvents, readTerminalEvents, type TerminalEvent } from './sse';
 import type {
+  ApiInput,
   ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
-  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
+  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread, Tools,
   NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, RelayAnswer, ServerLook, ServerRelayLook,
   ConnectOver, LanView,
   PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen, UpdateView,
@@ -172,13 +173,20 @@ export const api = {
   deleteThreadOn: async (nodeId: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(nodeId), `/threads/${id}`, { method: 'DELETE' });
   },
-  createThread: async (provider: ProviderKind, space: Space, approval: Approval, model?: string): Promise<Thread> =>
-    (await request('/threads', jsonInit('POST', { provider, space, approval, model }))).json(),
+  createThread: async (provider: ProviderKind, space: Space, approval: Approval, model?: string, connection?: string): Promise<Thread> =>
+    (await request('/threads', jsonInit('POST', { provider, space, approval, model, connection }))).json(),
   importSessions: async (kind: ProviderKind, q: string): Promise<SessionSummary[]> =>
     (await request(`/import/${kind}/sessions?q=${encodeURIComponent(q)}`)).json(),
   importSession: async (kind: ProviderKind, externalId: string): Promise<Thread> =>
     (await request(`/import/${kind}`, jsonInit('POST', { external_id: externalId }))).json(),
-  models: async (kind: ProviderKind): Promise<ModelInfo[]> => (await request(`/providers/${kind}/models`)).json(),
+  /** `connection`: which API, for the provider `api`. */
+  models: async (kind: ProviderKind, connection?: string | null): Promise<ModelInfo[]> =>
+    (await request(`/providers/${kind}/models${connection ? `?connection=${connection}` : ''}`)).json(),
+  // like all settings: of this device, also while another one is open
+  saveApi: async (a: ApiInput): Promise<SettingsView> => (await request('/settings/apis', jsonInit('POST', a), true)).json(),
+  removeApi: async (id: string): Promise<SettingsView> => (await request(`/settings/apis/${id}`, { method: 'DELETE' }, true)).json(),
+  /** The models at an address, saved or not. */
+  checkApi: async (a: ApiInput): Promise<ModelInfo[]> => (await request('/settings/apis/check', jsonInit('POST', a), true)).json(),
   settings: async (): Promise<SettingsView> => {
     const t = withTimeout(SETTINGS_TIMEOUT_MS);
     try {
@@ -499,6 +507,8 @@ export const api = {
   },
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { approval }))).json(),
+  setTools: async (id: string, tools: Tools): Promise<Thread> =>
+    (await request(`/threads/${id}`, jsonInit('PATCH', { tools }))).json(),
   /** null model: the CLI's own default. */
   setModel: async (id: string, model: string | null, effort: Effort | null): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { model, effort }))).json(),

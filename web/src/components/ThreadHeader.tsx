@@ -29,20 +29,23 @@ export function ThreadHeader({ thread }: { thread: Thread }) {
         {isPrivate ? <Lock size={12} /> : <Globe size={12} />}
         {isPrivate ? 'Private' : 'Public'}
       </span>
-      <div role="group" aria-label="Tool approval" className="flex rounded-lg border border-slate-200 bg-slate-100/50 p-0.5">
-        {MODES.map((m) => (
-          <button
-            key={m.value}
-            aria-pressed={thread.approval === m.value}
-            onClick={() => thread.approval !== m.value && void setApproval(thread.id, m.value)}
-            className={`h-7 rounded-md px-2.5 text-xs ${
-              thread.approval === m.value ? 'bg-slate-200 text-slate-800' : 'text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            {m.label}
-          </button>
-        ))}
-      </div>
+      {/* a chat on an API sets each action on its own, in Tools */}
+      {thread.provider !== 'api' && (
+        <div role="group" aria-label="Tool approval" className="flex rounded-lg border border-slate-200 bg-slate-100/50 p-0.5">
+          {MODES.map((m) => (
+            <button
+              key={m.value}
+              aria-pressed={thread.approval === m.value}
+              onClick={() => thread.approval !== m.value && void setApproval(thread.id, m.value)}
+              className={`h-7 rounded-md px-2.5 text-xs ${
+                thread.approval === m.value ? 'bg-slate-200 text-slate-800' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      )}
     </header>
   );
 }

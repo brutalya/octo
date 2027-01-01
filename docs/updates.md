@@ -5,7 +5,7 @@ Settings > Updates, on Windows and Linux builds of a release. The word "Update" 
 ## Steps
 1. Check: at start and every 6 hours (5 minutes after a check that failed), or by hand. Reads `latest.json` of the latest GitHub release of the repository that built the app. Nothing is downloaded before the user starts the update.
 2. Download, with a check of the signature. Can be cancelled.
-3. Wait, only while a reply from Ollama or OpenRouter comes (no other Octo could receive it) or a node or relay is being set up on a server. Can be cancelled. Open terminals of servers are not waited for: the question before the update names them.
+3. Wait, only while a reply from Ollama, OpenRouter or another API comes (no other Octo could receive it) or a node or relay is being set up on a server. Can be cancelled. Open terminals of servers are not waited for: the question before the update names them.
 4. The agents at work are handed over (`Hub::hand_over`, see `holder.md`), the update is installed and Octo opens again. If the installation fails, the running Octo takes the agents back and says why. If Octo is closed before the installation is done (the .deb asks for a password), the agents end with it.
 
 | Copy | How it is installed |

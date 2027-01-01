@@ -1,3 +1,4 @@
+use crate::apis::{ApiConnection, ApiView};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,8 @@ pub const DEFAULT_HISTORY_BUDGET: usize = 24_000;
 pub struct Settings {
     pub ollama_url: String,
     pub openrouter_api_key: Option<String>,
+    /// Changed only through [`crate::Hub::save_api`] and [`crate::Hub::remove_api`].
+    pub apis: Vec<ApiConnection>,
     pub history_char_budget: usize,
     pub relay_url: Option<String>,
     pub node_name: Option<String>,
@@ -36,6 +39,7 @@ impl Default for Settings {
         Self {
             ollama_url: DEFAULT_OLLAMA_URL.into(),
             openrouter_api_key: None,
+            apis: Vec::new(),
             history_char_budget: DEFAULT_HISTORY_BUDGET,
             relay_url: None,
             node_name: None,
@@ -50,7 +54,7 @@ impl Default for Settings {
     }
 }
 
-/// The key is redacted so it can never end up in logs.
+/// Keys are redacted so they can never end up in logs.
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
@@ -59,6 +63,7 @@ impl std::fmt::Debug for Settings {
                 "openrouter_api_key",
                 &self.openrouter_api_key.as_ref().map(|_| "<set>"),
             )
+            .field("apis", &self.apis.len())
             .field("history_char_budget", &self.history_char_budget)
             .field("relay_url", &self.relay_url)
             .field("node_name", &self.node_name)
@@ -79,6 +84,7 @@ impl std::fmt::Debug for Settings {
 pub struct SettingsView {
     pub ollama_url: String,
     pub openrouter_api_key: Option<String>,
+    pub apis: Vec<ApiView>,
     #[ts(type = "number")]
     pub history_char_budget: usize,
     pub relay_url: Option<String>,
@@ -153,7 +159,7 @@ pub enum SettingsError {
 }
 
 /// A parseable URL with one of `schemes`, a host and no credentials.
-fn valid_url(u: &str, schemes: &[&str]) -> bool {
+pub(crate) fn valid_url(u: &str, schemes: &[&str]) -> bool {
     url::Url::parse(u).is_ok_and(|p| {
         schemes.contains(&p.scheme())
             && p.host().is_some()
@@ -227,6 +233,7 @@ impl Settings {
         SettingsView {
             ollama_url: self.ollama_url.clone(),
             openrouter_api_key: self.openrouter_api_key.as_deref().map(mask_key),
+            apis: self.apis.iter().map(ApiConnection::view).collect(),
             history_char_budget: self.history_char_budget,
             relay_url: self.relay_url.clone(),
             node_name: self.node_name.clone(),
