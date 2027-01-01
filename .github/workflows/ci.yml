@@ -84,7 +84,7 @@ jobs:
           cargo test -p octo-server --test ssh_node -- --ignored --nocapture --exact a_relay_on_a_real_server
 
   # Windows: tests only (fmt/clippy are platform-independent and run on Linux). The desktop
-  # crate is compiled for Windows by release.yml.
+  # crate is only checked, with an updater key so that all of it is compiled.
   rust-windows:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -97,6 +97,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --exclude octo-desktop --no-fail-fast
+      - run: mkdir -p web/dist
+        shell: bash
+      - run: cargo check -p octo-desktop --all-targets
+        env:
+          OCTO_UPDATER_PUBKEY: ${{ vars.OCTO_UPDATER_PUBKEY }}
 
   web:
     needs: changes

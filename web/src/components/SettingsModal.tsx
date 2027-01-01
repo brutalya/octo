@@ -5,11 +5,13 @@ import { Apis } from './Apis';
 import { clearModelCache } from './ModelPicker';
 import { Network } from './Network';
 import { Files } from './Files';
+import { Updates } from './Updates';
 import { errMsg } from '../lib/format';
 import type { UIEvent } from 'react';
 import type { ProviderKind, SettingsView, SettingsPatch } from '../api/types';
 import { useThreadsStore } from '../stores/threads';
 import { useBack } from '../lib/back';
+import { useUpdateStore } from '../stores/update';
 
 type Result = { ok: true; count: number } | { ok: false; error: string };
 
@@ -67,6 +69,7 @@ const SECTIONS = [
   { id: 'settings-network', label: 'Network' },
   { id: 'settings-files', label: 'Files' },
 ];
+const UPDATES = { id: 'settings-updates', label: 'Updates' };
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   useBack(true, onClose);
@@ -75,6 +78,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [key, setKey] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState(SECTIONS[0].id);
+  const updates = useUpdateStore((s) => s.view !== null);
+  const sections = updates ? [...SECTIONS, UPDATES] : SECTIONS;
   const loaded = useRef(false);
   const inflight = useRef(0);
 
@@ -106,12 +111,15 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   }, [load, retry]);
 
   const onScroll = (e: UIEvent<HTMLDivElement>) => {
-    const top = e.currentTarget.getBoundingClientRect().top;
+    const box = e.currentTarget;
+    const top = box.getBoundingClientRect().top;
     let cur = SECTIONS[0].id;
-    for (const x of SECTIONS) {
+    for (const x of sections) {
       const el = document.getElementById(x.id);
       if (el && el.getBoundingClientRect().top - top <= 80) cur = x.id;
     }
+    // The last section may be too short to come to the top.
+    if (box.scrollTop > 0 && box.scrollTop + box.clientHeight >= box.scrollHeight - 2) cur = sections[sections.length - 1].id;
     setActive(cur);
   };
 
@@ -159,7 +167,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <span className="max-md:hidden">Back to chats</span>
         </button>
         <span className="px-2 pb-2 text-lg font-semibold max-md:hidden">Settings</span>
-        {SECTIONS.map((x) => (
+        {sections.map((x) => (
           <a
             key={x.id}
             href={`#${x.id}`}
@@ -224,6 +232,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           </section>
           <Network />
           <Files />
+          {updates && <Updates />}
         </div>
       </div>
     </div>

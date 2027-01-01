@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within, act, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useUpdateStore } from '../stores/update';
 import { Sidebar } from './Sidebar';
 import { useThreadsStore } from '../stores/threads';
 import { useNodesStore } from '../stores/nodes';
@@ -109,6 +110,19 @@ describe('Sidebar on one device', () => {
     expect(useThreadsStore.getState().menuOpen).toBe(true);
   });
 
+
+  it('tells of a new version next to Settings', async () => {
+    const view = (state: 'current' | 'available') => ({
+      version: '1.0.0', agents: 0, terminals: 0,
+      update: state === 'current' ? { state } : { state, next: '9.9.9', page: '', can_install: true },
+    });
+    render(<Sidebar />);
+    act(() => useUpdateStore.setState({ view: view('current') }));
+    expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+    act(() => useUpdateStore.setState({ view: view('available') }));
+    expect(screen.getByRole('button', { name: 'Settings Update' })).toBeInTheDocument();
+    act(() => useUpdateStore.setState({ view: null }));
+  });
 
   it('a close button is shown only when the sidebar is a drawer', async () => {
     const onClose = vi.fn();

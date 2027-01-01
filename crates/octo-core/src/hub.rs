@@ -59,6 +59,8 @@ pub struct Hub {
     runs: Arc<Mutex<HashMap<String, Arc<RunCtl>>>>,
     /// The next Octo is about to start: no new run starts here.
     leaving: AtomicBool,
+    /// Runs handed over to it and what they had said: they still count as running here.
+    left: Mutex<HashMap<String, takeover::Left>>,
     approvals: ApprovalBroker,
     /// Approval endpoint secrets of runs that use it: token -> (thread, event injector).
     run_tokens: Arc<Mutex<HashMap<String, RunApproval>>>,
@@ -159,6 +161,7 @@ impl Hub {
             approvals: ApprovalBroker::new(config.approval_timeout),
             run_tokens: Arc::default(),
             leaving: AtomicBool::new(false),
+            left: Mutex::default(),
             runs: Arc::default(),
             import_lock: Mutex::new(()),
             files_move: Mutex::new(MoveStatus::default()),
@@ -906,7 +909,10 @@ impl Hub {
 
     /// What the thread's running agent has replied so far; `None` when none runs.
     pub fn reply_so_far(&self, id: &str) -> Option<String> {
-        self.run_ctl(id).map(|c| c.reply())
+        self.run_ctl(id).map(|c| c.reply()).or_else(|| {
+            let left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+            left.get(id).map(|l| l.reply.clone())
+        })
     }
 
     pub fn is_running(&self, id: &str) -> bool {
@@ -914,12 +920,25 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(id)
+            || self
+                .left
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(id)
     }
 
     /// Asks the thread's run to end and does not wait for it.
     pub fn cancel(&self, id: &str) {
         if let Some(ctl) = self.run_ctl(id) {
             ctl.cancel();
+        }
+        if let Some(l) = self
+            .left
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+        {
+            l.stopped = true;
         }
         self.approvals.cancel_thread(id);
         self.registry.cancel(id);

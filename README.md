@@ -61,7 +61,7 @@ Multi-device checks (pairing, presence, access, files, UI on reload) follow `doc
 
 Bump the version in `crates/octo-desktop/tauri.conf.json` and `crates/octo-desktop/Cargo.toml` in a pull request. When it is merged, `release.yml` tags `v<version>` and publishes a release with the Windows, Linux and Android builds and the headless `octo-server` for Linux. Merges without a version change publish nothing.
 
-Updater signing key (one time; releases do not use it yet, as the app does not check for updates):
+The desktop app updates itself from the latest release (see `docs/updates.md`). Updater signing key (one time; without it releases build without updater artifacts and the app does not look for updates). Installed apps accept only updates signed with the key they were built with, so never lose or replace it:
 
 ```
 cargo tauri signer generate -w ~/.tauri/octo.key
@@ -71,7 +71,7 @@ Add the private key as repo secret `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNI
 
 ## Desktop (build locally)
 
-Tauri v2 app (`crates/octo-desktop`): embeds the server on a random loopback port with a per-launch token; no sidecar.
+Tauri v2 app (`crates/octo-desktop`): embeds the server on a random loopback port with a per-launch token. A bundle also contains `octo-holder`, which keeps the agents at work while the app is updated (`docs/holder.md`).
 
 Linux also needs `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential pkg-config`:
 
@@ -80,7 +80,7 @@ cargo install tauri-cli --version "^2" --locked
 (cd web && npm ci && npm run build)   # the app embeds web/dist; rebuild after web changes
 cd crates/octo-desktop
 cargo tauri dev      # opens the window
-cargo tauri build    # installer in target/release/bundle
+./bundle-holder.sh && cargo tauri build --config bundle.conf.json    # installer in target/release/bundle
 ```
 
 ## Android (build)

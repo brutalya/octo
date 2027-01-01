@@ -187,7 +187,7 @@ Devices on the same local network connect to each other over TCP and use the rel
 | | #189 | Web port tabs |
 | 3. Node over SSH | #191 | Install, update, remove the node; headless release binaries |
 | 3. Relay over SSH | #220 | Install, update, remove a relay: Docker or a service |
-| | #114 | Desktop app updater (same "Update to x.y.z" pattern) |
+| | #114 | Updates of the desktop app (`updates.md`) and of headless devices |
 | 4. Same Wi-Fi | #192 | QR code; direct connection on the local network, relay elsewhere |
 
 Prerequisite for correct device lists: #150. Each SSH, pairing or install change goes through `/security-review`.

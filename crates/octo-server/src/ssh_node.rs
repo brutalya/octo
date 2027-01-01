@@ -345,6 +345,14 @@ impl Default for Runs {
     }
 }
 
+impl Runs {
+    /// Something is being done on a server right now.
+    fn at_work(&self) -> bool {
+        let all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        all.values().any(|(run, _)| run.progress().end.is_none())
+    }
+}
+
 impl Drop for Runs {
     fn drop(&mut self) {
         for (_, task) in self.all.lock().unwrap_or_else(|e| e.into_inner()).values() {
@@ -363,8 +371,15 @@ struct Ctx {
     pairing: Arc<tokio::sync::Mutex<()>>,
 }
 
-pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Router {
-    Router::new()
+/// The routes, and whether something is being done on a server right now.
+pub(crate) fn routes(
+    hub: Arc<Hub>,
+    node: Arc<Node>,
+    ssh: Arc<SshPorts>,
+) -> (Router, impl Fn() -> bool + Send + Sync + 'static) {
+    let runs = Arc::<Runs>::default();
+    let at_work = runs.clone();
+    let routes = Router::new()
         .route("/ssh/hosts/{id}/node", post(look))
         .route("/ssh/hosts/{id}/node/run", post(start).get(progress))
         .route("/ssh/hosts/{id}/node/run/cancel", post(cancel))
@@ -378,9 +393,10 @@ pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Rout
             hub,
             node,
             ssh,
-            runs: Arc::default(),
+            runs,
             pairing: Arc::default(),
-        })
+        });
+    (routes, move || at_work.at_work())
 }
 
 #[derive(Deserialize, Default)]

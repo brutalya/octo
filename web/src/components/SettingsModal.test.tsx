@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, within, fireEvent } from '@testing-library/react';
+import { act, render, screen, within, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { SettingsModal } from './SettingsModal';
+import { useUpdateStore } from '../stores/update';
 
 const settings = { ollama_url: 'http://127.0.0.1:11434', openrouter_api_key: 'sk-...abcd', history_char_budget: 24000, node_name: 'Home', suggested_name: 'devbox' };
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
@@ -208,5 +209,22 @@ describe('SettingsModal load states', () => {
     fireEvent.scroll(body);
     expect(models).toHaveAttribute('aria-current', 'true');
     expect(network).not.toHaveAttribute('aria-current');
+  });
+
+  it('has Updates only when this Octo updates itself; at the bottom the last section is the active one', async () => {
+    useUpdateStore.setState({ view: null });
+    const { rerender } = render(<SettingsModal onClose={() => {}} />);
+    const nav = await screen.findByRole('navigation', { name: 'Settings sections' });
+    expect(within(nav).queryByRole('link', { name: 'Updates' })).toBeNull();
+    act(() => useUpdateStore.setState({ view: { version: '1.0.0', agents: 0, terminals: 0, update: { state: 'current' } } }));
+    rerender(<SettingsModal onClose={() => {}} />);
+    const link = within(nav).getByRole('link', { name: 'Updates' });
+    expect(screen.getByRole('heading', { name: 'Octo 1.0.0' })).toBeInTheDocument();
+    const body = screen.getByTestId('settings-body');
+    Object.defineProperties(body, { scrollHeight: { value: 1500 }, clientHeight: { value: 500 } });
+    body.scrollTop = 1000;
+    fireEvent.scroll(body);
+    expect(link).toHaveAttribute('aria-current', 'true');
+    act(() => useUpdateStore.setState({ view: null }));
   });
 });
