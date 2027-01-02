@@ -1,5 +1,6 @@
 //! `/api/ssh/hosts/{id}/node*`: the Octo node on a server of this device: what is there, and
-//! installing, updating, adding to the network and removing it over SSH.
+//! installing, updating, adding to the network and removing it over SSH. `relay*`: the same for
+//! a relay.
 //!
 //! Local only: another device could otherwise bring a server of its own into this network and
 //! give it Private access.
@@ -13,6 +14,7 @@ use axum::{Json, Router};
 use octo_core::nodes::{PairingStage, PrivateLevel};
 use octo_core::{CoreError, Hub};
 use octo_ssh::install::{self, InstallError, Look, Program, Server, Talk};
+use octo_ssh::relay::{self, Found, Front, RelayLook, Way};
 use octo_ssh::{CheckResult, Secret};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -108,6 +110,22 @@ enum Action {
     },
     /// Out of the network and off the server; its data stays there.
     Uninstall,
+    RelayInstall {
+        /// Where devices reach it, over HTTPS.
+        domain: String,
+        /// In Docker, not as a service.
+        docker: bool,
+        /// Octo sets up HTTPS too.
+        #[serde(default)]
+        https: bool,
+        #[serde(default)]
+        linger: bool,
+    },
+    RelayUpdate,
+    /// Also starts a stopped one.
+    RelayRestart,
+    /// With its key.
+    RelayRemove,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -129,6 +147,18 @@ impl Action {
             Action::Restart => &[Service],
             Action::Add { .. } | Action::Move { .. } => &[Network],
             Action::Uninstall => &[Service, Network],
+            Action::RelayInstall { .. } | Action::RelayUpdate => &[Check, Download, Service],
+            Action::RelayRestart | Action::RelayRemove => &[Service],
+        }
+    }
+
+    fn relay(&self) -> Option<RelayRun> {
+        match self {
+            Action::RelayInstall { .. } => Some(RelayRun::Install),
+            Action::RelayUpdate => Some(RelayRun::Update),
+            Action::RelayRestart => Some(RelayRun::Restart),
+            Action::RelayRemove => Some(RelayRun::Remove),
+            _ => None,
         }
     }
 
@@ -157,10 +187,23 @@ enum RunEnd {
     },
 }
 
+/// What a run does with the relay there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+enum RelayRun {
+    Install,
+    Update,
+    Restart,
+    Remove,
+}
+
 /// A run on a server, as far as it is.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
 struct NodeRun {
+    /// None: it is about the node.
+    relay: Option<RelayRun>,
     steps: Vec<NodeStep>,
     /// The step it is at, or ended at.
     at: usize,
@@ -180,31 +223,33 @@ struct Progress {
     dropped: usize,
     /// Something may have been changed on the server.
     begun: bool,
+    /// The node is out of the network it was in, which cannot be taken back.
+    left: bool,
     /// Past the point where it can be taken back.
     committed: bool,
     end: Option<RunEnd>,
 }
 
 struct Run {
+    relay: Option<RelayRun>,
     /// Its name on the server, `device:program:number`.
     by: String,
-    /// The last run before it that may have changed something on this server.
-    prev: Option<String>,
     progress: Mutex<Progress>,
     cancel: watch::Sender<bool>,
 }
 
 impl Run {
-    fn new(steps: &[NodeStep], by: String, prev: Option<String>) -> Self {
+    fn new(action: &Action, by: String) -> Self {
         Self {
+            relay: action.relay(),
             by,
-            prev,
             progress: Mutex::new(Progress {
-                steps: steps.to_vec(),
+                steps: action.steps().to_vec(),
                 at: 0,
                 log: Vec::new(),
                 dropped: 0,
                 begun: false,
+                left: false,
                 committed: false,
                 end: None,
             }),
@@ -253,6 +298,7 @@ impl Run {
         let p = self.progress();
         let skip = from.saturating_sub(p.dropped).min(p.log.len());
         NodeRun {
+            relay: self.relay,
             steps: p.steps.clone(),
             at: p.at,
             log: p.log[skip..].to_vec(),
@@ -279,9 +325,13 @@ fn failed(why: impl std::fmt::Display) -> Stop {
     Stop::Failed(why.to_string())
 }
 
+/// The last run on a server that may have changed something there, for its node and its relay.
+type Begun = Arc<Mutex<HashMap<(String, bool), String>>>;
+
 struct Runs {
     /// Of this start of the program.
     instance: String,
+    begun: Begun,
     all: Mutex<HashMap<String, (Arc<Run>, AbortHandle)>>,
 }
 
@@ -289,8 +339,17 @@ impl Default for Runs {
     fn default() -> Self {
         Self {
             instance: format!("{:016x}", rand::random::<u64>()),
+            begun: Arc::default(),
             all: Mutex::default(),
         }
+    }
+}
+
+impl Runs {
+    /// Something is being done on a server right now.
+    fn at_work(&self) -> bool {
+        let all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        all.values().any(|(run, _)| run.progress().end.is_none())
     }
 }
 
@@ -308,21 +367,36 @@ struct Ctx {
     node: Arc<Node>,
     ssh: Arc<SshPorts>,
     runs: Arc<Runs>,
+    /// One run at a time adds its device.
+    pairing: Arc<tokio::sync::Mutex<()>>,
 }
 
-pub(crate) fn routes(hub: Arc<Hub>, node: Arc<Node>, ssh: Arc<SshPorts>) -> Router {
-    Router::new()
+/// The routes, and whether something is being done on a server right now.
+pub(crate) fn routes(
+    hub: Arc<Hub>,
+    node: Arc<Node>,
+    ssh: Arc<SshPorts>,
+) -> (Router, impl Fn() -> bool + Send + Sync + 'static) {
+    let runs = Arc::<Runs>::default();
+    let at_work = runs.clone();
+    let routes = Router::new()
         .route("/ssh/hosts/{id}/node", post(look))
         .route("/ssh/hosts/{id}/node/run", post(start).get(progress))
         .route("/ssh/hosts/{id}/node/run/cancel", post(cancel))
         .route("/ssh/hosts/{id}/node/log", post(log))
         .route("/ssh/hosts/{id}/node/page", post(page))
+        .route("/ssh/hosts/{id}/relay", post(look_relay))
+        .route("/ssh/hosts/{id}/relay/log", post(relay_log))
+        .route("/ssh/hosts/{id}/relay/code", post(relay_code))
+        .route("/ssh/hosts/{id}/relay/check", post(relay_check))
         .with_state(Ctx {
             hub,
             node,
             ssh,
-            runs: Arc::default(),
-        })
+            runs,
+            pairing: Arc::default(),
+        });
+    (routes, move || at_work.at_work())
 }
 
 #[derive(Deserialize, Default)]
@@ -463,6 +537,11 @@ async fn start(
     Json(b): Json<StartBody>,
 ) -> ApiResult<Json<NodeRunStart>> {
     let mut action = b.action;
+    if let Action::RelayInstall { domain, .. } = &action
+        && relay::address(domain).is_none()
+    {
+        return Err(CoreError::Invalid(BAD_DOMAIN).into());
+    }
     if let Action::Install { name, .. } | Action::Add { name, .. } | Action::Move { name, .. } =
         &mut action
     {
@@ -478,6 +557,14 @@ async fn start(
             return Err(crate::NodeError::Guest.into());
         }
     }
+    // Refused at the end, it would leave a device in the network that is gone from its server.
+    if matches!(action, Action::Uninstall)
+        && c.node.network().guest
+        && let Some(d) = c.linked(&id).await?
+        && c.member(&d).await
+    {
+        return Err(crate::NodeError::Guest.into());
+    }
     let server = match c.connect(&id, b.secret.clone()).await? {
         Ok(s) => s,
         Err(check) => return Ok(Json(NodeRunStart::Failed { check })),
@@ -489,20 +576,13 @@ async fn start(
     {
         return Err(CoreError::Conflict("Octo is already at work on this server").into());
     }
-    let prev = all.get(&id).and_then(|(r, _)| {
-        // One that changed nothing does not hide what the one before it left.
-        match r.progress().begun {
-            true => Some(r.by.clone()),
-            false => r.prev.clone(),
-        }
-    });
     let by = format!(
         "{}:{}:{:08x}",
         c.node.node_id(),
         c.runs.instance,
         rand::random::<u32>()
     );
-    let run = Arc::new(Run::new(action.steps(), by, prev));
+    let run = Arc::new(Run::new(&action, by));
     // `runs` is not held by its own task: it would never be dropped.
     let work = Work {
         c: Ctx {
@@ -512,6 +592,13 @@ async fn start(
         run: run.clone(),
         host: id.clone(),
         secret: b.secret,
+        relay: action.relay().is_some(),
+        begun: c.runs.begun.clone(),
+    };
+    let server = if work.relay {
+        server.of_relay()
+    } else {
+        server
     };
     let task = tokio::spawn(work.go(server, action)).abort_handle();
     let view = run.view(0);
@@ -608,6 +695,210 @@ async fn page(
     })
 }
 
+const BAD_DOMAIN: &str = "the address must be a domain, like relay.example.com";
+
+/// The relay on a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+enum ServerRelay {
+    /// Not installed, and the ways it can be.
+    None {
+        version: String,
+        docker: bool,
+        /// Octo can set up HTTPS too: nothing holds its ports.
+        https: bool,
+        /// A proxy in Docker that is there already.
+        proxy: Option<RelayProxy>,
+        /// As a service; true: the user's services must be allowed to run without a session.
+        service: Option<bool>,
+    },
+    Impossible {
+        why: String,
+    },
+    Ours {
+        version: Option<String>,
+        update: Option<String>,
+        domain: String,
+        running: bool,
+        /// This device's network uses it.
+        used: bool,
+        /// A proxy in Docker that is there now.
+        proxy: Option<RelayProxy>,
+        /// The Docker network the relay is in, where it is `octo-relay`; none: it listens on
+        /// the server's loopback, or Octo set up HTTPS.
+        network: Option<String>,
+        docker: bool,
+        /// Octo set up HTTPS too.
+        https: bool,
+    },
+    /// Set up by hand: Octo does not change it.
+    ByHand {
+        version: Option<String>,
+        update: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+struct RelayProxy {
+    name: String,
+    /// The Docker network it is in, with names; a relay installed now joins it.
+    network: Option<String>,
+}
+
+#[derive(Serialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+enum ServerRelayLook {
+    Ok { relay: ServerRelay },
+    Failed { check: CheckResult },
+}
+
+impl Ctx {
+    fn describe_relay(&self, f: &RelayLook) -> ServerRelay {
+        let proxy = f.proxy.as_ref().map(|p| RelayProxy {
+            name: p.name.clone(),
+            network: p.network.clone(),
+        });
+        match &f.found {
+            Found::None => match relay::ways(f) {
+                Ok(w) => ServerRelay::None {
+                    version: crate::version().into(),
+                    docker: w.docker,
+                    https: w.https,
+                    proxy,
+                    service: w.service,
+                },
+                Err(why) => ServerRelay::Impossible { why: why.into() },
+            },
+            Found::Ours {
+                way,
+                version,
+                domain,
+                running,
+            } => ServerRelay::Ours {
+                version: version.clone(),
+                update: self.update(version.as_deref()),
+                used: self.node.network().relay_host.as_ref() == Some(domain),
+                domain: domain.clone(),
+                running: *running,
+                proxy,
+                network: f.network.clone(),
+                docker: *way == Way::Docker,
+                https: f.caddy,
+            },
+            Found::ByHand { version } => ServerRelay::ByHand {
+                version: version.clone(),
+                update: version.as_deref().and_then(|v| self.update(Some(v))),
+            },
+        }
+    }
+}
+
+async fn look_relay(
+    State(c): State<Ctx>,
+    Path(id): Path<String>,
+    body: Option<Json<Body>>,
+) -> ApiResult<Json<ServerRelayLook>> {
+    let server = match c.connect(&id, body.and_then(|Json(b)| b.secret)).await? {
+        Ok(s) => s.of_relay(),
+        Err(check) => return Ok(Json(ServerRelayLook::Failed { check })),
+    };
+    let relay = match server.look_relay(c.hub.config().relay_port).await {
+        Ok(f) => c.describe_relay(&f),
+        Err(InstallError::Failed(why)) => ServerRelay::Impossible { why },
+        Err(e) => {
+            let error = e.to_string();
+            let check = CheckResult::Unreachable { error };
+            return Ok(Json(ServerRelayLook::Failed { check }));
+        }
+    };
+    Ok(Json(ServerRelayLook::Ok { relay }))
+}
+
+/// The answer to a question about an installed relay.
+#[derive(Serialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+enum RelayAnswer {
+    Log {
+        lines: Vec<String>,
+    },
+    /// What a device needs to use it, key included.
+    Code {
+        code: String,
+    },
+    /// Whether this device reaches it at its address.
+    Checked {
+        answers: bool,
+        error: Option<String>,
+    },
+    Refused {
+        why: String,
+    },
+    Failed {
+        check: CheckResult,
+    },
+}
+
+impl From<InstallError> for RelayAnswer {
+    fn from(e: InstallError) -> Self {
+        let why = e.to_string();
+        RelayAnswer::Refused { why }
+    }
+}
+
+async fn relay_log(
+    State(c): State<Ctx>,
+    Path(id): Path<String>,
+    body: Option<Json<Body>>,
+) -> ApiResult<Json<RelayAnswer>> {
+    let server = match c.connect(&id, body.and_then(|Json(b)| b.secret)).await? {
+        Ok(s) => s.of_relay(),
+        Err(check) => return Ok(Json(RelayAnswer::Failed { check })),
+    };
+    let lines = server.log_relay().await;
+    Ok(Json(lines.map_or_else(Into::into, |lines| {
+        RelayAnswer::Log { lines }
+    })))
+}
+
+async fn relay_code(
+    State(c): State<Ctx>,
+    Path(id): Path<String>,
+    body: Option<Json<Body>>,
+) -> ApiResult<Json<RelayAnswer>> {
+    let server = match c.connect(&id, body.and_then(|Json(b)| b.secret)).await? {
+        Ok(s) => s.of_relay(),
+        Err(check) => return Ok(Json(RelayAnswer::Failed { check })),
+    };
+    let code = server.relay_code().await;
+    Ok(Json(code.map_or_else(Into::into, |c| RelayAnswer::Code {
+        code: c.expose().to_owned(),
+    })))
+}
+
+async fn relay_check(
+    State(c): State<Ctx>,
+    Path(id): Path<String>,
+    body: Option<Json<Body>>,
+) -> ApiResult<Json<RelayAnswer>> {
+    let server = match c.connect(&id, body.and_then(|Json(b)| b.secret)).await? {
+        Ok(s) => s.of_relay(),
+        Err(check) => return Ok(Json(RelayAnswer::Failed { check })),
+    };
+    let code = match server.relay_code().await {
+        Ok(c) => c,
+        Err(e) => return Ok(Json(e.into())),
+    };
+    let r = c.node.relay_check(Some(code.expose().to_owned())).await?;
+    Ok(Json(RelayAnswer::Checked {
+        answers: r.ok,
+        error: r.error,
+    }))
+}
+
 /// One run on one server.
 struct Work {
     c: Ctx,
@@ -615,6 +906,9 @@ struct Work {
     host: String,
     /// To sign in again when the connection was lost and something is to be taken back.
     secret: Option<Secret>,
+    /// It is about the relay there, not the node.
+    relay: bool,
+    begun: Begun,
 }
 
 /// Ends a pairing that was not agreed to when the run stops.
@@ -643,6 +937,9 @@ impl Work {
                     p.begun && !p.committed
                 };
                 let undone = to_undo && self.undo(server).await;
+                // A new node goes as a whole; one that was there before stays without its network.
+                let moved = matches!(action, Action::Move { .. }) && self.run.progress().left;
+                let undone = undone && !moved;
                 match stop {
                     Stop::Cancelled => RunEnd::Cancelled { undone },
                     Stop::Failed(why) => RunEnd::Failed { why, undone },
@@ -668,6 +965,7 @@ impl Work {
             self.run.say("The server cannot be reached");
             return false;
         };
+        let again = if self.relay { again.of_relay() } else { again };
         again.undo(&self.run.by, &mut log).await.is_ok()
     }
 
@@ -710,6 +1008,82 @@ impl Work {
             }
             Action::Add { .. } | Action::Move { .. } => self.begin(server).await?,
             Action::Uninstall => return self.uninstall(server).await,
+            Action::RelayInstall {
+                domain,
+                docker,
+                https,
+                linger,
+            } => {
+                let found = self.check_relay(server).await?;
+                if found.found != Found::None {
+                    return Err(failed("There is a relay on this server already"));
+                }
+                let ways = relay::ways(&found).map_err(failed)?;
+                let domain = relay::address(domain).ok_or_else(|| failed(BAD_DOMAIN))?;
+                if *docker {
+                    if !ways.docker || (*https && !ways.https) {
+                        return Err(failed("The server has changed since it was looked at"));
+                    }
+                    let front = if *https { Front::Caddy } else { found.front() };
+                    let file = relay::compose(&domain, crate::version(), &front);
+                    let file = file.ok_or_else(|| failed(BAD_DOMAIN))?;
+                    self.compose(server, &file).await?;
+                } else {
+                    let needs = ways
+                        .service
+                        .ok_or_else(|| failed("The server has changed since it was looked at"))?;
+                    if needs && !linger {
+                        return Err(failed(
+                            "This user's services do not run after a reboot, and that was not agreed to",
+                        ));
+                    }
+                    self.relay_service(server, &found, &domain, needs).await?;
+                }
+                run.commit()?;
+                server.finish(&run.by).await?;
+            }
+            Action::RelayUpdate => {
+                let found = self.check_relay(server).await?;
+                let Found::Ours {
+                    way,
+                    version,
+                    domain,
+                    ..
+                } = &found.found
+                else {
+                    return Err(failed("Octo did not install a relay on this server"));
+                };
+                if self.c.update(version.as_deref()).is_none() {
+                    return Err(failed("The relay is up to date"));
+                }
+                match way {
+                    Way::Docker => {
+                        let old = server.compose_file().await?;
+                        let new = relay::with_version(&old, crate::version());
+                        let new = new.ok_or_else(|| {
+                            failed(
+                                "The compose file was changed: Octo cannot tell the version in it",
+                            )
+                        })?;
+                        self.compose(server, &new).await?;
+                    }
+                    Way::Service => {
+                        let domain = relay::address(domain)
+                            .ok_or_else(|| failed("The service of the relay was changed"))?;
+                        self.relay_service(server, &found, &domain, false).await?;
+                    }
+                }
+                run.commit()?;
+                server.finish(&run.by).await?;
+            }
+            Action::RelayRestart => {
+                run.commit()?;
+                server.restart_relay(&mut log).await?;
+            }
+            Action::RelayRemove => {
+                run.commit()?;
+                server.remove_relay(&mut log).await?;
+            }
         }
         if let Some((name, private)) = action.joins() {
             run.step(NodeStep::Network);
@@ -724,12 +1098,52 @@ impl Work {
         Ok(found)
     }
 
+    async fn check_relay(&self, server: &Server) -> Result<RelayLook, Stop> {
+        let found = server.look_relay(self.c.hub.config().relay_port).await?;
+        self.run.say(system(&found.server));
+        Ok(found)
+    }
+
+    /// Runs the relay as this compose file says.
+    async fn compose(&self, server: &Server, file: &str) -> Result<(), Stop> {
+        let run = &self.run;
+        self.begin(server).await?;
+        run.step(NodeStep::Download);
+        server.pull(file, &mut |l| run.say(l)).await?;
+        run.step(NodeStep::Service);
+        server.up(&mut |l| run.say(l)).await?;
+        Ok(())
+    }
+
+    async fn relay_service(
+        &self,
+        server: &Server,
+        found: &RelayLook,
+        domain: &str,
+        linger: bool,
+    ) -> Result<(), Stop> {
+        let run = &self.run;
+        let program = self.program(&found.server.arch).await?;
+        self.begin(server).await?;
+        run.step(NodeStep::Download);
+        server.download(&program, &mut |l| run.say(l)).await?;
+        run.step(NodeStep::Service);
+        let port = found.server.port;
+        let mut log = |l| run.say(l);
+        server.relay_service(port, domain, linger, &mut log).await?;
+        Ok(())
+    }
+
     /// Takes the server for this run: another device waits, and what an earlier run left goes.
     async fn begin(&self, server: &Server) -> Result<(), Stop> {
         let run = &self.run;
         run.progress().begun = true;
-        let prev = run.prev.as_deref();
-        server.begin(&run.by, prev, &mut |l| run.say(l)).await?;
+        let prev = {
+            let mut all = self.begun.lock().unwrap_or_else(|e| e.into_inner());
+            all.insert((self.host.clone(), self.relay), run.by.clone())
+        };
+        let mut log = |l| run.say(l);
+        server.begin(&run.by, prev.as_deref(), &mut log).await?;
         Ok(())
     }
 
@@ -779,14 +1193,20 @@ impl Work {
         leaves: bool,
     ) -> Result<(), Stop> {
         let (node, run) = (&self.c.node, &self.run);
-        if !matches!(node.pairing_state().stage, PairingStage::Idle) {
-            return Err(failed("Another device is being added right now"));
+        let busy = || failed("Another device is being added right now");
+        let _one = self.c.pairing.try_lock().map_err(|_| busy())?;
+        match node.pairing_state().stage {
+            PairingStage::Idle => {}
+            // A code nobody used, as the Add device dialog leaves one: this device takes its place.
+            PairingStage::Inviting => node.cancel_pairing(),
+            _ => return Err(busy()),
         }
         // Before the wait: a run cancelled during it must not leave the invite open.
         let mut pairing = Pairing(Some(node.clone()));
         let invite = node.invite().await.map_err(failed)?;
         // Only now, when the way into this one is open.
         if leaves {
+            run.progress().left = true;
             server.leave(&mut |l| run.say(l)).await?;
         }
         let mut talk = server.join(name).await?;

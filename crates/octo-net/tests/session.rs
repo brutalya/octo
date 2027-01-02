@@ -583,3 +583,26 @@ fn a_lost_first_frame_is_a_gap_too() {
     b.handle(&mb, ida, &f1).unwrap();
     assert!(b.take_gap(&ida));
 }
+
+#[test]
+fn only_genuine_new_frames_are_authentic_and_asking_changes_nothing() {
+    let ((ka, ma), (kb, mb)) = two_nodes();
+    let (ida, idb) = (ka.node_id(), kb.node_id());
+    let (mut a, mut b) = (Sessions::new(ka), Sessions::new(kb));
+    let early = [&[1u8, 3][..], &[0; 40]].concat();
+    assert!(!b.authentic(&ida, &early), "no session yet");
+    establish(&mut a, &ma, &mut b, &mb, ida, idb);
+    let first = a.encrypt(idb, b"first").unwrap();
+    let second = a.encrypt(idb, b"second").unwrap();
+    let mut forged = second.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    for _ in 0..40 {
+        assert!(!b.authentic(&ida, &forged));
+    }
+    assert!(b.authentic(&ida, &second) && b.authentic(&ida, &second));
+    assert_eq!(b.expects(&ida), Some(0));
+    assert!(matches!(b.handle(&mb, ida, &first).unwrap(), Handled::Data(d) if d == b"first"));
+    assert!(!b.authentic(&ida, &first), "seen already");
+    assert!(matches!(b.handle(&mb, ida, &second).unwrap(), Handled::Data(d) if d == b"second"));
+    assert!(!b.take_gap(&ida));
+}

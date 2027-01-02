@@ -53,10 +53,35 @@ The device that connects installs, updates and removes the node (`octo-ssh/src/i
 - `linger`: the user's services run without a session, so after a reboot (`loginctl enable-linger`). It is turned on only when the user agreed to it, and stays on after removal, as other services may need it.
 - What a run changes is noted in `~/.cache/octo-install` first. A run that fails or is cancelled before the devices agree on the pairing number is taken back from there, over a new connection if need be, and only that run. After that point the node stays installed. What a run that was cut off for good left half done is taken back by the next one, except data.
 - The token and the pairing code are only given to the service itself: the script checks that its process holds the port.
+- A pairing code that is out and that nobody used stops being valid when the node is added; a pairing in progress makes the run fail.
 - The numbers of the pairing are compared by the installing device: its own, and the one the node shows over SSH.
 - Which device a server is comes from the pairing or from the user, never from what the server says: removing a node removes only that device from the network.
 - The installing device may run agents on the server; the server may not run agents on it.
 - Removing takes the node out of the network and deletes the program and the service. Its data stays on the server.
+
+In the UI: the card "Octo node" on the page of a server that this device itself connects to, also when it is a network device. It says what is on the server and offers the next thing to do (Install, Start, Update, Add or Move to this network). "Open page" shows the node's own web UI in a port tab, signed in; the token is kept in memory only, so "Open in browser" is not offered there (it would stay in the browser's history). Every load by the tab asks the server for the token again, which gives it only while the node itself holds the port. The menu has Restart, Show log, Check for updates and Remove node. The plan with the Private level (Stores copies unless changed) comes before anything runs. The progress window can be closed: the run goes on and "Show" opens it again, also after a reload. A password that is not saved is asked for once per page and kept in memory only. Removing a device from the network offers to uninstall its node too.
+
+### Relay on a server
+
+The device that connects also installs, updates and removes a relay there (`octo-ssh/src/relay.sh` on top of `install.sh`). Local only, like the node. The node and the relay on one server are independent: each has its own program, service and version.
+
+| Route | |
+|---|---|
+| `POST /api/ssh/hosts/{id}/relay` | `{secret?}`; `{state: "ok", relay}` or `{state: "failed", check}`. `relay.state`: `none` (`version`, `docker`, `https`: Octo can set it up, `proxy`: one that runs in Docker, `service`: `null` when not possible, else whether `linger` is needed), `impossible` (`why`), `ours` (`version`, `update`, `domain`, `running`, `used`: by this device's network, `docker`, `https`, `proxy`, `network`: the Docker network it is in), `by_hand` (`version`, `update`) |
+| `POST /api/ssh/hosts/{id}/node/run` | The same runs, the run's `relay` is what it does with the relay, `null` for the node; `action.kind` `relay_install` (`domain`, `docker`, `https`, `linger`), `relay_update`, `relay_restart` (also starts), `relay_remove` |
+| `POST .../relay/check` | `{state: "checked", answers, error}`: whether this device gets through to it at `wss://<domain>/relay` with its key |
+| `POST .../relay/code` | `{state: "code", code}`, key included; asked for only when the user copies or uses it |
+| `POST .../relay/log` | The end of its log, with keys left out |
+
+- Docker: offered with Docker Compose that the user may use, on x86_64 (the image has no other). Octo writes `~/octo-relay/docker-compose.yml` with the version of the installing device; the key is in a volume. The first line marks the file as Octo's; a folder or a file without it is not touched. There is no updater: the relay changes only by "Update".
+- HTTPS in front of it: a proxy that runs in Docker and holds port 443 is found, and the relay joins its network (forward to `http://octo-relay:7443`). Without one the relay listens on `127.0.0.1:7443`. When ports 80 and 443 are free Octo can start Caddy next to the relay, which gets the certificate.
+- Service: `~/.local/share/octo-relay` (program and key), `octo-relay.service` of the user, on `127.0.0.1:7443`. It needs what a node needs and a web server of the user for HTTPS.
+- A failed or cancelled run is taken back; `~/.cache/octo-relay-install` notes what it changed. A failed update brings the version before back. The key and the settings survive an update.
+- A relay set up by hand (a container of the relay image, or an `octo-server --relay-only` process) is shown and not changed. The version is known only for a container: a program found running is never run to ask it.
+- Removing deletes the relay and its key: the relay code stops working for good.
+- The version is read over SSH. The relay itself tells it to nobody.
+
+In the UI: the card "Relay" under "Octo node". After an installation the window checks the address: it says what to set in the proxy while nothing answers, and gives the relay code when something does.
 
 ### SSH hosts: store and API
 
@@ -124,11 +149,30 @@ On the device you look at. Local only: not reachable through the tunnel, so no d
 
 ## Adding a device
 
-"Add device" offers Relay (pairing code), Same Wi-Fi (mDNS discovery, pairing still through the relay) and SSH. A way is shown only once it works: today Relay and SSH.
+"Add device" offers QR code and SSH. The QR code is the pairing code (relay address and one-time token); "Copy code" gives the same as text for a device without a camera. A new device scans it (phones and tablets; the picture never leaves the device) or takes it pasted, then both users compare the numbers. A device is known by its key: the code of the network it is in already is refused and adds nothing twice.
+
+Planned (#192): the same code also holds the address on the local network, so devices at home connect directly and use the relay elsewhere.
 
 SSH: suggestions from `~/.ssh/config`, name, address (`user@host[:port]`), key file or password, and "Connect from" (this device, or an online one that gives this device full access). When that device has keys in `~/.ssh`, the form starts on Key with the first of them; the list next to the path has the others. In the desktop app "Choose file" opens the native file dialog for a key of this device (`POST /api/settings/files/pick-key`, local only). A path can always be typed. Check connects once without keeping anything: a new host key is confirmed first, then a missing password or key passphrase is asked for. The result (system, whether Octo is there) can then be added. A password is saved only with "Remember", on the device that connects; a passphrase never is. Installing Octo from here comes with #191.
 
 A server that is no network device is listed in the sidebar as "SSH only", with a page of its own (Connection, Edit, Remove). It has no online dot: nothing is connected to it. A network device gets SSH access on its page ("Add SSH access"), which links the host to it by `device_id`; when that device leaves the network, the host shows as "SSH only". Edit tries a changed key or address before saving; a changed host key is shown next to the saved one and trusted only by choice. The list of servers is not stored in the browser.
+
+## Direct connections
+
+Devices on the same local network connect to each other over TCP and use the relay elsewhere. The session between them stays the same one: only the way its encrypted frames take changes.
+
+- A computer listens on port 7879 (another free one when it is taken) while it is in a network with other devices; a phone only connects. A headless node does neither unless started with `--lan-addr` or turned on.
+- Only callers with a private IPv4 address are let in, and only members get an answer: Noise `IK`, prologue `octo-direct-v1` and the network id. Anyone else sees the connection close without a byte; a recorded handshake of a member brings no link up.
+- Devices tell each other port and addresses over the session (`{"t": "lan", port, addrs}`), so they meet once through the relay first. The addresses are kept in `<data>/lan.json`. After a new address is assigned while the relay cannot be reached, the devices do not find each other until the relay works again.
+- Only private addresses are ever tried, and in automatic mode only those of a network this device is in. A device that said it takes no connections is still tried at its last address once a minute. Tries are 2 to 60 s apart, and at once when the app is back in front or the network changes.
+- Going over to the direct way interrupts nothing: frames that overtake others are put in order. When it breaks (nothing heard for 7 s) the session starts over through the relay, as after any lost link.
+- The way can be chosen per device: automatic, Wi-Fi only or relay only. The choice is this device's own. With "relay only" the other device follows, as it gets no direct connection; with "Wi-Fi only" the relay is not used for that device after one last encrypted message with this device's address, so it is offline when the direct way does not work. One device on "Wi-Fi only" and the other on "relay only" do not reach each other.
+
+| Route (local only) | |
+|---|---|
+| `GET /api/nodes` | `link` of each device: `over` (`auto`, `wifi`, `relay`), `in_use`, `wifi`, `wifi_problem` (`off_here`, `off_there`, `unknown`, `elsewhere`, `no_answer`), `address` |
+| `PATCH /api/nodes/{id}/connect-over` | `{over}` |
+| `GET /api/lan` | `{on, port, error}`; `PATCH /api/settings` `{lan}` turns it on or off |
 
 ## Tasks, in order
 
@@ -142,7 +186,8 @@ A server that is no network device is listed in the sidebar as "SSH only", with 
 | | #188 | Terminal tabs |
 | | #189 | Web port tabs |
 | 3. Node over SSH | #191 | Install, update, remove the node; headless release binaries |
-| | #114 | Desktop app updater (same "Update to x.y.z" pattern) |
-| 4. Later | #192 | Same Wi-Fi discovery |
+| 3. Relay over SSH | #220 | Install, update, remove a relay: Docker or a service |
+| | #114 | Updates of the desktop app (`updates.md`) and of headless devices |
+| 4. Same Wi-Fi | #192 | QR code; direct connection on the local network, relay elsewhere |
 
 Prerequisite for correct device lists: #150. Each SSH, pairing or install change goes through `/security-review`.

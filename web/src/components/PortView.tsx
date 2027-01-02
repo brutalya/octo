@@ -20,7 +20,7 @@ const sandbox = () => (inApp() && /android/i.test(navigator.userAgent) ? SANDBOX
 
 /** The page of a web port of the server `d`. A hidden one stays loaded. */
 export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidden: boolean }) {
-  const { key, port, state } = tab;
+  const { key, port, state, token } = tab;
   const [path, setPath] = useState('/');
   /** What the address shows; null once the page went elsewhere by itself: Octo cannot see where. */
   const [typed, setTyped] = useState<string | null>('/');
@@ -47,7 +47,9 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
     const to = `/${(typed ?? '').trim().replace(/^\/+/, '')}`;
     setPath(to);
     setTyped(to);
-    setVisit((v) => v + 1);
+    // The node's page is signed in to anew with every load.
+    if (token) void store().connect(key);
+    else setVisit((v) => v + 1);
   };
   const loaded = () => {
     if (first.current) {
@@ -59,6 +61,8 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
     setTyped(null);
   };
   const base = state.kind === 'open' ? `http://${window.location.hostname === 'localhost' ? 'localhost' : '127.0.0.1'}:${state.local}` : null;
+
+  const to = path + (token && !path.includes('#') ? `#token=${token}` : '');
 
   return (
     <div role="tabpanel" aria-label={`:${port}`} hidden={hidden} className={hidden ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
@@ -87,7 +91,8 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
           />
           <span className="shrink-0 font-sans text-slate-400 max-md:hidden">through SSH</span>
         </form>
-        {base && (
+        {/* A token would stay in the browser's history. */}
+        {base && !token && (
           <ExternalLink href={base + path} aria-label="Open in browser" className={`${btn} gap-1.5 max-md:w-11 max-md:px-0`}>
             <OpenIcon size={14} />
             <span className="max-md:hidden">Open in browser</span>
@@ -99,7 +104,7 @@ export function PortView({ tab, d, hidden }: { tab: PortTab; d: SshDevice; hidde
           key={load}
           ref={born}
           title={`Port ${port} of ${d.host.name}`}
-          src={`${base}${path}`}
+          src={`${base}${to}`}
           sandbox={sandbox()}
           onLoad={loaded}
           className="min-h-0 w-full flex-1 border-0 bg-white [color-scheme:light]"

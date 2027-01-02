@@ -1,9 +1,12 @@
 import { readAgentEvents, readTerminalEvents, type TerminalEvent } from './sse';
 import type {
+  ApiInput,
   ContextBreakdown, DeletedFile, FilesRootCheck, FileVersion, PublicStorageView, RemovedCopies, FilesView, MoveStatus, PickedFolder,
   AccessView, AgentEvent, Approval, AttachmentRef, Effort, FileEntry, Message, ModelInfo, NetworkView, NodeInfo, PairingInvite, PairingPending, PairingState, RelayCheck, RelayStatus, PendingApproval, ProviderKind, ProviderStatus,
-  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread,
-  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen,
+  SessionSummary, SettingsView, SettingsPatch, Space, SpaceList, StorageView, Thread, Tools,
+  NodeAnswer, NodeRun, NodeRunStart, PrivateLevel, RelayAnswer, ServerLook, ServerRelayLook,
+  ConnectOver, LanView,
+  PortList, PortOpen, Window as PinnedWindow, SshCheck, SshHost, SshServer, SshKeyFile, SshSuggestion, TerminalInfo, TerminalOpen, UpdateView,
 } from './types';
 import type { FetchRequest, TransferView } from './transfers';
 
@@ -14,6 +17,14 @@ export type OnlyThere = { files: number; bytes: number; old: number };
 
 /** Names this window among the readers of a terminal. */
 const READER = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+/** What is done with the Octo node of a server. */
+export type NodeAction =
+  | { kind: 'install'; name: string; private: PrivateLevel; linger: boolean }
+  | { kind: 'add' | 'move'; name: string; private: PrivateLevel }
+  | { kind: 'update' | 'restart' | 'uninstall' }
+  | { kind: 'relay_install'; domain: string; docker: boolean; https: boolean; linger: boolean }
+  | { kind: 'relay_update' | 'relay_restart' | 'relay_remove' };
 
 export interface TerminalSize { cols: number; rows: number }
 
@@ -162,13 +173,20 @@ export const api = {
   deleteThreadOn: async (nodeId: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(nodeId), `/threads/${id}`, { method: 'DELETE' });
   },
-  createThread: async (provider: ProviderKind, space: Space, approval: Approval, model?: string): Promise<Thread> =>
-    (await request('/threads', jsonInit('POST', { provider, space, approval, model }))).json(),
+  createThread: async (provider: ProviderKind, space: Space, approval: Approval, model?: string, connection?: string): Promise<Thread> =>
+    (await request('/threads', jsonInit('POST', { provider, space, approval, model, connection }))).json(),
   importSessions: async (kind: ProviderKind, q: string): Promise<SessionSummary[]> =>
     (await request(`/import/${kind}/sessions?q=${encodeURIComponent(q)}`)).json(),
   importSession: async (kind: ProviderKind, externalId: string): Promise<Thread> =>
     (await request(`/import/${kind}`, jsonInit('POST', { external_id: externalId }))).json(),
-  models: async (kind: ProviderKind): Promise<ModelInfo[]> => (await request(`/providers/${kind}/models`)).json(),
+  /** `connection`: which API, for the provider `api`. */
+  models: async (kind: ProviderKind, connection?: string | null): Promise<ModelInfo[]> =>
+    (await request(`/providers/${kind}/models${connection ? `?connection=${connection}` : ''}`)).json(),
+  // like all settings: of this device, also while another one is open
+  saveApi: async (a: ApiInput): Promise<SettingsView> => (await request('/settings/apis', jsonInit('POST', a), true)).json(),
+  removeApi: async (id: string): Promise<SettingsView> => (await request(`/settings/apis/${id}`, { method: 'DELETE' }, true)).json(),
+  /** The models at an address, saved or not. */
+  checkApi: async (a: ApiInput): Promise<ModelInfo[]> => (await request('/settings/apis/check', jsonInit('POST', a), true)).json(),
   settings: async (): Promise<SettingsView> => {
     const t = withTimeout(SETTINGS_TIMEOUT_MS);
     try {
@@ -176,6 +194,16 @@ export const api = {
     } finally {
       t.done();
     }
+  },
+  /** Updates of this device's Octo; null when it does not update itself. */
+  update: async (): Promise<UpdateView | null> => {
+    const v = (await (await request('/update', undefined, true)).json()) as UpdateView | null;
+    return v?.update ? v : null;
+  },
+  checkUpdate: async (): Promise<UpdateView> => (await request('/update/check', { method: 'POST' }, true)).json(),
+  startUpdate: async (): Promise<UpdateView> => (await request('/update/start', { method: 'POST' }, true)).json(),
+  cancelUpdate: async (): Promise<void> => {
+    await request('/update/cancel', { method: 'POST' }, true);
   },
   patchSettings: async (patch: SettingsPatch): Promise<SettingsView> =>
     (await request('/settings', jsonInit('PATCH', patch), true)).json(),
@@ -236,6 +264,28 @@ export const api = {
   sshRemove: async (via: string | null, id: string): Promise<void> => {
     await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
+  /** The Octo node of a server. This device only: no device installs through another one. */
+  serverNode: async (host: string, secret?: string): Promise<ServerLook> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node`, jsonInit('POST', { secret }))).json(),
+  serverNodeLog: async (host: string, secret?: string): Promise<NodeAnswer> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/log`, jsonInit('POST', { secret }))).json(),
+  /** The port and the token of its own page. */
+  serverNodePage: async (host: string, secret?: string): Promise<NodeAnswer> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/page`, jsonInit('POST', { secret }))).json(),
+  nodeRunStart: async (host: string, action: NodeAction, secret?: string): Promise<NodeRunStart> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run`, jsonInit('POST', { action, secret }))).json(),
+  /** The last run on a server, its output from line `from` on. */
+  nodeRun: async (host: string, from: number): Promise<NodeRun> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run?from=${from}`)).json(),
+  nodeRunCancel: async (host: string): Promise<void> => {
+    await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/node/run/cancel`, { method: 'POST' });
+  },
+  /** The relay on a server; as for its node, this device only. */
+  serverRelay: async (host: string, secret?: string): Promise<ServerRelayLook> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/relay`, jsonInit('POST', { secret }))).json(),
+  /** `code` holds the relay's key. `check`: whether this device reaches it at its address. */
+  serverRelayAsk: async (host: string, what: 'log' | 'code' | 'check', secret?: string): Promise<RelayAnswer> =>
+    (await requestAt(LOCAL, `/ssh/hosts/${encodeURIComponent(host)}/relay/${what}`, jsonInit('POST', { secret }))).json(),
   /** The ports a server listens on; `secret` as for a check. */
   sshPorts: async (via: string | null, host: string, secret?: string): Promise<PortList> =>
     (await requestAt(baseOf(via), `/ssh/hosts/${encodeURIComponent(host)}/ports`, jsonInit('POST', { secret }))).json(),
@@ -321,6 +371,12 @@ export const api = {
   pairingConfirm: async (trustPrivate = false, allowAgents = false): Promise<void> => {
     await request('/pairing/confirm', jsonInit('POST', { trust_private: trustPrivate, allow_agents: allowAgents }), true);
   },
+  /** How this device connects to another one; the choice is this device's own. */
+  setConnectOver: async (id: string, over: ConnectOver): Promise<void> => {
+    await request(`/nodes/${encodeURIComponent(id)}/connect-over`, jsonInit('PATCH', { over }), true);
+  },
+  /** Direct connections of this device on the local network. */
+  lan: async (): Promise<LanView> => (await request('/lan', undefined, true)).json(),
   setNodeAgents: async (id: string, agents: boolean): Promise<void> => {
     await request(`/nodes/${encodeURIComponent(id)}/agents`, jsonInit('PATCH', { agents }), true);
   },
@@ -451,6 +507,8 @@ export const api = {
   },
   setApproval: async (id: string, approval: Approval): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { approval }))).json(),
+  setTools: async (id: string, tools: Tools): Promise<Thread> =>
+    (await request(`/threads/${id}`, jsonInit('PATCH', { tools }))).json(),
   /** null model: the CLI's own default. */
   setModel: async (id: string, model: string | null, effort: Effort | null): Promise<Thread> =>
     (await request(`/threads/${id}`, jsonInit('PATCH', { model, effort }))).json(),
@@ -461,8 +519,8 @@ export const api = {
   cancel: async (id: string): Promise<void> => {
     await request(`/threads/${id}/cancel`, { method: 'POST' });
   },
-  /** Whether a run is going on in the thread (it outlives a lost stream). */
-  runState: async (id: string): Promise<{ running: boolean }> => {
+  /** Whether a run is going on in the thread (it outlives a lost stream), and its reply so far. */
+  runState: async (id: string): Promise<{ running: boolean; text?: string | null }> => {
     const t = withTimeout(RUN_STATE_TIMEOUT_MS);
     try {
       return await (await request(`/threads/${id}/run`, t.init)).json();

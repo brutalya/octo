@@ -1,3 +1,4 @@
+use crate::apis::{ApiConnection, ApiView};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,8 @@ pub const DEFAULT_HISTORY_BUDGET: usize = 24_000;
 pub struct Settings {
     pub ollama_url: String,
     pub openrouter_api_key: Option<String>,
+    /// Changed only through [`crate::Hub::save_api`] and [`crate::Hub::remove_api`].
+    pub apis: Vec<ApiConnection>,
     pub history_char_budget: usize,
     pub relay_url: Option<String>,
     pub node_name: Option<String>,
@@ -22,6 +25,8 @@ pub struct Settings {
     pub private_sync: bool,
     /// Private files may be opened in other apps of this device, which get a decrypted copy.
     pub open_private: bool,
+    /// Direct connections on the local network; `None`: the default of this kind of device.
+    pub lan: Option<bool>,
     /// Octo's files folder (`<picked>/octo`) holding the Public folder; `None`: `<data>/public`.
     /// Changed only through [`crate::Hub::set_files_root`].
     pub files_root: Option<PathBuf>,
@@ -34,6 +39,7 @@ impl Default for Settings {
         Self {
             ollama_url: DEFAULT_OLLAMA_URL.into(),
             openrouter_api_key: None,
+            apis: Vec::new(),
             history_char_budget: DEFAULT_HISTORY_BUDGET,
             relay_url: None,
             node_name: None,
@@ -41,13 +47,14 @@ impl Default for Settings {
             public_sync: false,
             private_sync: false,
             open_private: false,
+            lan: None,
             files_root: None,
             pins: Vec::new(),
         }
     }
 }
 
-/// The key is redacted so it can never end up in logs.
+/// Keys are redacted so they can never end up in logs.
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
@@ -56,6 +63,7 @@ impl std::fmt::Debug for Settings {
                 "openrouter_api_key",
                 &self.openrouter_api_key.as_ref().map(|_| "<set>"),
             )
+            .field("apis", &self.apis.len())
             .field("history_char_budget", &self.history_char_budget)
             .field("relay_url", &self.relay_url)
             .field("node_name", &self.node_name)
@@ -63,6 +71,7 @@ impl std::fmt::Debug for Settings {
             .field("public_sync", &self.public_sync)
             .field("private_sync", &self.private_sync)
             .field("open_private", &self.open_private)
+            .field("lan", &self.lan)
             .field("files_root", &self.files_root)
             .field("pins", &self.pins.len())
             .finish()
@@ -75,6 +84,7 @@ impl std::fmt::Debug for Settings {
 pub struct SettingsView {
     pub ollama_url: String,
     pub openrouter_api_key: Option<String>,
+    pub apis: Vec<ApiView>,
     #[ts(type = "number")]
     pub history_char_budget: usize,
     pub relay_url: Option<String>,
@@ -96,6 +106,7 @@ pub struct NetSettings {
     pub node_name: Option<String>,
     pub public_sync: bool,
     pub private_sync: bool,
+    pub lan: Option<bool>,
 }
 
 /// Absent field = unchanged. `openrouter_api_key: ""` clears the key.
@@ -124,6 +135,9 @@ pub struct SettingsPatch {
     /// Let other apps of this device open Private files.
     #[ts(optional)]
     pub open_private: Option<bool>,
+    /// Direct connections on the local network.
+    #[ts(optional)]
+    pub lan: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -145,7 +159,7 @@ pub enum SettingsError {
 }
 
 /// A parseable URL with one of `schemes`, a host and no credentials.
-fn valid_url(u: &str, schemes: &[&str]) -> bool {
+pub(crate) fn valid_url(u: &str, schemes: &[&str]) -> bool {
     url::Url::parse(u).is_ok_and(|p| {
         schemes.contains(&p.scheme())
             && p.host().is_some()
@@ -219,6 +233,7 @@ impl Settings {
         SettingsView {
             ollama_url: self.ollama_url.clone(),
             openrouter_api_key: self.openrouter_api_key.as_deref().map(mask_key),
+            apis: self.apis.iter().map(ApiConnection::view).collect(),
             history_char_budget: self.history_char_budget,
             relay_url: self.relay_url.clone(),
             node_name: self.node_name.clone(),
@@ -236,6 +251,7 @@ impl Settings {
             node_name: self.node_name.clone(),
             public_sync: self.public_sync,
             private_sync: self.private_sync,
+            lan: self.lan,
         }
     }
 
@@ -292,6 +308,9 @@ impl Settings {
         }
         if let Some(on) = p.open_private {
             self.open_private = on;
+        }
+        if let Some(on) = p.lan {
+            self.lan = Some(on);
         }
         if let Some(u) = url {
             self.ollama_url = u;

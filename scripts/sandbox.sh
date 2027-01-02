@@ -10,6 +10,7 @@
 #   scripts/sandbox.sh start <dir> <i>                       start node i (0 = relay)
 #
 # Node i listens on base_port+i (relay on base_port). <dir>/env has RELAY, URL_i and TOKEN_i.
+# OCTO_LAN=1: the nodes also connect to each other directly (on loopback).
 # Uses target/release/octo-server and web/dist unless OCTO_BIN / OCTO_WEB are set.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -48,6 +49,7 @@ start_one() {
   alive "$n/pid" && return 0
   HOME=$n/home setsid nohup "$bin" --addr "127.0.0.1:$((BASE + $1))" --data-dir "$n/data" \
     --token-file "$n/token" --web-dir "$web" --claude-bin "$fake" --agy-bin "$fake" \
+    ${OCTO_LAN:+--lan-addr 127.0.0.1:0} \
     >>"$n/log" 2>&1 &
   echo $! >"$n/pid"
   wait_http "127.0.0.1:$((BASE + $1))"

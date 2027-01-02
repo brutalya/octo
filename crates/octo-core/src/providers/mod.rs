@@ -6,6 +6,7 @@ pub mod lines;
 pub mod ollama;
 pub mod openrouter;
 
+use crate::apis::ApiRef;
 use crate::config::Config;
 use crate::registry::{ProcEvent, ProcessRegistry};
 use crate::settings::Settings;
@@ -26,10 +27,13 @@ pub enum ProviderKind {
     #[serde(rename = "openrouter")]
     #[ts(rename = "openrouter")]
     OpenRouter,
+    /// An OpenAI-compatible API from the settings; the chat names which.
+    Api,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 4] = [
+    /// Those that exist without being added in the settings.
+    pub const BUILT_IN: [ProviderKind; 4] = [
         ProviderKind::Claude,
         ProviderKind::Antigravity,
         ProviderKind::Ollama,
@@ -42,6 +46,7 @@ impl ProviderKind {
             ProviderKind::Antigravity => "antigravity",
             ProviderKind::Ollama => "ollama",
             ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::Api => "api",
         }
     }
 
@@ -51,18 +56,23 @@ impl ProviderKind {
             "antigravity" => ProviderKind::Antigravity,
             "ollama" => ProviderKind::Ollama,
             "openrouter" => ProviderKind::OpenRouter,
+            "api" => ProviderKind::Api,
             _ => return None,
         })
     }
 
-    /// Only Ollama keeps data on the device; the CLIs and OpenRouter use a cloud service.
+    /// Whether it can keep data on the device: Ollama and an API do at a local address (see
+    /// `policy::check_thread`); the CLIs and OpenRouter use a cloud service.
     pub fn is_local(self) -> bool {
-        self == ProviderKind::Ollama
+        matches!(self, ProviderKind::Ollama | ProviderKind::Api)
     }
 
     /// HTTP providers are stateless and need a model and the full history each turn.
     pub fn is_http(self) -> bool {
-        matches!(self, ProviderKind::Ollama | ProviderKind::OpenRouter)
+        matches!(
+            self,
+            ProviderKind::Ollama | ProviderKind::OpenRouter | ProviderKind::Api
+        )
     }
 
     /// Resolved through PATH/PATHEXT (finds `claude.cmd`, `agy.exe` on Windows), then the
@@ -182,6 +192,10 @@ pub struct ProviderStatus {
     pub installed: bool,
     pub version: Option<String>,
     pub is_local: bool,
+    /// Set for an API: which one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub connection: Option<ApiRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -292,7 +306,7 @@ pub fn build_args(
     match kind {
         ProviderKind::Claude => claude::args(approval, external_session_id, new_session_id, extra),
         ProviderKind::Antigravity => antigravity::args(approval, external_session_id, extra),
-        ProviderKind::Ollama | ProviderKind::OpenRouter => vec![],
+        ProviderKind::Ollama | ProviderKind::OpenRouter | ProviderKind::Api => vec![],
     }
 }
 
@@ -343,6 +357,7 @@ pub async fn detect(
         installed,
         version,
         is_local,
+        connection: None,
     }
 }
 
@@ -376,7 +391,7 @@ pub async fn cli_models(
                 .map(|out| antigravity::parse_models(&out))
                 .unwrap_or_default()
         }
-        ProviderKind::Ollama | ProviderKind::OpenRouter => vec![],
+        ProviderKind::Ollama | ProviderKind::OpenRouter | ProviderKind::Api => vec![],
     }
 }
 
@@ -454,7 +469,7 @@ async fn cli_output(
                     out.push('\n');
                 }
                 ProcEvent::Exit { .. } => return Some(out),
-                ProcEvent::Fault(_) => return None,
+                ProcEvent::Fault(_) | ProcEvent::Lost => return None,
             }
         }
         None
@@ -472,7 +487,7 @@ pub fn parse_line(kind: ProviderKind, line: &str) -> Vec<AgentEvent> {
     match kind {
         ProviderKind::Claude => claude::parse(&v),
         ProviderKind::Antigravity => antigravity::parse(&v),
-        ProviderKind::Ollama | ProviderKind::OpenRouter => vec![],
+        ProviderKind::Ollama | ProviderKind::OpenRouter | ProviderKind::Api => vec![],
     }
 }
 

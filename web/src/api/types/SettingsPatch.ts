@@ -19,4 +19,8 @@ network_name?: string, public_sync?: boolean, private_sync?: boolean,
 /**
  * Let other apps of this device open Private files.
  */
-open_private?: boolean, };
+open_private?: boolean, 
+/**
+ * Direct connections on the local network.
+ */
+lan?: boolean, };

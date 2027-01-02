@@ -2,6 +2,9 @@ import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { useBack } from '../lib/back';
 
+/** The open dialogs, the one on top last: Escape is for that one only. */
+const open: string[] = [];
+
 /** A window over the page: a card on a desktop, the whole screen on a phone. */
 export function Dialog({ title, danger = false, onClose, onEscape = onClose, children }: {
   title: string;
@@ -29,16 +32,23 @@ export function Dialog({ title, danger = false, onClose, onEscape = onClose, chi
     if (!box.current?.contains(document.activeElement)) box.current?.focus();
   }, [title]);
 
+  useEffect(() => {
+    open.push(id);
+    return () => {
+      open.splice(open.indexOf(id), 1);
+    };
+  }, [id]);
+
   // On window in the capture phase: Escape closes this dialog only, not Settings under it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || open[open.length - 1] !== id) return;
       e.stopPropagation();
       onEscape();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onEscape]);
+  }, [id, onEscape]);
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center p-4 max-md:p-0">

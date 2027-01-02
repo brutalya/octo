@@ -44,10 +44,20 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     let web = Some(embedded_web(&handle));
     let data_dir = app.path().app_data_dir().context("app data dir")?;
     std::fs::create_dir_all(&data_dir).context("create app data dir")?;
+    #[allow(unused_mut)]
+    let mut config = Config::new(Some(data_dir));
+    #[cfg(desktop)]
+    let updater = {
+        config.holder = crate::holder::program(&config.data_dir);
+        crate::updater::pubkey().map(|_| crate::updater::updater(&handle))
+    };
+    #[cfg(mobile)]
+    let updater = None;
     let server = tauri::async_runtime::block_on(start_server_with(
-        Config::new(Some(data_dir)),
+        config,
         web,
         folders::native(&handle),
+        updater,
     ))?;
     let url: tauri::Url = server.url().parse().context("server url")?;
     let addr = server.addr;
@@ -96,7 +106,7 @@ fn with_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<t
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init());
     // The updater needs the owner's public key at build time; without it the plugin is skipped.
-    if let Some(pubkey) = option_env!("OCTO_UPDATER_PUBKEY").filter(|k| !k.is_empty()) {
+    if let Some(pubkey) = crate::updater::pubkey() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(pubkey).build());
     }
     builder

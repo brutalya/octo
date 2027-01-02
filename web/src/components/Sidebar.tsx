@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Plus, Search, Settings, X } from 'lucide-react';
 import { SettingsModal } from './SettingsModal';
+import { useUpdateStore } from '../stores/update';
 import { Spinner } from './Spinner';
 import { useNodesStore } from '../stores/nodes';
 import { AllChats } from './AllChats';
@@ -53,6 +54,8 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
   const lists = useDevicesStore((s) => s.lists);
   const activeId = useThreadsStore((s) => s.activeId);
   const settingsOpen = useViewStore((s) => s.settings);
+  const update = useUpdateStore((s) => s.view?.update.state === 'available');
+  useEffect(() => useUpdateStore.getState().watch(), []);
   const page = useViewStore((s) => s.page);
   /** All chats screen: undefined = closed, null = every device, else that device's chip. */
   const [all, setAll] = useState<string | null | undefined>(undefined);
@@ -392,7 +395,8 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate?: () => void; onCl
         className="flex h-10 items-center gap-2.5 rounded-lg px-2.5 text-sm text-slate-600 hover:bg-slate-100 hover:text-slate-800 max-md:h-12"
       >
         <Settings size={16} />
-        Settings
+        Settings{' '}
+        {update && <span className="ml-auto text-xs text-indigo-500">Update</span>}
       </button>
       {settingsOpen && <SettingsModal onClose={() => useViewStore.getState().openSettings(false)} />}
     </aside>

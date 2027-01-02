@@ -15,11 +15,13 @@ import { useNodesStore } from './stores/nodes';
 import { useDevicesStore } from './stores/devices';
 import { useViewStore } from './stores/view';
 import { DevicePage } from './components/DevicePage';
+import { NodeRunDialog } from './components/NodeRun';
 import { SshPage } from './components/SshPage';
 import { sshOf, sshOnly, useSshStore } from './stores/ssh';
 import { formatAddress } from './lib/sshAddress';
 import { NODE_KEY } from './api/client';
 import { useWakeOnResume } from './lib/wake';
+import { answers } from './lib/provider';
 import { deviceLink } from './lib/deviceLink';
 import { useBack, useBackHandling } from './lib/back';
 import { useScreenSweep } from './lib/screens';
@@ -227,7 +229,7 @@ export function App() {
         title={active?.title}
         streaming={streaming}
         disabled={offline}
-        placeholder={active ? `Message ${active.provider}` : undefined}
+        placeholder={active ? `Message ${answers(active)}` : undefined}
         onSend={(text, att) => useChatStore.getState().send(activeId, text, att)}
         onStop={() => void useChatStore.getState().stop(activeId)}
       />
@@ -254,6 +256,7 @@ export function App() {
         <FilesPanel />
         <NewThreadDialog />
         <AddDeviceDialog />
+        <NodeRunDialog />
         <NamePrompt />
       </div>
     );
@@ -280,11 +283,11 @@ export function App() {
           {chatShown && (remote || active) && (
             <div className="flex max-w-full items-center gap-1.5 truncate text-xs text-slate-400">
               {remote && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${offline ? 'bg-slate-300' : 'bg-emerald-500'}`} />}
-              {[remote && `on ${remote}`, active?.provider].filter(Boolean).join(' · ')}
+              {[remote && `on ${remote}`, active && answers(active)].filter(Boolean).join(' · ')}
             </div>
           )}
         </div>
-        {active && chatShown && (
+        {active && chatShown && active.provider !== 'api' && (
           <button
             aria-label={`Tool approval: ${active.approval === 'auto' ? 'Auto' : 'Ask'}`}
             onClick={() => void useThreadsStore.getState().setApproval(active.id, active.approval === 'auto' ? 'confirm' : 'auto')}
@@ -307,6 +310,7 @@ export function App() {
       {sheet && <FilesPanel sheet onClose={dismiss} onNavigate={() => setSheet(false)} />}
       <NewThreadDialog />
       <AddDeviceDialog />
+        <NodeRunDialog />
       <NamePrompt />
     </div>
   );

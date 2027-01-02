@@ -18,6 +18,8 @@ Images (built by `.github/workflows/docker.yml` on merges to `main` that change 
 
 The relay serves only `/relay` (WebSocket) and `/healthz` on port 7443 and sees no plaintext.
 
+Octo can install it on a server it reaches by SSH: open the server's page, card Relay, Install (see [devices.md](devices.md#relay-on-a-server)). The steps below set it up by hand.
+
 1. Log in to GHCR (packages are private unless made public in the package settings; use a personal access token with `read:packages`):
    `echo "$GHCR_PAT" | docker login ghcr.io -u <github-user> --password-stdin`
 2. Copy `deploy/relay/docker-compose.yml` to the server, replace `OWNER/REPO` in `image:` with the lowercase repository path and `relay.example.com` in `command:` with the relay's domain.
@@ -57,7 +59,7 @@ Update: `docker compose pull && docker compose up -d`.
 
 ## Install over SSH
 
-Octo installs the node itself on a server of its SSH list: a user service on `127.0.0.1:7878`, no root, no open ports, no change to SSH, users or the firewall. See [devices.md](devices.md#octo-node-on-a-server). By hand:
+Octo installs the node itself on a server of its SSH list (the server's page, Install): a user service on `127.0.0.1:7878`, no root, no open ports, no change to SSH, users or the firewall. See [devices.md](devices.md#octo-node-on-a-server). By hand:
 
     systemctl --user status octo-node
     journalctl --user -u octo-node
@@ -79,9 +81,9 @@ Commands for the node that runs on the same machine (`--addr`, default `127.0.0.
 
 ## Flags
 
-`--addr` (API, default `127.0.0.1:7878`; non-loopback needs `--token` or `--token-file`), `--token-file <path>` (created with a random token, mode 0600, if missing; **preferred**: `--token <secret>` is visible in the process list), `--token <secret>` (must not be empty), `--relay-addr`, `--relay-only`, `--relay-secret-file <path>` (private relay: clients need `?key=<secret>` in the relay URL; created with a random secret, mode 0600, if missing; the log prints the relay code), `--relay-public-url <ws(s)://...>` (the address devices reach the relay at, used in the printed relay code; default the local listener), `--relay-max-rate <MiB/s>` (default 32, 1 to 1024; see Limits), `--data-dir`, `--web-dir <dir>` (default: the web UI inside the release binary, else `./web/dist` if it exists; an explicit path that is not a directory is a startup error), `--framed` (Octo on another device may show the web UI in a port tab, over SSH; needs a token, given as `http://127.0.0.1:<port>/#token=<token>`: the part after `#` is not sent to the server; letters, digits and `-_.~+/=` only), `--healthcheck <addr>` (probe `/healthz`, exit code 0/1).
+`--addr` (API, default `127.0.0.1:7878`; non-loopback needs `--token` or `--token-file`), `--token-file <path>` (created with a random token, mode 0600, if missing; **preferred**: `--token <secret>` is visible in the process list), `--token <secret>` (must not be empty), `--lan-addr <ip:port>` (direct connections with own devices on the local network, e.g. `0.0.0.0:7879`, port 1024 or higher; off without it until turned on in the UI; see [devices.md](devices.md#direct-connections)), `--relay-addr`, `--relay-only`, `--relay-secret-file <path>` (private relay: clients need `?key=<secret>` in the relay URL; created with a random secret, mode 0600, if missing; the log prints the relay code), `--relay-public-url <ws(s)://...>` (the address devices reach the relay at, used in the printed relay code; default the local listener), `--relay-max-rate <MiB/s>` (default 32, 1 to 1024; see Limits), `--data-dir`, `--web-dir <dir>` (default: the web UI inside the release binary, else `./web/dist` if it exists; an explicit path that is not a directory is a startup error), `--framed` (Octo on another device may show the web UI in a port tab, over SSH; needs a token, given as `http://127.0.0.1:<port>/#token=<token>`: the part after `#` is not sent to the server; letters, digits and `-_.~+/=` only), `--healthcheck <addr>` (probe `/healthz`, exit code 0/1).
 
-An empty `--token` or an empty token file is a startup error. Configuration is validated before any port is bound. SIGTERM and Ctrl-C stop accepting connections, end running agent processes and exit.
+An empty `--token` or an empty token file is a startup error. Configuration is validated before any port is bound. SIGTERM and Ctrl-C stop accepting connections, end running agent processes and exit. A server that is killed or crashes leaves its agents to the next start (see [holder.md](holder.md)).
 
 Without a token the API only answers requests whose `Host` header is `127.0.0.1`, `localhost`, `[::1]` or the host of `--addr` (protection against DNS rebinding); with a token the header is not checked.
 

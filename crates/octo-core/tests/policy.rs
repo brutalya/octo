@@ -98,11 +98,11 @@ fn ollama_is_local_only_for_loopback_or_private_hosts() {
 #[test]
 fn a_model_reads_private_only_as_a_local_one_in_a_private_chat() {
     use octo_core::policy::{ModelReader, check_model_read};
-    let ask = |space, provider, ollama_url| {
+    let ask = |space, provider, url| {
         let r = ModelReader {
             space,
             provider,
-            ollama_url,
+            url,
         };
         check_model_read(&r, Space::Private).is_ok()
     };

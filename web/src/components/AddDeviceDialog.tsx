@@ -15,8 +15,8 @@ import { usePairing, type Pairing } from '../lib/usePairing';
 import type { NetworkView, NodeInfo, SettingsView } from '../api/types';
 
 const TITLE = 'Add device';
-export type Way = 'relay' | 'ssh';
-const WAYS: { value: Way; label: string }[] = [{ value: 'relay', label: 'Relay' }, { value: 'ssh', label: 'SSH' }];
+export type Way = 'code' | 'ssh';
+const WAYS: { value: Way; label: string }[] = [{ value: 'code', label: 'QR code' }, { value: 'ssh', label: 'SSH' }];
 
 interface Props {
   pairing: Pairing;
@@ -90,7 +90,7 @@ export function AddDevice({ pairing, net, selfName, members, error, onClose, way
             {pairing.pending && (
               <div role="status" className="flex items-center gap-3 rounded-lg border border-indigo-500 p-3 text-sm text-slate-800">
                 <span className="min-w-0 flex-1 break-words">{pairing.pending.peer_name || 'The new device'} is waiting for your answer</span>
-                <button onClick={() => setWay('relay')} className={`${btn} max-md:h-11`}>
+                <button onClick={() => setWay('code')} className={`${btn} max-md:h-11`}>
                   Show
                 </button>
               </div>
@@ -131,12 +131,12 @@ function Standalone() {
   const [net, setNet] = useState<NetworkView | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [way, setWay] = useState<Way>('relay');
+  const [way, setWay] = useState<Way>('code');
   const pairing = usePairing({
     setError,
     onEnd: (failed) => {
       // On the SSH way it would take the form along.
-      if (!failed && way === 'relay') close();
+      if (!failed && way === 'code') close();
     },
   });
 

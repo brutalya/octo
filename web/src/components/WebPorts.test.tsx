@@ -80,6 +80,7 @@ beforeEach(() => {
     if (ssh) {
       if (ssh[2] === '/hosts') return json(hosts[ssh[1] ?? ''] ?? []);
       if (ssh[2] === '/terminals') return json([]);
+      if (/\/(node|relay)(\/|$)/.test(ssh[2])) return json({ error: 'not found' }, 404);
       const c = sign(body.secret);
       return json(c ?? { state: 'ok', ports: [{ port: 3000, process: 'node' }, { port: 8080, process: null }] });
     }

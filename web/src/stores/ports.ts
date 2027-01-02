@@ -19,6 +19,8 @@ export interface PortTab {
   server: string;
   port: number;
   state: PortState;
+  /** Signs in to the page: goes after `#`, so it is sent to no server. In memory only. */
+  token?: string;
 }
 
 /** What the tab does not show. */
@@ -32,12 +34,18 @@ interface Run {
   embeds: boolean;
   loads: number;
   opening: boolean;
+  /** It is the page of the server's own Octo node, which is signed in to. */
+  node: boolean;
+  /** Just given by the server; asked for again before any other load. */
+  given?: SignIn;
 }
+
+interface SignIn { token: string; secret?: string }
 
 interface PortsState {
   ports: PortTab[];
-  /** The tab of a port, made and connected if there is none. Returns its key. */
-  open: (d: SshDevice, port: number) => string;
+  /** The tab of a port, made and connected if there is none. Returns its key. `token`: see PortTab; `secret`: as for connect. */
+  open: (d: SshDevice, port: number, signIn?: SignIn) => string;
   /** Connects (again) and loads the page anew. */
   connect: (key: string, secret?: string) => Promise<void>;
   /** The question for a password was closed. */
@@ -97,15 +105,46 @@ export const usePortsStore = create<PortsState>((set, get) => {
     } catch (e) {
       if (!(e instanceof ApiError) || e.status !== 404 || r.id !== id || r.opening) return;
       r.id = null;
+      if (r.node) {
+        await get().connect(key);
+        return;
+      }
       r.opening = true;
       const c = await start(key, r).catch((x: unknown): PortState => ({ kind: 'failed', problem: errMsg(x), access: false }));
       r.opening = false;
       if (runs.get(key) !== r) return;
+      if (r.given) {
+        await get().connect(key, r.given.secret);
+        return;
+      }
       // On another number the page in the tab leads nowhere.
       if (r.local !== local) r.loads += 1;
       become(key, 'kind' in c ? c : say(key, r, c, false));
     }
   };
+  /** The token of the node that holds the port, or why there is none. */
+  const tokenOf = async (r: Run, port: number, secret?: string): Promise<string | PortState> => {
+    const a = await api.serverNodePage(r.host, secret);
+    const failed = (problem: string): PortState => ({ kind: 'failed', problem, access: false });
+    switch (a.state) {
+      case 'page':
+        return a.port === port ? a.token : failed('The node is on another port now. Use "Open page" again');
+      case 'failed':
+        return failure(a.check, secret !== undefined && authOf(r.from, r.host) !== 'key', 'The connection was lost');
+      default:
+        return failed(a.state === 'refused' ? a.why : 'The server gave another answer than expected');
+    }
+  };
+
+  /** Ends an attempt to connect. */
+  const finish = (key: string, r: Run, state: PortState) => {
+    r.opening = false;
+    if (runs.get(key) !== r) return;
+    // Asked to sign in meanwhile.
+    if (r.given) void get().connect(key, r.given.secret);
+    else become(key, state);
+  };
+
   const keepAll = () => {
     for (const [key, r] of runs) void keep(key, r);
   };
@@ -134,26 +173,45 @@ export const usePortsStore = create<PortsState>((set, get) => {
 
   return {
     ports: [],
-    open: (d, port) => {
+    open: (d, port, signIn) => {
       const key = `${d.key}/${port}`;
-      if (runs.has(key)) return key;
-      runs.set(key, { via: viaOf(d.from), from: d.from.node_id, host: d.host.id, id: null, embeds: true, loads: 0, opening: false });
+      if (runs.has(key)) {
+        const r = runs.get(key);
+        const p = tab(key);
+        if (r && signIn && (p?.state.kind !== 'open' || p.token !== signIn.token || r.opening)) {
+          r.node = true;
+          r.given = signIn;
+          // Busy: what it does now takes it up at its end.
+          if (!r.opening) void get().connect(key, signIn.secret);
+        }
+        return key;
+      }
+      runs.set(key, { via: viaOf(d.from), from: d.from.node_id, host: d.host.id, id: null, embeds: true, loads: 0, opening: false, node: signIn !== undefined, given: signIn });
       set({ ports: [...get().ports, { key, server: d.key, port, state: { kind: 'connecting' } }] });
       watch();
-      void get().connect(key);
+      void get().connect(key, signIn?.secret);
       return key;
     },
     connect: async (key, secret) => {
       const r = runs.get(key);
-      if (!r || r.opening) return;
+      const port = tab(key)?.port;
+      if (!r || r.opening || port === undefined) return;
       if (!isHere(window.location.hostname)) {
         become(key, { kind: 'failed', problem: 'Web ports open only on the device Octo runs on', access: false });
         return;
       }
       r.opening = true;
       become(key, { kind: 'connecting' });
+      const { given } = r;
+      r.given = undefined;
       let state: PortState;
       try {
+        // Another program may have the port by now: the server tells again whether it is the node.
+        const signed = r.node ? (given?.token ?? await tokenOf(r, port, secret)) : undefined;
+        if (typeof signed === 'object') {
+          finish(key, r, signed);
+          return;
+        }
         let c: PortOpen | null = null;
         if (r.id !== null) {
           c = await api.portCheck(r.id, secret).catch((e: unknown) => {
@@ -164,13 +222,15 @@ export const usePortsStore = create<PortsState>((set, get) => {
           else took(r, c);
         }
         c ??= await start(key, r, secret);
-        if (c.state === 'open') r.loads += 1;
+        if (c.state === 'open') {
+          r.loads += 1;
+          set({ ports: get().ports.map((p) => (p.key === key ? { ...p, token: signed } : p)) });
+        }
         state = say(key, r, c, secret !== undefined && authOf(r.from, r.host) !== 'key');
       } catch (e) {
         state = { kind: 'failed', problem: errMsg(e), access: false };
       }
-      r.opening = false;
-      if (runs.get(key) === r) become(key, state);
+      finish(key, r, state);
     },
     dismiss: (key) => become(key, { kind: 'failed', problem: 'Not signed in', access: false }),
     close: drop,

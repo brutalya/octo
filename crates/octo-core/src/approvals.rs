@@ -1,10 +1,11 @@
 //! Open approval requests of running threads (`confirm` mode: Claude, Antigravity).
+use crate::providers::AgentEvent;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use ts_rs::TS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -53,7 +54,7 @@ pub fn summarize(tool: &str, input: &Value) -> String {
 
 /// As `summarize`, but an input without a known key is shown as compact JSON instead of
 /// being dropped: the summary always comes from what the tool will actually get.
-fn summarize_input(tool: &str, input: &Value) -> String {
+pub(crate) fn summarize_input(tool: &str, input: &Value) -> String {
     let empty = match input {
         Value::Null => true,
         Value::Object(m) => m.is_empty(),
@@ -210,6 +211,36 @@ impl ApprovalBroker {
         }
     }
 
+    /// Shows a request in the UIs and waits for its end; `None`: it ended undecided. If the
+    /// caller goes away while waiting, the request is forgotten.
+    pub(crate) async fn ask(
+        &self,
+        thread: &str,
+        (p, rx): (PendingApproval, oneshot::Receiver<bool>),
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> Option<bool> {
+        let mut guard = Unasked {
+            broker: self.clone_handle(),
+            thread: thread.to_string(),
+            id: p.id.clone(),
+            events: events.clone(),
+            armed: true,
+        };
+        let id = p.id.clone();
+        let _ = events
+            .send(AgentEvent::Approval {
+                id: p.id,
+                tool: p.tool,
+                summary: p.summary,
+                detail: p.detail,
+            })
+            .await;
+        let decision = rx.await.ok();
+        guard.armed = false;
+        let _ = events.send(AgentEvent::ApprovalDone { id }).await;
+        decision
+    }
+
     /// Drops an open request without deciding it (its receiver sees a closed channel).
     pub fn forget(&self, thread: &str, id: &str) {
         let _ = take(&self.open, thread, id);
@@ -218,5 +249,25 @@ impl ApprovalBroker {
     /// Ends every open request of the thread undecided (dropping the senders).
     pub fn cancel_thread(&self, thread: &str) {
         drop(lock(&self.open).remove(thread));
+    }
+}
+
+/// A request whose caller may go away before it is decided.
+struct Unasked {
+    broker: ApprovalBroker,
+    thread: String,
+    id: String,
+    events: mpsc::Sender<AgentEvent>,
+    armed: bool,
+}
+
+impl Drop for Unasked {
+    fn drop(&mut self) {
+        if self.armed {
+            self.broker.forget(&self.thread, &self.id);
+            let _ = self.events.try_send(AgentEvent::ApprovalDone {
+                id: self.id.clone(),
+            });
+        }
     }
 }

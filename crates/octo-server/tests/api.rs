@@ -199,6 +199,49 @@ async fn concurrent_run_409_then_cancel() {
     assert!(!body.contains("event: done"));
 }
 
+/// A client reloads the thread as soon as the cancel is answered (#140).
+#[tokio::test]
+async fn cancel_answers_once_the_partial_reply_is_stored() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    let uri = format!("/api/threads/{id}/messages");
+    eprintln!("[Step 1/3] a run streams text and does not end");
+    let mut first = call(&app, "POST", &uri, Some(json!({"content": "PARTIAL"}))).await;
+    let mut body = String::new();
+    while !body.contains("event: text_delta") {
+        let frame = tokio::time::timeout(Duration::from_secs(5), first.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        body += &String::from_utf8_lossy(frame.data_ref().unwrap());
+    }
+    let rest = tokio::spawn(text(first));
+    eprintln!("[Step 2/3] cancel: the CLI ignores SIGTERM, so the run takes a while to end");
+    let c = call(&app, "POST", &format!("/api/threads/{id}/cancel"), None).await;
+    assert_eq!(c.status(), StatusCode::NO_CONTENT);
+    eprintln!("[Step 3/3] at once: the run is over, its text is stored, a new one may start");
+    let r = call(&app, "GET", &format!("/api/threads/{id}/run"), None).await;
+    assert_eq!(json_of(r).await, json!({"running": false}));
+    let m = json_of(call(&app, "GET", &uri, None).await).await;
+    assert_eq!(m.as_array().unwrap().len(), 2, "{m}");
+    assert_eq!(m[1]["role"], "assistant");
+    assert!(!rest.await.unwrap().contains("event: done"));
+    let next = call(&app, "POST", &uri, Some(json!({"content": "x"}))).await;
+    assert_eq!(next.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cancel_without_a_run_answers_at_once() {
+    let (app, _d) = app();
+    let id = new_thread(&app, "claude", "public").await;
+    for id in [id.as_str(), "nope"] {
+        let uri = format!("/api/threads/{id}/cancel");
+        let c = tokio::time::timeout(Duration::from_secs(1), call(&app, "POST", &uri, None));
+        assert_eq!(c.await.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+}
+
 #[tokio::test]
 async fn run_state_follows_the_run() {
     let (app, _d) = app();
@@ -679,5 +722,66 @@ async fn context_breakdown_of_a_claude_thread() {
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     eprintln!("[Step 4/4] unknown thread: 404");
     let r = call(&app, "GET", "/api/threads/nope/context", None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn apis_are_saved_checked_and_removed() {
+    let (app, _d) = app();
+    let api = json!({"name": "Home", "url": "http://127.0.0.1:1/v1", "key": "sk-secret-key-ABCD1234", "model": "qwen3"});
+    let r = call(&app, "POST", "/api/settings/apis", Some(api.clone())).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = json_of(r).await;
+    assert_eq!(v["apis"][0]["key"], "sk-...1234");
+    assert_eq!(v["apis"][0]["is_local"], true);
+    let id = v["apis"][0]["id"].as_str().unwrap().to_string();
+
+    let new =
+        |connection: &str| json!({"provider": "api", "space": "private", "connection": connection});
+    let r = call(&app, "POST", "/api/threads", Some(new(&id))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let t = json_of(r).await;
+    assert_eq!(
+        (&t["model"], &t["connection"]),
+        (&json!("qwen3"), &json!(id))
+    );
+    let r = call(&app, "POST", "/api/threads", Some(new("nope"))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // nothing listens there
+    let r = call(&app, "POST", "/api/settings/apis/check", Some(api)).await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(json_of(r).await["error"], "cannot reach Home");
+    let models = format!("/api/providers/api/models?connection={id}");
+    let r = call(&app, "GET", &models, None).await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+
+    let one = format!("/api/settings/apis/{id}");
+    let r = call(&app, "DELETE", &one, None).await;
+    assert_eq!(json_of(r).await["apis"], json!([]));
+    let r = call(&app, "DELETE", &one, None).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_tools_of_a_chat_are_set_and_its_calls_listed() {
+    let (app, _d) = app();
+    let api = json!({"name": "Home", "url": "http://127.0.0.1:1/v1", "model": "qwen3"});
+    let v = json_of(call(&app, "POST", "/api/settings/apis", Some(api)).await).await;
+    let new = json!({"provider": "api", "space": "private", "connection": v["apis"][0]["id"]});
+    let t = json_of(call(&app, "POST", "/api/threads", Some(new)).await).await;
+    assert!(t.get("tools").is_none());
+    let at = format!("/api/threads/{}", t["id"].as_str().unwrap());
+
+    let tools = json!({"products": {"add": "auto"}});
+    let r = call(&app, "PATCH", &at, Some(json!({"tools": tools}))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(json_of(r).await["tools"], tools);
+    let r = call(&app, "PATCH", &at, Some(json!({"tools": {"weather": {}}}))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = call(&app, "GET", &format!("{at}/calls"), None).await;
+    assert_eq!(json_of(r).await, json!([]));
+    let r = call(&app, "GET", "/api/threads/nope/calls", None).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

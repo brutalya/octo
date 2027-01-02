@@ -26,7 +26,7 @@ jobs:
           packages: platform-tools # the default also installs 'tools', which no longer exists
       - name: NDK
         run: |
-          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0" "build-tools;35.0.0"
           echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
@@ -94,6 +94,15 @@ jobs:
           test "$(grep -cE 'REQUEST_INSTALL_PACKAGES|OpenProvider|octo_open_paths' "$manifest")" = 3 ||
             { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
           echo "--- manifest:"; cat "$manifest"
+      # Scanning the QR code of another device (web/src/components/ScanDialog.tsx); the web view
+      # asks the user. A device without a camera can still install the app.
+      - name: Allow the camera
+        working-directory: crates/octo-desktop
+        run: |
+          manifest=gen/android/app/src/main/AndroidManifest.xml
+          sed -i '0,/<uses-permission/s##<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-permission#' "$manifest"
+          test "$(grep -cE 'permission.CAMERA"|hardware.camera"' "$manifest")" = 2 ||
+            { echo "manifest not changed as expected"; cat "$manifest"; exit 1; }
       # Our launcher icon (adaptive, with a themed monochrome layer). The generated launcher icons
       # are removed first so no ic_launcher resource is defined twice (.png next to .webp).
       - name: Use our launcher icon
@@ -133,8 +142,12 @@ jobs:
           sha=$(keytool -exportcert -keystore "$ks" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
           echo "certificate SHA-256: $sha"
           echo "WANT_CERT_SHA256=$sha" >> "$GITHUB_ENV"
+      # Without debug data, which made the library four times larger. Symbol names stay for crash logs.
       - name: Build APK
         working-directory: crates/octo-desktop
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 'false'
+          CARGO_PROFILE_DEV_STRIP: debuginfo
         run: cargo tauri android build --debug --apk --target aarch64
       # Fail rather than ship an APK that cannot update over the installed one.
       - name: Check signing key
@@ -144,6 +157,31 @@ jobs:
           got=$("$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
           echo "APK certificate SHA-256: $got"
           test "$got" = "$WANT_CERT_SHA256"
+      # Devices with 16 KB memory pages load only libraries aligned to them, both the segments
+      # inside a library and its place in the APK.
+      - name: Check 16 KB page alignment
+        run: |
+          apk=$(find crates/octo-desktop/gen/android/app/build/outputs/apk -name '*.apk' | head -n1)
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+          unzip -q "$apk" 'lib/*' -d "$RUNNER_TEMP/apk"
+          readelf=$(echo "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
+          bad=0
+          for so in $(find "$RUNNER_TEMP/apk/lib" -name '*.so'); do
+            aligns=$("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+            echo "$(basename "$so"):" $aligns
+            test -n "$aligns" || bad=1
+            for a in $aligns; do [ $((a % 16384)) -eq 0 ] || bad=1; done
+          done
+          exit $bad
+      - name: Check that no debug data is shipped
+        run: |
+          apk=$(find crates/octo-desktop/gen/android/app/build/outputs/apk -name '*.apk' | head -n1)
+          ls -l "$apk"
+          readelf=$(echo "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
+          for so in $(find "$RUNNER_TEMP/apk/lib" -name '*.so'); do
+            "$readelf" -SW "$so" > "$RUNNER_TEMP/sections"
+            if grep -F '.debug_' "$RUNNER_TEMP/sections"; then echo "::error::$(basename "$so") has debug data"; exit 1; fi
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: octo-android-apk

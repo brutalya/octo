@@ -8,7 +8,7 @@ import { useChatStore } from '../stores/chat';
 import { useDevicesStore } from '../stores/devices';
 import { usePinsStore } from '../stores/pins';
 import { useViewStore } from '../stores/view';
-import type { NodeInfo, Thread, Window as Pin } from '../api/types';
+import type { LanView, LinkView, NodeInfo, Thread, Window as Pin } from '../api/types';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const nodes: NodeInfo[] = [
@@ -27,6 +27,9 @@ const settings = { ollama_url: '', openrouter_api_key: null, history_char_budget
 let f: ReturnType<typeof vi.fn>;
 let network: unknown;
 let relay: unknown;
+let lan: LanView;
+/** The device list as the server has it. */
+let listed: NodeInfo[];
 const calls = (m: string, u: string) =>
   f.mock.calls.filter((c) => c[0] === u && ((c[1] as RequestInit | undefined)?.method ?? 'GET') === m);
 const bodyOf = (c: unknown[]) => JSON.parse((c[1] as RequestInit).body as string) as unknown;
@@ -57,16 +60,23 @@ beforeEach(() => {
   localStorage.clear();
   network = { joined: true, name: 'Home net', relay_host: 'r', devices: 5, removed_by: null, guest: false };
   relay = { configured: true, active: true, online: true, error: null };
+  lan = { on: true, port: 7879, error: null };
+  listed = nodes;
   f = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/windows/pins') {
       if (init?.method === 'PUT') served = JSON.parse(String(init.body)) as Pin[];
       return json(served);
     }
     if (url === '/api/network') return json(network);
+    if (url === '/api/settings' && init?.method === 'PATCH') {
+      const { lan: on } = JSON.parse(init.body as string) as { lan?: boolean };
+      if (on !== undefined) lan = { on, port: on ? 7879 : null, error: null };
+    }
     if (url === '/api/settings' && init?.method === 'PATCH') return json({ ...settings, ...JSON.parse(init.body as string) });
     if (url === '/api/settings') return json(settings);
     if (url === '/api/relay') return json(relay);
-    if (url === '/api/nodes') return json(nodes);
+    if (url === '/api/lan') return json(lan);
+    if (url === '/api/nodes') return json(listed);
     if (url === '/api/storage/box') return json({ on: true, reachable: true, old_version: false, used: 1024 ** 3, free: 1024 ** 3, done: 1, total: 1, waits: null });
     if (url.startsWith('/api/nodes/')) return new Response(null, { status: 204 });
     return json([]);
@@ -228,6 +238,92 @@ describe('Device page: Overview of another device', () => {
     expect(within(screen.getByRole('region', { name: 'Connection' })).getByText('offline')).toBeInTheDocument();
   });
 
+});
+
+describe('Device page: the way to connect', () => {
+  const link = (l: Partial<LinkView>): LinkView => ({ over: 'auto', in_use: 'wifi', wifi: true, wifi_problem: null, address: '192.168.1.20', ...l });
+  const withLink = (id: string, l: Partial<LinkView>, online = true) => {
+    listed = nodes.map((n) => (n.node_id === id ? { ...n, online, link: link(l) } : n));
+    useNodesStore.setState({ nodes: listed });
+  };
+  const line = (label: string) => screen.getByText(label, { selector: 'span.w-32' }).parentElement;
+
+  it('at home both ways are connected and Wi-Fi is in use', async () => {
+    withLink('pc', {});
+    await open('pc');
+    expect(line('Wi-Fi')).toHaveTextContent('connected, in use');
+    await waitFor(() => expect(line('Relay')).toHaveTextContent(/^Relayconnected$/));
+    expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByText('relay')).toBeNull();
+  });
+
+  it('the relay being down shows while Wi-Fi carries the connection', async () => {
+    relay = { configured: true, active: true, online: false, error: 'cannot reach the relay' };
+    withLink('pc', {});
+    await open('pc');
+    await waitFor(() => expect(line('Relay')).toHaveTextContent('cannot reach the relay'));
+  });
+
+  it.each([
+    ['elsewhere', 'not on this network'],
+    ['no_answer', 'no answer from 192.168.1.20'],
+    ['off_here', 'off on this device'],
+    ['off_there', 'no connection from Pc'],
+    ['unknown', 'address not known yet'],
+  ] as const)('away the relay is in use and Wi-Fi says why not: %s', async (wifi_problem, said) => {
+    withLink('pc', { in_use: 'relay', wifi: false, wifi_problem });
+    await open('pc');
+    expect(line('Wi-Fi')).toHaveTextContent(said);
+    expect(line('Relay')).toHaveTextContent('connected, in use');
+  });
+
+  it('the relay chosen by hand is saved and shown at once', async () => {
+    withLink('pc', {});
+    await open('pc');
+    // The list still has the old choice for a moment.
+    await userEvent.click(screen.getByRole('button', { name: 'Relay' }));
+    expect(bodyOf(calls('PATCH', '/api/nodes/pc/connect-over')[0])).toEqual({ over: 'relay' });
+    expect(screen.getByRole('button', { name: 'Relay' })).toHaveAttribute('aria-pressed', 'true');
+    act(() => withLink('pc', { over: 'relay', in_use: 'relay', wifi: false }));
+    expect(line('Wi-Fi')).toHaveTextContent('not used');
+    expect(line('Relay')).toHaveTextContent('connected, in use');
+  });
+
+  it('a choice that is not saved goes back and says why', async () => {
+    withLink('pc', {});
+    await open('pc');
+    await act(async () => {});
+    f.mockImplementationOnce(async () => json({ error: 'disk is full' }, 500));
+    await userEvent.click(screen.getByRole('button', { name: 'Wi-Fi' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('disk is full');
+    expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('only Wi-Fi and no answer: the device is offline and the relay is not used', async () => {
+    withLink('pc', { over: 'wifi', in_use: null, wifi: false, wifi_problem: 'no_answer' }, false);
+    await open('pc');
+    expect(screen.getByText('Wi-Fi · offline')).toBeInTheDocument();
+    expect(line('Wi-Fi')).toHaveTextContent('no answer from 192.168.1.20');
+    expect(line('Relay')).toHaveTextContent('not used');
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+
+  it('this device turns its direct connections off and on', async () => {
+    await open('me');
+    expect(await screen.findByText('on, port 7879')).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Connect over' })).toBeNull();
+    const conn = within(screen.getByRole('region', { name: 'Connection' }));
+    await userEvent.click(conn.getByRole('button', { name: 'Turn off' }));
+    expect(bodyOf(calls('PATCH', '/api/settings')[0])).toEqual({ lan: false });
+    expect(await conn.findByRole('button', { name: 'Turn on' })).toBeInTheDocument();
+    expect(line('Wi-Fi')).toHaveTextContent('off');
+  });
+
+  it('this device says why its port could not be opened', async () => {
+    lan = { on: true, port: null, error: 'permission denied' };
+    await open('me');
+    expect(await screen.findByText('permission denied')).toBeInTheDocument();
+  });
 });
 
 describe('Device page: Chats', () => {

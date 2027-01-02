@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import { Copy, Lock, SquareTerminal } from 'lucide-react';
 import { Permission } from './Permission';
+import { QrCode } from './QrCode';
+import { ScanDialog } from './ScanDialog';
+import { canScan } from '../lib/camera';
 import { classifyCode, codeHost } from '../lib/relay';
 import { area, btn, cancelBtn, card, primary } from '../lib/styles';
 import type { Pairing } from '../lib/usePairing';
@@ -79,10 +82,10 @@ export function PairingCard({
           </div>
         )}
         <div className="flex gap-2">
-          <button aria-label="Reject" onClick={() => void pairing.answer(false)} className={`${btn} flex-1`}>
+          <button aria-label="Reject" onClick={() => void pairing.answer(false)} className={`${btn} flex-1 max-md:h-11`}>
             Numbers differ
           </button>
-          <button aria-label="Confirm" onClick={() => void pairing.answer(true)} className={`${primary} flex-1`}>
+          <button aria-label="Confirm" onClick={() => void pairing.answer(true)} className={`${primary} flex-1 max-md:h-11`}>
             Confirm
           </button>
         </div>
@@ -93,23 +96,14 @@ export function PairingCard({
     return (
       <div className={`${frame} flex flex-col gap-3`}>
         <p className="text-sm text-slate-600">
-          On the new device open Settings, Network, Join a network and enter this code. It works once.
+          On the new device open Add device and scan this code. It works once.
         </p>
-        <code className="select-all break-all rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-800">
-          {mode.code}
-        </code>
+        <QrCode text={mode.code} label="QR code to add a device" />
         <div className="flex items-center gap-3">
           <span className="text-sm text-slate-500">
             Valid <span className="tabular-nums">{clock(left)}</span>
           </span>
-          <button
-            aria-label="Copy code"
-            onClick={() => void navigator.clipboard?.writeText(mode.code)}
-            className={`${btn} ml-auto max-md:h-11`}
-          >
-            <Copy size={14} />
-            Copy
-          </button>
+          <CopyCode key={mode.code} code={mode.code} />
         </div>
         <div className="flex items-center gap-3 border-t border-slate-200 pt-3">
           <span className="text-xs text-slate-400">Waiting for the other device</span>
@@ -134,22 +128,60 @@ export function PairingCard({
   return null;
 }
 
+/** For a device without a camera. Where the browser gives no clipboard the code is shown. */
+function CopyCode({ code }: { code: string }) {
+  const [shown, setShown] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      setShown(true);
+    }
+  };
+  if (shown) {
+    return (
+      <code className="min-w-0 flex-1 select-all break-all rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-800">
+        {code}
+      </code>
+    );
+  }
+  return (
+    <button onClick={() => void copy()} className={`${btn} ml-auto max-md:h-11`}>
+      <Copy size={14} />
+      Copy code
+    </button>
+  );
+}
+
 /** Takes the code another device shows. */
 export function JoinForm({ onJoin, onRelayCode }: { onJoin: (code: string) => Promise<unknown>; onRelayCode: (code: string) => void }) {
   const [code, setCode] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [camera] = useState(canScan);
   const kind = classifyCode(code);
+  const scanned = (c: string) => {
+    setScanning(false);
+    setCode(c);
+    if (classifyCode(c) === 'device') void onJoin(c);
+  };
   return (
     <>
+      {scanning && <ScanDialog onCode={scanned} onClose={() => setScanning(false)} />}
       <ol className="flex flex-col gap-2.5 text-sm text-slate-600">
         <li className="flex gap-2.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-800">1</span>
-          On a device already in the network open Settings, Network, Add device.
+          On a device already in the network open Add device.
         </li>
         <li className="flex gap-2.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-800">2</span>
-          Copy the code it shows and paste it here.
+          {camera ? 'Scan the code it shows, or copy it and paste it here.' : 'Copy the code it shows and paste it here.'}
         </li>
       </ol>
+      {camera && (
+        <button onClick={() => setScanning(true)} className={`${primary} max-md:h-11`}>
+          Scan QR code
+        </button>
+      )}
       <textarea
         aria-label="Code from the other device"
         placeholder="Code from the other device"
@@ -171,7 +203,7 @@ export function JoinForm({ onJoin, onRelayCode }: { onJoin: (code: string) => Pr
           </button>
         </span>
       )}
-      <button disabled={kind !== 'device'} onClick={() => void onJoin(code)} className={primary}>
+      <button disabled={kind !== 'device'} onClick={() => void onJoin(code)} className={camera ? `${btn} max-md:h-11` : primary}>
         Join
       </button>
     </>

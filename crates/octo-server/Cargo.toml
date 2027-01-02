@@ -8,6 +8,7 @@ edition = "2024"
 web-ui = ["dep:include_dir", "dep:mime_guess"]
 
 [dependencies]
+if-addrs = "0.16"
 include_dir = { version = "0.7", optional = true }
 mime_guess = { version = "2", optional = true }
 anyhow = "1.0.104"
@@ -16,6 +17,7 @@ base64 = "0.22"
 clap = { version = "4.6.7", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false }
 octo-core = { version = "0.1.0", path = "../octo-core" }
+octo-holder = { version = "0.1.0", path = "../octo-holder" }
 octo-net = { version = "0.1.0", path = "../octo-net" }
 octo-ssh = { version = "0.1.0", path = "../octo-ssh" }
 rand = "0.10.3"
@@ -32,6 +34,7 @@ notify = "8"
 
 [dev-dependencies]
 russh = "0.67.1"
+reqwest = { version = "0.13.5", default-features = false }
 http-body-util = "0.1.5"
 serde_json = "1.0.154"
 rusqlite = { version = "0.41.1", features = ["bundled"] }

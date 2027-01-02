@@ -3,7 +3,7 @@ import { api, currentNodeId, nodeGeneration, NODE_KEY } from '../api/client';
 import { friendlyError, isRefusal } from '../lib/deviceError';
 import { useNodesStore } from './nodes';
 import { useDevicesStore } from './devices';
-import type { Approval, Effort, ProviderKind, ProviderStatus, Space, Thread } from '../api/types';
+import type { Approval, Effort, ProviderKind, ProviderStatus, Space, Thread, Tools } from '../api/types';
 
 const CACHE = 'octo.threads';
 
@@ -39,9 +39,10 @@ interface ThreadsState {
   openMenu: (open: boolean) => void;
   load: () => Promise<void>;
   loadProviders: () => Promise<void>;
-  create: (provider: ProviderKind, space: Space, approval: Approval, model?: string) => Promise<void>;
+  create: (provider: ProviderKind, space: Space, approval: Approval, model?: string, connection?: string) => Promise<void>;
   importSession: (kind: ProviderKind, externalId: string) => Promise<void>;
   setApproval: (id: string, approval: Approval) => Promise<void>;
+  setTools: (id: string, tools: Tools) => Promise<void>;
   setModel: (id: string, model: string | null, effort: Effort | null) => Promise<void>;
   /** A turn reported its context use; a report without a limit keeps the known one. */
   setContext: (id: string, used: number, limit: number | null) => void;
@@ -110,9 +111,9 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
         const all = await api.providers();
         if (live()) set({ providers: all.filter((p) => p.installed) });
       }),
-    create: (provider, space, approval, model) =>
+    create: (provider, space, approval, model, connection) =>
       once(async (live) => {
-        const t = await api.createThread(provider, space, approval, model);
+        const t = await api.createThread(provider, space, approval, model, connection);
         if (!live()) return;
         added.push(t);
         set({ threads: [t, ...get().threads], activeId: t.id, error: null });
@@ -131,6 +132,13 @@ export const useThreadsStore = create<ThreadsState>((set, get) => {
     setApproval: (id, approval) =>
       run(async (live) => {
         const t = await api.setApproval(id, approval);
+        if (!live()) return;
+        set({ threads: get().threads.map((x) => (x.id === id ? t : x)), error: null });
+        save();
+      }),
+    setTools: (id, tools) =>
+      run(async (live) => {
+        const t = await api.setTools(id, tools);
         if (!live()) return;
         set({ threads: get().threads.map((x) => (x.id === id ? t : x)), error: null });
         save();

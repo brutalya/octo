@@ -123,6 +123,28 @@ describe('NewThreadDialog', () => {
     expect(create).toHaveBeenCalledWith('claude', 'public', 'auto', undefined);
   });
 
+  it('every API is an assistant of its own and brings its model', async () => {
+    const connection = (id: string, name: string, model: string) => ({ id, name, model });
+    useThreadsStore.setState({
+      providers: [
+        providers[0],
+        { kind: 'api', installed: true, version: null, is_local: true, connection: connection('a1', 'Дом', 'qwen3') },
+        { kind: 'api', installed: true, version: null, is_local: false, connection: connection('b2', 'Cloud', 'big') },
+      ],
+    });
+    render(<NewThreadDialog />);
+    expect(assistant(/Cloud/)).toHaveAccessibleDescription('Cloud model · big');
+    await userEvent.click(assistant(/Cloud/));
+    expect(assistant(/Дом/)).not.toBeChecked();
+    expect(space(/Private/)).toBeDisabled();
+    await userEvent.click(assistant(/Дом/));
+    expect(assistant(/Дом/)).toHaveAccessibleDescription('Local model · qwen3');
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    await userEvent.click(space(/Private/));
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(create).toHaveBeenCalledWith('api', 'private', 'confirm', undefined, 'a1');
+  });
+
   it('a model assistant needs a model; the list is searchable', async () => {
     render(<NewThreadDialog />);
     await userEvent.click(assistant(/Ollama/));

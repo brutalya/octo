@@ -8,6 +8,7 @@ import { useViewStore } from '../stores/view';
 import { useDeviceChats } from '../lib/deviceChats';
 import { chatWindow, usePinsStore } from '../stores/pins';
 import { useLongPress } from '../lib/useLongPress';
+import { answers } from '../lib/provider';
 import { relativeTime } from '../lib/format';
 import { useClickOutside } from '../lib/useClickOutside';
 import { friendlyError } from '../lib/deviceError';
@@ -19,9 +20,10 @@ function shortModel(id: string): string {
 }
 
 function subtitle(t: Thread, running: boolean, now: number): string {
-  if (running) return `${t.provider} · running`;
-  const model = t.model ? ` · ${shortModel(t.model)}` : '';
-  return `${t.provider}${model} · ${relativeTime(t.updated_at, now)}`;
+  if (running) return `${answers(t)} · running`;
+  // an API's chat is named by its model already
+  const model = t.model && t.provider !== 'api' ? ` · ${shortModel(t.model)}` : '';
+  return `${answers(t)}${model} · ${relativeTime(t.updated_at, now)}`;
 }
 
 /** Pin menu items for a window of `device`: where it is pinned now decides what is offered. */

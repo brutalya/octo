@@ -67,6 +67,8 @@ jobs:
     if: needs.version.outputs.release == 'true'
     strategy:
       fail-fast: false
+      # One after the other: each adds its platform to the latest.json of the release.
+      max-parallel: 1
       matrix:
         include:
           - os: windows-latest
@@ -96,14 +98,19 @@ jobs:
       - name: Build web
         working-directory: web
         run: npm ci && npm run build
-      - name: Updater artifacts (only when a signing key is configured)
+      - name: Build the holder of the agents (it goes into the bundle)
+        shell: bash
+        run: crates/octo-desktop/bundle-holder.sh
+      - name: Bundle settings (updater artifacts only when a signing key is configured)
         shell: bash
         run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$OCTO_UPDATER_PUBKEY" ]; then
-            echo 'TAURI_ARGS=--bundles ${{ matrix.bundles }} --config {"bundle":{"createUpdaterArtifacts":true}}' >> "$GITHUB_ENV"
-          else
-            echo 'TAURI_ARGS=--bundles ${{ matrix.bundles }}' >> "$GITHUB_ENV"
-          fi
+          signed=false
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$OCTO_UPDATER_PUBKEY" ]; then signed=true; fi
+          # One --config with JSON without spaces: tauri-action reads it too.
+          config=$(jq -c --argjson signed "$signed" \
+            '.bundle.createUpdaterArtifacts = $signed | .plugins.updater.pubkey = env.OCTO_UPDATER_PUBKEY' \
+            crates/octo-desktop/bundle.conf.json)
+          echo "TAURI_ARGS=--bundles ${{ matrix.bundles }} --config $config" >> "$GITHUB_ENV"
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -205,6 +212,21 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.version.outputs.tag }}
     steps:
+      - name: Every platform is in latest.json (installed apps update from it)
+        if: vars.OCTO_UPDATER_PUBKEY != ''
+        env:
+          RELEASE_ID: ${{ needs.version.outputs.release_id }}
+          PAGE: https://github.com/${{ github.repository }}/releases/download/${{ needs.version.outputs.tag }}/
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[] | select(.name == "latest.json") | .id')
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > latest.json
+          jq '{version, platforms: (.platforms | map_values(.url))}' latest.json
+          jq -e --arg v "${TAG#v}" --arg page "$PAGE" '
+            (.version | ltrimstr("v")) == $v
+            # installed apps refuse an update whose signature does not name its version
+            and ([.platforms[] | .signature | @base64d | contains("\tversion:" + $v + "\n")] | all)
+            and ([.platforms["windows-x86_64", "linux-x86_64", "linux-x86_64-deb"] | .signature != null and (.url | startswith($page))] | all)
+          ' latest.json
       - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
       # Tags created with GITHUB_TOKEN trigger no workflows; start the versioned Docker build.
       - run: gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

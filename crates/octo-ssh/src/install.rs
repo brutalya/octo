@@ -9,14 +9,15 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 const FUNCTIONS: &str = include_str!("install.sh");
+pub(crate) const RELAY: &str = include_str!("relay.sh");
 /// Marks the line in which a script says why it stopped.
 const FAIL: &str = "octo-fail: ";
 /// Longest line of output that is kept.
 const MAX_LINE: usize = 2000;
 /// Most output of one command, over all its lines.
 const MAX_OUTPUT: usize = 1 << 20;
-const QUICK: Duration = Duration::from_secs(60);
-const DOWNLOAD: Duration = Duration::from_secs(15 * 60);
+pub(crate) const QUICK: Duration = Duration::from_secs(60);
+pub(crate) const DOWNLOAD: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
@@ -37,12 +38,14 @@ fn quote(s: &str) -> String {
 /// The functions, the variables and one call. It is a function itself, so that `sh` has read all
 /// of it before it starts: a connection cut short runs nothing. Standard input is the script; a
 /// call that reads what comes after it finds that as 3.
-fn script(call: &str, vars: &[(&str, &str)]) -> String {
+fn script(more: &str, call: &str, vars: &[(&str, &str)]) -> String {
     let vars: String = vars
         .iter()
         .map(|(k, v)| format!("{k}={}\n", quote(v)))
         .collect();
-    format!("octo_main() {{\n{vars}{FUNCTIONS}\n{call}\n}}\nocto_main 3<&0 </dev/null; exit $?\n")
+    format!(
+        "octo_main() {{\n{vars}{FUNCTIONS}\n{more}\n{call}\n}}\nocto_main 3<&0 </dev/null; exit $?\n"
+    )
 }
 
 /// What `look` found, as the server says it.
@@ -93,7 +96,7 @@ fn plain(s: &str) -> String {
         .collect()
 }
 
-fn parse(out: &[String]) -> Option<Look> {
+pub(crate) fn parse(out: &[String]) -> Option<Look> {
     let start = out.iter().position(|l| l == "octo-look")?;
     out.iter().rposition(|l| l == "octo-end")?;
     let mut f = Look::default();
@@ -132,12 +135,12 @@ fn parse(out: &[String]) -> Option<Look> {
 }
 
 /// `octo-server 1.2.3`
-fn version(s: &str) -> Option<String> {
+pub(crate) fn version(s: &str) -> Option<String> {
     let v = s.strip_prefix("octo-server ")?;
     numbers(v).map(|_| v.to_owned())
 }
 
-fn numbers(v: &str) -> Option<[u32; 3]> {
+pub(crate) fn numbers(v: &str) -> Option<[u32; 3]> {
     let mut p = v.split('.').map(|n| n.parse().ok());
     let v = [p.next()??, p.next()??, p.next()??];
     p.next().is_none().then_some(v)
@@ -201,16 +204,26 @@ pub type Log<'a> = &'a mut (dyn FnMut(String) + Send);
 /// A server signed in to for as long as this lives.
 pub struct Server {
     conn: Connection,
+    /// Functions that come after those of the node.
+    more: &'static str,
 }
 
 impl Server {
     pub async fn connect(target: Target, given: Option<Secret>) -> Result<Self, CheckResult> {
         let conn = sign_in_to(target, given, Timeouts::default(), Stay::Ports).await?;
-        Ok(Self { conn })
+        Ok(Self { conn, more: "" })
+    }
+
+    /// From here on it is about the relay there, not the node.
+    pub fn of_relay(self) -> Self {
+        Self {
+            more: RELAY,
+            ..self
+        }
     }
 
     /// Runs one call of the script; what it prints goes to `log`.
-    async fn call(
+    pub(crate) async fn call(
         &self,
         call: &str,
         vars: &[(&str, &str)],
@@ -242,7 +255,7 @@ impl Server {
             code: None,
             read: 0,
         };
-        talk.send(&script(call, vars)).await?;
+        talk.send(&script(self.more, call, vars)).await?;
         Ok(talk)
     }
 

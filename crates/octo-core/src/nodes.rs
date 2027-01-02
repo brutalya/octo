@@ -46,6 +46,68 @@ pub fn distinct_names(entries: &mut [(String, String)]) {
     }
 }
 
+/// How this device may reach another one: whatever works (the local network first), or only
+/// the one way the user chose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ConnectOver {
+    #[default]
+    Auto,
+    Wifi,
+    Relay,
+}
+
+/// The way in use now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Carrier {
+    Wifi,
+    Relay,
+}
+
+/// Why there is no direct connection to a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WifiProblem {
+    /// Off on this device.
+    OffHere,
+    /// The other device takes no direct connections (or not from this one).
+    OffThere,
+    /// It has not told its address yet (never connected since, or an older Octo).
+    Unknown,
+    /// Its last address is not in a network this device is in.
+    Elsewhere,
+    NoAnswer,
+}
+
+/// How this device is connected to another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct LinkView {
+    pub over: ConnectOver,
+    pub in_use: Option<Carrier>,
+    /// A direct connection is up.
+    pub wifi: bool,
+    /// Why not; `null` while it is up or not tried yet.
+    pub wifi_problem: Option<WifiProblem>,
+    /// Its last known address on the local network.
+    pub address: Option<String>,
+}
+
+/// Direct connections of this device on the local network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct LanView {
+    pub on: bool,
+    /// The port other devices connect to; `null` when this device only connects itself.
+    pub port: Option<u16>,
+    /// Why the port could not be opened.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NodeInfo {
@@ -66,6 +128,10 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub stores: Option<bool>,
+    /// How it is reached; absent for the node itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub link: Option<LinkView>,
 }
 
 /// Why this device cannot bring a storage device up to date now.
