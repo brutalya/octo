@@ -6,19 +6,11 @@ import { useThreadsStore } from '../stores/threads';
 import { useViewStore } from '../stores/view';
 import { useNodesStore } from '../stores/nodes';
 import { useDevicesStore } from '../stores/devices';
+import { PROVIDER_NAMES } from '../lib/providers';
 import type { ModelInfo, ProviderKind, ProviderStatus, SessionSummary, Space } from '../api/types';
 import { isHttp } from '../lib/provider';
 import { useBack } from '../lib/back';
 import { moveTo } from '../lib/screens';
-
-
-const LABEL: Record<ProviderKind, string> = {
-  claude: 'Claude Code',
-  antigravity: 'Antigravity',
-  ollama: 'Ollama',
-  openrouter: 'OpenRouter',
-  api: 'API',
-};
 
 /** An assistant in the list: a device has one of a kind, but any number of APIs. */
 const keyOf = (p: ProviderStatus): string => p.connection?.id ?? p.kind;
@@ -311,7 +303,7 @@ function Body({ onClose }: { onClose: () => void }) {
               value={keyOf(p)}
               checked={p === current}
               onChange={() => pick(p)}
-              title={p.connection?.name ?? LABEL[p.kind]}
+              title={p.connection?.name ?? PROVIDER_NAMES[p.kind]}
               detail={describe(p, node)}
               icon={p.is_local ? <Lock size={13} className="text-violet-300" aria-hidden="true" /> : undefined}
             />
@@ -382,7 +374,7 @@ function Body({ onClose }: { onClose: () => void }) {
             onClick={() => setSessions((v) => !v)}
             className="text-left text-sm text-indigo-500 hover:text-indigo-400 max-md:h-11 max-md:text-center"
           >
-            Continue a {LABEL[current.kind]} session
+            Continue a {PROVIDER_NAMES[current.kind]} session
           </button>
         )}
         <button

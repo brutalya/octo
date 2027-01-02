@@ -708,3 +708,168 @@ async fn a_server_told_to_end_does_not_wait_for_its_agents() {
     assert!(ended, "still there after 6 s");
     assert!(!alive(&pid));
 }
+
+/// An updater whose install step waits for `go` and then fails.
+fn updater(go: Arc<tokio::sync::Semaphore>) -> octo_server::updates::Updater {
+    use octo_server::updates::{Release, Updater};
+    Updater {
+        check: Arc::new(|| {
+            Box::pin(async {
+                Ok(Some(Release {
+                    version: "9.9.9".into(),
+                    page: String::new(),
+                }))
+            })
+        }),
+        download: Arc::new(|_| Box::pin(async { Ok(()) })),
+        install: Arc::new(move || {
+            let go = go.clone();
+            Box::pin(async move {
+                go.acquire().await.unwrap().forget();
+                Err("no permission".into())
+            })
+        }),
+        restart: Arc::new(|| {}),
+        can_install: true,
+    }
+}
+
+async fn comes_to(u: &octo_server::updates::Updates, what: &str) -> serde_json::Value {
+    for _ in 0..300 {
+        let v = serde_json::to_value(u.view()).unwrap();
+        if v["update"]["state"] == what {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never came to {what}");
+}
+
+#[tokio::test]
+async fn an_agent_works_on_while_an_update_is_tried() {
+    let p = Place::new();
+    let o = p.octo().await;
+    let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+    let _events = o.send(&id, "hi").await;
+    until("the agent speaks", || {
+        o.hub.reply_so_far(&id).as_deref() == Some("one ")
+    })
+    .await;
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let u = octo_server::updates::Updates::new(o.hub.clone(), updater(go.clone()));
+    u.check().await;
+    assert_eq!(comes_to(&u, "available").await["agents"], 1);
+    assert!(u.start());
+    comes_to(&u, "installing").await;
+    // left to the next Octo, which would find it here
+    assert_eq!(p.runs().len(), 1);
+    // for the pages it still runs, with what it said
+    assert!(o.hub.is_running(&id));
+    assert_eq!(o.hub.reply_so_far(&id).as_deref(), Some("one "));
+    go.add_permits(1);
+    assert_eq!(comes_to(&u, "failed").await["agents"], 1);
+    std::fs::write(p.work().join("go"), "").unwrap();
+    for _ in 0..300 {
+        if !o.hub.is_running(&id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let said = o.hub.list_messages(&id).unwrap();
+    assert_eq!(said.last().unwrap().content, "one two");
+    assert_eq!(said.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(p.work().join("runs")).unwrap(),
+        "run\n"
+    );
+}
+
+#[tokio::test]
+async fn an_update_waits_for_a_reply_that_only_this_octo_can_receive() {
+    let p = Place::new();
+    let hub = {
+        let cfg = Config {
+            claude_bin: p.claude.clone(),
+            agy_bin: fixture("fake_cli.sh"),
+            agy_dir: p.dir.path().join("agy"),
+            openrouter_base: String::new(),
+            ..Config::new(Some(p.dir.path().join("data")))
+        };
+        Arc::new(Hub::new(cfg, "test-node").unwrap())
+    };
+    let id = hub
+        .create_thread_in(
+            ProviderKind::Claude,
+            Space::Public,
+            Approval::Auto,
+            None,
+            p.work().to_str(),
+        )
+        .unwrap()
+        .id;
+    let _events = hub.send_message(&id, "hi", &[]).await.unwrap();
+    let go = Arc::new(tokio::sync::Semaphore::new(1));
+    let u = octo_server::updates::Updates::new(hub.clone(), updater(go));
+    u.check().await;
+    assert!(u.start());
+    let v = comes_to(&u, "waiting").await;
+    assert_eq!(v["update"]["provider"], "claude");
+    // cancelled while it waits: the reply goes on
+    u.cancel();
+    comes_to(&u, "available").await;
+    assert!(hub.is_running(&id));
+    assert!(u.start());
+    comes_to(&u, "waiting").await;
+    std::fs::write(p.work().join("go"), "").unwrap();
+    comes_to(&u, "failed").await;
+    let said = hub.list_messages(&id).unwrap();
+    assert_eq!(said.last().unwrap().content, "one two");
+}
+
+#[tokio::test]
+async fn an_agent_ends_when_octo_is_closed_while_it_installs() {
+    let p = Place::new();
+    let o = p.octo().await;
+    let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+    let _events = o.send(&id, "hi").await;
+    until("the agent speaks", || {
+        o.hub.reply_so_far(&id).as_deref() == Some("one ")
+    })
+    .await;
+    // the password is asked for, and never given
+    let u = octo_server::updates::Updates::new(
+        o.hub.clone(),
+        updater(Arc::new(tokio::sync::Semaphore::new(0))),
+    );
+    u.check().await;
+    assert!(u.start());
+    comes_to(&u, "installing").await;
+    u.close().await;
+    o.hub.end().await;
+    let pid = std::fs::read_to_string(p.work().join("pid")).unwrap();
+    until("the agent is gone", || {
+        !Path::new(&format!("/proc/{}", pid.trim())).exists() || cfg!(not(target_os = "linux"))
+    })
+    .await;
+    assert_eq!(p.runs().len(), 0);
+    assert_eq!(o.hub.list_messages(&id).unwrap()[1].content, "one");
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_an_update_installs_ends_when_that_fails() {
+    let p = Place::new();
+    let o = p.octo().await;
+    let id = o.thread(&p, ProviderKind::Claude, Approval::Auto);
+    let _events = o.send(&id, "hi").await;
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let u = octo_server::updates::Updates::new(o.hub.clone(), updater(go.clone()));
+    u.check().await;
+    assert!(u.start());
+    comes_to(&u, "installing").await;
+    o.hub.stop(&id).await;
+    assert!(o.hub.is_running(&id));
+    go.add_permits(1);
+    comes_to(&u, "failed").await;
+    until("the agent is stopped", || !o.hub.is_running(&id)).await;
+    assert_eq!(p.runs().len(), 0);
+}

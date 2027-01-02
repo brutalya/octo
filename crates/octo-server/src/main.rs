@@ -350,6 +350,7 @@ async fn serve(mut args: Args) -> Result<()> {
             framed: args.framed,
             folders: Default::default(),
             ports: Default::default(),
+            updates: None,
         },
     );
     println!("Octo: http://{}", listener.local_addr()?);
